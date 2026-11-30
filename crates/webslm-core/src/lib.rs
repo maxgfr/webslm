@@ -1,14 +1,38 @@
 //! Backend-independent building blocks for webslm.
 //!
 //! This crate holds everything that does not depend on where the math runs:
-//! checkpoint parsing ([`safetensors`]), model configuration ([`config`]) and
-//! the shared [`Error`] type. It compiles for native targets and for
-//! `wasm32-unknown-unknown` alike.
+//!
+//! - [`source`]: the async [`WeightSource`] files are read from;
+//! - [`safetensors`] and [`checkpoint`]: header parsing and per-tensor reads
+//!   of single-file or sharded checkpoints;
+//! - [`config`]: `config.json` and `generation_config.json`;
+//! - [`tokenizer`]: `tokenizer.json` encoding and streaming decoding;
+//! - [`chat`]: the checkpoint's Jinja chat template;
+//! - [`sampling`]: next-token selection;
+//! - [`quant`]: weight formats and load-time quantization;
+//! - [`transform`]: hooks that edit weights in f32 before quantization
+//!   (LoRA merges).
+//!
+//! It compiles for native targets and for `wasm32-unknown-unknown` alike.
 
+pub mod chat;
+pub mod checkpoint;
 pub mod config;
 pub mod error;
+pub mod quant;
 pub mod safetensors;
+pub mod sampling;
+pub mod source;
+pub mod tokenizer;
+pub mod transform;
 
-pub use config::ModelConfig;
+pub use chat::{ChatMessage, ChatTemplate, RenderOptions};
+pub use checkpoint::Checkpoint;
+pub use config::{GenerationConfig, LayerType, ModelConfig, RopeConfig, RopeScaling, TextConfig};
 pub use error::{Error, Result};
+pub use quant::{HostWeight, WeightData, WeightFormat};
 pub use safetensors::{Dtype, SafetensorsHeader, TensorInfo};
+pub use sampling::{Sampler, SamplingParams};
+pub use source::{FileRecord, FilesSource, LocalDirSource, RecordingSource, WeightSource};
+pub use tokenizer::{IncrementalDecoder, SpecialTokens, Tokenizer};
+pub use transform::TensorTransform;

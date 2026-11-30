@@ -1,14 +1,22 @@
 //! Model configuration read from a Hugging Face `config.json`.
 //!
-//! Only the fields needed to pick an architecture are typed for now; every
-//! other key is kept verbatim in [`ModelConfig::extra`] so later milestones
-//! can read architecture-specific hyperparameters without re-parsing.
+//! [`ModelConfig`] keeps the whole document; [`ModelConfig::text`] extracts
+//! the typed hyperparameters of a text decoder ([`TextConfig`]), tolerating
+//! the different spellings used across architectures and `transformers`
+//! versions (`rms_norm_eps`/`norm_eps`, `tie_word_embeddings`/`tie_embedding`,
+//! `rope_theta`/`rope_parameters`/`rope_scaling`, `conv_L_cache`...).
+//!
+//! Tensor shapes (FFN width, number of heads...) are not trusted from here:
+//! models read them from the safetensors header, because configs are
+//! sometimes wrong (LFM2.5-350M declares an FFN width of 6656 for 4608-wide
+//! weights).
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 
-/// The subset of `config.json` that webslm understands today.
+/// The parsed `config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
     /// Architecture identifier, e.g. `"llama"`, `"qwen3"` or `"lfm2"`.
@@ -20,7 +28,153 @@ pub struct ModelConfig {
 
     /// Every other key, untouched.
     #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    pub extra: Map<String, Value>,
+}
+
+/// Kind of a decoder layer, from `layer_types`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LayerType {
+    /// Global causal attention.
+    FullAttention,
+    /// Causal attention restricted to the last `sliding_window` positions.
+    SlidingAttention,
+    /// LFM2-style gated short convolution.
+    Conv,
+    /// Linear attention (Gated DeltaNet...), not implemented yet.
+    LinearAttention,
+    /// Anything else, kept verbatim for error messages.
+    Other(String),
+}
+
+impl LayerType {
+    fn parse(name: &str) -> Self {
+        match name {
+            "full_attention" | "attention" => Self::FullAttention,
+            "sliding_attention" => Self::SlidingAttention,
+            "conv" | "short_conv" => Self::Conv,
+            "linear_attention" => Self::LinearAttention,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
+/// Rotary position embedding frequency scaling.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum RopeScaling {
+    /// Plain RoPE.
+    None,
+    /// Positions divided by `factor`.
+    Linear { factor: f64 },
+    /// Llama 3.x frequency-dependent scaling.
+    Llama3 {
+        factor: f64,
+        low_freq_factor: f64,
+        high_freq_factor: f64,
+        original_max_position_embeddings: f64,
+    },
+}
+
+/// Rotary position embedding parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RopeConfig {
+    /// Base of the frequencies.
+    pub theta: f64,
+    /// Fraction of each head that is rotated (the rest passes through).
+    pub partial_rotary_factor: f64,
+    /// Frequency scaling.
+    pub scaling: RopeScaling,
+}
+
+impl RopeConfig {
+    /// Number of rotated dimensions of a head of `head_dim` (always even).
+    pub fn rotary_dim(&self, head_dim: usize) -> usize {
+        let dim = (head_dim as f64 * self.partial_rotary_factor) as usize;
+        dim - dim % 2
+    }
+
+    /// Inverse frequencies `θ^(-2i/d)` for `i < rotary_dim/2`, computed in
+    /// f32 like `transformers` does, then scaled.
+    pub fn inv_freq(&self, head_dim: usize) -> Vec<f32> {
+        let dim = self.rotary_dim(head_dim);
+        let base = self.theta as f32;
+        let inv: Vec<f32> = (0..dim)
+            .step_by(2)
+            // `libm` rather than the platform `powf`: same bits everywhere.
+            .map(|i| 1.0 / libm::powf(base, i as f32 / dim as f32))
+            .collect();
+        match self.scaling {
+            RopeScaling::None => inv,
+            RopeScaling::Linear { factor } => inv.into_iter().map(|f| f / factor as f32).collect(),
+            RopeScaling::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            } => {
+                let low_wavelen = original_max_position_embeddings / low_freq_factor;
+                let high_wavelen = original_max_position_embeddings / high_freq_factor;
+                inv.into_iter()
+                    .map(|f| {
+                        let wavelen = 2.0 * std::f64::consts::PI / f64::from(f);
+                        let f64v = f64::from(f);
+                        let scaled = if wavelen < high_wavelen {
+                            f64v
+                        } else if wavelen > low_wavelen {
+                            f64v / factor
+                        } else {
+                            let smooth = (original_max_position_embeddings / wavelen
+                                - low_freq_factor)
+                                / (high_freq_factor - low_freq_factor);
+                            (1.0 - smooth) * f64v / factor + smooth * f64v
+                        };
+                        scaled as f32
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+/// Typed hyperparameters of a text decoder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextConfig {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    /// Defaults to `num_attention_heads`.
+    pub num_key_value_heads: usize,
+    /// Explicit `head_dim`, when the config has one.
+    pub head_dim: Option<usize>,
+    /// Declared FFN width. Informative only: use the weight shapes.
+    pub intermediate_size: Option<usize>,
+    pub vocab_size: Option<usize>,
+    /// RMSNorm epsilon.
+    pub norm_eps: f64,
+    pub rope: RopeConfig,
+    pub max_position_embeddings: Option<usize>,
+    /// `tie_word_embeddings` or `tie_embedding`, when present.
+    pub tie_word_embeddings: Option<bool>,
+    /// One entry per layer; all [`LayerType::FullAttention`] when absent.
+    pub layer_types: Vec<LayerType>,
+    /// Kernel size of short-convolution layers (`conv_L_cache`).
+    pub conv_kernel: Option<usize>,
+    pub conv_bias: bool,
+    /// Window of [`LayerType::SlidingAttention`] layers.
+    pub sliding_window: Option<usize>,
+    pub bos_token_id: Option<u32>,
+    /// `eos_token_id`, as a list (it may be an integer or a list).
+    pub eos_token_ids: Vec<u32>,
+    pub pad_token_id: Option<u32>,
+}
+
+impl TextConfig {
+    /// Size of one attention head.
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+            .unwrap_or(self.hidden_size / self.num_attention_heads.max(1))
+    }
 }
 
 impl ModelConfig {
@@ -32,6 +186,246 @@ impl ModelConfig {
     /// Parses a `config.json` document from raw bytes.
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         serde_json::from_slice(bytes).map_err(Error::InvalidConfig)
+    }
+
+    /// Looks up a raw key.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.extra.get(key).filter(|v| !v.is_null())
+    }
+
+    /// Extracts the text decoder hyperparameters.
+    ///
+    /// Multimodal configs nest them under `text_config`; plain decoders keep
+    /// them at the top level.
+    pub fn text(&self) -> Result<TextConfig> {
+        match self.extra.get("text_config") {
+            Some(Value::Object(nested)) => {
+                // Token ids often live at the top level of multimodal configs.
+                let mut merged = self.extra.clone();
+                merged.extend(nested.clone());
+                text_config(&merged)
+            }
+            _ => text_config(&self.extra),
+        }
+    }
+}
+
+fn field_error(field: &str, reason: impl Into<String>) -> Error {
+    Error::ConfigField {
+        field: field.to_owned(),
+        reason: reason.into(),
+    }
+}
+
+/// First present, non-null value among `keys`.
+fn lookup<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<(&'a str, &'a Value)> {
+    keys.iter().find_map(|k| {
+        map.get_key_value(*k)
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.as_str(), v))
+    })
+}
+
+fn opt_usize(map: &Map<String, Value>, keys: &[&str]) -> Result<Option<usize>> {
+    lookup(map, keys)
+        .map(|(k, v)| {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| field_error(k, format!("expected a non-negative integer, got {v}")))
+        })
+        .transpose()
+}
+
+fn req_usize(map: &Map<String, Value>, keys: &[&str]) -> Result<usize> {
+    opt_usize(map, keys)?.ok_or_else(|| field_error(keys[0], "missing"))
+}
+
+fn opt_f64(map: &Map<String, Value>, keys: &[&str]) -> Result<Option<f64>> {
+    lookup(map, keys)
+        .map(|(k, v)| {
+            v.as_f64()
+                .ok_or_else(|| field_error(k, format!("expected a number, got {v}")))
+        })
+        .transpose()
+}
+
+fn opt_bool(map: &Map<String, Value>, keys: &[&str]) -> Result<Option<bool>> {
+    lookup(map, keys)
+        .map(|(k, v)| {
+            v.as_bool()
+                .ok_or_else(|| field_error(k, format!("expected a boolean, got {v}")))
+        })
+        .transpose()
+}
+
+fn token_id(v: &Value) -> Option<u32> {
+    v.as_u64().and_then(|n| u32::try_from(n).ok())
+}
+
+/// Token ids given as an integer or a list of integers.
+pub(crate) fn token_ids(value: Option<&Value>) -> Vec<u32> {
+    match value {
+        Some(Value::Array(items)) => items.iter().filter_map(token_id).collect(),
+        Some(v) => token_id(v).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+fn rope_config(map: &Map<String, Value>) -> Result<RopeConfig> {
+    // transformers >= 5 groups everything under `rope_parameters`; older
+    // configs use top-level `rope_theta` plus an optional `rope_scaling`.
+    let params = lookup(map, &["rope_parameters", "rope_scaling"])
+        .and_then(|(_, v)| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let theta = opt_f64(map, &["rope_theta"])?
+        .or(opt_f64(&params, &["rope_theta"])?)
+        .unwrap_or(10_000.0);
+    let partial_rotary_factor = opt_f64(map, &["partial_rotary_factor"])?
+        .or(opt_f64(&params, &["partial_rotary_factor"])?)
+        .unwrap_or(1.0);
+
+    let rope_type = lookup(&params, &["rope_type", "type"])
+        .and_then(|(_, v)| v.as_str())
+        .unwrap_or("default");
+    let factor = || {
+        opt_f64(&params, &["factor"])?.ok_or_else(|| field_error("rope_scaling.factor", "missing"))
+    };
+    let scaling = match rope_type {
+        "default" => RopeScaling::None,
+        "linear" => RopeScaling::Linear { factor: factor()? },
+        "llama3" => RopeScaling::Llama3 {
+            factor: factor()?,
+            low_freq_factor: opt_f64(&params, &["low_freq_factor"])?.unwrap_or(1.0),
+            high_freq_factor: opt_f64(&params, &["high_freq_factor"])?.unwrap_or(4.0),
+            original_max_position_embeddings: opt_f64(
+                &params,
+                &["original_max_position_embeddings"],
+            )?
+            .unwrap_or(8192.0),
+        },
+        other => {
+            return Err(Error::Unsupported(format!("rope_type `{other}`")));
+        }
+    };
+    Ok(RopeConfig {
+        theta,
+        partial_rotary_factor,
+        scaling,
+    })
+}
+
+fn text_config(map: &Map<String, Value>) -> Result<TextConfig> {
+    let num_hidden_layers = req_usize(map, &["num_hidden_layers", "n_layer", "num_layers"])?;
+    let num_attention_heads = req_usize(map, &["num_attention_heads", "num_heads", "n_head"])?;
+    let num_key_value_heads =
+        opt_usize(map, &["num_key_value_heads", "n_kv_heads"])?.unwrap_or(num_attention_heads);
+
+    let layer_types = match lookup(map, &["layer_types"]) {
+        Some((_, Value::Array(items))) => {
+            let types: Vec<LayerType> = items
+                .iter()
+                .map(|v| v.as_str().map(LayerType::parse))
+                .collect::<Option<_>>()
+                .ok_or_else(|| field_error("layer_types", "expected a list of strings"))?;
+            if types.len() != num_hidden_layers {
+                return Err(field_error(
+                    "layer_types",
+                    format!("{} entries for {num_hidden_layers} layers", types.len()),
+                ));
+            }
+            types
+        }
+        Some((_, other)) => {
+            return Err(field_error(
+                "layer_types",
+                format!("expected a list, got {other}"),
+            ));
+        }
+        None => match lookup(map, &["full_attn_idxs"]) {
+            // Early LFM2 configs list attention layers instead.
+            Some((_, Value::Array(idxs))) => {
+                let idxs: Vec<u64> = idxs.iter().filter_map(Value::as_u64).collect();
+                (0..num_hidden_layers)
+                    .map(|i| {
+                        if idxs.contains(&(i as u64)) {
+                            LayerType::FullAttention
+                        } else {
+                            LayerType::Conv
+                        }
+                    })
+                    .collect()
+            }
+            _ => vec![LayerType::FullAttention; num_hidden_layers],
+        },
+    };
+
+    let sliding_window = if opt_bool(map, &["use_sliding_window"])? == Some(false) {
+        None
+    } else {
+        opt_usize(map, &["sliding_window"])?
+    };
+
+    Ok(TextConfig {
+        hidden_size: req_usize(map, &["hidden_size", "n_embd", "d_model"])?,
+        num_hidden_layers,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim: opt_usize(map, &["head_dim"])?,
+        intermediate_size: opt_usize(map, &["intermediate_size", "block_ff_dim"])?,
+        vocab_size: opt_usize(map, &["vocab_size"])?,
+        norm_eps: opt_f64(
+            map,
+            &[
+                "rms_norm_eps",
+                "norm_eps",
+                "layer_norm_eps",
+                "block_norm_eps",
+            ],
+        )?
+        .unwrap_or(1e-6),
+        rope: rope_config(map)?,
+        max_position_embeddings: opt_usize(map, &["max_position_embeddings"])?,
+        tie_word_embeddings: opt_bool(map, &["tie_word_embeddings", "tie_embedding"])?,
+        layer_types,
+        conv_kernel: opt_usize(map, &["conv_L_cache", "conv_l_cache", "conv_kernel_size"])?,
+        conv_bias: opt_bool(map, &["conv_bias"])?.unwrap_or(false),
+        sliding_window,
+        bos_token_id: lookup(map, &["bos_token_id"]).and_then(|(_, v)| token_id(v)),
+        eos_token_ids: token_ids(lookup(map, &["eos_token_id"]).map(|(_, v)| v)),
+        pad_token_id: lookup(map, &["pad_token_id"]).and_then(|(_, v)| token_id(v)),
+    })
+}
+
+/// Sampling defaults and stop tokens from `generation_config.json`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GenerationConfig {
+    pub eos_token_ids: Vec<u32>,
+    pub do_sample: Option<bool>,
+    pub temperature: Option<f64>,
+    pub top_k: Option<usize>,
+    pub top_p: Option<f64>,
+    pub min_p: Option<f64>,
+    pub repetition_penalty: Option<f64>,
+}
+
+impl GenerationConfig {
+    /// Parses a `generation_config.json` document.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let map: Map<String, Value> =
+            serde_json::from_slice(bytes).map_err(|e| Error::InvalidFile {
+                file: "generation_config.json".to_owned(),
+                reason: e.to_string(),
+            })?;
+        Ok(Self {
+            eos_token_ids: token_ids(lookup(&map, &["eos_token_id"]).map(|(_, v)| v)),
+            do_sample: opt_bool(&map, &["do_sample"])?,
+            temperature: opt_f64(&map, &["temperature"])?,
+            top_k: opt_usize(&map, &["top_k"])?,
+            top_p: opt_f64(&map, &["top_p"])?,
+            min_p: opt_f64(&map, &["min_p"])?,
+            repetition_penalty: opt_f64(&map, &["repetition_penalty"])?,
+        })
     }
 }
 
@@ -68,5 +462,159 @@ mod tests {
     fn missing_model_type_is_an_error() {
         let err = ModelConfig::from_json(r#"{"hidden_size": 64}"#).unwrap_err();
         assert!(matches!(err, Error::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn llama_style_config() {
+        let config = ModelConfig::from_json(
+            r#"{"model_type": "llama", "hidden_size": 576, "num_hidden_layers": 30,
+                "num_attention_heads": 9, "num_key_value_heads": 3, "rms_norm_eps": 1e-05,
+                "rope_theta": 100000, "rope_scaling": null, "tie_word_embeddings": true,
+                "bos_token_id": 1, "eos_token_id": 2, "intermediate_size": 1536}"#,
+        )
+        .unwrap();
+        let text = config.text().unwrap();
+        assert_eq!(text.head_dim(), 64);
+        assert_eq!(text.num_key_value_heads, 3);
+        assert_eq!(text.norm_eps, 1e-5);
+        assert_eq!(text.rope.theta, 100_000.0);
+        assert_eq!(text.rope.scaling, RopeScaling::None);
+        assert_eq!(text.tie_word_embeddings, Some(true));
+        assert_eq!(text.layer_types, vec![LayerType::FullAttention; 30]);
+        assert_eq!(text.eos_token_ids, [2]);
+        assert_eq!(text.sliding_window, None);
+    }
+
+    #[test]
+    fn lfm2_style_config() {
+        let config = ModelConfig::from_json(
+            r#"{"model_type": "lfm2", "hidden_size": 1024, "num_hidden_layers": 3,
+                "num_attention_heads": 16, "num_key_value_heads": 8, "norm_eps": 1e-05,
+                "conv_L_cache": 3, "conv_bias": false, "tie_embedding": true,
+                "layer_types": ["conv", "full_attention", "conv"],
+                "rope_parameters": {"rope_theta": 1000000.0, "rope_type": "default"},
+                "eos_token_id": [7, 2]}"#,
+        )
+        .unwrap();
+        let text = config.text().unwrap();
+        assert_eq!(text.conv_kernel, Some(3));
+        assert_eq!(text.tie_word_embeddings, Some(true));
+        assert_eq!(text.rope.theta, 1e6);
+        assert_eq!(
+            text.layer_types,
+            [LayerType::Conv, LayerType::FullAttention, LayerType::Conv]
+        );
+        assert_eq!(text.eos_token_ids, [7, 2]);
+    }
+
+    #[test]
+    fn full_attn_idxs_fallback_and_errors() {
+        let config = ModelConfig::from_json(
+            r#"{"model_type": "lfm2", "hidden_size": 8, "num_hidden_layers": 3,
+                "num_attention_heads": 2, "full_attn_idxs": [1]}"#,
+        )
+        .unwrap();
+        let text = config.text().unwrap();
+        assert_eq!(text.layer_types[1], LayerType::FullAttention);
+        assert_eq!(text.layer_types[0], LayerType::Conv);
+
+        let bad = ModelConfig::from_json(
+            r#"{"model_type": "x", "hidden_size": 8, "num_hidden_layers": 2,
+                "num_attention_heads": 2, "layer_types": ["conv"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(bad.text(), Err(Error::ConfigField { .. })));
+        let missing = ModelConfig::from_json(r#"{"model_type": "x"}"#).unwrap();
+        assert!(matches!(missing.text(), Err(Error::ConfigField { .. })));
+    }
+
+    #[test]
+    fn sliding_window_respects_use_flag() {
+        let off = ModelConfig::from_json(
+            r#"{"model_type": "qwen3", "hidden_size": 8, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "sliding_window": 4096, "use_sliding_window": false}"#,
+        )
+        .unwrap();
+        assert_eq!(off.text().unwrap().sliding_window, None);
+        let on = ModelConfig::from_json(
+            r#"{"model_type": "x", "hidden_size": 8, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "sliding_window": 512}"#,
+        )
+        .unwrap();
+        assert_eq!(on.text().unwrap().sliding_window, Some(512));
+    }
+
+    #[test]
+    fn rope_frequencies() {
+        let rope = RopeConfig {
+            theta: 10_000.0,
+            partial_rotary_factor: 0.5,
+            scaling: RopeScaling::None,
+        };
+        assert_eq!(rope.rotary_dim(64), 32);
+        let inv = rope.inv_freq(64);
+        assert_eq!(inv.len(), 16);
+        assert_eq!(inv[0], 1.0);
+        assert!((inv[1] - 10_000f32.powf(-2.0 / 32.0)).abs() < 1e-7);
+
+        let linear = RopeConfig {
+            scaling: RopeScaling::Linear { factor: 2.0 },
+            ..rope.clone()
+        };
+        assert_eq!(linear.inv_freq(64)[0], 0.5);
+
+        let llama3 = RopeConfig {
+            theta: 500_000.0,
+            partial_rotary_factor: 1.0,
+            scaling: RopeScaling::Llama3 {
+                factor: 8.0,
+                low_freq_factor: 1.0,
+                high_freq_factor: 4.0,
+                original_max_position_embeddings: 8192.0,
+            },
+        };
+        let inv = llama3.inv_freq(128);
+        // High frequencies are untouched, the lowest are divided by 8.
+        assert_eq!(inv[0], 1.0);
+        let plain = RopeConfig {
+            scaling: RopeScaling::None,
+            ..llama3.clone()
+        }
+        .inv_freq(128);
+        assert!((inv[63] - plain[63] / 8.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unsupported_rope_type() {
+        let config = ModelConfig::from_json(
+            r#"{"model_type": "x", "hidden_size": 8, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "rope_scaling": {"rope_type": "yarn", "factor": 4}}"#,
+        )
+        .unwrap();
+        assert!(matches!(config.text(), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn nested_text_config() {
+        let config = ModelConfig::from_json(
+            r#"{"model_type": "vlm", "eos_token_id": 9, "text_config": {
+                "hidden_size": 8, "num_hidden_layers": 1, "num_attention_heads": 2}}"#,
+        )
+        .unwrap();
+        let text = config.text().unwrap();
+        assert_eq!(text.hidden_size, 8);
+        assert_eq!(text.eos_token_ids, [9]);
+    }
+
+    #[test]
+    fn generation_config() {
+        let gen_config = GenerationConfig::from_slice(
+            br#"{"eos_token_id": [151645, 151643], "do_sample": true, "temperature": 0.6, "top_k": 20}"#,
+        )
+        .unwrap();
+        assert_eq!(gen_config.eos_token_ids, [151645, 151643]);
+        assert_eq!(gen_config.temperature, Some(0.6));
+        assert_eq!(gen_config.top_k, Some(20));
+        assert_eq!(gen_config.top_p, None);
     }
 }

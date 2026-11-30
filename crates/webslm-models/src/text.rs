@@ -1,0 +1,602 @@
+//! Decoder-only text models assembled from [`blocks`](crate::blocks).
+//!
+//! Two weight layouts are supported:
+//!
+//! - **llama-like** (`llama`, `mistral`, `qwen2`, `qwen3`): attention in every
+//!   layer, optional q/k norms (Qwen3) and projection biases (Qwen2);
+//! - **lfm2** (`lfm2`): `layer_types` mixes gated short convolutions and
+//!   attention with q/k norms; the final norm is `model.embedding_norm`.
+//!
+//! [`State`] holds the per-layer KV caches and convolution histories, so one
+//! model can serve several independent sessions.
+
+// Adapted from huggingface/candle (candle-transformers/src/models/lfm2.rs and
+// llama.rs), licensed under MIT OR Apache-2.0. See THIRD_PARTY.md.
+
+use std::fmt;
+use std::rc::Rc;
+
+use webslm_core::checkpoint::Checkpoint;
+use webslm_core::{
+    LayerType, ModelConfig, TensorTransform, TextConfig, WeightFormat, WeightSource,
+};
+use webslm_ops::Backend;
+
+use crate::Architecture;
+use crate::blocks::{
+    Attention, AttentionConfig, AttentionNames, DecoderLayer, LayerState, Linear, Loader, Mixer,
+    Mlp, RmsNorm, ShortConv,
+};
+use crate::error::{ModelError, Result, backend};
+
+/// Options for [`TextModel::load`].
+#[derive(Clone)]
+pub struct LoadOptions {
+    /// Storage format of the weight matrices. Norms and convolution filters
+    /// always stay in f32.
+    pub weight_format: WeightFormat,
+    /// Storage format of the embedding matrix and the output projection.
+    /// `None` uses `weight_format`, except that `Q4_0` keeps them in `Q8_0`:
+    /// like llama.cpp, which keeps its output tensor at higher precision,
+    /// because 4-bit logits cost far more accuracy than 4-bit layers.
+    pub embedding_format: Option<WeightFormat>,
+    /// Largest number of positions a [`State`] holds. Defaults to 4096,
+    /// capped by `max_position_embeddings`.
+    pub context_length: Option<usize>,
+    /// Edits weight matrices in f32 before they are quantized (LoRA merges).
+    /// Its [`TensorTransform::finish`] runs once loading is done.
+    pub transform: Option<Rc<dyn TensorTransform>>,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            weight_format: WeightFormat::Q8_0,
+            embedding_format: None,
+            context_length: None,
+            transform: None,
+        }
+    }
+}
+
+impl fmt::Debug for LoadOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadOptions")
+            .field("weight_format", &self.weight_format)
+            .field("embedding_format", &self.embedding_format)
+            .field("context_length", &self.context_length)
+            .field("transform", &self.transform.as_ref().map(|_| "..."))
+            .finish()
+    }
+}
+
+/// Which logits [`TextModel::forward_with`] computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Logits {
+    /// Only the last position (generation; the cheap default).
+    #[default]
+    Last,
+    /// Every position (teacher-forced scoring).
+    All,
+    /// None (only hidden states, or just filling the cache).
+    None,
+}
+
+/// What [`TextModel::forward_with`] returns besides updating the state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForwardOptions {
+    /// Logits to compute.
+    pub logits: Logits,
+    /// Hidden states to return, for every position, indexed like
+    /// `transformers`' `output_hidden_states`: `0` is the embedding output
+    /// and `i` (`1..=num_layers`) the residual stream after decoder layer
+    /// `i - 1`, e.g. `[4]` is the output of the fourth layer. All are taken
+    /// before the final norm; note that `transformers` applies the final
+    /// norm to its last entry (`i == num_layers`), webslm does not.
+    pub hidden_states: Vec<usize>,
+}
+
+/// Backend tensors produced by [`TextModel::forward_tensors`].
+pub struct ForwardTensors<B: Backend> {
+    /// `[1, vocab]` for [`Logits::Last`], `[tokens, vocab]` for
+    /// [`Logits::All`].
+    pub logits: Option<B::Tensor>,
+    /// `(index, [tokens, hidden_size])`, in the order requested (see
+    /// [`ForwardOptions::hidden_states`] for the indexing).
+    pub hidden_states: Vec<(usize, B::Tensor)>,
+}
+
+/// Host copy of [`ForwardTensors`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ForwardOutput {
+    /// Row-major logits, `vocab` values per position.
+    pub logits: Option<Vec<f32>>,
+    /// `(index, row-major [tokens, hidden_size])`, indexed like
+    /// [`ForwardOptions::hidden_states`].
+    pub hidden_states: Vec<(usize, Vec<f32>)>,
+}
+
+const DEFAULT_CONTEXT: usize = 4096;
+
+/// Weight-name layout of a family.
+struct Family {
+    mixer_norm: &'static str,
+    mlp_norm: &'static str,
+    attention: AttentionNames,
+    mlp: [&'static str; 3],
+    final_norm: &'static str,
+}
+
+const LLAMA_LIKE: Family = Family {
+    mixer_norm: "input_layernorm",
+    mlp_norm: "post_attention_layernorm",
+    attention: AttentionNames {
+        q: "self_attn.q_proj",
+        k: "self_attn.k_proj",
+        v: "self_attn.v_proj",
+        o: "self_attn.o_proj",
+        q_norm: "self_attn.q_norm",
+        k_norm: "self_attn.k_norm",
+    },
+    mlp: ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"],
+    final_norm: "model.norm.weight",
+};
+
+const LFM2: Family = Family {
+    mixer_norm: "operator_norm",
+    mlp_norm: "ffn_norm",
+    attention: AttentionNames {
+        q: "self_attn.q_proj",
+        k: "self_attn.k_proj",
+        v: "self_attn.v_proj",
+        o: "self_attn.out_proj",
+        q_norm: "self_attn.q_layernorm",
+        k_norm: "self_attn.k_layernorm",
+    },
+    mlp: ["feed_forward.w1", "feed_forward.w3", "feed_forward.w2"],
+    final_norm: "model.embedding_norm.weight",
+};
+
+/// Inference state of one sequence: per-layer caches and the tokens fed so
+/// far.
+pub struct State<B: Backend> {
+    layers: Vec<LayerState<B>>,
+    tokens: Vec<u32>,
+    capacity: usize,
+}
+
+impl<B: Backend> State<B> {
+    /// Number of positions processed.
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Whether no token was processed yet.
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    /// The tokens processed, in order.
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    /// Largest number of positions this state can hold.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
+/// A decoder-only language model.
+pub struct TextModel<B: Backend> {
+    backend: B,
+    architecture: Architecture,
+    embed_tokens: B::Weight,
+    /// `None` when the output projection is tied to the embeddings.
+    lm_head: Option<Linear<B>>,
+    layers: Vec<DecoderLayer<B>>,
+    final_norm: RmsNorm<B>,
+    hidden_size: usize,
+    vocab_size: usize,
+    context_length: usize,
+    weight_format: WeightFormat,
+}
+
+impl<B: Backend> TextModel<B> {
+    /// Loads the model described by `config` from `checkpoint`, one tensor
+    /// at a time, converting matrices to `options.weight_format`.
+    pub async fn load<S: WeightSource>(
+        config: &ModelConfig,
+        checkpoint: &Checkpoint<S>,
+        backend: B,
+        options: &LoadOptions,
+    ) -> Result<Self> {
+        let architecture = Architecture::from_config(config)
+            .ok_or_else(|| ModelError::UnsupportedArchitecture(config.model_type.clone()))?;
+        let family = match architecture {
+            Architecture::Llama | Architecture::Qwen2 | Architecture::Qwen3 => &LLAMA_LIKE,
+            Architecture::Lfm2 => &LFM2,
+            Architecture::SmolVlm => {
+                return Err(ModelError::UnsupportedArchitecture(
+                    config.model_type.clone(),
+                ));
+            }
+        };
+        let text = config.text()?;
+        let loader = Loader {
+            checkpoint,
+            backend: &backend,
+            format: options.weight_format,
+            transform: options.transform.as_deref(),
+        };
+
+        let embed_name = "model.embed_tokens.weight";
+        let embed_shape = loader.shape(embed_name)?;
+        let [vocab_size, hidden_size] = embed_shape[..] else {
+            return Err(ModelError::Weights(format!(
+                "`{embed_name}` has shape {embed_shape:?}"
+            )));
+        };
+
+        let attention_config = AttentionConfig {
+            head_dim: text.head_dim(),
+            norm_eps: text.norm_eps,
+            rope: text.rope.clone(),
+        };
+        let mut layers = Vec::with_capacity(text.num_hidden_layers);
+        for (i, layer_type) in text.layer_types.iter().enumerate() {
+            layers
+                .push(load_layer(&loader, family, &text, &attention_config, i, layer_type).await?);
+        }
+
+        let embedding_format = options
+            .embedding_format
+            .unwrap_or(match options.weight_format {
+                WeightFormat::Q4_0 => WeightFormat::Q8_0,
+                other => other,
+            });
+        let embedding_loader = Loader {
+            format: embedding_format,
+            ..loader
+        };
+        let embed_tokens = embedding_loader.weight(embed_name).await?;
+        let tied = text.tie_word_embeddings == Some(true) || !loader.has("lm_head.weight");
+        let lm_head = if tied {
+            None
+        } else {
+            let head = Linear::load(&embedding_loader, "lm_head").await?;
+            if head.in_features() != hidden_size {
+                return Err(ModelError::Weights(format!(
+                    "lm_head takes {} inputs, hidden size is {hidden_size}",
+                    head.in_features()
+                )));
+            }
+            Some(head)
+        };
+        let final_norm = RmsNorm::load(&loader, family.final_norm, text.norm_eps).await?;
+        if let Some(transform) = &options.transform {
+            transform.finish()?;
+        }
+        let vocab_size = lm_head.as_ref().map_or(vocab_size, Linear::out_features);
+
+        let context_length = options.context_length.unwrap_or_else(|| {
+            text.max_position_embeddings
+                .map_or(DEFAULT_CONTEXT, |max| max.min(DEFAULT_CONTEXT))
+        });
+        let weight_format = if backend.supports_format(options.weight_format) {
+            options.weight_format
+        } else {
+            WeightFormat::F32
+        };
+        Ok(Self {
+            backend,
+            architecture,
+            embed_tokens,
+            lm_head,
+            layers,
+            final_norm,
+            hidden_size,
+            vocab_size,
+            context_length,
+            weight_format,
+        })
+    }
+
+    /// The backend the model runs on.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// The architecture family.
+    pub fn architecture(&self) -> Architecture {
+        self.architecture
+    }
+
+    /// Size of the residual stream.
+    pub fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    /// Number of logits per position.
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    /// Default capacity of a new [`State`].
+    pub fn context_length(&self) -> usize {
+        self.context_length
+    }
+
+    /// Storage format of the weight matrices.
+    pub fn weight_format(&self) -> WeightFormat {
+        self.weight_format
+    }
+
+    /// The decoder layers.
+    pub fn layers(&self) -> &[DecoderLayer<B>] {
+        &self.layers
+    }
+
+    /// Whether the output projection reuses the embedding matrix.
+    pub fn ties_embeddings(&self) -> bool {
+        self.lm_head.is_none()
+    }
+
+    /// Whether some layers carry recurrent state (convolution histories)
+    /// that cannot be rewound to an earlier position.
+    pub fn has_recurrent_state(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| !matches!(l.mixer, Mixer::Attention(_)))
+    }
+
+    /// A fresh state holding up to [`TextModel::context_length`] positions.
+    pub fn new_state(&self) -> Result<State<B>> {
+        self.new_state_with_capacity(self.context_length)
+    }
+
+    /// A fresh state holding up to `capacity` positions.
+    pub fn new_state_with_capacity(&self, capacity: usize) -> Result<State<B>> {
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| l.new_state(&self.backend, capacity))
+            .collect::<Result<_>>()?;
+        Ok(State {
+            layers,
+            tokens: Vec::new(),
+            capacity,
+        })
+    }
+
+    /// Clears a state so it can start a new sequence.
+    pub fn reset_state(&self, state: &mut State<B>) {
+        for layer in &mut state.layers {
+            match layer {
+                LayerState::Attention(cache) => self.backend.kv_truncate(cache, 0),
+                LayerState::Conv(conv) => self.backend.conv_reset(conv),
+            }
+        }
+        state.tokens.clear();
+    }
+
+    /// Rewinds a state to its first `len` positions. Returns `false`, leaving
+    /// the state untouched, when that is impossible (recurrent layers can
+    /// only be reset, see [`TextModel::has_recurrent_state`]).
+    pub fn truncate_state(&self, state: &mut State<B>, len: usize) -> bool {
+        if len >= state.len() {
+            return true;
+        }
+        if self.has_recurrent_state() {
+            return false;
+        }
+        for layer in &mut state.layers {
+            if let LayerState::Attention(cache) = layer {
+                self.backend.kv_truncate(cache, len);
+            }
+        }
+        state.tokens.truncate(len);
+        true
+    }
+
+    /// Runs `tokens` at positions `start_pos..` and returns the logits of
+    /// the last one as a `[1, vocab]` backend tensor, without reading it back.
+    ///
+    /// `start_pos` must equal `state.len()`: a prefill of N tokens and a
+    /// single-token decode step are the same call. If a backend op fails,
+    /// the state is reset.
+    pub fn forward_tensor(
+        &self,
+        state: &mut State<B>,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<B::Tensor> {
+        self.forward_tensors(state, tokens, start_pos, &ForwardOptions::default())?
+            .logits
+            .ok_or_else(|| ModelError::State("no logits computed".to_owned()))
+    }
+
+    /// Runs `tokens` like [`TextModel::forward_tensor`], returning the
+    /// logits and hidden states selected by `options` as backend tensors.
+    pub fn forward_tensors(
+        &self,
+        state: &mut State<B>,
+        tokens: &[u32],
+        start_pos: usize,
+        options: &ForwardOptions,
+    ) -> Result<ForwardTensors<B>> {
+        if tokens.is_empty() {
+            return Err(ModelError::State("no tokens to process".to_owned()));
+        }
+        if start_pos != state.len() {
+            return Err(ModelError::State(format!(
+                "start position {start_pos} does not follow the {} positions in the state",
+                state.len()
+            )));
+        }
+        if start_pos + tokens.len() > state.capacity {
+            return Err(ModelError::State(format!(
+                "{} positions exceed the context length of {}",
+                start_pos + tokens.len(),
+                state.capacity
+            )));
+        }
+        if let Some(&index) = options
+            .hidden_states
+            .iter()
+            .find(|&&i| i > self.layers.len())
+        {
+            return Err(ModelError::State(format!(
+                "hidden state {index} requested, the model has {} layers (indices 0..={})",
+                self.layers.len(),
+                self.layers.len()
+            )));
+        }
+        match self.run_layers(state, tokens, start_pos, options) {
+            Ok(out) => {
+                state.tokens.extend_from_slice(tokens);
+                Ok(out)
+            }
+            Err(e) => {
+                // Some layers may have consumed the tokens already.
+                self.reset_state(state);
+                Err(e)
+            }
+        }
+    }
+
+    fn run_layers(
+        &self,
+        state: &mut State<B>,
+        tokens: &[u32],
+        start_pos: usize,
+        options: &ForwardOptions,
+    ) -> Result<ForwardTensors<B>> {
+        let b = &self.backend;
+        let positions: Vec<u32> = (start_pos..start_pos + tokens.len())
+            .map(|p| p as u32)
+            .collect();
+        let mut h = b.embedding(&self.embed_tokens, tokens).map_err(backend)?;
+        // Index 0 is the embedding output, index i the output of layer i - 1.
+        let mut kept: Vec<(usize, B::Tensor)> = Vec::new();
+        if options.hidden_states.contains(&0) {
+            kept.push((0, h.clone()));
+        }
+        for (i, (layer, layer_state)) in self.layers.iter().zip(&mut state.layers).enumerate() {
+            h = layer.forward(b, &h, layer_state, &positions, start_pos)?;
+            if options.hidden_states.contains(&(i + 1)) {
+                kept.push((i + 1, h.clone()));
+            }
+        }
+        // Return them in the requested order (duplicates included).
+        let hidden_states = options
+            .hidden_states
+            .iter()
+            .filter_map(|index| kept.iter().find(|(i, _)| i == index).cloned())
+            .collect();
+
+        let rows = match options.logits {
+            Logits::None => None,
+            // Only the last position's logits are needed.
+            Logits::Last => Some(b.slice_rows(&h, tokens.len() - 1, 1).map_err(backend)?),
+            Logits::All => Some(h),
+        };
+        let logits = rows
+            .map(|rows| {
+                let normed = self.final_norm.forward(b, &rows)?;
+                match &self.lm_head {
+                    Some(head) => head.forward(b, &normed),
+                    None => b.matmul(&normed, &self.embed_tokens).map_err(backend),
+                }
+            })
+            .transpose()?;
+        Ok(ForwardTensors {
+            logits,
+            hidden_states,
+        })
+    }
+
+    /// Like [`TextModel::forward_tensor`], reading the logits back.
+    pub async fn forward(
+        &self,
+        state: &mut State<B>,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        let logits = self.forward_tensor(state, tokens, start_pos)?;
+        self.backend.read(&logits).await.map_err(backend)
+    }
+
+    /// Like [`TextModel::forward_tensors`], reading the results back.
+    pub async fn forward_with(
+        &self,
+        state: &mut State<B>,
+        tokens: &[u32],
+        start_pos: usize,
+        options: &ForwardOptions,
+    ) -> Result<ForwardOutput> {
+        let tensors = self.forward_tensors(state, tokens, start_pos, options)?;
+        let logits = match &tensors.logits {
+            Some(t) => Some(self.backend.read(t).await.map_err(backend)?),
+            None => None,
+        };
+        let mut hidden_states = Vec::with_capacity(tensors.hidden_states.len());
+        for (index, t) in &tensors.hidden_states {
+            hidden_states.push((*index, self.backend.read(t).await.map_err(backend)?));
+        }
+        Ok(ForwardOutput {
+            logits,
+            hidden_states,
+        })
+    }
+}
+
+async fn load_layer<S: WeightSource, B: Backend>(
+    loader: &Loader<'_, S, B>,
+    family: &Family,
+    text: &TextConfig,
+    attention_config: &AttentionConfig,
+    index: usize,
+    layer_type: &LayerType,
+) -> Result<DecoderLayer<B>> {
+    let prefix = format!("model.layers.{index}");
+    let mixer = match layer_type {
+        LayerType::FullAttention => Mixer::Attention(
+            Attention::load(loader, &prefix, &family.attention, attention_config, None).await?,
+        ),
+        LayerType::SlidingAttention => Mixer::Attention(
+            Attention::load(
+                loader,
+                &prefix,
+                &family.attention,
+                attention_config,
+                text.sliding_window,
+            )
+            .await?,
+        ),
+        LayerType::Conv => {
+            Mixer::ShortConv(ShortConv::load(loader, &format!("{prefix}.conv")).await?)
+        }
+        other => {
+            return Err(ModelError::UnsupportedArchitecture(format!(
+                "layer type {other:?} (layer {index})"
+            )));
+        }
+    };
+    Ok(DecoderLayer {
+        mixer_norm: RmsNorm::load(
+            loader,
+            &format!("{prefix}.{}.weight", family.mixer_norm),
+            text.norm_eps,
+        )
+        .await?,
+        mixer,
+        mlp_norm: RmsNorm::load(
+            loader,
+            &format!("{prefix}.{}.weight", family.mlp_norm),
+            text.norm_eps,
+        )
+        .await?,
+        mlp: Mlp::load(loader, &prefix, family.mlp).await?,
+    })
+}

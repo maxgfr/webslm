@@ -4,7 +4,7 @@ Run small language and vision-language models in the browser, straight from thei
 
 No conversion step, no custom format: webslm reads `config.json`, `tokenizer.json` and `*.safetensors` from the Hub, streaming weights with HTTP Range requests.
 
-**Status: early development.** The repository is scaffolded; no model runs yet. Demo: <https://maxgfr.github.io/webslm/>.
+**Status: early development.** The Rust engine runs SmolLM2, Qwen3 and LFM2.5 natively on a scalar CPU backend, matching the `transformers` reference (golden tests); the browser API, WebGPU and SIMD kernels come next. Demo: <https://maxgfr.github.io/webslm/>.
 
 ## Planned models
 
@@ -21,8 +21,9 @@ crates/webslm-models model architectures, written once against the Backend trait
 crates/webslm-gpu    WebGPU backend (wgpu + WGSL kernels)
 crates/webslm-cpu    CPU backend (wasm SIMD128, optional threads)
 crates/webslm-ops    Backend trait: the op set every backend implements
-crates/webslm-core   safetensors header parsing, config.json, shared types
-xtask                build automation (`cargo xtask build-wasm`)
+crates/webslm-core   checkpoints, config.json, tokenizer, chat templates, sampling, quantization
+crates/webslm-cli    native command-line runner (development and benchmarks)
+xtask                build automation (`cargo xtask build-wasm`, `cargo xtask fixtures`)
 ```
 
 The engine runs in a Web Worker. It picks WebGPU when an adapter is available and falls back to the CPU backend otherwise; multithreaded CPU kernels need a cross-origin isolated page (the demo uses [coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker) on GitHub Pages).
@@ -45,6 +46,20 @@ pnpm typecheck    # tsc --noEmit in every package (run after a build)
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+### Run a model natively
+
+```sh
+cargo xtask fixtures --download-only   # SmolLM2-135M, Qwen3-0.6B, LFM2.5-350M into fixtures/cache/ (needs uv)
+cargo run -p webslm-cli --release -- --model fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct \
+  --prompt "Write a haiku about the sea." --format q8
+```
+
+Weights are read from the original BF16 safetensors and converted at load time (`--format q8|q4|f32|f16|bf16`).
+
+### Golden tests
+
+`cargo xtask fixtures` downloads the reference checkpoints and regenerates `fixtures/golden/*.json` with `transformers` in float32 (rendered prompt, token ids, top-20 logits, per-position argmax, a few hidden states, 32 greedy tokens). `cargo test --release -p webslm-models --test golden -- --nocapture` compares the engine against them; tests whose checkpoint is not downloaded are skipped. CI runs the SmolLM2 tests.
 
 ## License
 

@@ -24,7 +24,18 @@ When adding adapted code, keep that header and list the upstream files below.
 
 | webslm file | Upstream file |
 | ----------- | ------------- |
-| _none yet_  |               |
+| `crates/webslm-models/src/blocks.rs` | `candle-transformers/src/models/lfm2.rs` (short convolution, conv state, attention with q/k norms), `qwen3.rs`, `llama.rs` |
+| `crates/webslm-models/src/text.rs` | `candle-transformers/src/models/lfm2.rs` (LFM2 weight names, final `embedding_norm`, tied head), `llama.rs` |
+
+## ggml
+
+- Source: <https://github.com/ggml-org/ggml> (also vendored by llama.cpp)
+- License: MIT
+- Copyright: the ggml authors
+
+`crates/webslm-core/src/quant.rs` follows ggml's `Q8_0` and `Q4_0` block
+layouts and reference quantization rules (`quantize_row_q8_0_ref`,
+`quantize_row_q4_0_ref`) so weights quantized by webslm match llama.cpp's.
 
 ## coi-serviceworker
 
@@ -40,5 +51,9 @@ cross-origin isolated.
 
 Crates and npm packages are pulled in as regular dependencies and keep their
 own licenses (see `Cargo.lock` and `pnpm-lock.yaml`). The WebAssembly build
-statically links Rust crates such as `serde`, `serde_json`, `wasm-bindgen` and
-`wgpu`, all available under MIT or MIT OR Apache-2.0.
+statically links Rust crates such as `serde`, `serde_json`, `wasm-bindgen`,
+`wgpu`, `half`, `fancy-regex`, `libm` and `sha2`, available under MIT or
+MIT OR Apache-2.0,
+and `tokenizers`, `minijinja` and `minijinja-contrib`, available under
+Apache-2.0 (compatible with distribution alongside MIT code; their license
+and notices travel with the binary).

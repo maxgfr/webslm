@@ -1,20 +1,42 @@
-//! Model architectures.
+//! Model architectures and text generation.
 //!
-//! Each architecture will be implemented once, generically over
-//! [`webslm_ops::Backend`], and selected from the `model_type` field of the
-//! checkpoint's `config.json`. Only the dispatch table exists for now.
+//! Architectures are written once, generically over [`webslm_ops::Backend`],
+//! from reusable [`blocks`], and selected from the `model_type` field of the
+//! checkpoint's `config.json`:
+//!
+//! - [`TextModel`]: the network, loaded tensor by tensor from a checkpoint
+//!   with weights converted to the requested [`WeightFormat`]
+//!   (`TextModel::forward` handles prefill and decode alike);
+//! - [`State`]: KV caches and convolution histories of one sequence;
+//! - [`LanguageModel`] and [`Session`]: tokenizer, chat template, sampling
+//!   and streaming generation with KV-cache reuse across turns.
+//!
+//! [`WeightFormat`]: webslm_core::WeightFormat
 
 use webslm_core::ModelConfig;
 
-/// Architecture families on the roadmap, keyed by Hugging Face `model_type`.
-///
-/// More families (Qwen3.5, LFM3...) are added as their checkpoints are
-/// validated.
+pub mod blocks;
+pub mod error;
+pub mod session;
+pub mod text;
+
+pub use error::{ModelError, Result};
+pub use session::{
+    FinishReason, GenerateOptions, Generation, GenerationOutput, GenerationStats, LanguageModel,
+    Session, Step,
+};
+pub use text::{
+    ForwardOptions, ForwardOutput, ForwardTensors, LoadOptions, Logits, State, TextModel,
+};
+
+/// Architecture families, keyed by Hugging Face `model_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Architecture {
-    /// Llama-style decoders, e.g. SmolLM2 (`model_type: "llama"`).
+    /// Llama-style decoders, e.g. SmolLM2 (`model_type: "llama"`, `"mistral"`).
     Llama,
+    /// Qwen2 / Qwen2.5 dense decoders (`model_type: "qwen2"`).
+    Qwen2,
     /// Qwen3 dense decoders (`model_type: "qwen3"`).
     Qwen3,
     /// LFM2 / LFM2.5 conv + attention hybrids (`model_type: "lfm2"`).
@@ -25,12 +47,19 @@ pub enum Architecture {
 
 impl Architecture {
     /// Every architecture known to this build.
-    pub const ALL: &'static [Self] = &[Self::Llama, Self::Qwen3, Self::Lfm2, Self::SmolVlm];
+    pub const ALL: &'static [Self] = &[
+        Self::Llama,
+        Self::Qwen2,
+        Self::Qwen3,
+        Self::Lfm2,
+        Self::SmolVlm,
+    ];
 
     /// Maps a `model_type` string to an architecture.
     pub fn from_model_type(model_type: &str) -> Option<Self> {
         match model_type {
-            "llama" => Some(Self::Llama),
+            "llama" | "mistral" => Some(Self::Llama),
+            "qwen2" => Some(Self::Qwen2),
             "qwen3" => Some(Self::Qwen3),
             "lfm2" => Some(Self::Lfm2),
             "idefics3" | "smolvlm" => Some(Self::SmolVlm),
@@ -50,29 +79,4 @@ impl Architecture {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dispatches_on_model_type() {
-        let config = ModelConfig::from_json(r#"{"model_type": "qwen3"}"#).unwrap();
-        assert_eq!(
-            Architecture::from_config(&config),
-            Some(Architecture::Qwen3)
-        );
-        assert_eq!(
-            Architecture::from_model_type("idefics3"),
-            Some(Architecture::SmolVlm)
-        );
-        assert_eq!(Architecture::from_model_type("gpt2"), None);
-    }
-
-    #[test]
-    fn only_vlms_take_images() {
-        let vlms: Vec<_> = Architecture::ALL
-            .iter()
-            .filter(|a| a.is_vision_language())
-            .collect();
-        assert_eq!(vlms, [&Architecture::SmolVlm]);
-    }
-}
+mod tests;
