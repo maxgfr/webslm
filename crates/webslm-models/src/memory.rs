@@ -286,7 +286,9 @@ mod tests {
         assert!(q8.check(&small_buffers, "webgpu").is_err());
     }
 
-    /// A GPU with a tiny budget refuses the model before uploading it.
+    /// A GPU with a tiny budget refuses the model before uploading it
+    /// (native only: the wasm32 test builds have no GPU backend).
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn gpu_loads_fail_early_with_a_low_budget() {
         use webslm_gpu::{GpuBackend, GpuOptions};
