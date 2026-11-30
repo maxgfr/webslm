@@ -8,6 +8,7 @@
 
 import type { SerializedError } from "./errors.js";
 import type { FileData, LoadProgress, ModelInfo } from "./types.js";
+import type { WasmFlavour } from "./wasm-flavour.js";
 
 /** A model source in a form that can be posted to a worker. */
 export type WireSource =
@@ -26,6 +27,9 @@ export interface WireLoadOptions {
   readonly quant: string;
   readonly contextLength?: number;
   readonly cacheDir?: string;
+  readonly deterministic?: boolean;
+  readonly wasmFlavour?: WasmFlavour;
+  readonly threads?: number;
 }
 
 /** Generation options as sent to the engine (no signal). */

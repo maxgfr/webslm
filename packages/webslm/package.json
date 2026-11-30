@@ -30,7 +30,8 @@
   "type": "module",
   "sideEffects": [
     "./dist/worker.js",
-    "./dist/node-worker.js"
+    "./dist/node-worker.js",
+    "./dist/node-pool-worker.js"
   ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -46,7 +47,16 @@
     "wasm/simd/webslm_wasm.js",
     "wasm/simd/webslm_wasm.d.ts",
     "wasm/simd/webslm_wasm_bg.wasm",
-    "wasm/simd/webslm_wasm_bg.wasm.d.ts"
+    "wasm/simd/webslm_wasm_bg.wasm.d.ts",
+    "wasm/relaxed/webslm_wasm.js",
+    "wasm/relaxed/webslm_wasm.d.ts",
+    "wasm/relaxed/webslm_wasm_bg.wasm",
+    "wasm/relaxed/webslm_wasm_bg.wasm.d.ts",
+    "wasm/threads/webslm_wasm.js",
+    "wasm/threads/webslm_wasm.d.ts",
+    "wasm/threads/webslm_wasm_bg.wasm",
+    "wasm/threads/webslm_wasm_bg.wasm.d.ts",
+    "wasm/threads/snippets"
   ],
   "engines": {
     "node": ">=20"

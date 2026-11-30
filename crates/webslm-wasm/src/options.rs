@@ -18,6 +18,10 @@ pub struct LoadOptionsJs {
     pub format: Option<String>,
     /// Largest number of positions a session holds.
     pub context_length: Option<usize>,
+    /// Kernels whose results are bit-identical natively and in every wasm
+    /// build (see `webslm_cpu`).
+    #[serde(default)]
+    pub deterministic: bool,
 }
 
 impl LoadOptionsJs {
@@ -40,6 +44,7 @@ impl LoadOptionsJs {
         Ok(LoadOptions {
             weight_format,
             context_length: self.context_length,
+            deterministic: self.deterministic,
             ..LoadOptions::default()
         })
     }
@@ -242,6 +247,12 @@ mod tests {
             .unwrap();
         assert_eq!(o.weight_format, WeightFormat::Q4_0);
         assert_eq!(o.context_length, Some(512));
+        assert!(!o.deterministic);
+        let o = LoadOptionsJs::parse(r#"{"deterministic":true}"#)
+            .unwrap()
+            .to_load_options()
+            .unwrap();
+        assert!(o.deterministic);
         assert!(
             LoadOptionsJs::parse(r#"{"format":"q3"}"#)
                 .unwrap()

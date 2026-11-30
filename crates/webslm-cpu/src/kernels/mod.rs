@@ -1,0 +1,331 @@
+//! CPU kernels: a portable scalar reference and SIMD versions per
+//! instruction set, gathered in one [`Kernels`] table per [`Isa`].
+//!
+//! # Dispatch
+//!
+//! [`Kernels::get`] returns the table of an instruction set, or `None` when
+//! the CPU (natively: runtime detection) or the build (wasm32: compile-time
+//! target features) does not support it. A table holds one function per
+//! hot op: f32 dot product and `y += a·x` (attention), activation
+//! quantization, and one matmul "panel" per weight format. Adding a weight
+//! format means adding a panel field, its scalar reference in
+//! [`scalar`], SIMD versions where they pay off, and one match arm in
+//! [`matmul`].
+//!
+//! # Numerics and determinism
+//!
+//! Every kernel follows a fixed evaluation order that depends only on the
+//! operand lengths, never on the thread count or on how a panel tiles its
+//! work, so results are bit-identical for any number of threads.
+//!
+//! - **f32 dot products** (f32 weights, F16/BF16 weights converted to f32,
+//!   attention scores) accumulate 16 lanes: lane `l` sums the products of
+//!   indices `≡ l (mod 16)` in index order, the lanes are combined as
+//!   `v8[i] = l[i] + l[i+8]`, `v4[i] = v8[i] + v8[i+4]`,
+//!   `(v4[0] + v4[2]) + (v4[1] + v4[3])`, and the `len % 16` trailing
+//!   products are summed in order and added last.
+//! - **`y += a·x`** (attention values) updates each element independently.
+//! - **Quantized weights**: activations are quantized once per matmul, in
+//!   blocks of 32 with an f32 scale and rounding to nearest even, like
+//!   ggml's `vec_dot_type`: to 14 bits for Q8_0 weights ([`BlockQ14x`]),
+//!   to 8 bits for Q4_0 weights ([`BlockQ8x`]). Each block's integer dot
+//!   product is exact (no instruction set rounds or saturates in range),
+//!   and an output is `Σ_b (d_w[b] · d_x[b]) · f32(isum[b])`, summed over
+//!   blocks in order from `0.0`.
+//!
+//! In **deterministic** tables the f32 multiply-adds are an explicit
+//! multiply then add (two roundings) on every instruction set, so every
+//! table reproduces the scalar reference bit for bit, natively and in
+//! wasm32. The **fast** tables use fused multiply-adds where the hardware
+//! has them (NEON, AVX2 with FMA, relaxed SIMD), which changes the last bits
+//! of f32 dot products; quantized panels and activation quantization are
+//! bit-identical to the reference in both modes.
+//!
+//! Elementwise ops, norms, RoPE and softmax are scalar code without
+//! contraction (Rust never fuses `a * b + c`), with `exp`, `sin` and `cos`
+//! from the pure-Rust `libm` crate, so they match across targets too.
+
+use webslm_core::quant::{BlockQ4_0, BlockQ8_0, QK};
+use webslm_core::{HostWeight, WeightData};
+
+use crate::isa::Isa;
+
+pub(crate) mod act;
+pub mod scalar;
+
+#[cfg(target_arch = "aarch64")]
+mod neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
+#[cfg(test)]
+mod tests;
+
+pub use act::{BlockQ8x, BlockQ14x};
+
+/// `out[r * m + i] = x_i · w_r` for every weight row `r` of `w` (`k` values
+/// each) and activation row `i` of `x` (`m = x.len() / k` rows).
+pub type F32Panel = fn(w: &[f32], x: &[f32], k: usize, out: &mut [f32]);
+
+/// `out[r * m + i] = x_i · w_r` for every weight row `r` of `w` (`nb`
+/// blocks of type `B` each) and quantized activation row `i` of `x` (`m =
+/// x.len() / nb` rows of blocks of type `A`).
+pub type QuantPanel<B, A> = fn(w: &[B], x: &[A], nb: usize, out: &mut [f32]);
+
+/// Quantizes rows of f32 activations (length a multiple of [`QK`]) into
+/// blocks of type `A`.
+pub type Quantize<A> = fn(x: &[f32], out: &mut [A]);
+
+/// The kernels of one instruction set.
+#[derive(Debug, Clone, Copy)]
+pub struct Kernels {
+    /// The instruction set these kernels use.
+    pub isa: Isa,
+    /// Whether f32 multiply-adds are fused (fast tables on FMA hardware).
+    pub fused: bool,
+    /// f32 dot product of two equally long slices.
+    pub dot: fn(&[f32], &[f32]) -> f32,
+    /// `y[i] += a * x[i]`.
+    pub axpy: fn(a: f32, x: &[f32], y: &mut [f32]),
+    /// 8-bit activation quantization.
+    pub quantize8: Quantize<BlockQ8x>,
+    /// 14-bit activation quantization.
+    pub quantize14: Quantize<BlockQ14x>,
+    /// Matmul against f32 weight rows.
+    pub f32_panel: F32Panel,
+    /// Matmul against Q8_0 weight rows (14-bit activations).
+    pub q8_0: QuantPanel<BlockQ8_0, BlockQ14x>,
+    /// Matmul against Q4_0 weight rows (8-bit activations).
+    pub q4_0: QuantPanel<BlockQ4_0, BlockQ8x>,
+}
+
+impl Kernels {
+    /// The kernels of `isa`, deterministic or fast, or `None` when this CPU
+    /// or build cannot run them.
+    pub fn get(isa: Isa, deterministic: bool) -> Option<&'static Self> {
+        if !isa.is_supported() {
+            return None;
+        }
+        let table: Option<&'static Self> = match isa {
+            Isa::Scalar => Some(&scalar::KERNELS),
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon | Isa::NeonDotprod | Isa::NeonI8mm => Some(neon::table(isa, deterministic)),
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 | Isa::AvxVnni | Isa::Avx512Vnni => Some(x86::table(isa, deterministic)),
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            Isa::Simd128 | Isa::RelaxedSimd => Some(wasm::table(isa, deterministic)),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        };
+        debug_assert!(table.is_none_or(|t| t.isa == isa));
+        table
+    }
+}
+
+/// Dot product in the reference order (see the module documentation),
+/// without fused multiply-adds.
+#[inline]
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    scalar::dot(a, b)
+}
+
+/// `y = x · Wᵀ`, `x: [m, k]`, `w: [n, k]`, `y: [m, n]`.
+///
+/// Weight rows are split across threads on native targets (see
+/// [`crate::parallel`]); each output is computed whole by one thread, with
+/// the same instructions whatever the split, so the result does not depend
+/// on the thread count. For quantized weights the activations are quantized
+/// once, before the split.
+pub fn matmul(kernels: &Kernels, x: &[f32], m: usize, w: &HostWeight) -> Vec<f32> {
+    let (n, k) = (w.rows, w.cols);
+    debug_assert_eq!(x.len(), m * k);
+    if m == 0 || n == 0 {
+        return vec![0f32; m * n];
+    }
+    // Transposed result `[n, m]`: one weight row's outputs are contiguous,
+    // so threads own disjoint ranges of weight rows.
+    let mut yt = vec![0f32; n * m];
+    match &w.data {
+        WeightData::F32(values) => {
+            crate::parallel::for_each_chunk(&mut yt, m, m * k, |first, out| {
+                let rows = out.len() / m;
+                (kernels.f32_panel)(&values[first * k..(first + rows) * k], x, k, out);
+            });
+        }
+        WeightData::F16(_) | WeightData::BF16(_) => {
+            // Exact conversion to f32, a bounded number of rows at a time,
+            // then the f32 panel.
+            const ROWS: usize = 16;
+            crate::parallel::for_each_chunk(&mut yt, m, m * k, |first, out| {
+                let mut scratch = vec![0f32; ROWS.min(out.len() / m) * k];
+                for (c, part) in out.chunks_mut(ROWS * m).enumerate() {
+                    let rows = part.len() / m;
+                    let row0 = first + c * ROWS;
+                    for (r, dst) in scratch.chunks_exact_mut(k).take(rows).enumerate() {
+                        w.dequantize_row(row0 + r, dst);
+                    }
+                    (kernels.f32_panel)(&scratch[..rows * k], x, k, part);
+                }
+            });
+        }
+        WeightData::Q8_0(blocks) => quantized(
+            kernels.quantize14,
+            BlockQ14x::ZERO,
+            kernels.q8_0,
+            blocks,
+            x,
+            m,
+            k,
+            &mut yt,
+        ),
+        WeightData::Q4_0(blocks) => quantized(
+            kernels.quantize8,
+            BlockQ8x::ZERO,
+            kernels.q4_0,
+            blocks,
+            x,
+            m,
+            k,
+            &mut yt,
+        ),
+    }
+    if m == 1 {
+        return yt;
+    }
+    let mut y = vec![0f32; m * n];
+    for (j, col) in yt.chunks_exact(m).enumerate() {
+        for (i, &v) in col.iter().enumerate() {
+            y[i * n + j] = v;
+        }
+    }
+    y
+}
+
+/// Register tiles of f32 dot products, implemented per instruction set.
+pub(crate) trait F32Tile {
+    /// `out[r][c] = w[r] · x[c]`, each in the reference order (see the
+    /// module documentation).
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support the implementation's instruction set, and all
+    /// slices must have the same length.
+    unsafe fn tile<const R: usize, const C: usize>(w: [&[f32]; R], x: [&[f32]; C])
+    -> [[f32; C]; R];
+}
+
+/// An f32 panel in 2×2 tiles, with 2×1, 1×2 and 1×1 tiles for odd rows,
+/// so decode (`m = 1`) shares each activation load between two weight
+/// rows and nothing is computed twice.
+///
+/// # Safety
+///
+/// As [`F32Tile::tile`] (row lengths are checked here).
+#[inline(always)]
+pub(crate) unsafe fn f32_panel_tiled<T: F32Tile>(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
+    let m = x.len() / k;
+    let rows = w.len() / k;
+    let wr = |r: usize| &w[r * k..(r + 1) * k];
+    let xr = |i: usize| &x[i * k..(i + 1) * k];
+    let mut r = 0;
+    // SAFETY: every row slice holds `k` values; the caller guarantees the
+    // instruction set.
+    unsafe {
+        while r + 2 <= rows {
+            let mut i = 0;
+            while i + 2 <= m {
+                let y = T::tile([wr(r), wr(r + 1)], [xr(i), xr(i + 1)]);
+                out[r * m + i] = y[0][0];
+                out[r * m + i + 1] = y[0][1];
+                out[(r + 1) * m + i] = y[1][0];
+                out[(r + 1) * m + i + 1] = y[1][1];
+                i += 2;
+            }
+            if i < m {
+                let y = T::tile([wr(r), wr(r + 1)], [xr(i)]);
+                out[r * m + i] = y[0][0];
+                out[(r + 1) * m + i] = y[1][0];
+            }
+            r += 2;
+        }
+        if r < rows {
+            let mut i = 0;
+            while i + 2 <= m {
+                let y = T::tile([wr(r)], [xr(i), xr(i + 1)]);
+                out[r * m + i] = y[0][0];
+                out[r * m + i + 1] = y[0][1];
+                i += 2;
+            }
+            if i < m {
+                out[r * m + i] = T::tile([wr(r)], [xr(i)])[0][0];
+            }
+        }
+    }
+}
+
+/// Quantizes the activations once, then runs `panel` over thread chunks of
+/// weight rows.
+#[allow(clippy::too_many_arguments)]
+fn quantized<B: Sync, A: Copy + Sync>(
+    quantize: Quantize<A>,
+    zero: A,
+    panel: QuantPanel<B, A>,
+    blocks: &[B],
+    x: &[f32],
+    m: usize,
+    k: usize,
+    yt: &mut [f32],
+) {
+    let nb = k / QK;
+    let mut xq = vec![zero; m * nb];
+    quantize(x, &mut xq);
+    crate::parallel::for_each_chunk(yt, m, m * k, |first, out| {
+        let rows = out.len() / m;
+        panel(&blocks[first * nb..(first + rows) * nb], &xq, nb, out);
+    });
+}
+
+/// `x * sigmoid(x)`.
+#[inline]
+pub fn silu(x: f32) -> f32 {
+    x / (1.0 + libm::expf(-x))
+}
+
+/// In-place softmax of one row.
+pub fn softmax_in_place(row: &mut [f32]) {
+    let max = row.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
+    let mut total = 0f32;
+    for v in row.iter_mut() {
+        *v = libm::expf(*v - max);
+        total += *v;
+    }
+    let inv = 1.0 / total;
+    for v in row.iter_mut() {
+        *v *= inv;
+    }
+}
+
+/// Sum of squares in f64, in a fixed order: eight lanes (lane `l` sums
+/// indices `≡ l (mod 8)`), combined pairwise, then the trailing values in
+/// order. Each square of an f32 is exact in f64, so only the additions
+/// round; LLVM vectorizes the lanes on every target without changing
+/// their order.
+pub fn sum_squares(x: &[f32]) -> f64 {
+    let mut acc = [0f64; 8];
+    let (chunks, tail) = x.as_chunks::<8>();
+    for c in chunks {
+        for (a, &v) in acc.iter_mut().zip(c) {
+            let v = f64::from(v);
+            *a += v * v;
+        }
+    }
+    let mut total =
+        ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for &v in tail {
+        let v = f64::from(v);
+        total += v * v;
+    }
+    total
+}

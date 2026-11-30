@@ -2,14 +2,19 @@
 //!
 //! Commands:
 //!
-//! - `build-wasm [--release]`: compiles `webslm-wasm` for
-//!   `wasm32-unknown-unknown` (SIMD128 enabled by `.cargo/config.toml`), runs
-//!   `wasm-bindgen --target web` into `packages/webslm/wasm/simd/`, and, for
-//!   release builds, optimizes the module with `wasm-opt` when it is on PATH.
+//! - `build-wasm [--release] [--flavours simd,relaxed,threads]`: compiles
+//!   `webslm-wasm` for `wasm32-unknown-unknown` in each flavour (SIMD128;
+//!   SIMD128 + relaxed SIMD; relaxed SIMD + threads on a pinned nightly), runs
+//!   `wasm-bindgen --target web` into `packages/webslm/wasm/<flavour>/`, and,
+//!   for release builds, optimizes the modules with `wasm-opt` when it is on
+//!   PATH (see [`wasm`]).
 //! - `fixtures [--models a,b] [--download-only]`: runs
 //!   `scripts/fixtures/make_fixtures.py` with `uv`, which downloads the
 //!   reference checkpoints into `fixtures/cache/` and regenerates the golden
 //!   outputs in `fixtures/golden/`.
+//! - `test-wasm`, `parity`, `bench`: CPU kernel tests under Node, native /
+//!   wasm32 bit-identity of deterministic logits, and throughput tables
+//!   (see [`cpu`]).
 
 use std::env;
 use std::fs;
@@ -17,40 +22,35 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod cpu;
+mod wasm;
+
 type Result<T = ()> = std::result::Result<T, String>;
 
-const WASM_TARGET: &str = "wasm32-unknown-unknown";
-const WASM_CRATE: &str = "webslm-wasm";
-const WASM_ARTIFACT: &str = "webslm_wasm";
-const SIMD_OUT_DIR: &str = "packages/webslm/wasm/simd";
 const FIXTURES_SCRIPT: &str = "scripts/fixtures/make_fixtures.py";
-
-/// WebAssembly features the Rust target emits, passed to `wasm-opt` so it
-/// validates and optimizes the module without stripping them.
-const WASM_OPT_FEATURES: &[&str] = &[
-    "--enable-simd",
-    "--enable-bulk-memory",
-    "--enable-sign-ext",
-    "--enable-mutable-globals",
-    "--enable-nontrapping-float-to-int",
-    "--enable-reference-types",
-    "--enable-multivalue",
-];
 
 const USAGE: &str = "\
 Usage: cargo xtask <command>
 
 Commands:
-  build-wasm [--release]   Build webslm-wasm and generate JS bindings into packages/webslm/wasm/simd/
+  build-wasm [--release] [--flavours simd,relaxed,threads]
+                           Build webslm-wasm and generate JS bindings into packages/webslm/wasm/<flavour>/
   fixtures [--models a,b] [--download-only]
                            Download reference checkpoints and regenerate golden outputs (needs uv)
+  test-wasm                Run the op, CPU and model tests for wasm32 (SIMD128 and relaxed SIMD) under Node
+  parity [--model smollm2] Check that deterministic logits are bit-identical natively and in wasm32
+  bench [--models a,b] [--formats f32,q8,q4] [--threads 1,4] [--no-wasm]
+                           Measure prefill and decode tokens/s natively and in wasm32 under Node
   help                     Show this message";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        Some("build-wasm") => parse_build_wasm(&args[1..]).and_then(build_wasm),
+        Some("build-wasm") => wasm::parse_build_wasm(&args[1..]).and_then(wasm::build_wasm),
         Some("fixtures") => parse_fixtures(&args[1..]).and_then(|a| fixtures(&a)),
+        Some("test-wasm") => cpu::test_wasm(&args[1..]),
+        Some("parity") => cpu::parity(&args[1..]),
+        Some("bench") => cpu::bench(&args[1..]),
         Some("help" | "-h" | "--help") | None => {
             println!("{USAGE}");
             Ok(())
@@ -64,94 +64,6 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct BuildWasm {
-    release: bool,
-}
-
-fn parse_build_wasm(args: &[String]) -> Result<BuildWasm> {
-    let mut options = BuildWasm { release: false };
-    for arg in args {
-        match arg.as_str() {
-            "--release" | "-r" => options.release = true,
-            other => return Err(format!("unexpected argument `{other}` for build-wasm")),
-        }
-    }
-    Ok(options)
-}
-
-fn build_wasm(options: BuildWasm) -> Result {
-    let root = workspace_root();
-    let profile = if options.release { "release" } else { "debug" };
-
-    // 1. Compile the cdylib.
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let mut build = Command::new(cargo);
-    build.current_dir(&root).args([
-        "build",
-        "--package",
-        WASM_CRATE,
-        "--lib",
-        "--target",
-        WASM_TARGET,
-    ]);
-    if options.release {
-        build.arg("--release");
-    }
-    run(&mut build)?;
-
-    let target_dir = env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .map(|dir| {
-            if dir.is_absolute() {
-                dir
-            } else {
-                root.join(dir)
-            }
-        })
-        .unwrap_or_else(|| root.join("target"));
-    let wasm = target_dir
-        .join(WASM_TARGET)
-        .join(profile)
-        .join(format!("{WASM_ARTIFACT}.wasm"));
-
-    // 2. Generate the JS bindings with a CLI matching the crate version.
-    check_wasm_bindgen_version(&root)?;
-    let out_dir = root.join(SIMD_OUT_DIR);
-    if out_dir.exists() {
-        fs::remove_dir_all(&out_dir)
-            .map_err(|e| format!("cannot clean {}: {e}", out_dir.display()))?;
-    }
-    let mut bindgen = Command::new("wasm-bindgen");
-    bindgen
-        .arg(&wasm)
-        .args(["--target", "web", "--out-name", WASM_ARTIFACT, "--out-dir"])
-        .arg(&out_dir);
-    run(&mut bindgen)?;
-
-    // 3. Optimize release builds when binaryen is available.
-    if options.release {
-        let module = out_dir.join(format!("{WASM_ARTIFACT}_bg.wasm"));
-        let mut opt = Command::new("wasm-opt");
-        opt.arg("-O3")
-            .args(WASM_OPT_FEATURES)
-            .arg(&module)
-            .arg("-o")
-            .arg(&module);
-        match opt.status() {
-            Ok(status) if status.success() => {}
-            Ok(status) => return Err(format!("wasm-opt failed with {status}")),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                println!("note: wasm-opt not found on PATH, skipping optimization");
-            }
-            Err(e) => return Err(format!("cannot run wasm-opt: {e}")),
-        }
-    }
-
-    println!("wasm package written to {}", out_dir.display());
-    Ok(())
 }
 
 /// Checks the `fixtures` arguments, which are forwarded to the script.
@@ -192,7 +104,7 @@ fn fixtures(args: &[String]) -> Result {
 
 /// Fails early with an actionable message when the `wasm-bindgen` CLI does
 /// not match the `wasm-bindgen` crate locked in `Cargo.lock`.
-fn check_wasm_bindgen_version(root: &Path) -> Result {
+pub(crate) fn check_wasm_bindgen_version(root: &Path) -> Result {
     let lock = fs::read_to_string(root.join("Cargo.lock"))
         .map_err(|e| format!("cannot read Cargo.lock: {e}"))?;
     let expected =
@@ -255,16 +167,6 @@ fn run(command: &mut Command) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_build_wasm_flags() {
-        assert_eq!(parse_build_wasm(&[]), Ok(BuildWasm { release: false }));
-        assert_eq!(
-            parse_build_wasm(&["--release".to_owned()]),
-            Ok(BuildWasm { release: true })
-        );
-        assert!(parse_build_wasm(&["--nope".to_owned()]).is_err());
-    }
 
     #[test]
     fn parses_fixtures_flags() {

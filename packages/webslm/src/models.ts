@@ -170,6 +170,9 @@ export async function loadModel(
           quant,
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
           ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
+          ...(options.deterministic === true ? { deterministic: true } : {}),
+          ...(options.wasmFlavour === undefined ? {} : { wasmFlavour: options.wasmFlavour }),
+          ...(options.threads === undefined ? {} : { threads: options.threads }),
         },
       },
       {

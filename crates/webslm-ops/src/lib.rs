@@ -111,6 +111,15 @@ pub trait Backend {
     /// another one).
     fn supports_format(&self, format: WeightFormat) -> bool;
 
+    /// Switches to (or away from) kernels whose results are reproducible
+    /// bit for bit on every target the backend runs on, at some cost in
+    /// speed. Returns `false` when the backend has no such mode, so that
+    /// loaders refuse a deterministic request instead of silently running
+    /// kernels that are not. The default implementation has none.
+    fn set_deterministic(&mut self, deterministic: bool) -> bool {
+        !deterministic
+    }
+
     // ---- Memory -------------------------------------------------------
 
     /// Moves a weight matrix to the backend.

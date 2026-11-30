@@ -76,7 +76,7 @@ test("downloads SmolLM2, chats, and loads it again from OPFS", async ({ context,
   await page.getByRole("button", { name: "Load SmolLM2 135M" }).click();
   await expect(page.getByRole("button", { name: "Loaded" })).toBeVisible({ timeout: 180_000 });
   await expect(page.getByText("Downloaded from Hugging Face")).toBeVisible();
-  await expect(page.getByText("CPU (wasm)").first()).toBeVisible();
+  await expect(page.getByText(/CPU \(wasm, /).first()).toBeVisible();
   expect(requests.some((url) => url.includes("/resolve/"))).toBe(true);
 
   await page.getByRole("button", { name: "What is the capital of France? Answer in one sentence." }).click();

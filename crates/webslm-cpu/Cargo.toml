@@ -1,6 +1,6 @@
 [package]
 name = "webslm-cpu"
-description = "CPU backend for webslm: portable scalar kernels, multithreaded on native targets (wasm SIMD128 kernels to come)."
+description = "CPU backend for webslm: scalar, NEON, AVX2 and WebAssembly SIMD kernels, multithreaded on native targets, with a deterministic mode bit-identical across targets."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,9 +15,19 @@ webslm-ops.workspace = true
 thiserror.workspace = true
 libm.workspace = true
 
-# Native targets split kernels across threads; wasm32 stays single-threaded.
+# Native targets split kernels across threads; wasm32 only with the
+# `threads` feature (a build with atomics, whose pool the host sets up).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rayon = { workspace = true, optional = true }
+
+[features]
+# Multithreaded kernels in wasm32 builds with atomics: the embedder creates
+# the rayon pool (wasm-bindgen-rayon) and reports it with
+# `parallel::set_wasm_threads`.
+threads = ["dep:rayon"]
 
 [dev-dependencies]
 pollster.workspace = true

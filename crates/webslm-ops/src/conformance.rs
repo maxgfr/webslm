@@ -93,16 +93,47 @@ pub async fn check_matmul<B: Backend>(backend: &B) -> Result<(), String> {
                 return Err(format!("{format}: matmul shape {:?}", backend.shape(&y)));
             }
             let expected = reference::matmul(&x, &wq, m, k, n);
-            assert_close(
-                &format!("matmul {format} m={m}"),
-                &read(backend, &y).await?,
-                &expected,
-                1e-4,
-                1e-4,
-            )?;
+            let got = read(backend, &y).await?;
+            let what = format!("matmul {format} m={m}");
+            if format.is_block_quantized() {
+                let bound = activation_rounding_bound(&x, &wq, m, k, n);
+                for (i, ((&a, &e), &b)) in got.iter().zip(&expected).zip(&bound).enumerate() {
+                    if (a - e).abs() > 1e-4 + 1e-4 * e.abs() + b {
+                        return Err(format!("{what}: element {i} is {a}, expected {e}"));
+                    }
+                }
+            } else {
+                assert_close(&what, &got, &expected, 1e-4, 1e-4)?;
+            }
         }
     }
     Ok(())
+}
+
+/// Largest error that quantizing the activations to 8-bit blocks of 32
+/// (ggml's `vec_dot_type` for Q8_0 and Q4_0 weights) adds to each output of
+/// `x · wᵀ`: half a quantization step per value, `Σ_b max|x_b| / 254 ·
+/// Σ_{j ∈ b} |w_j|`. Backends may quantize activations this way for
+/// block-quantized weights; exact f32 kernels stay far inside the bound.
+fn activation_rounding_bound(x: &[f32], w: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+    const BLOCK: usize = 32;
+    let mut bound = vec![0f32; m * n];
+    for i in 0..m {
+        let xr = &x[i * k..(i + 1) * k];
+        for j in 0..n {
+            let wr = &w[j * k..(j + 1) * k];
+            bound[i * n + j] = xr
+                .chunks(BLOCK)
+                .zip(wr.chunks(BLOCK))
+                .map(|(xb, wb)| {
+                    let amax = xb.iter().fold(0f32, |a, v| a.max(v.abs()));
+                    amax / 254.0 * wb.iter().map(|v| v.abs()).sum::<f32>()
+                })
+                .sum::<f32>()
+                * 1.001;
+        }
+    }
+    bound
 }
 
 /// Embedding gather from a quantized table.

@@ -26,6 +26,7 @@ When adding adapted code, keep that header and list the upstream files below.
 | ----------- | ------------- |
 | `crates/webslm-models/src/blocks.rs` | `candle-transformers/src/models/lfm2.rs` (short convolution, conv state, attention with q/k norms), `qwen3.rs`, `llama.rs` |
 | `crates/webslm-models/src/text.rs` | `candle-transformers/src/models/lfm2.rs` (LFM2 weight names, final `embedding_norm`, tied head), `llama.rs` |
+| `crates/webslm-cpu/src/kernels/wasm.rs` | `candle-core/src/quantized/simd128.rs` (SIMD128 quantized dot products: nibble unpacking, widening multiply-adds) |
 
 ## ggml
 
@@ -36,6 +37,17 @@ When adding adapted code, keep that header and list the upstream files below.
 `crates/webslm-core/src/quant.rs` follows ggml's `Q8_0` and `Q4_0` block
 layouts and reference quantization rules (`quantize_row_q8_0_ref`,
 `quantize_row_q4_0_ref`) so weights quantized by webslm match llama.cpp's.
+
+The CPU kernels adapt ggml's quantized dot products (`ggml/src/ggml-cpu/
+arch/*/quants.c`): activations quantized once per matmul (`vec_dot_type`,
+`quantize_row_q8_0`), Q4_0 nibble unpacking, the `|w| · (x · sign(w))`
+form of `vpmaddubsw`, and NEON `sdot` / `smmla` usage.
+
+| webslm file | Upstream file |
+| ----------- | ------------- |
+| `crates/webslm-cpu/src/kernels/neon.rs` | `ggml/src/ggml-cpu/arch/arm/quants.c` (`ggml_vec_dot_q8_0_q8_0`, `ggml_vec_dot_q4_0_q8_0`, `quantize_row_q8_0`) |
+| `crates/webslm-cpu/src/kernels/x86.rs` | `ggml/src/ggml-cpu/arch/x86/quants.c` (`mul_sum_i8_pairs`, `bytes_from_nibbles_32`, `quantize_row_q8_0`) |
+| `crates/webslm-cpu/src/kernels/wasm.rs` | `ggml/src/ggml-cpu/arch/wasm/quants.c` (`ggml_vec_dot_q4_0_q8_0`) |
 
 ## coi-serviceworker
 

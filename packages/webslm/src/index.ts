@@ -57,6 +57,7 @@ export {
 export type {
   ChatMessage,
   ChatStream,
+  CpuInfo,
   CompletionOptions,
   Device,
   FetchFile,
@@ -98,6 +99,13 @@ export {
   type CacheUsage,
 } from "./cache-management.js";
 export type { Dtype, SafetensorsHeader, TensorInfo } from "./safetensors.js";
+export {
+  selectWasmFlavour,
+  supportsRelaxedSimd,
+  supportsWasmThreads,
+  type FlavourEnvironment,
+  type WasmFlavour,
+} from "./wasm-flavour.js";
 export { loadWasm, type WasmExports, type WasmSource } from "./wasm.js";
 
 /** Version of the Rust engine, read from the WebAssembly module. */

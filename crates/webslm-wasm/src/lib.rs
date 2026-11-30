@@ -39,6 +39,45 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
+/// How this module was built: `{ flavour, kernels, threads }`. `flavour`
+/// is `"simd"`, `"relaxed"` (SIMD128 and relaxed SIMD) or `"threads"`
+/// (relaxed SIMD with atomics and a Web Worker pool); `kernels` the CPU
+/// kernel set; `threads` the size of the pool (1 until `startThreadPool`).
+#[wasm_bindgen(js_name = buildInfo)]
+pub fn build_info() -> Result<JsValue, JsError> {
+    #[derive(Serialize)]
+    struct BuildInfo {
+        flavour: &'static str,
+        kernels: &'static str,
+        threads: usize,
+    }
+    let flavour = if cfg!(feature = "threads") {
+        "threads"
+    } else if webslm_cpu::relaxed_simd_enabled() {
+        "relaxed"
+    } else {
+        "simd"
+    };
+    let info = BuildInfo {
+        flavour,
+        kernels: webslm_cpu::Isa::default_for_process().name(),
+        threads: webslm_cpu::num_threads(),
+    };
+    Ok(info.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
+}
+
+/// Starts a pool of `threads` Web Workers sharing this module's memory and
+/// makes the CPU kernels split their work across it (the `threads` build
+/// only). Must run in a worker (or Node), before any model runs.
+#[cfg(feature = "threads")]
+#[wasm_bindgen(js_name = startThreadPool)]
+pub async fn start_thread_pool(threads: usize) -> Result<(), JsValue> {
+    let threads = threads.max(1);
+    wasm_bindgen_futures::JsFuture::from(wasm_bindgen_rayon::init_thread_pool(threads)).await?;
+    webslm_cpu::set_wasm_threads(threads);
+    Ok(())
+}
+
 /// `model_type` values (from `config.json`) of the architectures this build
 /// can run.
 #[wasm_bindgen(js_name = supportedModelTypes)]

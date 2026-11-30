@@ -24,6 +24,13 @@ wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 serde-wasm-bindgen.workspace = true
+wasm-bindgen-rayon = { workspace = true, optional = true }
+
+[features]
+# Multithreaded CPU kernels on a rayon pool of Web Workers. Needs a build
+# with atomics and shared memory (the `threads` flavour of
+# `cargo xtask build-wasm`).
+threads = ["dep:wasm-bindgen-rayon", "webslm-cpu/threads"]
 
 [lints]
 workspace = true

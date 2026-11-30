@@ -35,7 +35,8 @@ pub struct WasmModel {
 #[wasm_bindgen]
 impl WasmModel {
     /// Loads a checkpoint from `source`. `options_json` is a JSON object:
-    /// `{ format?: "q8" | "q4" | "f32" | "f16" | "bf16", contextLength?: number }`.
+    /// `{ format?: "q8" | "q4" | "f32" | "f16" | "bf16", contextLength?: number,
+    /// deterministic?: boolean }`.
     pub async fn load(source: JsSource, options_json: String) -> Result<WasmModel, JsValue> {
         let options = LoadOptionsJs::parse(&options_json)?.to_load_options()?;
         let model = LanguageModel::load(source, CpuBackend, &options)
@@ -120,6 +121,12 @@ pub struct ModelInfo {
     pub model_type: String,
     pub architecture: String,
     pub backend: &'static str,
+    /// CPU kernel set, e.g. `"relaxed-simd"`.
+    pub kernels: &'static str,
+    /// Whether the deterministic kernels run.
+    pub deterministic: bool,
+    /// Threads the kernels split work across.
+    pub threads: usize,
     pub weight_format: &'static str,
     pub hidden_size: usize,
     pub num_layers: usize,
@@ -179,6 +186,9 @@ impl ModelInfo {
             model_type: model.config.model_type.clone(),
             architecture: format!("{:?}", net.architecture()).to_lowercase(),
             backend: net.backend().name(),
+            kernels: net.backend().isa().name(),
+            deterministic: net.backend().is_deterministic(),
+            threads: webslm_cpu::num_threads(),
             weight_format: net.weight_format().as_str(),
             hidden_size: net.hidden_size(),
             num_layers: net.layers().len(),

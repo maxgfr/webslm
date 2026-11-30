@@ -46,6 +46,11 @@ pub struct LoadOptions {
     /// Edits weight matrices in f32 before they are quantized (LoRA merges).
     /// Its [`TensorTransform::finish`] runs once loading is done.
     pub transform: Option<Rc<dyn TensorTransform>>,
+    /// Run on kernels whose results are bit-identical on every target the
+    /// backend supports (see [`Backend::set_deterministic`]; on the CPU,
+    /// native and wasm32 builds produce the same logits). Loading fails on
+    /// backends without such a mode.
+    pub deterministic: bool,
 }
 
 impl Default for LoadOptions {
@@ -55,6 +60,7 @@ impl Default for LoadOptions {
             embedding_format: None,
             context_length: None,
             transform: None,
+            deterministic: false,
         }
     }
 }
@@ -66,6 +72,7 @@ impl fmt::Debug for LoadOptions {
             .field("embedding_format", &self.embedding_format)
             .field("context_length", &self.context_length)
             .field("transform", &self.transform.as_ref().map(|_| "..."))
+            .field("deterministic", &self.deterministic)
             .finish()
     }
 }
@@ -208,9 +215,12 @@ impl<B: Backend> TextModel<B> {
     pub async fn load<S: WeightSource>(
         config: &ModelConfig,
         checkpoint: &Checkpoint<S>,
-        backend: B,
+        mut backend: B,
         options: &LoadOptions,
     ) -> Result<Self> {
+        if options.deterministic && !backend.set_deterministic(true) {
+            return Err(ModelError::NoDeterministicMode(backend.name()));
+        }
         let architecture = Architecture::from_config(config)
             .ok_or_else(|| ModelError::UnsupportedArchitecture(config.model_type.clone()))?;
         let family = match architecture {
