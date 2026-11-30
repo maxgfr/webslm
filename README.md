@@ -16,7 +16,7 @@ This runs as is in a browser bundle, a plain Node 20+ script or Bun. The first c
 
 No conversion step, no custom format: webslm reads `config.json`, `tokenizer.json` and `*.safetensors` from the Hub, streaming weights with HTTP Range requests.
 
-**Status: early development.** The engine runs SmolLM2, Qwen2/Qwen3 and LFM2.5 on the CPU, natively (multithreaded) and in the browser through WebAssembly, matching the `transformers` reference (golden tests). The `webslm` and `webslm-react` npm packages wrap it in a worker with an offline cache; the `webslm` command-line tool searches, downloads and runs models and serves them over an OpenAI-compatible API. WebGPU and SIMD kernels come next. Demo: <https://maxgfr.github.io/webslm/>.
+**Status: early development.** The engine runs SmolLM2, Qwen2/Qwen3 and LFM2.5 on the CPU, natively (multithreaded) and in the browser through WebAssembly, matching the `transformers` reference (golden tests). The `webslm` and `webslm-react` npm packages wrap it in a worker with an offline cache; the `webslm` command-line tool searches, downloads and runs models and serves them over an OpenAI-compatible API. The CPU kernels use NEON, AVX2 and WebAssembly SIMD (relaxed SIMD and Web Worker threads where the browser allows); WebGPU comes next. Demo: <https://maxgfr.github.io/webslm/>.
 
 ## Command-line tool
 
@@ -169,15 +169,29 @@ packages/webslm-react  npm package: React hooks
 crates/webslm-wasm   wasm-bindgen entry point, built into packages/webslm/wasm/
 crates/webslm-models model architectures, written once against the Backend trait
 crates/webslm-gpu    WebGPU backend (wgpu + WGSL kernels)
-crates/webslm-cpu    CPU backend (multithreaded natively; wasm SIMD128 and threads to come)
+crates/webslm-cpu    CPU backend: scalar, NEON, AVX2, wasm SIMD128 / relaxed SIMD kernels, rayon threads
 crates/webslm-ops    Backend trait: the op set every backend implements
 crates/webslm-core   checkpoints, config.json, tokenizer, chat templates, sampling, quantization
 crates/webslm-hub    native Hugging Face client: resolve, search, verified resumable downloads, cache
 crates/webslm-cli    the `webslm` command-line tool and OpenAI-compatible server
-xtask                build automation (`cargo xtask build-wasm`, `cargo xtask fixtures`)
+xtask                build automation (`cargo xtask build-wasm`, `fixtures`, `test-wasm`, `parity`, `bench`)
 ```
 
-The engine runs in a Web Worker, on the CPU backend today (`device: "auto"` resolves to it; `"webgpu"` reports that it is not available yet). Once the WebGPU backend lands, `"auto"` will pick it when an adapter is available; multithreaded CPU kernels will need a cross-origin isolated page (the demo uses [coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker) on GitHub Pages).
+The engine runs in a Web Worker, on the CPU backend today (`device: "auto"` resolves to it; `"webgpu"` reports that it is not available yet). Once the WebGPU backend lands, `"auto"` will pick it when an adapter is available.
+
+## CPU backend
+
+The CPU kernels come in one set per instruction set, chosen once at startup: NEON (with `dotprod`, and `i8mm` for prompt processing) and AVX2 (with AVX-VNNI or AVX-512 VNNI) natively, detected at run time; SIMD128 and relaxed SIMD in WebAssembly; a portable scalar set that defines the results. Quantized weights are multiplied against activations quantized once per matmul (14-bit for Q8, 8-bit for Q4) with exact integer dot products, so Q8 keeps the accuracy of f32 activations.
+
+The `webslm` package ships three WebAssembly builds and picks one at run time (`model.info().cpu` reports it):
+
+| build | needs | threads |
+| --- | --- | --- |
+| `threads` | relaxed SIMD and `SharedArrayBuffer`: a cross-origin isolated page (COOP/COEP; the demo uses [coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker) on GitHub Pages), or Node | a pool of Web Workers, one per core up to 8 (`threads` load option) |
+| `relaxed` | relaxed SIMD | 1 |
+| `simd` | SIMD128 | 1 |
+
+**Deterministic mode.** `loadModel(..., { deterministic: true })` (and `LoadOptions::deterministic` in Rust) selects kernels whose evaluation order and rounding are the same on every instruction set: dot products in a fixed 16-lane order with a fixed pairwise combination, multiplies and adds rounded separately (no fused multiply-add), exact integer arithmetic for quantized weights, and `libm` for transcendental functions. For the same weights, prompt and options, the logits are then bit-identical natively (x86_64, aarch64, any thread count) and in every WebAssembly build. Without it, results are still independent of the thread count, but fused multiply-adds (NEON, AVX2, relaxed SIMD) change the last bits of f32 dot products between machines. The cost is only on f32, f16 and bf16 weights (and attention), where fused multiply-adds are given up; quantized matmuls run the same kernels in both modes. WebGPU results are not covered.
 
 ## Build locally
 
@@ -208,6 +222,15 @@ cargo run -p webslm-cli --release -- run fixtures/cache/HuggingFaceTB__SmolLM2-1
 ```
 
 The earlier development syntax, `--model <dir> --prompt <text> [--format q8]`, still works and maps to `run`.
+
+### CPU kernel checks
+
+```sh
+cargo xtask test-wasm   # ops, CPU kernels and golden tests built for wasm32-wasip1 (SIMD128, relaxed SIMD), run under Node
+cargo xtask parity      # deterministic logits of SmolLM2 (f32, q8): every native kernel set and wasm build, bit for bit
+cargo xtask bench       # prefill and decode tokens/s natively (1 and 4 threads) and in wasm under Node
+WEBSLM_CPU_KERNELS=scalar cargo test --release -p webslm-models --test golden   # force a kernel set natively
+```
 
 ### Golden tests
 

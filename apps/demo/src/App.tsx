@@ -6,6 +6,7 @@ import {
   type LoadProgress,
   type Model,
   type ModelInfo,
+  type WasmFlavour,
 } from "webslm";
 import { useChat, useModel } from "webslm-react";
 
@@ -38,6 +39,22 @@ const SUGGESTIONS = [
   "Explain what WebAssembly is to a ten-year-old.",
 ];
 
+/**
+ * Advanced engine options from the page URL, to compare WebAssembly builds:
+ * `?wasm=simd|relaxed|threads` and `?threads=N`.
+ */
+function engineOptionsFromUrl(): { wasmFlavour?: WasmFlavour; threads?: number } {
+  const params = new URLSearchParams(globalThis.location?.search ?? "");
+  const wasm = params.get("wasm");
+  const threads = Number.parseInt(params.get("threads") ?? "", 10);
+  return {
+    ...(wasm === "simd" || wasm === "relaxed" || wasm === "threads" ? { wasmFlavour: wasm } : {}),
+    ...(threads > 0 ? { threads } : {}),
+  };
+}
+
+const ENGINE_OPTIONS = engineOptionsFromUrl();
+
 export function App() {
   const [choice, setChoice] = useState<Choice>(() => fromCatalog(CATALOG[0]!));
   const [quant, setQuant] = useState<Quant>("q8");
@@ -48,6 +65,7 @@ export function App() {
 
   const { model, status, progress, error } = useModel(request?.choice.repo ?? null, {
     quant: request?.quant ?? "q8",
+    ...ENGINE_OPTIONS,
   });
 
   // Refresh the storage panel once a load finishes (it may have downloaded).
@@ -292,6 +310,9 @@ function ModelDetails({ info }: { readonly info: ModelInfo }) {
   const weights = info.files.find((f) => f.file.endsWith(".safetensors"));
   const rows: [string, string][] = [
     ["Backend", info.backend],
+    ...(info.cpu === undefined
+      ? []
+      : ([["CPU kernels", `${info.cpu.kernels} (${info.cpu.flavour} build)`]] as [string, string][])),
     ["Weights", `${info.quant.replace("_0", "").toUpperCase()} · ${info.numLayers} layers`],
     ["Source", info.fromCache ? "Browser storage (no download)" : "Downloaded from Hugging Face"],
     ["Load time", formatMs(info.loadTimeMs)],
@@ -320,7 +341,10 @@ function ModelDetails({ info }: { readonly info: ModelInfo }) {
         </p>
       )}
       <p className="muted small">
-        Runs on one CPU thread through WebAssembly. A WebGPU backend comes in a later release.
+        {info.cpu === undefined || info.cpu.threads === 1
+          ? "Runs on one CPU thread through WebAssembly."
+          : `Runs on ${info.cpu.threads} CPU threads through WebAssembly.`}{" "}
+        A WebGPU backend comes in a later release.
       </p>
     </section>
   );

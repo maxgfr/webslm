@@ -1,5 +1,7 @@
 /** Public types of the webslm API. */
 
+import type { WasmFlavour } from "./wasm-flavour.js";
+
 /** Where the model runs. `"auto"` picks the best available backend (the CPU today). */
 export type Device = "auto" | "cpu" | "webgpu";
 
@@ -73,6 +75,37 @@ export interface LoadModelOptions {
    * `~/.cache/webslm`). Ignored in browsers, which use OPFS.
    */
   readonly cacheDir?: string;
+  /**
+   * Run on CPU kernels whose results are bit-identical in every WebAssembly
+   * build and natively (the `webslm` CLI and the Rust crates), at some cost
+   * in speed for `f32`, `f16` and `bf16` weights. Same weights and prompt,
+   * same logits, whatever the browser, CPU or thread count.
+   */
+  readonly deterministic?: boolean;
+  /**
+   * WebAssembly build to run (advanced; defaults to the fastest one the
+   * environment supports: `"threads"` when the page is cross-origin
+   * isolated or in Node, `"relaxed"` with relaxed SIMD, else `"simd"`). Each
+   * worker instantiates one build: the first model loaded in it decides.
+   */
+  readonly wasmFlavour?: WasmFlavour;
+  /**
+   * Size of the thread pool of the `"threads"` build. Defaults to the number
+   * of logical cores, at most 8.
+   */
+  readonly threads?: number;
+}
+
+/** How the CPU backend runs a model. */
+export interface CpuInfo {
+  /** The WebAssembly build. */
+  readonly flavour: WasmFlavour;
+  /** CPU kernel set, e.g. `"relaxed-simd"`. */
+  readonly kernels: string;
+  /** Threads the kernels use. */
+  readonly threads: number;
+  /** Whether the deterministic kernels run (see {@link LoadModelOptions.deterministic}). */
+  readonly deterministic: boolean;
 }
 
 export interface ChatMessage {
@@ -209,8 +242,10 @@ export interface ModelInfo {
   readonly architecture: string;
   /** Backend actually used, e.g. `"cpu"`. */
   readonly device: Exclude<Device, "auto">;
-  /** Human-readable backend, e.g. `"CPU (wasm)"`. */
+  /** Human-readable backend, e.g. `"CPU (wasm, relaxed SIMD, 8 threads)"`. */
   readonly backend: string;
+  /** How the CPU backend runs, when the model runs on it. */
+  readonly cpu?: CpuInfo;
   readonly quant: string;
   readonly hiddenSize: number;
   readonly numLayers: number;

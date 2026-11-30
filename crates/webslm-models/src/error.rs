@@ -30,6 +30,10 @@ pub enum ModelError {
     /// The checkpoint has no chat template but a chat prompt was requested.
     #[error("the checkpoint has no chat template")]
     NoChatTemplate,
+
+    /// Deterministic execution was requested on a backend without it.
+    #[error("the `{0}` backend has no deterministic mode")]
+    NoDeterministicMode(&'static str),
 }
 
 /// Wraps a backend error.

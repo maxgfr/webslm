@@ -91,7 +91,7 @@ chat.reset();
 await llm.unload();
 ```
 
-`load(model?, options?)` takes what `loadModel` takes: a repository id (default `DEFAULT_MODEL`) or a [source](#sources), and options that are all optional: `device` (default `"auto"`), `quant` (default `"q8"`; `"q4"` is smaller and experimental, `"f32"` unquantized), `revision`, `token` (gated or private repositories), `contextLength`, `onProgress`, `signal`, `worker` (default `true`) and `cacheDir` (Node).
+`load(model?, options?)` takes what `loadModel` takes: a repository id (default `DEFAULT_MODEL`) or a [source](#sources), and options that are all optional: `device` (default `"auto"`), `quant` (default `"q8"`; `"q4"` is smaller and experimental, `"f32"` unquantized), `revision`, `token` (gated or private repositories), `contextLength`, `onProgress`, `signal`, `worker` (default `true`), `cacheDir` (Node), `deterministic`, and the advanced `wasmFlavour` and `threads` (see [CPU builds](#cpu-builds-and-deterministic-mode)).
 
 Each chat keeps its own cache in the engine, so a turn only processes the new message; `chat.dispose()` frees it. Calls on one model, and turns of one chat, run one after the other. `llm.model` is the underlying `Model`, for the advanced API.
 
@@ -193,6 +193,18 @@ const files = Object.fromEntries(
 const llm = await load({ files });
 console.log(await llm.ask("Hello!"));
 ```
+
+## CPU builds and deterministic mode
+
+The package ships three WebAssembly builds of the engine and each worker picks the fastest one the environment supports (`selectWasmFlavour()`), unless `wasmFlavour` says otherwise:
+
+- `"threads"`: relaxed SIMD and a pool of Web Workers sharing the module's memory, one per logical core up to 8 (`threads` overrides it). Needs `SharedArrayBuffer`: a cross-origin isolated page (`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, or [coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker)), or Node.
+- `"relaxed"`: SIMD128 and relaxed SIMD, one thread.
+- `"simd"`: SIMD128, one thread; runs wherever WebAssembly SIMD does.
+
+`model.info().cpu` reports `{ flavour, kernels, threads, deterministic }`, and `model.info().backend` a readable summary such as `"CPU (wasm, relaxed SIMD, 8 threads)"`. Each worker instantiates one build: the first model loaded in it decides.
+
+`deterministic: true` selects kernels whose results are bit-identical in every build and natively (the `webslm` command-line tool and the Rust crates on x86_64 and aarch64): same weights, prompt and options, same logits, whatever the browser, CPU or thread count. It gives up fused multiply-adds, which costs speed with `f32` weights only; quantized weights run the same kernels either way.
 
 ## Bundlers
 

@@ -15,11 +15,12 @@ Conventions for everyone working on this repository, human or automated.
 | `crates/webslm-ops`      | `Backend` trait, scalar reference ops and the backend conformance suite |
 | `crates/webslm-models`   | Architectures and generation sessions, generic over `Backend`, dispatched on `model_type` |
 | `crates/webslm-gpu`      | WebGPU backend on `wgpu` (browser WebGPU on wasm32, Metal/Vulkan/DX12 natively) |
-| `crates/webslm-cpu`      | CPU backend: scalar kernels, split across a rayon pool on native targets (bit-identical for any thread count); single-threaded on wasm32 |
+| `crates/webslm-cpu`      | CPU backend: a scalar reference and NEON / AVX2 / WebAssembly SIMD kernels chosen per instruction set, split across a rayon pool (native, and the wasm `threads` build); deterministic mode bit-identical across targets |
 | `crates/webslm-wasm`     | wasm-bindgen bindings, the only crate that knows about JavaScript       |
 | `crates/webslm-hub`      | Native Hugging Face client (ureq + rustls): resolve, search, resumable verified downloads, the model cache (not built for wasm32) |
 | `crates/webslm-cli`      | The `webslm` binary: search, pull, ls, rm, info, run, chat, and the OpenAI-compatible `serve` (axum) (not built for wasm32) |
-| `xtask`                  | Build automation: `cargo xtask build-wasm [--release]`, `cargo xtask fixtures` |
+| `xtask`                  | Build automation: `cargo xtask build-wasm [--release]` (wasm flavours `simd`, `relaxed`, `threads`), `cargo xtask fixtures`, `test-wasm`, `parity`, `bench` |
+| `scripts/wasi`           | Node runner for `wasm32-wasip1` builds (CPU tests, parity checks and benchmarks in wasm) |
 | `scripts/fixtures`       | `uv` script producing golden outputs with `transformers`                |
 | `fixtures/golden`        | Committed golden outputs; checkpoints go to the gitignored `fixtures/cache` |
 | `packages/webslm`        | npm package: TypeScript API around the wasm engine                      |
@@ -37,6 +38,7 @@ Dependencies flow one way: `core` ← `ops` ← `models`/`gpu`/`cpu` ← `wasm`/
 - **Third-party code**: code adapted from huggingface/candle or other projects keeps a header naming the upstream file and license, and is listed in `THIRD_PARTY.md`.
 - **Generated files are not committed**: `packages/webslm/wasm/`, `dist/`, `apps/demo/public/coi-serviceworker.min.js`, `docker-bin/`.
 - **Native threads keep results bit-identical**: kernels split outputs across threads (each output computed whole by one thread, same reduction order), never a reduction; `webslm-cpu` tests assert identical bits for 1 to 8 threads.
+- **SIMD kernels reproduce the scalar reference**: every kernel set in `webslm-cpu` follows the evaluation order documented in `kernels/mod.rs`. Quantized kernels match the scalar reference bit for bit, and f32 kernels too in deterministic mode (no fused multiply-add); `cargo xtask parity` checks native and wasm32 logits bit for bit. `WEBSLM_CPU_KERNELS=<set>` (e.g. `scalar`, `neon-dotprod`, `avx2`) forces a kernel set natively, to run the tests on each.
 
 ## Checks
 
@@ -49,7 +51,9 @@ cargo clippy --target wasm32-unknown-unknown -p webslm-core -p webslm-ops -p web
 cargo test --workspace
 cargo test --release -p webslm-models --test golden   # after `cargo xtask fixtures --download-only`
 cargo test --release -p webslm-cli --test serve       # OpenAI server against SmolLM2-135M (same fixtures)
-cargo xtask build-wasm --release
+cargo xtask test-wasm                                  # ops, CPU kernels and golden tests in wasm32 under Node
+cargo xtask parity                                     # deterministic logits: native = wasm32, bit for bit
+cargo xtask build-wasm --release                       # the `threads` flavour installs a pinned nightly on first use
 pnpm install && pnpm -r build && pnpm -r typecheck && pnpm test
 pnpm --filter demo test:e2e                           # Playwright, after `pnpm -r build`
 ```

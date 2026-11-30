@@ -81,6 +81,19 @@ jobs:
       - name: Server integration tests
         run: cargo test --release --locked -p webslm-cli --test serve
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      # Ops, CPU kernels and golden tests built for wasm32-wasip1 (SIMD128,
+      # relaxed SIMD) and run under Node.
+      - name: wasm32 kernel and golden tests
+        run: cargo xtask test-wasm
+
+      # Deterministic logits: every native kernel set and wasm build, bit for bit.
+      - name: Native / wasm32 parity
+        run: cargo xtask parity
+
   web:
     name: WebAssembly + JavaScript
     runs-on: ubuntu-latest

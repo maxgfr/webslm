@@ -11,14 +11,30 @@
 //! honors cgroup CPU quotas on Linux), resized once with [`set_num_threads`],
 //! or a caller's pool when kernels run inside `ThreadPool::install`.
 //!
-//! On `wasm32` everything runs on the calling thread.
+//! On `wasm32` everything runs on the calling thread, unless the crate is
+//! built with the `threads` feature (a build with atomics and shared
+//! memory): the embedder then creates rayon's global pool on Web Workers
+//! (wasm-bindgen-rayon) and reports its size with [`set_wasm_threads`];
+//! until it does, kernels stay on the calling thread.
+
+#[cfg(all(target_arch = "wasm32", feature = "threads"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Below this many multiply-adds per chunk, splitting costs more than it
-/// saves.
-const MIN_WORK_PER_CHUNK: usize = 1 << 15;
+/// saves. Waking Web Workers costs far more than waking native threads, so
+/// wasm only splits large matmuls.
+#[cfg(not(target_arch = "wasm32"))]
+const MIN_WORK_PER_CHUNK: usize = 1 << 17;
+#[cfg(target_arch = "wasm32")]
+const MIN_WORK_PER_CHUNK: usize = 1 << 20;
 
 /// Chunks handed out per thread, so uneven chunks still balance.
 const CHUNKS_PER_THREAD: usize = 4;
+
+/// Size of the rayon pool created by the embedder of a `threads` wasm
+/// build; 1 until [`set_wasm_threads`] is called.
+#[cfg(all(target_arch = "wasm32", feature = "threads"))]
+static WASM_THREADS: AtomicUsize = AtomicUsize::new(1);
 
 /// Number of threads the kernels split work across.
 pub fn num_threads() -> usize {
@@ -26,10 +42,22 @@ pub fn num_threads() -> usize {
     {
         rayon::current_num_threads()
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "threads"))]
+    {
+        WASM_THREADS.load(Ordering::Relaxed)
+    }
+    #[cfg(all(target_arch = "wasm32", not(feature = "threads")))]
     {
         1
     }
+}
+
+/// Records that rayon's global pool now runs `threads` threads (a `threads`
+/// wasm build, after wasm-bindgen-rayon's `initThreadPool` resolved).
+/// Kernels split work across the pool from then on.
+#[cfg(all(target_arch = "wasm32", feature = "threads"))]
+pub fn set_wasm_threads(threads: usize) {
+    WASM_THREADS.store(threads.max(1), Ordering::Relaxed);
 }
 
 /// Sizes the global pool the kernels use. Must be called before any kernel
@@ -81,14 +109,14 @@ where
         f(0, out);
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "threads"))]
     {
         use rayon::prelude::*;
         out.par_chunks_mut(per_chunk * item_len)
             .enumerate()
             .for_each(|(c, chunk)| f(c * per_chunk, chunk));
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(feature = "threads")))]
     {
         for (c, chunk) in out.chunks_mut(per_chunk * item_len).enumerate() {
             f(c * per_chunk, chunk);

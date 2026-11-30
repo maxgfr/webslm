@@ -84,10 +84,11 @@ describe.skipIf(!ready)("SmolLM2-135M in wasm (Node)", () => {
 
   it("reports the model and the hashes of the files it read", () => {
     const info = f32.info();
+    expect(info.backend).toMatch(/^CPU \(wasm, (SIMD128|relaxed SIMD), \d+ threads?\)$/);
+    expect(info.cpu?.deterministic).toBe(false);
     expect(info).toMatchObject({
       modelType: "llama",
       device: "cpu",
-      backend: "CPU (wasm)",
       quant: "f32",
       numLayers: 30,
       hiddenSize: 576,
@@ -145,6 +146,39 @@ describe.skipIf(!ready)("SmolLM2-135M in wasm (Node)", () => {
     await session.dispose();
     await reference.dispose();
   }, 120_000);
+
+  it.skipIf(!existsSync(distEntry))(
+    "gives bit-identical deterministic logits in every wasm flavour",
+    async () => {
+      const { loadModel } = (await import(distEntry)) as typeof import("../src/index.js");
+      const flavours = (["simd", "relaxed", "threads"] as const).filter((f) =>
+        existsSync(fileURLToPath(new URL(`packages/webslm/wasm/${f}/webslm_wasm_bg.wasm`, root))),
+      );
+      const ids = golden!.input_ids;
+      for (const quant of ["f32", "q8"] as const) {
+        let reference: Float32Array | undefined;
+        for (const wasmFlavour of flavours) {
+          // One worker per load: each instantiates its own flavour.
+          const model = await loadModel(
+            { files: files() },
+            { quant, deterministic: true, wasmFlavour, threads: 4 },
+          );
+          try {
+            const cpu = model.info().cpu;
+            expect(cpu).toMatchObject({ flavour: wasmFlavour, deterministic: true });
+            expect(cpu?.threads).toBe(wasmFlavour === "threads" ? 4 : 1);
+            const session = await model.session();
+            const logits = (await session.score(ids, { logits: "last" })).logits!;
+            if (reference === undefined) reference = logits;
+            else expect(new Uint32Array(logits.buffer)).toEqual(new Uint32Array(reference.buffer));
+          } finally {
+            await model.unload();
+          }
+        }
+      }
+    },
+    300_000,
+  );
 
   it.skipIf(!existsSync(distEntry))(
     "matches at least 16 golden tokens in q8, in a worker thread",

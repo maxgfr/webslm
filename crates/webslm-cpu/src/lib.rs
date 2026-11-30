@@ -1,13 +1,30 @@
 //! CPU backend.
 //!
-//! Scalar f32 kernels, identical on native targets and
-//! `wasm32-unknown-unknown`. Weights stay in their load format (F32, F16,
-//! BF16, Q8_0 or Q4_0) and are expanded block by block inside the matmul.
+//! f32 activations; weights stay in their load format (F32, F16, BF16, Q8_0
+//! or Q4_0). Hot ops run through a kernel table chosen once per instruction
+//! set ([`Isa`]): portable scalar code, NEON (with `dotprod` and `i8mm`),
+//! AVX2 (with AVX-VNNI or AVX-512 VNNI), or WebAssembly SIMD128 and relaxed
+//! SIMD. Quantized weights are multiplied against activations quantized once
+//! per matmul (14 bits for Q8_0, 8 bits for Q4_0), with exact integer dot
+//! products.
 //!
 //! On native targets, matmul rows and attention heads are split across a
 //! rayon pool ([`parallel`]); results are bit-identical for any thread count.
-//! `wasm32` stays single-threaded. wasm SIMD128 kernels and wasm threads come
-//! in a later milestone.
+//! In `wasm32`, the `threads` feature does the same on a pool of Web Workers
+//! (see [`parallel`]); other wasm builds are single-threaded.
+//!
+//! # Reproducibility
+//!
+//! For a given build and kernel set, results never depend on the thread
+//! count. With [`CpuOptions::deterministic`] they do not depend on the
+//! kernel set either: every instruction set, natively and in wasm32,
+//! produces the same bits as the scalar reference, so native and browser
+//! runs of the same model give bit-identical logits. Only f32
+//! multiply-adds change (an explicit multiply then add instead of a fused
+//! multiply-add): F32, F16 and BF16 matmuls and attention run slower on FMA
+//! hardware, quantized matmuls (exact integer dot products, the same float
+//! combination everywhere) not at all. See [`kernels`] for the evaluation
+//! order.
 
 use std::future::{Future, ready};
 use std::sync::Arc;
@@ -15,12 +32,17 @@ use std::sync::Arc;
 use webslm_core::{HostWeight, WeightFormat};
 use webslm_ops::{AttentionParams, Backend, Rope, Shape};
 
+pub mod isa;
 pub mod kernels;
 pub mod parallel;
 
+pub use isa::Isa;
+pub use kernels::Kernels;
 pub use parallel::num_threads;
 #[cfg(not(target_arch = "wasm32"))]
 pub use parallel::set_num_threads;
+#[cfg(all(target_arch = "wasm32", feature = "threads"))]
+pub use parallel::set_wasm_threads;
 
 /// Whether this build was compiled with wasm SIMD128 enabled.
 ///
@@ -28,6 +50,15 @@ pub use parallel::set_num_threads;
 /// `.cargo/config.toml`; native builds report `false`.
 pub const fn simd128_enabled() -> bool {
     cfg!(all(target_arch = "wasm32", target_feature = "simd128"))
+}
+
+/// Whether this build was compiled with wasm relaxed SIMD enabled.
+pub const fn relaxed_simd_enabled() -> bool {
+    cfg!(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        target_feature = "relaxed-simd"
+    ))
 }
 
 /// Errors raised by the CPU backend.
@@ -40,6 +71,10 @@ pub enum CpuError {
     /// The thread pool cannot be configured.
     #[error("thread pool: {0}")]
     ThreadPool(String),
+
+    /// The requested kernel set cannot run on this CPU or build.
+    #[error("the {0} kernels are not supported by this CPU or build")]
+    UnsupportedIsa(Isa),
 }
 
 fn shape_error(op: &'static str, detail: impl Into<String>) -> CpuError {
@@ -103,9 +138,75 @@ pub struct CpuConvState {
     history: Vec<f32>,
 }
 
+/// Options of [`CpuBackend::new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuOptions {
+    /// Kernel set. `None` uses [`Isa::default_for_process`]: the
+    /// `WEBSLM_CPU_KERNELS` environment variable when set, otherwise the
+    /// fastest set this CPU or build supports.
+    pub isa: Option<Isa>,
+    /// Use kernels whose results are bit-identical on every instruction set
+    /// and target (see the crate documentation).
+    pub deterministic: bool,
+}
+
 /// The CPU backend.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CpuBackend;
+///
+/// The value `CpuBackend` is the default configuration (default kernel
+/// set, not deterministic); [`CpuBackend::new`] chooses other options.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CpuBackend {
+    options: CpuOptions,
+}
+
+/// The CPU backend with default options, usable as `CpuBackend` like a unit
+/// struct.
+#[allow(non_upper_case_globals)]
+pub const CpuBackend: CpuBackend = CpuBackend {
+    options: CpuOptions {
+        isa: None,
+        deterministic: false,
+    },
+};
+
+impl CpuBackend {
+    /// A backend with explicit options.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `options.isa` cannot run on this CPU or build.
+    pub fn new(options: CpuOptions) -> Result<Self, CpuError> {
+        if let Some(isa) = options.isa
+            && !isa.is_supported()
+        {
+            return Err(CpuError::UnsupportedIsa(isa));
+        }
+        Ok(Self { options })
+    }
+
+    /// The options this backend was created with.
+    pub fn options(&self) -> CpuOptions {
+        self.options
+    }
+
+    /// The kernel set in use.
+    pub fn isa(&self) -> Isa {
+        self.kernels().isa
+    }
+
+    /// Whether the deterministic kernels are in use.
+    pub fn is_deterministic(&self) -> bool {
+        self.options.deterministic
+    }
+
+    /// The kernel table in use.
+    pub fn kernels(&self) -> &'static Kernels {
+        let isa = self.options.isa.unwrap_or_else(Isa::default_for_process);
+        // `new` checked explicit sets and the default is always supported,
+        // so the fallback is never taken.
+        Kernels::get(isa, self.options.deterministic).unwrap_or(&kernels::scalar::KERNELS)
+    }
+}
 
 /// Element-wise `f(a, b)` where `b` has `a`'s shape or is one row.
 fn binary(
@@ -143,6 +244,11 @@ impl Backend for CpuBackend {
 
     fn name(&self) -> &'static str {
         "cpu"
+    }
+
+    fn set_deterministic(&mut self, deterministic: bool) -> bool {
+        self.options.deterministic = deterministic;
+        true
     }
 
     fn supports_format(&self, _format: WeightFormat) -> bool {
@@ -200,7 +306,7 @@ impl Backend for CpuBackend {
                 ),
             ));
         }
-        let y = kernels::matmul(&x.data, x.rows(), w);
+        let y = kernels::matmul(self.kernels(), &x.data, x.rows(), w);
         Ok(CpuTensor::new(y, [x.rows(), w.rows]))
     }
 
@@ -234,7 +340,7 @@ impl Backend for CpuBackend {
         let mut out = x.data.to_vec();
         for group in out.chunks_exact_mut(d) {
             // f64 accumulation: as accurate as PyTorch's cascaded sums.
-            let sum_sq: f64 = group.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let sum_sq = kernels::sum_squares(group);
             let inv = (1.0 / (sum_sq / d as f64 + f64::from(eps)).sqrt()) as f32;
             for (v, &wv) in group.iter_mut().zip(&w) {
                 *v = wv * (*v * inv);
@@ -397,6 +503,7 @@ impl Backend for CpuBackend {
         }
         let group = h / kvh;
         let width = cache.width;
+        let kern = self.kernels();
         // Heads are independent: each one is computed whole by one thread
         // into its own `[m, d]` block, then interleaved into `[m, h * d]`.
         let mut by_head = vec![0f32; h * m * d];
@@ -411,14 +518,11 @@ impl Backend for CpuBackend {
                     let qrow = &q.data[i * h * d + head * d..][..d];
                     scores.clear();
                     scores.extend((lo..=pos).map(|j| {
-                        kernels::dot(qrow, &cache.keys[j * width + kv * d..][..d]) * p.scale
+                        (kern.dot)(qrow, &cache.keys[j * width + kv * d..][..d]) * p.scale
                     }));
                     kernels::softmax_in_place(&mut scores);
                     for (j, &weight) in (lo..=pos).zip(&scores) {
-                        let vrow = &cache.values[j * width + kv * d..][..d];
-                        for (o, &v) in orow.iter_mut().zip(vrow) {
-                            *o += weight * v;
-                        }
+                        (kern.axpy)(weight, &cache.values[j * width + kv * d..][..d], orow);
                     }
                 }
             }
@@ -531,6 +635,77 @@ mod tests {
     }
 
     #[test]
+    fn every_kernel_set_passes_the_conformance_suite() {
+        for isa in Isa::available() {
+            for deterministic in [false, true] {
+                let backend = CpuBackend::new(CpuOptions {
+                    isa: Some(isa),
+                    deterministic,
+                })
+                .unwrap();
+                assert_eq!(backend.isa(), isa);
+                pollster::block_on(webslm_ops::conformance::run(&backend))
+                    .unwrap_or_else(|e| panic!("{isa} deterministic={deterministic}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn options_select_kernels() {
+        let mut backend = CpuBackend;
+        assert!(!backend.is_deterministic());
+        assert_eq!(backend, CpuBackend::default());
+        assert!(backend.set_deterministic(true));
+        assert!(backend.is_deterministic());
+        assert!(!backend.kernels().fused);
+        if let Some(isa) = Isa::ALL.into_iter().find(|i| !i.is_supported()) {
+            let options = CpuOptions {
+                isa: Some(isa),
+                deterministic: false,
+            };
+            assert!(CpuBackend::new(options).is_err());
+        }
+    }
+
+    /// Attention with every kernel set: bit-identical to the scalar set when
+    /// deterministic.
+    #[test]
+    fn deterministic_attention_matches_scalar() {
+        use webslm_ops::conformance::random;
+        let (h, kvh, d, len, m) = (4, 2, 64, 37, 3);
+        let run = |isa: Isa| {
+            let b = CpuBackend::new(CpuOptions {
+                isa: Some(isa),
+                deterministic: true,
+            })
+            .unwrap();
+            let mut cache = b.kv_cache(kvh, d, 64).unwrap();
+            let k = b
+                .tensor(&random(len * kvh * d, 3, 1.0), [len, kvh * d])
+                .unwrap();
+            let v = b
+                .tensor(&random(len * kvh * d, 4, 1.0), [len, kvh * d])
+                .unwrap();
+            b.kv_append(&mut cache, &k, &v).unwrap();
+            let q = b.tensor(&random(m * h * d, 5, 1.0), [m, h * d]).unwrap();
+            let params = AttentionParams {
+                num_heads: h,
+                num_kv_heads: kvh,
+                head_dim: d,
+                scale: 0.125,
+                start_pos: len - m,
+                sliding_window: None,
+            };
+            let out = b.attention(&q, &cache, &params).unwrap();
+            out.data().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        let reference = run(Isa::Scalar);
+        for isa in Isa::available() {
+            assert_eq!(run(isa), reference, "{isa}");
+        }
+    }
+
+    #[test]
     fn reports_name_and_formats() {
         assert_eq!(CpuBackend.name(), "cpu");
         assert!(
@@ -562,7 +737,11 @@ mod tests {
 
     #[test]
     fn simd128_matches_target() {
-        assert_eq!(simd128_enabled(), cfg!(target_arch = "wasm32"));
+        assert_eq!(
+            simd128_enabled(),
+            cfg!(all(target_arch = "wasm32", target_feature = "simd128"))
+        );
+        assert!(!relaxed_simd_enabled() || simd128_enabled());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -2,4 +2,5 @@
 channel = "1.99.0"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
-targets = ["wasm32-unknown-unknown"]
+# wasm32-wasip1 runs the CPU tests and benchmarks under Node (cargo xtask test-wasm).
+targets = ["wasm32-unknown-unknown", "wasm32-wasip1"]
