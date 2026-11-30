@@ -20,7 +20,7 @@ No conversion step, no custom format: webslm reads `config.json`, `tokenizer.jso
 
 ## Command-line tool
 
-`webslm` downloads models from Hugging Face by repository id, caches them, and runs them on the CPU (every available core; `--threads N` or `WEBSLM_THREADS` to override). It is a single static binary: no Python, no GPU drivers, no OpenSSL.
+`webslm` downloads models from Hugging Face by repository id, caches them, and runs them on the GPU (Metal, Vulkan or DX12) or the CPU (see [devices](#devices-and-gpu-memory)). It is a single binary: no Python, no OpenSSL; the GPU is optional and found at run time (the static Linux builds and the Docker image run on the CPU).
 
 ### Install
 
@@ -46,8 +46,10 @@ cargo install --locked --path crates/webslm-cli
 ```sh
 webslm search qwen                     # compatible models: parameters, size, estimated RAM in q8/q4
 webslm search llama --max-params 1B --all   # --all also lists unsupported repos, with the reason
-webslm info Qwen/Qwen3-0.6B            # config summary, size, supported or why not (no weights downloaded)
+webslm info Qwen/Qwen3-0.6B            # config summary, size, supported or why not (no weights downloaded), devices
+webslm info                            # the CPU (kernels, threads) and the GPU (adapter, memory budget)
 webslm pull Qwen/Qwen3-0.6B            # download into the cache (resumable, verified)
+webslm pull Qwen/Qwen3-0.6B --quant q4 # ... and convert the weights once, so the first run does not
 webslm pull HuggingFaceTB/SmolLM2-360M-Instruct@main
 webslm ls                              # cached models
 webslm rm Qwen/Qwen3-0.6B
@@ -58,9 +60,25 @@ webslm run HuggingFaceTB/SmolLM2-360M-Instruct "Write a haiku about the sea." \
 webslm chat LiquidAI/LFM2.5-350M       # interactive; /reset clears the history, /exit quits
 webslm run ./my-checkpoint "Hello"     # a local directory works anywhere a repo id does
 webslm run HuggingFaceTB/SmolLM2-135M-Instruct "Hi" --adapter user/my-lora --adapter-scale 0.8
+webslm run Qwen/Qwen3-0.6B "Hi" --device cpu   # auto (default), gpu or cpu
+webslm bench Qwen/Qwen3-0.6B --quant q4 --threads 4   # prefill / decode tokens/s, one JSON line
 ```
 
-`run` streams the answer to stdout and prints load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults come from the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `q8` (default), `q4` (4-bit blocks of 16 values; `q4_0`, `q4_1` and `q4_k` select ggml's formats), `f32`, `f16` or `bf16`. Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_5` (and `qwen3_5_text`), `lfm2`, `lfm3`. `--no-think` turns off the thinking phase of the reasoning models (Qwen3 and LFM3 think by default, Qwen3.5 only when asked: `--template-arg enable_thinking=true`).
+`run` streams the answer to stdout and prints the memory estimate, the device, load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults come from the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `q8` (default), `q4` (4-bit blocks of 16 values; `q4_0`, `q4_1` and `q4_k` select ggml's formats), `f32`, `f16` or `bf16`. Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_5` (and `qwen3_5_text`), `lfm2`, `lfm3`. `--no-think` turns off the thinking phase of the reasoning models (Qwen3 and LFM3 think by default, Qwen3.5 only when asked: `--template-arg enable_thinking=true`).
+
+### Devices and GPU memory
+
+`--device` (on `run`, `chat`, `serve` and `bench`, or `WEBSLM_DEVICE`) picks where a model runs:
+
+- `auto` (the default; `bench` defaults to `cpu`): the GPU for models above 100M parameters when a hardware adapter exists (software rasterizers such as llvmpipe are skipped), the CPU otherwise, and the CPU again when the model does not fit in GPU memory or the device fails while loading. The line `loaded ... on gpu (Apple M5, Metal)` or `on cpu (avx2, 4 threads)` says which, and the reason when `auto` chose the CPU.
+- `gpu`: the GPU, or an error (no adapter, model too large).
+- `cpu`: the CPU backend.
+
+Before loading, webslm estimates the memory a model needs from `config.json` and the safetensors headers (weights in their load format, the KV cache of one sequence at the context length, activations of a prefill batch) and prints it with the peak while loading. On the GPU the estimate is checked against the device first: its largest buffer (`maxBufferSize`, `maxStorageBufferBindingSize`) and its memory budget, which is Metal's `recommendedMaxWorkingSetSize` on Apple GPUs, three quarters of physical memory for other integrated GPUs, and unknown for discrete Vulkan or DX12 GPUs (wgpu does not report video memory). `WEBSLM_GPU_MEMORY_BUDGET` (e.g. `6G`) sets the budget by hand. Every GPU allocation, upload and submission also runs inside WebGPU error scopes, with the device's uncaptured-error handler and lost callback installed, so an allocation the device refuses fails the load or the request (`the GPU ran out of memory`, `the GPU device was lost`) instead of computing with zeros.
+
+### Threads
+
+The CPU backend runs on as many threads as the machine allows: the available cores (and CPU affinity), capped by the cgroup CPU quota in a container (cgroup v2 `cpu.max`, cgroup v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us`, the tightest of the process's cgroup and its parents, rounded down). A pod limited to 2 CPUs on a 64-core host runs 2 threads instead of 64 throttled ones. `--threads N` or `WEBSLM_THREADS` override it; `webslm info` shows the count and where it comes from.
 
 ### LoRA adapters
 
@@ -70,13 +88,13 @@ webslm run HuggingFaceTB/SmolLM2-135M-Instruct "Hi" --adapter user/my-lora --ada
 
 ```sh
 webslm serve HuggingFaceTB/SmolLM2-360M-Instruct Qwen/Qwen3-0.6B \
-  [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--quant q8] [--threads N] \
+  [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--quant q8] [--threads N] [--device auto] \
   [--max-concurrent 4] [--ctx 4096] [--cors] [--adapter <repo|dir> [--adapter-scale 1]]
 ```
 
-Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` (both with `stream: true` server-sent events ending with `data: [DONE]`, and `usage`), `GET /health`. Requests accept `model`, `messages`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `logprobs` / `top_logprobs` (chat: `logprobs: true` and up to 20 alternatives; completions: `logprobs: n`), `response_format` (`json_object`, or `json_schema` with the schema subset below), `n` (1 only), `stream_options.include_usage`, and the extras `top_k`, `min_p`, `repetition_penalty`, `stop_token_ids`, `thinking_budget` (close `<think>` after N tokens), `loop_detection` and `chat_template_kwargs` (e.g. `{"enable_thinking": false}`). Errors use the OpenAI error shape. With `--api-key` (or `WEBSLM_API_KEY`), `/v1` routes require `Authorization: Bearer <key>`; `--cors` allows browser clients from any origin. SIGINT or SIGTERM stops accepting connections and lets running requests finish. `--adapter` (or `WEBSLM_ADAPTER`, with `WEBSLM_ADAPTER_SCALE`) merges a LoRA adapter into every served model; `/v1/models` lists it under each model's `adapter` (`id`, `scale`, `rank`, `modules`).
+Routes: `GET /v1/models` (each model with its `context_length` and the `device` it runs on), `POST /v1/chat/completions`, `POST /v1/completions` (both with `stream: true` server-sent events ending with `data: [DONE]`, and `usage`), `GET /health`. `POST /v1/embeddings` answers `501 Not Implemented` (code `not_implemented`) until webslm runs embedding models (#17). Requests accept `model`, `messages`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `logprobs` / `top_logprobs` (chat: `logprobs: true` and up to 20 alternatives; completions: `logprobs: n`), `response_format` (`json_object`, or `json_schema` with the schema subset below), `n` (1 only), `stream_options.include_usage`, and the extras `top_k`, `min_p`, `repetition_penalty`, `stop_token_ids`, `thinking_budget` (close `<think>` after N tokens), `loop_detection` and `chat_template_kwargs` (e.g. `{"enable_thinking": false}`). Errors use the OpenAI error shape. With `--api-key` (or `WEBSLM_API_KEY`), `/v1` routes require `Authorization: Bearer <key>`; `--cors` allows browser clients from any origin. SIGINT or SIGTERM stops accepting connections and lets running requests finish. `--adapter` (or `WEBSLM_ADAPTER`, with `WEBSLM_ADAPTER_SCALE`) merges a LoRA adapter into every served model; `/v1/models` lists it under each model's `adapter` (`id`, `scale`, `rank`, `modules`).
 
-Each model runs on its own thread. Requests to a model are taken in FIFO order and up to `--max-concurrent` generations run at once, interleaved token by token; later requests wait. A client that disconnects cancels its generation. Each generation reuses the KV cache of an earlier request when it shares a prompt prefix, so a multi-turn conversation only prefills its new turn.
+Each model runs on its own thread, on the device `--device` picks for it (with `auto`, a small model may stay on the CPU while a larger one uses the GPU). Requests to a model are taken in FIFO order and up to `--max-concurrent` generations run at once, interleaved token by token; later requests wait. A client that disconnects cancels its generation. Each generation reuses the KV cache of an earlier request when it shares a prompt prefix, so a multi-turn conversation only prefills its new turn.
 
 ```sh
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
@@ -117,10 +135,22 @@ Models are stored in `$WEBSLM_CACHE_DIR`, else `~/Library/Caches/webslm` on macO
 
 ```text
 <cache>/<org>/<name>/<commit sha>/      config.json, tokenizer files, chat template, *.safetensors
+<cache>/<org>/<name>/<commit sha>/quantized/<format>/weights.webslmq   converted weights
 <cache>/<org>/<name>/refs/<revision>    the commit a branch or tag resolved to at the last pull
 ```
 
-Only the files a model needs are downloaded (configs, tokenizer, chat template, safetensors weights; never ONNX, GGUF or training artifacts). Downloads resume with HTTP Range requests after an interruption and are checked against the size and the SHA-256 (LFS) or git blob hash the Hub reports. `refs/` lets a model pulled once load offline; `WEBSLM_OFFLINE=1` (or `HF_HUB_OFFLINE=1`) forbids network access.
+The first load of a Hub model in a format writes its converted (quantized) weights next to the snapshot; later loads memory-map that file instead of converting the BF16 checkpoint again (Qwen3-0.6B in Q8_0 on an Apple M5: 0.59 s to load, 0.22 s from the converted weights; writing them takes about 0.8 s once). The file has a versioned header and a CRC-32 per weight; a file of another layout or quantizer version, of another commit, or that fails a check is ignored and written again. Weights an adapter edits are never cached. `WEBSLM_QUANT_CACHE=0` turns it off; `webslm rm` removes it with the model; local checkpoint directories are left untouched.
+
+Only the files a model needs are downloaded (configs, tokenizer, chat template, safetensors weights; never ONNX, GGUF or training artifacts). Downloads resume with HTTP Range requests after an interruption and are checked against the size and the SHA-256 (LFS) or git blob hash the Hub reports. `refs/` lets a model pulled once load offline; `WEBSLM_OFFLINE=1` (or `HF_HUB_OFFLINE=1`) forbids network access: cached models load, while `search`, `info` of an uncached repository and pulls fail with `offline mode is on` instead of trying. The npm package honours the same variables in Node.
+
+`webslm search` keeps the repositories webslm can run: a supported `model_type`, plain F32, F16 or BF16 safetensors (pre-quantized MLX, GPTQ, AWQ or FP8 checkpoints are refused: webslm quantizes itself) and at most `--max-params` parameters; `--all` lists the others with the reason, and gated repositories are marked.
+
+### Node on a server, or the native server?
+
+Both run the same engine and answer the same models.
+
+- **`webslm serve`** (native binary or Docker image): native CPU kernels (NEON with dotprod and i8mm, AVX2 with VNNI) instead of WebAssembly SIMD, every core rather than at most 8 Web Worker threads, a GPU when there is one, converted weights cached on disk, an OpenAI-compatible HTTP API with concurrent requests, and a thread count that follows the container's CPU quota. The choice for an API server, a sidecar next to any language, or a container with a CPU limit.
+- **`webslm` in Node** (`npm install webslm`): wasm with relaxed SIMD and `worker_threads` (up to 8 threads), no native dependency to install, no separate process, the TypeScript API (sessions, scoring, LoRA swapping, the AI SDK provider) in the application itself. The choice for a Node application that wants a model in-process, for scripts, and where only npm packages can be deployed (serverless functions).
 
 Gated or private repositories need a Hugging Face token: `HF_TOKEN`, or the file `hf auth login` writes (`~/.cache/huggingface/token`, or `$HF_HOME/token`). The token is only sent to `huggingface.co`, never to the CDN downloads are redirected to.
 
@@ -237,6 +267,8 @@ Running today, from safetensors: SmolLM2 (and other Llama-style or Mistral check
 
 Tokens per second in Q8_0, prefill / decode (128-token prompt then 64 tokens on the CPU, `cargo xtask bench`; 256 then 64 on the GPU, `examples/throughput.rs`), on an Apple M5 (16 GB).
 
+**Servers.** The `Bench` workflow (`.github/workflows/bench.yml`, run by hand from the Actions tab) measures `webslm bench` against llama.cpp's `llama-bench` on GitHub's 4-vCPU x86_64 and arm64 runners: SmolLM2-360M, Qwen3-0.6B and LFM2.5-1.2B in webslm's q8, q4 and q4_0 against GGUF Q8_0 and Q4_0 converted from the same checkpoints with llama.cpp's own script, at 1 and 4 threads. The tables land in the run's summary and in the `bench-x86_64` / `bench-arm64` artifacts.
+
 **Memory per layer type.** Only full-attention layers keep a cache that grows with the sequence. LFM3's sliding-window layers (window 256) keep the last `2 × 256 - 1` positions in a fixed ring buffer (one batch of up to 256 new positions can be appended and attended at once; longer prefills run in batches of 256), its convolution layers a 6-position history, and Qwen3.5's Gated DeltaNet layers a 3-position convolution history and a `16 × 128 × 128` recurrent state (1 MiB in f32). For LFM3-1.7B and Qwen3.5-0.8B only 6 of 24 layers grow, 24 KiB per position in f32.
 
 **Rewinding.** Attention caches rewind for free. Convolution histories, DeltaNet states and ring buffers cannot be rewound: `truncate` (and a chat whose new prompt diverges inside the cache) recomputes them from the kept tokens, a prefill of that length. Forks and snapshots copy them (`Backend::kv_copy`, `conv_copy`; the DeltaNet state is never modified in place, so a copy shares it until the next step).
@@ -260,11 +292,13 @@ crates/webslm-cli    the `webslm` command-line tool and OpenAI-compatible server
 xtask                build automation (`cargo xtask build-wasm`, `fixtures`, `test-wasm`, `parity`, `bench`)
 ```
 
-The engine runs in a Web Worker. `device: "auto"` (the default) runs models above ~100M parameters on WebGPU when an adapter is available and smaller ones on the CPU backend; `"webgpu"` falls back to the CPU, with the reason in `ModelInfo.deviceNote`, when no GPU device can be created.
+The engine runs in a Web Worker. `device: "auto"` (the default) runs models above ~100M parameters on WebGPU when an adapter is available and smaller ones on the CPU backend, and falls back to the CPU when the model does not fit in GPU memory; `"webgpu"` falls back to the CPU, with the reason in `ModelInfo.deviceNote`, when no GPU device can be created, and otherwise reports a model that does not fit with the error code `GPU_OUT_OF_MEMORY` (a lost device: `GPU_DEVICE_LOST`).
 
 ## WebGPU backend
 
 The WebGPU backend (`crates/webslm-gpu`, on `wgpu`: the browser's WebGPU, natively Metal, Vulkan or DX12) runs the same model code as the CPU backend. Ops record compute passes into one command encoder and only reading a result submits; greedy and top-k sampling pick the next token on the GPU, so a decode step reads back a few bytes instead of the vocabulary's logits. Weights stay in their load format (f32, f16, bf16, Q8_0 and the 4-bit formats) and are decoded in registers by the WGSL kernels, which accumulate in f32; matrices larger than one storage binding (Qwen3's 151936 x 1024 embedding) are split by rows. Decode uses matrix-vector kernels fused with the RMSNorm before them and the residual add after them, a single projection for query, key and value (and for gate and up), and split-K flash attention; prefill uses tiled matrix products. On an Apple M5 (Metal), Qwen3-0.6B in Q8 prefills about 1,100 tokens/s and decodes about 90 tokens/s; in Chrome, about 80 tokens/s.
+
+WebGPU reports errors after the call that caused them, and an allocation that does not fit hands back a buffer whose reads return zeros. The backend wraps allocations, uploads, submissions and readbacks in out-of-memory and validation error scopes and installs the device's uncaptured-error handler and lost callback; the first error is kept and every later read returns it (`GpuError::OutOfMemory`, `DeviceLost`, `Validation`). Natively a scope resolves at once and the failing call returns the error; in the browser the next read does, and loading ends with `Backend::synchronize`, so a model that does not fit fails to load. `Backend::memory_limits` gives loaders the budget and the largest buffer to check their estimate (`webslm_models::memory`) against before uploading.
 
 ## CPU backend
 

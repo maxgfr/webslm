@@ -7,23 +7,30 @@
 //! webslm run <repo> "prompt"       one answer, streamed to stdout
 //! webslm chat <repo>               interactive conversation
 //! webslm serve <repo>...           OpenAI-compatible HTTP server
+//! webslm bench <repo>              prefill and decode speed, as JSON
 //! ```
 //!
 //! A `<repo>` is a Hugging Face repository (`org/name`, optionally
 //! `@revision`) or a local checkpoint directory. Models are pulled on first
 //! use and loaded from the cache afterwards, without network access.
 //!
-//! Models run on the CPU backend, multithreaded across
-//! [`std::thread::available_parallelism`] threads (`--threads` or
-//! `WEBSLM_THREADS` to override).
+//! Models run on the GPU (Metal, Vulkan, DX12) or the CPU backend
+//! (`--device auto|gpu|cpu`, see [`model::Device`]). The CPU backend is
+//! multithreaded across the available cores, capped by the cgroup CPU
+//! quota in a container ([`threads`]; `--threads` or `WEBSLM_THREADS` to
+//! override). Converted weights of Hub models are cached next to their
+//! snapshot ([`webslm_hub::QuantizedWeights`]), so a restart does not
+//! quantize again.
 
 use std::process::ExitCode;
 
 pub mod args;
+pub mod bench;
 pub mod commands;
 pub mod generate;
 pub mod model;
 pub mod serve;
+pub mod threads;
 
 /// Errors surfaced to the user (printed as `error: ...`).
 pub type CliError = Box<dyn std::error::Error + Send + Sync>;
@@ -31,15 +38,13 @@ pub type CliError = Box<dyn std::error::Error + Send + Sync>;
 /// Result of a command.
 pub type CliResult<T = ()> = Result<T, CliError>;
 
-/// Sizes the CPU thread pool: `threads` when given, else every available
-/// core (the cgroup CPU quota on Linux). Returns the thread count in use.
-pub fn configure_threads(threads: Option<usize>) -> CliResult<usize> {
-    let n = match threads {
-        Some(n) => n,
-        None => std::thread::available_parallelism().map_or(1, usize::from),
-    };
-    webslm_cpu::set_num_threads(n)?;
-    Ok(n)
+/// Sizes the CPU thread pool: `threads` when given, else the available
+/// cores capped by the cgroup CPU quota (see [`threads`]). Returns the
+/// choice made.
+pub fn configure_threads(threads: Option<usize>) -> CliResult<threads::ThreadChoice> {
+    let choice = threads::choose(threads);
+    webslm_cpu::set_num_threads(choice.threads)?;
+    Ok(choice)
 }
 
 /// Entry point of the binary.

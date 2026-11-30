@@ -6,23 +6,22 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use webslm_core::{ChatMessage, JsonGrammar};
-use webslm_cpu::CpuBackend;
 use webslm_models::{
     ContextShift, GenerateOptions, Generation, LanguageModel, LoopDetection, Session,
     ThinkingBudget,
 };
+use webslm_ops::Backend;
 
-use crate::CliResult;
 use crate::args::{AdapterArgs, ChatArgs, GenerationArgs, RunArgs};
-use crate::model::{AdapterSpec, default_sampling, load, locate, locate_adapter};
+use crate::model::{
+    AdapterSpec, LoadRequest, Loaded, default_sampling, describe_quantized, load, locate,
+    locate_adapter,
+};
+use crate::{CliResult, with_engine};
 
-/// Loads the model named on the command line (with its adapter) and
-/// reports it on stderr.
-fn load_for(
-    repo: &str,
-    args: &GenerationArgs,
-    adapter: &AdapterArgs,
-) -> CliResult<Rc<LanguageModel<CpuBackend>>> {
+/// Loads the model named on the command line (with its adapter) on the
+/// requested device and reports it on stderr.
+fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResult<Loaded> {
     let located = locate(repo)?;
     let adapter = adapter
         .adapter
@@ -30,24 +29,39 @@ fn load_for(
         .map(|a| locate_adapter(a, adapter.adapter_scale))
         .transpose()?;
     let started = Instant::now();
-    let lm = load(&located.dir, args.quant, args.ctx, adapter.as_ref())?;
-    eprintln!(
-        "loaded {} ({:?}, {} layers, {}) in {:.2} s on {} CPU threads",
-        located.id,
-        lm.model.architecture(),
-        lm.model.layers().len(),
-        lm.model.weight_format(),
-        started.elapsed().as_secs_f64(),
-        webslm_cpu::num_threads()
-    );
-    if let Some(spec) = &adapter {
-        report_adapter(spec, &lm);
+    let loaded = load(&LoadRequest {
+        dir: located.dir.clone(),
+        format: args.quant,
+        context_length: args.ctx,
+        adapter: adapter.clone(),
+        device: args.device,
+        quantized_dir: located.quantized_dir(args.quant),
+    })?;
+    let elapsed = started.elapsed().as_secs_f64();
+    if let Some(line) = loaded.quantized.as_ref().and_then(describe_quantized) {
+        eprintln!("{line}");
     }
-    Ok(Rc::new(lm))
+    if let Some(note) = &loaded.note {
+        eprintln!("{note}");
+    }
+    with_engine!(&loaded.engine, lm => {
+        eprintln!(
+            "loaded {} ({:?}, {} layers, {}) in {elapsed:.2} s on {}",
+            located.id,
+            lm.model.architecture(),
+            lm.model.layers().len(),
+            lm.model.weight_format(),
+            loaded.device,
+        );
+        if let Some(spec) = &adapter {
+            report_adapter(spec, lm);
+        }
+    });
+    Ok(loaded)
 }
 
 /// Prints what an adapter merged into, on stderr.
-pub fn report_adapter(spec: &AdapterSpec, lm: &LanguageModel<CpuBackend>) {
+pub fn report_adapter<B: Backend>(spec: &AdapterSpec, lm: &LanguageModel<B>) {
     if let Some(report) = lm.adapter() {
         eprintln!(
             "merged adapter {} (rank {}, scale {}) into {} modules",
@@ -60,8 +74,8 @@ pub fn report_adapter(spec: &AdapterSpec, lm: &LanguageModel<CpuBackend>) {
 }
 
 /// Generation options from the flags, on top of the checkpoint's defaults.
-pub fn generate_options(
-    lm: &LanguageModel<CpuBackend>,
+pub fn generate_options<B: Backend>(
+    lm: &LanguageModel<B>,
     args: &GenerationArgs,
 ) -> CliResult<GenerateOptions> {
     let mut sampling = default_sampling(&lm.generation_config);
@@ -121,7 +135,7 @@ struct Timing {
 }
 
 /// Streams a generation to stdout and returns the text and timing.
-fn stream(generation: &mut Generation<'_, CpuBackend>) -> CliResult<(String, Timing)> {
+fn stream<B: Backend>(generation: &mut Generation<'_, B>) -> CliResult<(String, Timing)> {
     let mut timing = Timing {
         start: Instant::now(),
         first_token: None,
@@ -141,7 +155,7 @@ fn stream(generation: &mut Generation<'_, CpuBackend>) -> CliResult<(String, Tim
 }
 
 /// Prints prompt, prefill and decode speeds on stderr.
-fn report(generation: &Generation<'_, CpuBackend>, timing: &Timing) {
+fn report<B: Backend>(generation: &Generation<'_, B>, timing: &Timing) {
     let end = Instant::now();
     let stats = generation.stats();
     let mut line = format!(
@@ -174,7 +188,11 @@ fn report(generation: &Generation<'_, CpuBackend>, timing: &Timing) {
 
 /// `webslm run`.
 pub fn run(args: RunArgs) -> CliResult {
-    let lm = load_for(&args.repo, &args.generation, &args.adapter)?;
+    let loaded = load_for(&args.repo, &args.generation, &args.adapter)?;
+    with_engine!(loaded.engine, lm => run_with(Rc::new(lm), &args))
+}
+
+fn run_with<B: Backend>(lm: Rc<LanguageModel<B>>, args: &RunArgs) -> CliResult {
     let options = generate_options(&lm, &args.generation)?;
     let mut session = Session::new(Rc::clone(&lm))?;
     let mut generation = if args.raw {
@@ -215,7 +233,11 @@ fn parse_input(line: &str) -> Input {
 /// `webslm chat`: a REPL keeping the conversation; earlier turns stay in
 /// the KV cache, so each turn only prefills the new message.
 pub fn chat(args: ChatArgs) -> CliResult {
-    let lm = load_for(&args.repo, &args.generation, &args.adapter)?;
+    let loaded = load_for(&args.repo, &args.generation, &args.adapter)?;
+    with_engine!(loaded.engine, lm => chat_with(Rc::new(lm), &args))
+}
+
+fn chat_with<B: Backend>(lm: Rc<LanguageModel<B>>, args: &ChatArgs) -> CliResult {
     let options = generate_options(&lm, &args.generation)?;
     let mut session = Session::new(Rc::clone(&lm))?;
     let mut history = Vec::new();

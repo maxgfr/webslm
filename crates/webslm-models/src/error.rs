@@ -31,6 +31,20 @@ pub enum ModelError {
     #[error("the checkpoint has no chat template")]
     NoChatTemplate,
 
+    /// The model does not fit the backend's memory, by the estimate made
+    /// before loading ([`crate::memory`]).
+    #[error("{message}")]
+    InsufficientMemory {
+        /// The backend's name, e.g. `"webgpu"`.
+        backend: &'static str,
+        /// Bytes needed (the total, or the largest buffer).
+        needed: u64,
+        /// Bytes available.
+        available: u64,
+        /// What does not fit and what to try.
+        message: String,
+    },
+
     /// Deterministic execution was requested on a backend without it.
     #[error("the `{0}` backend has no deterministic mode")]
     NoDeterministicMode(&'static str),

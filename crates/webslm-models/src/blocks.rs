@@ -23,7 +23,9 @@ use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 
 use webslm_core::checkpoint::Checkpoint;
-use webslm_core::{HostWeight, RopeConfig, TensorTransform, WeightFormat, WeightSource};
+use webslm_core::{
+    HostWeight, RopeConfig, TensorTransform, WeightCache, WeightFormat, WeightSource,
+};
 use webslm_ops::{AttentionParams, Backend, DeltaNetParams, Rope};
 
 use crate::error::{ModelError, Result, backend};
@@ -38,6 +40,8 @@ pub(crate) struct Loader<'a, S, B> {
     pub backend: &'a B,
     pub format: WeightFormat,
     pub transform: Option<&'a dyn TensorTransform>,
+    /// Converted weights from an earlier load.
+    pub cache: Option<&'a dyn WeightCache>,
 }
 
 impl<S, B> Clone for Loader<'_, S, B> {
@@ -81,12 +85,25 @@ impl<S: WeightSource, B: Backend> Loader<'_, S, B> {
         }
     }
 
-    /// A weight matrix in host memory, converted like [`Loader::weight`].
+    /// A weight matrix in host memory, converted like [`Loader::weight`]:
+    /// from the weight cache when it has it, else from the checkpoint
+    /// (and offered to the cache). Transformed matrices skip the cache.
     async fn host_weight(&self, name: &str) -> Result<HostWeight> {
-        Ok(self
+        let format = self.stored_format();
+        let cache = self
+            .cache
+            .filter(|_| self.transform.is_none_or(|t| !t.applies_to(name)));
+        if let Some(weight) = cache.and_then(|c| c.get(name, format)) {
+            return Ok(weight);
+        }
+        let weight = self
             .checkpoint
-            .read_weight_with(name, self.stored_format(), self.transform)
-            .await?)
+            .read_weight_with(name, format, self.transform)
+            .await?;
+        if let Some(cache) = cache {
+            cache.put(name, format, &weight);
+        }
+        Ok(weight)
     }
 
     /// A small f32 parameter as a `[rows, cols]` tensor; the tensor's total

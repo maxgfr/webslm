@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use webslm_cli::model::AdapterSpec;
+use webslm_cli::model::{AdapterSpec, Device};
 use webslm_cli::serve::{ModelSpec, RunningServer, ServerOptions, start};
 use webslm_core::{ChatMessage, LocalDirSource, LoraAdapter, WeightFormat};
 use webslm_cpu::CpuBackend;
@@ -127,11 +127,13 @@ async fn start_server(
         max_concurrent: 2,
         context_length: Some(1024),
         cors: false,
+        device: Device::Cpu,
     };
     let spec = ModelSpec {
         id: "HuggingFaceTB/SmolLM2-135M-Instruct".to_owned(),
         dir,
         adapter,
+        quantized_dir: None,
     };
     start(vec![spec], options, std::future::pending())
         .await
@@ -247,6 +249,13 @@ async fn serves_the_openai_api() {
         "HuggingFaceTB/SmolLM2-135M-Instruct"
     );
     assert_eq!(models["data"][0]["context_length"], 1024);
+    assert!(
+        models["data"][0]["device"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("cpu (")),
+        "{models}"
+    );
+    assert_eq!(server.models()[0].0, "HuggingFaceTB/SmolLM2-135M-Instruct");
 
     // Non-streaming chat: the engine's greedy answer.
     let response = post("/v1/chat/completions", chat_body(false))
@@ -411,6 +420,22 @@ async fn open_server_and_unknown_routes() {
     assert_eq!(response.status(), 404);
     let error: Value = response.json().await.unwrap();
     assert_eq!(error["error"]["code"], "unknown_url");
+    // Embeddings: a clear 501 until encoder models are supported.
+    let response = client
+        .post(format!("{base}/v1/embeddings"))
+        .json(&json!({"input": "hello", "model": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 501);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"]["code"], "not_implemented");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not supported yet")
+    );
     server.shutdown().await.unwrap();
 }
 

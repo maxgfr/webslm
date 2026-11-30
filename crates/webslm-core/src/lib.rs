@@ -43,4 +43,4 @@ pub use safetensors::{Dtype, SafetensorsHeader, TensorInfo};
 pub use sampling::{Sampler, SamplingParams, TokenLogprob};
 pub use source::{FileRecord, FilesSource, LocalDirSource, RecordingSource, WeightSource};
 pub use tokenizer::{IncrementalDecoder, SpecialTokens, Tokenizer};
-pub use transform::TensorTransform;
+pub use transform::{TensorTransform, WeightCache};

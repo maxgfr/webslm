@@ -22,8 +22,27 @@
 //!   GPU buffers with `write_buffer` right before the batch is submitted,
 //!   so it is in place before any command of the batch runs. Ops bind an
 //!   arena chunk with a dynamic offset (256-byte aligned).
-//! - Host tensors and weights get fresh buffers, written while mapped at
-//!   creation: never seen by pending work, never staged twice.
+//! - Host tensors and weights get fresh buffers, never seen by pending
+//!   work. Natively they are written while mapped at creation (never
+//!   staged twice). In the browser they are written with `writeBuffer`
+//!   instead, which lands before any later submission: a buffer mapped at
+//!   creation needs a JavaScript `ArrayBuffer` of its size, whose
+//!   allocation throws (and aborts the module) when memory runs out, where
+//!   `writeBuffer` reports to the error scopes.
+//!
+//! # Errors
+//!
+//! WebGPU reports most failures (out of memory, validation, a lost device)
+//! asynchronously instead of from the call that caused them: an allocation
+//! that does not fit hands back a buffer whose reads return zeros. Every
+//! allocation, upload, submission and readback therefore runs inside
+//! out-of-memory and validation error scopes ([`Runtime::scoped`]).
+//! Natively a scope resolves at once and the call itself fails; in the
+//! browser the scope resolves later and the next read (or
+//! [`Runtime::synchronize`]) fails. Errors outside any scope reach the
+//! device's uncaptured-error handler, and a lost device its lost callback;
+//! both are recorded too. The first error is sticky: once the device has
+//! failed, every read reports it rather than return garbage.
 //!
 //! # Bind groups
 //!
@@ -36,9 +55,10 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 
 use crate::GpuError;
 
@@ -258,6 +278,87 @@ enum BindKey {
     Arena(wgpu::Buffer, u64),
 }
 
+/// A failure the device reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    /// An allocation did not fit in GPU memory.
+    OutOfMemory(String),
+    /// A call broke a WebGPU rule (a buffer above the size limit...).
+    Validation(String),
+    /// Any other failure of the implementation or the driver.
+    Internal(String),
+    /// The device was lost (driver reset, GPU removed, `destroy`).
+    Lost(String),
+}
+
+impl Fault {
+    /// Classifies an error from an error scope or the uncaptured-error
+    /// handler.
+    pub fn from_wgpu(error: &wgpu::Error) -> Self {
+        use std::error::Error as _;
+        let detail = |description: &str| match error.source() {
+            Some(source) if !description.contains(&source.to_string()) => {
+                format!("{description}: {source}")
+            }
+            _ => description.to_owned(),
+        };
+        match error {
+            wgpu::Error::OutOfMemory { .. } => Self::OutOfMemory(detail("out of memory")),
+            wgpu::Error::Validation { description, .. } => Self::Validation(detail(description)),
+            wgpu::Error::Internal { description, .. } => Self::Internal(detail(description)),
+        }
+    }
+}
+
+impl From<Fault> for GpuError {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::OutOfMemory(m) => GpuError::OutOfMemory(m),
+            Fault::Validation(m) => GpuError::Validation(m),
+            Fault::Internal(m) => GpuError::Internal(m),
+            Fault::Lost(m) => GpuError::DeviceLost(m),
+        }
+    }
+}
+
+/// Errors recorded from callbacks, shared with them (they may run on
+/// another thread natively).
+#[derive(Debug, Default)]
+struct Faults {
+    /// The first error; later ones are consequences of it.
+    first: Option<Fault>,
+    /// Set when the device is lost, even after another error.
+    lost: Option<String>,
+}
+
+type SharedFaults = Arc<Mutex<Faults>>;
+
+fn record(faults: &SharedFaults, fault: Fault) {
+    let mut f = faults.lock().unwrap_or_else(|e| e.into_inner());
+    if let Fault::Lost(message) = &fault {
+        f.lost.get_or_insert_with(|| message.clone());
+    }
+    f.first.get_or_insert(fault);
+}
+
+/// The recorded error, the lost device first.
+fn recorded(faults: &SharedFaults) -> Option<Fault> {
+    let f = faults.lock().unwrap_or_else(|e| e.into_inner());
+    match &f.lost {
+        Some(message) => Some(Fault::Lost(message.clone())),
+        None => f.first.clone(),
+    }
+}
+
+/// An error scope popped but not resolved yet (in the browser).
+type PendingScope = Pin<Box<dyn Future<Output = Option<wgpu::Error>>>>;
+
+/// Polls `future` once without a waker: error scopes of native devices are
+/// resolved by the time they are popped.
+fn poll_now<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
 /// Everything shared by the tensors of one device.
 pub struct Runtime {
     pub device: wgpu::Device,
@@ -272,6 +373,10 @@ pub struct Runtime {
     kernels: RefCell<HashMap<String, Rc<Kernel>>>,
     bind_groups: RefCell<HashMap<(usize, Vec<BindKey>), wgpu::BindGroup>>,
     bind_group_misses: RefCell<usize>,
+    /// Errors from callbacks and resolved scopes.
+    faults: SharedFaults,
+    /// Error scopes still resolving (browser), checked by the next read.
+    pending: RefCell<Vec<PendingScope>>,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -310,6 +415,21 @@ impl Runtime {
                 trace: wgpu::Trace::Off,
             })
             .await?;
+        let faults = SharedFaults::default();
+        // Without a handler, native wgpu panics on an error outside a scope.
+        let sink = Arc::clone(&faults);
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            record(&sink, Fault::from_wgpu(&error));
+        }));
+        let sink = Arc::clone(&faults);
+        device.set_device_lost_callback(move |reason, message| {
+            let message = match (reason, message.is_empty()) {
+                (wgpu::DeviceLostReason::Destroyed, true) => "the device was destroyed".to_owned(),
+                (_, true) => "the device was lost".to_owned(),
+                (_, false) => message,
+            };
+            record(&sink, Fault::Lost(message));
+        });
         let binding = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
@@ -331,23 +451,84 @@ impl Runtime {
             kernels: RefCell::default(),
             bind_groups: RefCell::default(),
             bind_group_misses: RefCell::new(0),
+            faults,
+            pending: RefCell::default(),
             device,
             queue,
         })
+    }
+
+    /// The first error the device reported, if any (a lost device first).
+    pub fn fault(&self) -> Option<Fault> {
+        recorded(&self.faults)
+    }
+
+    /// Fails with the recorded error, if any.
+    pub fn check(&self) -> Result<(), GpuError> {
+        match self.fault() {
+            Some(fault) => Err(fault.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs `f` inside out-of-memory and validation error scopes. An error
+    /// known when the scopes pop (always, natively) is recorded and
+    /// returned next to `f`'s value; scopes still resolving (in the
+    /// browser) are kept for the next read.
+    pub fn scoped<T>(&self, f: impl FnOnce() -> T) -> (T, Result<(), GpuError>) {
+        let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let value = f();
+        // Scopes pop in reverse order.
+        let scopes: [PendingScope; 2] = [Box::pin(validation.pop()), Box::pin(oom.pop())];
+        let mut failed = None;
+        for mut scope in scopes {
+            match poll_now(scope.as_mut()) {
+                Poll::Ready(Some(error)) => {
+                    let fault = Fault::from_wgpu(&error);
+                    record(&self.faults, fault.clone());
+                    failed.get_or_insert(fault);
+                }
+                Poll::Ready(None) => {}
+                Poll::Pending => self.pending.borrow_mut().push(scope),
+            }
+        }
+        let status = match failed {
+            Some(fault) => Err(fault.into()),
+            None => Ok(()),
+        };
+        (value, status)
+    }
+
+    /// Destroys the device: its memory is freed at once and every later
+    /// read fails with [`GpuError::DeviceLost`].
+    pub fn destroy(&self) {
+        self.device.destroy();
+        // Natively the lost callback runs during the next poll.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        record(
+            &self.faults,
+            Fault::Lost("the device was destroyed".to_owned()),
+        );
     }
 
     /// A storage buffer of at least `bytes` bytes for GPU-written data.
     pub fn alloc(&self, bytes: u64) -> PooledBuffer {
         let class = size_class(bytes);
         let buffer = self.pool.borrow_mut().take(class).unwrap_or_else(|| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("webslm activation"),
-                size: class,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+            let create = || {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("webslm activation"),
+                    size: class,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            };
+            // A failure is recorded and reported by the next read: ops
+            // record work without returning errors of their own.
+            self.scoped(create).0
         });
         PooledBuffer {
             buffer: Some(buffer),
@@ -358,22 +539,42 @@ impl Runtime {
     /// A fresh storage buffer of `size` bytes (at least `bytes.len()`)
     /// holding `bytes`.
     fn upload_sized(&self, label: &str, bytes: &[u8], size: u64) -> Result<wgpu::Buffer, GpuError> {
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: true,
+        // Once the device has failed, stop allocating.
+        self.check()?;
+        let mapped = !cfg!(target_arch = "wasm32");
+        let (buffer, status) = self.scoped(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: mapped,
+            })
         });
-        {
-            let mut view = buffer
-                .slice(..)
-                .get_mapped_range_mut()
-                .map_err(|e| GpuError::Upload(e.to_string()))?;
-            view.slice(..bytes.len()).copy_from_slice(bytes);
-        }
-        buffer.unmap();
+        status?;
+        let (written, status) = self.scoped(|| {
+            if mapped {
+                {
+                    let mut view = buffer
+                        .slice(..)
+                        .get_mapped_range_mut()
+                        .map_err(|e| GpuError::Upload(e.to_string()))?;
+                    view.slice(..bytes.len()).copy_from_slice(bytes);
+                }
+                buffer.unmap();
+            } else if bytes.len().is_multiple_of(4) {
+                self.queue.write_buffer(&buffer, 0, bytes);
+            } else {
+                // Writes are whole 4-byte words; the buffer is padded.
+                let mut padded = bytes.to_vec();
+                padded.resize(bytes.len().next_multiple_of(4), 0);
+                self.queue.write_buffer(&buffer, 0, &padded);
+            }
+            Ok::<(), GpuError>(())
+        });
+        written?;
+        status?;
         Ok(buffer)
     }
 
@@ -608,8 +809,13 @@ impl Runtime {
             .copy_buffer_to_buffer(src, 0, dst, 0, Some(bytes));
     }
 
-    /// Submits everything recorded so far.
+    /// Submits everything recorded so far. Errors are recorded (see
+    /// [`Runtime::scoped`]) and reported by the next read.
     pub fn flush(&self) {
+        let _ = self.scoped(|| self.submit());
+    }
+
+    fn submit(&self) {
         let mut rec = self.recorder.borrow_mut();
         rec.pass = None;
         let encoder = std::mem::replace(&mut rec.encoder, new_encoder(&self.device));
@@ -620,46 +826,78 @@ impl Runtime {
     }
 
     /// Copies the first `bytes` bytes of `src` to a mappable buffer,
-    /// submits, and resolves with the bytes once the GPU is done.
+    /// submits, and resolves with the bytes once the GPU is done, or with
+    /// the first error the device reported (see [`Runtime::scoped`]).
     pub fn read_bytes(&self, src: &wgpu::Buffer, offset: u64, bytes: u64) -> ReadFuture {
         let size = bytes.max(4).next_multiple_of(4);
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("webslm readback"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        {
-            let mut rec = self.recorder.borrow_mut();
-            rec.pass = None;
-            rec.encoder
-                .copy_buffer_to_buffer(src, offset, &staging, 0, Some(size));
-        }
-        self.flush();
         let state = Arc::new(Mutex::new(MapState::default()));
-        let callback_state = Arc::clone(&state);
-        staging
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let mut s = callback_state.lock().unwrap_or_else(|e| e.into_inner());
-                s.result = Some(result.map_err(|e| e.to_string()));
-                if let Some(waker) = s.waker.take() {
-                    waker.wake();
-                }
+        let scopes = std::mem::take(&mut *self.pending.borrow_mut());
+        if self.fault().is_some() {
+            // The device has failed: report it without touching it again.
+            return ReadFuture {
+                state,
+                staging: None,
+                bytes: 0,
+                poll: Ok(()),
+                scopes,
+                faults: Arc::clone(&self.faults),
+            };
+        }
+        let (staging, _) = self.scoped(|| {
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("webslm readback"),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             });
+            {
+                let mut rec = self.recorder.borrow_mut();
+                rec.pass = None;
+                rec.encoder
+                    .copy_buffer_to_buffer(src, offset, &staging, 0, Some(size));
+            }
+            self.submit();
+            let callback_state = Arc::clone(&state);
+            staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let mut s = callback_state.lock().unwrap_or_else(|e| e.into_inner());
+                    s.result = Some(result.map_err(|e| e.to_string()));
+                    if let Some(waker) = s.waker.take() {
+                        waker.wake();
+                    }
+                });
+            staging
+        });
         // Natively, mapping callbacks only run inside `poll`; on the web the
-        // browser resolves them from its event loop and this is a no-op.
-        let poll = self
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map(|_| ())
-            .map_err(|e| e.to_string());
+        // browser resolves them from its event loop and this is a no-op. A
+        // device that failed while recording may never map the buffer.
+        let poll = match self.fault() {
+            Some(_) => Ok(()),
+            None => self
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        };
+        let mut scopes = scopes;
+        scopes.append(&mut self.pending.borrow_mut());
         ReadFuture {
             state,
             staging: Some(staging),
             bytes: bytes as usize,
             poll,
+            scopes,
+            faults: Arc::clone(&self.faults),
         }
+    }
+
+    /// Waits for the work submitted so far and reports the first error the
+    /// device raised, including errors the browser reports
+    /// asynchronously (a weight upload that did not fit in memory).
+    pub fn synchronize(&self) -> ReadFuture {
+        let probe = self.alloc(4);
+        self.read_bytes(probe.buffer(), 0, 4)
     }
 }
 
@@ -675,6 +913,9 @@ pub struct ReadFuture {
     staging: Option<wgpu::Buffer>,
     bytes: usize,
     poll: Result<(), String>,
+    /// Error scopes of earlier calls still resolving (browser).
+    scopes: Vec<PendingScope>,
+    faults: SharedFaults,
 }
 
 impl Future for ReadFuture {
@@ -684,6 +925,21 @@ impl Future for ReadFuture {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Self::Output> {
+        // Errors of earlier work first: they explain a failed readback.
+        while let Some(scope) = self.scopes.last_mut() {
+            match scope.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(error) => {
+                    self.scopes.pop();
+                    if let Some(error) = error {
+                        record(&self.faults, Fault::from_wgpu(&error));
+                    }
+                }
+            }
+        }
+        if let Some(fault) = recorded(&self.faults) {
+            return Poll::Ready(Err(fault.into()));
+        }
         if let Err(e) = &self.poll {
             return Poll::Ready(Err(GpuError::Readback(e.clone())));
         }
@@ -699,6 +955,10 @@ impl Future for ReadFuture {
         };
         if let Err(e) = result {
             return Poll::Ready(Err(GpuError::Readback(e)));
+        }
+        // Errors raised while the GPU ran the batch (lost device...).
+        if let Some(fault) = recorded(&self.faults) {
+            return Poll::Ready(Err(fault.into()));
         }
         let Some(staging) = self.staging.take() else {
             return Poll::Ready(Err(GpuError::Readback(

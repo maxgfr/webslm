@@ -5,7 +5,7 @@ use std::rc::Rc;
 use pollster::block_on;
 use serde_json::json;
 use webslm_core::checkpoint::Checkpoint;
-use webslm_core::{ChatMessage, FilesSource, ModelConfig, WeightFormat};
+use webslm_core::{ChatMessage, FilesSource, HostWeight, ModelConfig, WeightCache, WeightFormat};
 use webslm_cpu::CpuBackend;
 use webslm_ops::conformance::random;
 
@@ -938,6 +938,86 @@ fn transforms_edit_weights_before_quantization() {
         ..f32_options()
     };
     assert!(block_on(LanguageModel::load(&source, CpuBackend, &options)).is_err());
+}
+
+/// An in-memory [`WeightCache`] counting hits.
+#[derive(Default)]
+struct MemoryCache {
+    weights: std::cell::RefCell<std::collections::HashMap<(String, WeightFormat), HostWeight>>,
+    hits: std::cell::Cell<usize>,
+}
+
+impl WeightCache for MemoryCache {
+    fn get(&self, name: &str, format: WeightFormat) -> Option<HostWeight> {
+        let weight = self
+            .weights
+            .borrow()
+            .get(&(name.to_owned(), format))
+            .cloned()?;
+        self.hits.set(self.hits.get() + 1);
+        Some(weight)
+    }
+
+    fn put(&self, name: &str, format: WeightFormat, weight: &HostWeight) {
+        self.weights
+            .borrow_mut()
+            .insert((name.to_owned(), format), weight.clone());
+    }
+}
+
+#[test]
+fn weight_caches_replace_the_conversion() {
+    let ids = [7u32, 8, 9];
+    let logits = |lm: Rc<LanguageModel<CpuBackend>>| {
+        let mut session = Session::new(lm).unwrap();
+        block_on(session.score(&ids, &ForwardOptions::default()))
+            .unwrap()
+            .logits
+            .unwrap()
+    };
+    for source in all_checkpoints() {
+        let cache = Rc::new(MemoryCache::default());
+        let options = LoadOptions {
+            weight_format: WeightFormat::Q4,
+            weight_cache: Some(Rc::clone(&cache) as Rc<dyn WeightCache>),
+            ..f32_options()
+        };
+        let first = logits(load_lm(&source, options.clone()));
+        let stored = cache.weights.borrow().len();
+        assert!(stored > 0 && cache.hits.get() == 0);
+        // The embedding is kept in Q8_0, the matrices in Q4.
+        assert!(
+            cache
+                .weights
+                .borrow()
+                .keys()
+                .any(|(_, f)| *f == WeightFormat::Q8_0)
+        );
+        let second = logits(load_lm(&source, options));
+        assert_eq!(
+            cache.hits.get(),
+            stored,
+            "every weight comes from the cache"
+        );
+        assert_eq!(first, second);
+    }
+
+    // A transformed matrix is neither read from nor written to the cache.
+    let target = "model.layers.1.mlp.down_proj.weight";
+    let cache = Rc::new(MemoryCache::default());
+    let options = LoadOptions {
+        weight_cache: Some(Rc::clone(&cache) as Rc<dyn WeightCache>),
+        transform: Some(Rc::new(AddToWeight {
+            name: target,
+            delta: 0.01,
+            applied: std::cell::Cell::new(false),
+        })),
+        ..f32_options()
+    };
+    load_lm(&llama_checkpoint(), options);
+    let weights = cache.weights.borrow();
+    assert!(!weights.is_empty());
+    assert!(!weights.keys().any(|(name, _)| name == target));
 }
 
 #[test]

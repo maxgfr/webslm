@@ -30,6 +30,21 @@ pub trait TensorTransform {
     }
 }
 
+/// A store of converted weight matrices, so that a later load skips the
+/// conversion (quantization). Keys are the tensor name and the format it
+/// was asked in; the stored weight may be in another format when its rows
+/// are not a whole number of blocks ([`crate::WeightFormat::for_cols`]).
+///
+/// Loaders only use it for matrices no [`TensorTransform`] claims: an
+/// edited matrix depends on more than the checkpoint.
+pub trait WeightCache {
+    /// The weight `name` converted to `format`, if the cache has it.
+    fn get(&self, name: &str, format: crate::WeightFormat) -> Option<crate::HostWeight>;
+
+    /// Offers a weight just converted to `format` from the checkpoint.
+    fn put(&self, name: &str, format: crate::WeightFormat, weight: &crate::HostWeight);
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;

@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use webslm_core::checkpoint::Checkpoint;
 use webslm_core::{
-    LayerType, ModelConfig, TensorTransform, TextConfig, WeightFormat, WeightSource,
+    LayerType, ModelConfig, TensorTransform, TextConfig, WeightCache, WeightFormat, WeightSource,
 };
 use webslm_ops::Backend;
 
@@ -78,6 +78,10 @@ pub struct LoadOptions {
     /// native and wasm32 builds produce the same logits). Loading fails on
     /// backends without such a mode.
     pub deterministic: bool,
+    /// Converted weights from an earlier load of the same checkpoint and
+    /// format, read instead of converting again; weights converted now are
+    /// offered to it. Matrices a transform or adapter edits skip it.
+    pub weight_cache: Option<Rc<dyn WeightCache>>,
 }
 
 impl Default for LoadOptions {
@@ -89,6 +93,7 @@ impl Default for LoadOptions {
             transform: None,
             adapter: None,
             deterministic: false,
+            weight_cache: None,
         }
     }
 }
@@ -102,6 +107,7 @@ impl fmt::Debug for LoadOptions {
             .field("transform", &self.transform.as_ref().map(|_| "..."))
             .field("adapter", &self.adapter)
             .field("deterministic", &self.deterministic)
+            .field("weight_cache", &self.weight_cache.as_ref().map(|_| "..."))
             .finish()
     }
 }
@@ -152,7 +158,7 @@ pub struct ForwardOutput {
     pub hidden_states: Vec<(usize, Vec<f32>)>,
 }
 
-const DEFAULT_CONTEXT: usize = 4096;
+pub(crate) const DEFAULT_CONTEXT: usize = 4096;
 
 /// Weight-name layout and conventions of a family. Names are relative to
 /// the model prefix (`model`, or `model.language_model` in Qwen3.5's
@@ -341,6 +347,9 @@ impl<B: Backend> TextModel<B> {
             }
         };
         let text = config.text()?;
+        // Fail before uploading anything when the model cannot fit.
+        crate::memory::estimate_memory(config, checkpoint, options)?
+            .check(&backend.memory_limits(), backend.name())?;
         let merge = options.adapter.as_ref().map(AdapterOptions::merge);
         let chain;
         let transform: Option<&dyn TensorTransform> =
@@ -357,6 +366,7 @@ impl<B: Backend> TextModel<B> {
             backend: &backend,
             format: options.weight_format,
             transform,
+            cache: options.weight_cache.as_deref(),
         };
 
         // Vision-language checkpoints keep the language model under
@@ -397,12 +407,7 @@ impl<B: Backend> TextModel<B> {
             );
         }
 
-        let embedding_format = options
-            .embedding_format
-            .unwrap_or(match options.weight_format {
-                other if other.is_4bit() => WeightFormat::Q8_0,
-                other => other,
-            });
+        let embedding_format = crate::memory::embedding_format(options);
         let embedding_loader = Loader {
             format: embedding_format,
             ..loader
@@ -460,6 +465,12 @@ impl<B: Backend> TextModel<B> {
             let report = model.check_merged_adapter(adapter, merge)?;
             *model.adapter.borrow_mut() = Some(report);
         }
+        // A GPU reports failed uploads (out of memory) asynchronously.
+        model
+            .backend
+            .synchronize()
+            .await
+            .map_err(crate::error::backend)?;
         Ok(model)
     }
 

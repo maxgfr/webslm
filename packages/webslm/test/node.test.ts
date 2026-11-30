@@ -2,8 +2,9 @@
  * Runs `test/node/ask.mjs` in a real Node subprocess: a plain ESM script
  * that imports the built package by name (no bundler, no setup) and answers
  * a prompt with the module-level `ask` and SmolLM2-135M from
- * `fixtures/cache/`, once from local files and once through a local
- * stand-in for the Hub (downloaded into a temporary cache directory).
+ * `fixtures/cache/`, once from local files, once through a local stand-in
+ * for the Hub (downloaded into a temporary cache directory), and once more
+ * from that cache with the stand-in stopped and `WEBSLM_OFFLINE=1`.
  *
  * Skipped when the wasm build, the built package (`pnpm build`) or the
  * checkpoint is missing.
@@ -146,6 +147,16 @@ describe.skipIf(missing.length > 0)("import { ask } from \"webslm\" in a plain N
       });
       expect(output).toEqual(fromFiles);
       expect(readdirSync(cacheDir).length).toBeGreaterThan(0);
+    }, 180_000);
+
+    it("loads the pulled model again with the network off (WEBSLM_OFFLINE)", async () => {
+      const { port } = hub.address() as AddressInfo;
+      await new Promise((resolve) => hub.close(resolve));
+      const output = await runScript(["hub", REPO, `http://127.0.0.1:${port}`], {
+        WEBSLM_CACHE_DIR: cacheDir,
+        WEBSLM_OFFLINE: "1",
+      });
+      expect(output).toEqual(fromFiles);
     }, 180_000);
   });
 });

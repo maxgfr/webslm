@@ -2,6 +2,7 @@
 //!
 //! Routes: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` and
 //! `POST /v1/completions` (both with `stream: true` server-sent events).
+//! `POST /v1/embeddings` answers 501 until webslm runs embedding models.
 //!
 //! # Concurrency
 //!
@@ -13,7 +14,9 @@
 //! later requests wait their turn. Each running generation uses one of a
 //! pool of sessions, picked by the longest prompt prefix already in its KV
 //! cache, so a multi-turn conversation only prefills its new turn. The
-//! kernels of every model share one CPU thread pool.
+//! kernels of every CPU model share one thread pool; with `--device auto`
+//! or `gpu`, a model may run on the GPU instead (its own device per model),
+//! which `/v1/models` reports.
 //!
 //! A client that disconnects (or drops a stream) cancels its generation
 //! before the next token, and a request still waiting is skipped.
@@ -44,13 +47,16 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use webslm_core::{ChatMessage, JsonGrammar, SamplingParams, Tokenizer, WeightFormat};
-use webslm_cpu::CpuBackend;
 use webslm_models::{
     FinishReason, GenerateOptions, LanguageModel, LoopDetection, Session, ThinkingBudget,
 };
+use webslm_ops::Backend;
 
 use crate::args::ServeArgs;
-use crate::model::{AdapterSpec, default_sampling, load, locate, locate_adapter};
+use crate::model::{
+    AdapterSpec, Device, LoadRequest, default_sampling, describe_quantized, load, locate,
+    locate_adapter,
+};
 use crate::{CliError, CliResult};
 
 /// Server settings.
@@ -68,6 +74,8 @@ pub struct ServerOptions {
     pub context_length: Option<usize>,
     /// Answer CORS preflights and allow any origin.
     pub cors: bool,
+    /// Where each model runs (`auto` decides per model).
+    pub device: Device,
 }
 
 /// A model to serve.
@@ -79,6 +87,8 @@ pub struct ModelSpec {
     pub dir: PathBuf,
     /// LoRA adapter merged into the weights at load.
     pub adapter: Option<AdapterSpec>,
+    /// Converted-weight cache directory and key (Hub snapshots).
+    pub quantized_dir: Option<(PathBuf, String)>,
 }
 
 /// A running server; dropping it does not stop it, call
@@ -86,6 +96,8 @@ pub struct ModelSpec {
 pub struct RunningServer {
     /// The bound address.
     pub addr: SocketAddr,
+    /// `(model id, device)` of each served model.
+    devices: Vec<(String, String)>,
     shutdown: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
@@ -99,6 +111,11 @@ impl RunningServer {
         }
         self.task.await??;
         Ok(())
+    }
+
+    /// `(model id, device)` of each served model.
+    pub fn models(&self) -> &[(String, String)] {
+        &self.devices
     }
 
     /// Waits until the server stops (after a signal-triggered shutdown).
@@ -170,30 +187,64 @@ struct ModelHandle {
     defaults: SamplingParams,
     /// The merged adapter, as listed by `/v1/models`.
     adapter: Option<Value>,
+    /// The device it runs on, e.g. `"cpu (avx2, 4 threads)"`.
+    device: String,
     jobs: mpsc::UnboundedSender<Job>,
+}
+
+/// What a model thread reports once its model is loaded.
+struct ReadyModel {
+    context_length: usize,
+    defaults: SamplingParams,
+    adapter: Option<Value>,
+    device: String,
+}
+
+/// The `/v1/models` description of a merged adapter.
+fn adapter_json<B: Backend>(spec: Option<&AdapterSpec>, lm: &LanguageModel<B>) -> Option<Value> {
+    spec.zip(lm.adapter()).map(|(spec, report)| {
+        json!({
+            "id": spec.id,
+            "scale": report.scale,
+            "rank": report.rank,
+            "modules": report.modules.len(),
+        })
+    })
 }
 
 /// Loads `spec` on a new thread and serves its jobs there. Returns once the
 /// model is loaded.
 fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandle> {
-    type Ready = Result<(usize, SamplingParams, Option<Value>), String>;
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Ready>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<ReadyModel, String>>();
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<Job>();
-    let format = options.weight_format;
-    let context = options.context_length;
+    let request = LoadRequest {
+        dir: spec.dir.clone(),
+        format: options.weight_format,
+        context_length: options.context_length,
+        adapter: spec.adapter.clone(),
+        device: options.device,
+        quantized_dir: spec.quantized_dir.clone(),
+    };
     let max_concurrent = options.max_concurrent.max(1);
-    let dir = spec.dir.clone();
-    let adapter = spec.adapter.clone();
+    let id = spec.id.clone();
     std::thread::Builder::new()
         .name(format!("model {}", spec.id))
         .spawn(move || {
-            let lm = match load(&dir, format, context, adapter.as_ref()) {
-                Ok(lm) => lm,
+            // GPU devices are not `Send`: the model is loaded on the thread
+            // that runs it.
+            let loaded = match load(&request) {
+                Ok(loaded) => loaded,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e.to_string()));
                     return;
                 }
             };
+            if let Some(line) = loaded.quantized.as_ref().and_then(describe_quantized) {
+                eprintln!("{id}: {line}");
+            }
+            if let Some(note) = &loaded.note {
+                eprintln!("{id}: {note}");
+            }
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -204,44 +255,45 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
                     return;
                 }
             };
-            let defaults = default_sampling(&lm.generation_config);
-            let merged = adapter.as_ref().zip(lm.adapter()).map(|(spec, report)| {
-                json!({
-                    "id": spec.id,
-                    "scale": report.scale,
-                    "rank": report.rank,
-                    "modules": report.modules.len(),
-                })
-            });
-            let _ = ready_tx.send(Ok((lm.model.context_length(), defaults, merged)));
+            let device = loaded.device;
+            let adapter = request.adapter.as_ref();
             let local = tokio::task::LocalSet::new();
-            local.block_on(&runtime, model_loop(Rc::new(lm), jobs_rx, max_concurrent));
+            crate::with_engine!(loaded.engine, lm => {
+                let _ = ready_tx.send(Ok(ReadyModel {
+                    context_length: lm.model.context_length(),
+                    defaults: default_sampling(&lm.generation_config),
+                    adapter: adapter_json(adapter, &lm),
+                    device,
+                }));
+                local.block_on(&runtime, model_loop(Rc::new(lm), jobs_rx, max_concurrent));
+            });
         })?;
-    let (context_length, defaults, adapter) = ready_rx
+    let ready = ready_rx
         .recv()
         .map_err(|_| format!("the thread loading {} stopped", spec.id))?
         .map_err(|e| format!("cannot load {}: {e}", spec.id))?;
     Ok(ModelHandle {
         id: spec.id,
         created: unix_now(),
-        context_length,
-        defaults,
-        adapter,
+        context_length: ready.context_length,
+        defaults: ready.defaults,
+        adapter: ready.adapter,
+        device: ready.device,
         jobs: jobs_tx,
     })
 }
 
 /// Sessions not currently generating, reused for their KV caches.
-type SessionPool = Rc<RefCell<Vec<Session<CpuBackend>>>>;
+type SessionPool<B> = Rc<RefCell<Vec<Session<B>>>>;
 
 /// Takes jobs in order, running up to `max_concurrent` at once.
-async fn model_loop(
-    lm: Rc<LanguageModel<CpuBackend>>,
+async fn model_loop<B: Backend + 'static>(
+    lm: Rc<LanguageModel<B>>,
     mut jobs: mpsc::UnboundedReceiver<Job>,
     max_concurrent: usize,
 ) {
     let slots = Arc::new(Semaphore::new(max_concurrent));
-    let pool: SessionPool = Rc::new(RefCell::new(Vec::new()));
+    let pool: SessionPool<B> = Rc::new(RefCell::new(Vec::new()));
     while let Some(job) = jobs.recv().await {
         // Waiting here keeps the queue FIFO.
         let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
@@ -260,11 +312,11 @@ async fn model_loop(
 
 /// Picks the pooled session sharing the longest prefix with `ids` (or a new
 /// one).
-fn take_session(
-    lm: &Rc<LanguageModel<CpuBackend>>,
-    pool: &SessionPool,
+fn take_session<B: Backend>(
+    lm: &Rc<LanguageModel<B>>,
+    pool: &SessionPool<B>,
     ids: &[u32],
-) -> Result<Session<CpuBackend>, ApiError> {
+) -> Result<Session<B>, ApiError> {
     let mut pool = pool.borrow_mut();
     let best = pool
         .iter()
@@ -285,7 +337,7 @@ fn take_session(
 }
 
 /// Tokenizes the prompt the way `Session::chat` / `Session::complete` do.
-fn prompt_ids(lm: &LanguageModel<CpuBackend>, job: &Job) -> Result<Vec<u32>, ApiError> {
+fn prompt_ids<B: Backend>(lm: &LanguageModel<B>, job: &Job) -> Result<Vec<u32>, ApiError> {
     let ids = match &job.prompt {
         Prompt::Chat(messages) => {
             let text = lm
@@ -302,7 +354,7 @@ fn prompt_ids(lm: &LanguageModel<CpuBackend>, job: &Job) -> Result<Vec<u32>, Api
     Ok(ids)
 }
 
-async fn run_job(lm: &Rc<LanguageModel<CpuBackend>>, pool: &SessionPool, mut job: Job) {
+async fn run_job<B: Backend>(lm: &Rc<LanguageModel<B>>, pool: &SessionPool<B>, mut job: Job) {
     if job.events.is_closed() {
         return; // The client left while the request was queued.
     }
@@ -360,8 +412,8 @@ fn token_logprob(tokenizer: &Tokenizer, token: u32, logprob: f32) -> TokenLogpro
 /// Prompt tokens run between two checks for a client that left.
 const PREFILL_CHUNK: usize = 256;
 
-async fn generate(
-    session: &mut Session<CpuBackend>,
+async fn generate<B: Backend>(
+    session: &mut Session<B>,
     ids: Vec<u32>,
     options: GenerateOptions,
     events: &mpsc::UnboundedSender<Event>,
@@ -988,6 +1040,7 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "created": m.created,
                 "owned_by": "webslm",
                 "context_length": m.context_length,
+                "device": m.device,
             });
             if let Some(adapter) = &m.adapter {
                 entry["adapter"] = adapter.clone();
@@ -1330,10 +1383,21 @@ async fn require_api_key(
     next.run(request).await
 }
 
+/// `/v1/embeddings`: not implemented until webslm runs embedding models.
+async fn embeddings() -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_IMPLEMENTED,
+        message: "Embeddings are not supported yet: webslm serves generative models only; /v1/embeddings arrives with encoder models (https://github.com/maxgfr/webslm/issues/17)".to_owned(),
+        kind: "invalid_request_error",
+        param: None,
+        code: Some("not_implemented"),
+    }
+}
+
 async fn not_found() -> ApiError {
     ApiError {
         status: StatusCode::NOT_FOUND,
-        message: "Unknown route; this server implements /v1/models, /v1/chat/completions, /v1/completions and /health".to_owned(),
+        message: "Unknown route; this server implements /v1/models, /v1/chat/completions, /v1/completions and /health (/v1/embeddings answers 501)".to_owned(),
         kind: "invalid_request_error",
         param: None,
         code: Some("unknown_url"),
@@ -1346,6 +1410,7 @@ fn router(state: Arc<AppState>, cors: bool) -> Router {
         .route("/models", get(list_models))
         .route("/chat/completions", post(chat_completions))
         .route("/completions", post(completions))
+        .route("/embeddings", post(embeddings))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_api_key,
@@ -1379,6 +1444,10 @@ pub async fn start(
         .map_err(CliError::from)?;
         served.push(handle);
     }
+    let devices = served
+        .iter()
+        .map(|m| (m.id.clone(), m.device.clone()))
+        .collect();
     let state = Arc::new(AppState {
         models: served,
         api_key: options.api_key.clone().filter(|k| !k.is_empty()),
@@ -1399,6 +1468,7 @@ pub async fn start(
     });
     Ok(RunningServer {
         addr,
+        devices,
         shutdown: Some(tx),
         task,
     })
@@ -1440,10 +1510,12 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
         if specs.iter().any(|s: &ModelSpec| s.id == located.id) {
             return Err(format!("{} is listed twice", located.id).into());
         }
+        let quantized_dir = located.quantized_dir(args.quant);
         specs.push(ModelSpec {
             id: located.id,
             dir: located.dir,
             adapter: adapter.clone(),
+            quantized_dir,
         });
     }
     let host = args.host.trim_start_matches('[').trim_end_matches(']');
@@ -1457,6 +1529,7 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
         max_concurrent: args.max_concurrent as usize,
         context_length: args.ctx,
         cors: args.cors,
+        device: args.device,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1470,13 +1543,17 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
             .map(|a| format!(", adapter {} at scale {}", a.id, a.scale))
             .unwrap_or_default();
         eprintln!(
-            "loading {} ({}, {} CPU threads{with_adapter})",
+            "loading {} ({}, device {:?}, {} CPU threads{with_adapter})",
             ids.join(", "),
             options.weight_format,
+            options.device,
             webslm_cpu::num_threads()
         );
         let auth = options.api_key.is_some();
         let server = start(specs, options, shutdown_signal()).await?;
+        for model in server.models() {
+            eprintln!("{}: {}", model.0, model.1);
+        }
         eprintln!(
             "serving {} on http://{} (OpenAI API at /v1{})",
             ids.join(", "),

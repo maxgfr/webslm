@@ -27,6 +27,14 @@ pub const READ_FAILED: &str = "READ_FAILED";
 pub const INVALID_CHECKPOINT: &str = "INVALID_CHECKPOINT";
 /// A LoRA adapter that is malformed or does not fit the model.
 pub const INVALID_ADAPTER: &str = "INVALID_ADAPTER";
+/// The model does not fit in GPU memory: by the estimate made before
+/// loading, or because the device failed an allocation.
+pub const GPU_OUT_OF_MEMORY: &str = "GPU_OUT_OF_MEMORY";
+/// The GPU device was lost (driver reset, GPU removed, tab in the
+/// background too long): the model must be loaded again.
+pub const GPU_DEVICE_LOST: &str = "GPU_DEVICE_LOST";
+/// Any other error the GPU device reported (validation, internal).
+pub const GPU_ERROR: &str = "GPU_ERROR";
 /// Anything else raised by the engine.
 pub const ENGINE: &str = "ENGINE";
 
@@ -87,8 +95,29 @@ pub fn model_error_code(error: &ModelError) -> &'static str {
         ModelError::Weights(_) => INVALID_CHECKPOINT,
         ModelError::State(_) => INVALID_STATE,
         ModelError::NoChatTemplate => NO_CHAT_TEMPLATE,
+        ModelError::InsufficientMemory { backend, .. } if *backend == "webgpu" => GPU_OUT_OF_MEMORY,
+        ModelError::Backend(source) => source
+            .downcast_ref::<webslm_gpu::GpuError>()
+            .map_or(ENGINE, gpu_error_code),
         _ => ENGINE,
     }
+}
+
+/// Stable code of a GPU backend error.
+pub fn gpu_error_code(error: &webslm_gpu::GpuError) -> &'static str {
+    use webslm_gpu::GpuError as E;
+    match error {
+        e if e.is_out_of_memory() => GPU_OUT_OF_MEMORY,
+        e if e.is_device_lost() => GPU_DEVICE_LOST,
+        E::Validation(_) | E::Internal(_) | E::Readback(_) | E::Upload(_) => GPU_ERROR,
+        _ => ENGINE,
+    }
+}
+
+/// Whether `device: "auto"` should retry on the CPU after this error: the
+/// model did not fit in GPU memory, or the device failed.
+pub fn is_gpu_failure(code: &str) -> bool {
+    matches!(code, GPU_OUT_OF_MEMORY | GPU_DEVICE_LOST | GPU_ERROR)
 }
 
 /// Stable code of a core error.
@@ -146,6 +175,31 @@ mod tests {
             ))),
             INVALID_ADAPTER
         );
+        let oom = ModelError::InsufficientMemory {
+            backend: "webgpu",
+            needed: 2,
+            available: 1,
+            message: "too big".to_owned(),
+        };
+        assert_eq!(model_error_code(&oom), GPU_OUT_OF_MEMORY);
+        let backend = |e: webslm_gpu::GpuError| model_error_code(&ModelError::Backend(Box::new(e)));
+        assert_eq!(
+            backend(webslm_gpu::GpuError::OutOfMemory("x".to_owned())),
+            GPU_OUT_OF_MEMORY
+        );
+        assert_eq!(
+            backend(webslm_gpu::GpuError::DeviceLost("x".to_owned())),
+            GPU_DEVICE_LOST
+        );
+        assert_eq!(
+            backend(webslm_gpu::GpuError::Validation("x".to_owned())),
+            GPU_ERROR
+        );
+        assert_eq!(
+            backend(webslm_gpu::GpuError::Unsupported("x".to_owned())),
+            ENGINE
+        );
+        assert!(is_gpu_failure(GPU_DEVICE_LOST) && !is_gpu_failure(ENGINE));
         let err = BindingError::from(webslm_core::Error::NoWeights {
             looked_for: "x".to_owned(),
         });

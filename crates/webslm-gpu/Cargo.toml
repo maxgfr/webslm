@@ -20,6 +20,9 @@ wgpu.workspace = true
 # Native backends, used for local development and kernel tests.
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 wgpu = { workspace = true, features = ["metal"] }
+# The Metal device's recommended working-set size (see `memory`); the same
+# version wgpu-hal uses.
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan"] }

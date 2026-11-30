@@ -1,0 +1,158 @@
+name: Bench
+
+# CPU throughput of webslm next to llama.cpp on the same runner: prefill and
+# decode tokens/s of SmolLM2-360M, Qwen3-0.6B and LFM2.5-1.2B, in 8-bit and
+# 4-bit formats, at 1 and 4 threads, on a 4-vCPU x86_64 runner and a 4-vCPU
+# arm64 runner. Run by hand (Actions > Bench > Run workflow); the table goes
+# to the job summary and to the `bench-<arch>` artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      llama_cpp_ref:
+        description: llama.cpp tag to build
+        default: v1.1.0
+      prompt_tokens:
+        description: Prompt tokens (prefill)
+        default: "128"
+      decode_tokens:
+        description: Generated tokens (decode)
+        default: "64"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # label=repository; the label names the files and the table rows.
+  MODELS: >-
+    SmolLM2-360M-Instruct=HuggingFaceTB/SmolLM2-360M-Instruct
+    Qwen3-0.6B=Qwen/Qwen3-0.6B
+    LFM2.5-1.2B-Instruct=LiquidAI/LFM2.5-1.2B-Instruct
+  # webslm formats: q8 (Q8_0), q4 (webslm's 4-bit default, 16-value blocks)
+  # and q4_0 (ggml's Q4_0, as llama.cpp's).
+  WEBSLM_QUANTS: q8 q4 q4_0
+  LLAMA_TYPES: Q8_0 Q4_0
+  THREADS: "1 4"
+
+jobs:
+  bench:
+    name: Bench ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-${{ matrix.arch }}
+
+      - name: Build webslm (release)
+        run: cargo build --release --locked -p webslm-cli
+
+      - uses: astral-sh/setup-uv@v10.4.0
+
+      - name: Machine
+        run: |
+          lscpu | tee machine.txt
+          nproc
+
+      - name: Fetch llama.cpp ${{ inputs.llama_cpp_ref }}
+        run: |
+          git clone --depth 1 --branch "${{ inputs.llama_cpp_ref }}" https://github.com/ggml-org/llama.cpp llama.cpp
+          git -C llama.cpp rev-parse HEAD | tee llama-commit.txt
+
+      - name: Cache the llama.cpp build
+        uses: actions/cache@v6
+        with:
+          path: llama.cpp/build
+          key: llama-cpp-${{ matrix.arch }}-${{ inputs.llama_cpp_ref }}-${{ hashFiles('llama-commit.txt') }}
+
+      - name: Build llama-bench and llama-quantize
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake libcurl4-openssl-dev
+          cmake -S llama.cpp -B llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF
+          cmake --build llama.cpp/build --config Release -j "$(nproc)" --target llama-bench llama-quantize
+
+      - name: Download the checkpoints
+        run: |
+          uv venv .venv
+          uv pip install --python .venv --index-strategy unsafe-best-match \
+            -r llama.cpp/requirements/requirements-convert_hf_to_gguf.txt
+          for entry in $MODELS; do
+            label="${entry%%=*}"; repo="${entry#*=}"
+            .venv/bin/python -c "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], local_dir=sys.argv[2], allow_patterns=['*.json', '*.safetensors', '*.txt', '*.model', '*.jinja'])" "$repo" "models/$label"
+          done
+          du -sh models/*
+
+      - name: Convert to GGUF (BF16, then Q8_0 and Q4_0)
+        run: |
+          mkdir -p gguf
+          for entry in $MODELS; do
+            label="${entry%%=*}"
+            .venv/bin/python llama.cpp/convert_hf_to_gguf.py "models/$label" --outtype bf16 --outfile "gguf/$label-BF16.gguf"
+            for type in $LLAMA_TYPES; do
+              llama.cpp/build/bin/llama-quantize "gguf/$label-BF16.gguf" "gguf/$label-$type.gguf" "$type"
+            done
+            rm "gguf/$label-BF16.gguf"
+          done
+          ls -la gguf
+
+      - name: webslm bench
+        run: |
+          mkdir -p results
+          for entry in $MODELS; do
+            label="${entry%%=*}"
+            for quant in $WEBSLM_QUANTS; do
+              for threads in $THREADS; do
+                ./target/release/webslm --threads "$threads" bench "models/$label" --label "$label" \
+                  --quant "$quant" --device cpu --runs 3 \
+                  --prompt-tokens "${{ inputs.prompt_tokens }}" --tokens "${{ inputs.decode_tokens }}" \
+                  | tee -a results/webslm.jsonl
+              done
+            done
+          done
+
+      - name: llama-bench
+        run: |
+          threads="$(echo "$THREADS" | tr ' ' ',')"
+          for entry in $MODELS; do
+            label="${entry%%=*}"
+            for type in $LLAMA_TYPES; do
+              llama.cpp/build/bin/llama-bench -m "gguf/$label-$type.gguf" -t "$threads" -r 3 \
+                -p "${{ inputs.prompt_tokens }}" -n "${{ inputs.decode_tokens }}" -o jsonl \
+                | tee -a results/llama.jsonl
+            done
+          done
+
+      - name: Report
+        if: always()
+        run: |
+          cpu="$(lscpu | sed -n 's/^Model name: *//p' | head -1)"
+          python3 -I scripts/bench/report.py \
+            --runner "${{ matrix.arch }}: ${cpu:-unknown CPU}, $(nproc) vCPU (${{ matrix.os }}), llama.cpp ${{ inputs.llama_cpp_ref }} $(cut -c1-10 llama-commit.txt)" \
+            --webslm results/webslm.jsonl --llama results/llama.jsonl --out results/bench.md
+          cat results/bench.md >> "$GITHUB_STEP_SUMMARY"
+          cp machine.txt llama-commit.txt results/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bench-${{ matrix.arch }}
+          path: results/
+          if-no-files-found: warn
