@@ -8,6 +8,7 @@
 //!       config.json, tokenizer.json, model.safetensors, ...
 //!       <file>.incomplete          a download in progress (resumable)
 //!       .webslm-manifest.json      written last: the snapshot is complete
+//!       quantized/<format>/weights.webslmq   converted weights (see `quantized`)
 //!     .lock                        held while a pull writes into the repo
 //! ```
 //!
@@ -158,6 +159,12 @@ impl Cache {
     /// `<root>/<org>/<name>/<sha>`.
     pub fn snapshot_dir(&self, repo: &str, sha: &str) -> PathBuf {
         self.repo_dir(repo).join(sha)
+    }
+
+    /// Where the converted weights of `repo@sha` in `format` are cached
+    /// (see [`crate::QuantizedWeights`]).
+    pub fn quantized_dir(&self, repo: &str, sha: &str, format: &str) -> PathBuf {
+        self.snapshot_dir(repo, sha).join("quantized").join(format)
     }
 
     fn ref_path(&self, repo: &str, revision: &str) -> PathBuf {

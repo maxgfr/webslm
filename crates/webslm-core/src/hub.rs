@@ -432,6 +432,24 @@ pub fn check_compatibility(
     if !has_safetensors {
         out.problems.push("no safetensors weights".to_owned());
     }
+    // Pre-quantized checkpoints (MLX, GPTQ, AWQ, bitsandbytes, FP8) pack
+    // their weights in integer or 8-bit float tensors webslm does not read.
+    // A few integer buffers (position ids) are fine.
+    let total: u64 = info.parameters_by_dtype.values().sum();
+    let packed: Vec<&str> = info
+        .parameters_by_dtype
+        .iter()
+        .filter(|(dtype, n)| {
+            !matches!(dtype.as_str(), "F32" | "F16" | "BF16" | "F64") && **n * 100 > total
+        })
+        .map(|(dtype, _)| dtype.as_str())
+        .collect();
+    if !packed.is_empty() {
+        out.problems.push(format!(
+            "pre-quantized weights ({}); webslm converts F32, F16 and BF16 checkpoints itself",
+            packed.join(", ")
+        ));
+    }
     if let (Some(n), Some(max)) = (info.parameters, max_params)
         && n > max
     {
@@ -796,6 +814,17 @@ mod tests {
         );
         let none = check_compatibility(&ModelInfo::default(), SUPPORTED, None);
         assert_eq!(none.problems.len(), 2);
+
+        // MLX 4-bit: weights packed in U32.
+        let mut mlx = models[1].clone();
+        mlx.parameters_by_dtype = [("BF16".to_owned(), 200), ("U32".to_owned(), 800)].into();
+        let verdict = check_compatibility(&mlx, SUPPORTED, None);
+        assert!(!verdict.is_supported());
+        assert!(verdict.problems[0].contains("U32"), "{verdict:?}");
+        // A small integer buffer next to float weights is fine.
+        let mut ids = models[1].clone();
+        ids.parameters_by_dtype = [("BF16".to_owned(), 100_000), ("I64".to_owned(), 512)].into();
+        assert!(check_compatibility(&ids, SUPPORTED, None).is_supported());
     }
 
     #[test]

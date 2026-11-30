@@ -73,7 +73,39 @@ pub async fn run<B: Backend>(backend: &B) -> Result<(), String> {
     check_top_k(backend).await?;
     check_fusions(backend).await?;
     check_block_fusions(backend).await?;
+    check_synchronize(backend).await?;
     Ok(())
+}
+
+/// [`Backend::synchronize`] succeeds after uploads and ops that went well,
+/// and leaves results intact; [`Backend::memory_limits`] is consistent.
+pub async fn check_synchronize<B: Backend>(backend: &B) -> Result<(), String> {
+    let limits = backend.memory_limits();
+    if let (Some(budget), Some(max)) = (limits.budget, limits.max_buffer)
+        && (budget == 0 || max == 0)
+    {
+        return Err(format!("memory_limits: zero limit in {limits:?}"));
+    }
+    let w = backend
+        .upload_weight(
+            HostWeight::from_f32(2, 4, &[1.0; 8], WeightFormat::F32).map_err(err("weight"))?,
+        )
+        .map_err(err("upload_weight"))?;
+    let x = backend
+        .tensor(&[1.0, 2.0, 3.0, 4.0], [1, 4])
+        .map_err(err("tensor"))?;
+    let y = backend.matmul(&x, &w).map_err(err("matmul"))?;
+    backend.synchronize().await.map_err(err("synchronize"))?;
+    let values = read(backend, &y).await?;
+    if values != [10.0, 10.0] {
+        return Err(format!(
+            "synchronize: matmul read {values:?}, expected [10, 10]"
+        ));
+    }
+    backend
+        .synchronize()
+        .await
+        .map_err(err("synchronize after a read"))
 }
 
 /// Matmul for every supported weight format, decode (`m = 1`) and prefill,

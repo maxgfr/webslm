@@ -164,6 +164,9 @@ impl HubClient {
         url: &str,
         range_from: Option<u64>,
     ) -> Result<(ureq::http::Response<ureq::Body>, FileHeaders)> {
+        if crate::offline_mode() {
+            return Err(HubError::Offline(url.to_owned()));
+        }
         let mut url = url.to_owned();
         let mut headers = FileHeaders::default();
         for _ in 0..=MAX_REDIRECTS {

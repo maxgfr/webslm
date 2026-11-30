@@ -30,7 +30,7 @@ use webslm_models::{
 };
 use webslm_ops::Backend;
 
-use crate::error::BindingError;
+use crate::error::{BindingError, is_gpu_failure};
 use crate::options::{
     AdapterOptionsJs, Device, ForwardOptionsJs, GenerateOptionsJs, LoadOptionsJs, parse_kwargs,
     parse_messages,
@@ -136,33 +136,47 @@ impl WasmModel {
             }
         };
         let mut adapter = None;
+        let load_cpu = || async {
+            Ok::<_, BindingError>(Engine::Cpu(Rc::new(
+                LanguageModel::load(&source, CpuBackend, &options)
+                    .await
+                    .map_err(BindingError::from)?,
+            )))
+        };
         let model = if use_gpu {
             match GpuBackend::new().await {
                 Ok(gpu) => {
                     let info = gpu.adapter_info();
                     // Browsers often hide the adapter's name.
-                    adapter = (!info.name.is_empty()).then(|| info.name.clone());
-                    Engine::Gpu(Rc::new(
-                        LanguageModel::load(&source, gpu, &options)
-                            .await
-                            .map_err(BindingError::from)?,
-                    ))
+                    let name = (!info.name.is_empty()).then(|| info.name.clone());
+                    match LanguageModel::load(&source, gpu, &options).await {
+                        Ok(lm) => {
+                            adapter = name;
+                            Engine::Gpu(Rc::new(lm))
+                        }
+                        // `auto` falls back to the CPU when the model does
+                        // not fit in GPU memory or the device fails;
+                        // `webgpu` reports it.
+                        Err(e) => {
+                            let error = BindingError::from(e);
+                            if device != Device::Auto || !is_gpu_failure(error.code) {
+                                return Err(error.into());
+                            }
+                            device_note = Some(format!(
+                                "auto: WebGPU could not hold the model ({}); running on the CPU",
+                                error.message
+                            ));
+                            load_cpu().await?
+                        }
+                    }
                 }
                 Err(e) => {
                     device_note = Some(format!("WebGPU unavailable ({e}); running on the CPU"));
-                    Engine::Cpu(Rc::new(
-                        LanguageModel::load(&source, CpuBackend, &options)
-                            .await
-                            .map_err(BindingError::from)?,
-                    ))
+                    load_cpu().await?
                 }
             }
         } else {
-            Engine::Cpu(Rc::new(
-                LanguageModel::load(&source, CpuBackend, &options)
-                    .await
-                    .map_err(BindingError::from)?,
-            ))
+            load_cpu().await?
         };
         let default_session = WasmSession::new(model.clone())?;
         Ok(WasmModel {

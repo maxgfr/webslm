@@ -22,12 +22,14 @@ pub mod adapter;
 pub mod blocks;
 pub mod controls;
 pub mod error;
+pub mod memory;
 pub mod session;
 pub mod text;
 
 pub use adapter::{AdapterOptions, AdapterReport};
 pub use controls::{ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget};
 pub use error::{ModelError, Result};
+pub use memory::{MemoryEstimate, estimate_memory};
 pub use session::{
     FinishReason, GenerateOptions, Generation, GenerationOutput, GenerationStats, LanguageModel,
     Session, Snapshot, Step,

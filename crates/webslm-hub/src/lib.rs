@@ -10,6 +10,8 @@
 //!   or tag resolved to, so a model pulled once loads with the network off.
 //! - [`pull`]: downloads exactly the files a model needs (configs,
 //!   tokenizer, chat template, safetensors weights) into the cache.
+//! - [`QuantizedWeights`]: converted (quantized) weights cached next to a
+//!   snapshot, so that loading a model again skips the conversion.
 //!
 //! Request paths, search filtering and file selection come from
 //! [`webslm_core::hub`], shared with the browser build. TLS is pure Rust
@@ -18,12 +20,14 @@
 mod cache;
 mod client;
 mod pull;
+pub mod quantized;
 
 pub use cache::{
     Cache, CachedModel, CachedSnapshot, MANIFEST_FILE, Manifest, Snapshot, default_root,
 };
 pub use client::{DEFAULT_ENDPOINT, HubClient, Token, read_token};
 pub use pull::{PullEvent, pull, resolve_offline};
+pub use quantized::{QUANTIZED_FILE, QuantizedOutcome, QuantizedWeights};
 
 /// Convenience alias for results produced by `webslm-hub`.
 pub type Result<T, E = HubError> = std::result::Result<T, E>;
@@ -68,6 +72,10 @@ pub enum HubError {
         #[source]
         source: std::io::Error,
     },
+
+    /// Offline mode is on: no request is made.
+    #[error("offline mode is on (WEBSLM_OFFLINE / HF_HUB_OFFLINE): cannot reach {0}")]
+    Offline(String),
 
     /// Offline mode is on and the model is not in the cache.
     #[error("{0} is not in the cache and offline mode is on (HF_HUB_OFFLINE / WEBSLM_OFFLINE)")]

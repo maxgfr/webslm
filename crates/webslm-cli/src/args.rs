@@ -1,14 +1,16 @@
 //! Command-line arguments.
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value};
 use webslm_core::WeightFormat;
 
-/// Run small language models from Hugging Face checkpoints, on the CPU.
+/// Run small language models from Hugging Face checkpoints, on the CPU or
+/// the GPU.
 #[derive(Debug, Parser)]
 #[command(name = "webslm", version)]
 pub struct Cli {
-    /// CPU threads (default: every available core, the cgroup quota on Linux).
+    /// CPU threads (default: the available cores, capped by the cgroup CPU
+    /// quota in a container).
     #[arg(long, global = true, env = "WEBSLM_THREADS", value_name = "N")]
     pub threads: Option<usize>,
 
@@ -28,7 +30,8 @@ pub enum Command {
     Ls,
     /// Remove a model from the cache.
     Rm(RmArgs),
-    /// Show a model's configuration, size and whether webslm supports it.
+    /// Show a model's configuration, size and whether webslm supports it,
+    /// and the CPU and GPU webslm can run on.
     Info(InfoArgs),
     /// Answer one prompt, streaming the text to stdout.
     Run(RunArgs),
@@ -36,6 +39,23 @@ pub enum Command {
     Chat(ChatArgs),
     /// Serve models over an OpenAI-compatible HTTP API.
     Serve(ServeArgs),
+    /// Measure prefill and decode speed on a fixed prompt (JSON output).
+    Bench(BenchArgs),
+}
+
+/// Where a model runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum Device {
+    /// The GPU for models above 100M parameters when a hardware adapter
+    /// exists (falling back to the CPU when the model does not fit in GPU
+    /// memory), else the CPU.
+    #[default]
+    Auto,
+    /// The GPU (Metal, Vulkan or DX12); fails when there is none or the
+    /// model does not fit.
+    Gpu,
+    /// The CPU backend.
+    Cpu,
 }
 
 /// `webslm search`.
@@ -62,9 +82,11 @@ pub struct SearchArgs {
 pub struct PullArgs {
     /// Repository, `org/name` or `org/name@revision`.
     pub repo: String,
-    /// Weight format the model will run in, used for the memory estimate.
-    #[arg(long, default_value = "q8", value_parser = parse_format)]
-    pub quant: WeightFormat,
+    /// Weight format the model will run in: used for the memory estimate
+    /// and, when given, converted and cached now so that the first run
+    /// loads without converting.
+    #[arg(long, value_parser = parse_format)]
+    pub quant: Option<WeightFormat>,
 }
 
 /// `webslm rm`.
@@ -77,8 +99,12 @@ pub struct RmArgs {
 /// `webslm info`.
 #[derive(Debug, Args)]
 pub struct InfoArgs {
-    /// Repository (`org/name[@revision]`) or local directory.
-    pub repo: String,
+    /// Repository (`org/name[@revision]`) or local directory; without one,
+    /// only the devices are shown.
+    pub repo: Option<String>,
+    /// Weight format for the memory estimate and the device choice.
+    #[arg(long, default_value = "q8", value_parser = parse_format)]
+    pub quant: WeightFormat,
 }
 
 /// Loading and sampling options shared by `run` and `chat`.
@@ -150,6 +176,9 @@ pub struct GenerationArgs {
     /// Context length in tokens (default: 4096, capped by the model).
     #[arg(long, value_name = "N")]
     pub ctx: Option<usize>,
+    /// Where the model runs: auto, gpu or cpu.
+    #[arg(long, value_enum, default_value_t = Device::Auto, env = "WEBSLM_DEVICE")]
+    pub device: Device,
 }
 
 impl GenerationArgs {
@@ -232,6 +261,9 @@ pub struct ServeArgs {
     /// Weight format: q8, q4, f32, f16 or bf16.
     #[arg(long, default_value = "q8", value_parser = parse_format)]
     pub quant: WeightFormat,
+    /// Where each model runs: auto (decided per model), gpu or cpu.
+    #[arg(long, value_enum, default_value_t = Device::Auto, env = "WEBSLM_DEVICE")]
+    pub device: Device,
     /// Generations run at once per model, interleaved token by token; more
     /// requests wait in a FIFO queue.
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=256))]
@@ -256,6 +288,32 @@ pub struct ServeArgs {
         allow_negative_numbers = true
     )]
     pub adapter_scale: f32,
+}
+
+/// `webslm bench`.
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    /// Repository (`org/name[@revision]`) or local directory.
+    pub repo: String,
+    /// Weight format: q8, q4, f32, f16 or bf16.
+    #[arg(long, default_value = "q8", value_parser = parse_format)]
+    pub quant: WeightFormat,
+    /// Tokens of the fixed prompt to prefill.
+    #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..))]
+    pub prompt_tokens: u32,
+    /// Tokens to decode greedily after it.
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..))]
+    pub tokens: u32,
+    /// Runs; the best is reported.
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
+    pub runs: u32,
+    /// Where the model runs: auto, gpu or cpu.
+    #[arg(long, value_enum, default_value_t = Device::Cpu)]
+    pub device: Device,
+    /// Name reported as `model` (default: the repository, or the
+    /// directory name).
+    #[arg(long)]
+    pub label: Option<String>,
 }
 
 fn parse_format(s: &str) -> Result<WeightFormat, String> {
@@ -353,6 +411,52 @@ mod tests {
     }
 
     #[test]
+    fn parses_devices_bench_and_info() {
+        let cli =
+            Cli::try_parse_from(argv(&["webslm", "run", "a/b", "hi", "--device", "gpu"])).unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("not run")
+        };
+        assert_eq!(run.generation.device, Device::Gpu);
+        assert!(
+            Cli::try_parse_from(argv(&["webslm", "run", "a/b", "hi", "--device", "tpu"])).is_err()
+        );
+
+        let cli = Cli::try_parse_from(argv(&[
+            "webslm",
+            "bench",
+            "a/b",
+            "--quant",
+            "q4",
+            "--prompt-tokens",
+            "32",
+            "--tokens",
+            "8",
+            "--threads",
+            "1",
+        ]))
+        .unwrap();
+        assert_eq!(cli.threads, Some(1));
+        let Command::Bench(bench) = cli.command else {
+            panic!("not bench")
+        };
+        assert_eq!(bench.quant, WeightFormat::Q4);
+        assert_eq!((bench.prompt_tokens, bench.tokens, bench.runs), (32, 8, 3));
+        assert_eq!(bench.device, Device::Cpu);
+
+        let cli = Cli::try_parse_from(argv(&["webslm", "info"])).unwrap();
+        let Command::Info(info) = cli.command else {
+            panic!("not info")
+        };
+        assert!(info.repo.is_none());
+        let cli = Cli::try_parse_from(argv(&["webslm", "pull", "a/b"])).unwrap();
+        let Command::Pull(pull) = cli.command else {
+            panic!("not pull")
+        };
+        assert_eq!(pull.quant, None);
+    }
+
+    #[test]
     fn keeps_the_legacy_syntax() {
         let rewritten = legacy_to_run(argv(&[
             "webslm-cli",
@@ -414,6 +518,7 @@ mod tests {
             panic!("not serve")
         };
         assert_eq!(serve.repos, ["a/b", "c/d"]);
+        assert_eq!(serve.device, Device::Auto);
         assert_eq!(serve.port, 0);
         assert_eq!(serve.max_concurrent, 2);
         assert!(serve.cors);

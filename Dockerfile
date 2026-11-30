@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
 #
-# webslm: OpenAI-compatible server for small language models, on the CPU.
+# webslm: OpenAI-compatible server for small language models, on the CPU
+# (the static image has no GPU drivers; `--device auto` finds no adapter).
+# The thread count follows the container's CPU quota (`--cpus`).
 #
 #   docker build -t webslm .
 #   docker run --rm -p 8080:8080 -v webslm-cache:/cache \

@@ -8,6 +8,7 @@ import {
   formatParams,
   hubHeaders,
   isAdapterListing,
+  packedWeightsReason,
   searchModels,
   selectCheckpointFiles,
 } from "../src/hub.js";
@@ -166,6 +167,13 @@ describe("checkModel", () => {
 });
 
 describe("hub helpers", () => {
+  it("rules out pre-quantized checkpoints", () => {
+    expect(packedWeightsReason({ BF16: 200, U32: 800 })).toContain("U32");
+    expect(packedWeightsReason({ BF16: 100_000, I64: 512 })).toBeUndefined();
+    expect(packedWeightsReason({ F16: 10 })).toBeUndefined();
+  });
+
+
   it("builds file URLs", () => {
     expect(fileUrl("org/m", "abc", "sub dir/f.json")).toBe(
       "https://huggingface.co/org/m/resolve/abc/sub%20dir/f.json",

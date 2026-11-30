@@ -73,6 +73,7 @@ fn chunked_weights_match_whole_weights() {
     // Q4_K several each, so matmul and embedding cross chunk boundaries.
     let Some(small) = gpu(&GpuOptions {
         max_weight_chunk_bytes: Some(4096),
+        ..GpuOptions::default()
     }) else {
         return;
     };
@@ -528,4 +529,94 @@ fn copied_caches_and_histories_continue_independently() {
     )
     .unwrap();
     assert_eq!(a, b);
+}
+
+#[test]
+fn errors_are_classified() {
+    let oom = wgpu::Error::OutOfMemory {
+        source: Box::new(std::io::Error::other("heap exhausted")),
+    };
+    let fault = runtime::Fault::from_wgpu(&oom);
+    assert!(matches!(&fault, runtime::Fault::OutOfMemory(m) if m.contains("heap exhausted")));
+    let error = GpuError::from(fault);
+    assert!(error.is_out_of_memory());
+    assert!(error.to_string().contains("out of memory"));
+    let validation = wgpu::Error::Validation {
+        source: Box::new(std::io::Error::other("x")),
+        description: "buffer too large".to_owned(),
+    };
+    assert!(matches!(
+        GpuError::from(runtime::Fault::from_wgpu(&validation)),
+        GpuError::Validation(m) if m.contains("buffer too large")
+    ));
+    assert!(GpuError::from(runtime::Fault::Lost("gone".to_owned())).is_device_lost());
+}
+
+#[test]
+fn reports_memory_limits() {
+    let Some(b) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    let limits = b.memory_limits();
+    let max = limits.max_buffer.expect("buffer limit");
+    assert!(max >= 128 << 20, "{limits:?}");
+    eprintln!("memory limits: {limits:?}");
+    if cfg!(target_os = "macos") {
+        assert!(limits.budget.is_some_and(|b| b > max / 2), "{limits:?}");
+    }
+    let Some(capped) = gpu(&GpuOptions {
+        memory_budget: Some(1 << 20),
+        ..GpuOptions::default()
+    }) else {
+        return;
+    };
+    assert_eq!(capped.memory_limits().budget, Some(1 << 20));
+}
+
+/// A buffer above the device's size limit fails in an error scope: the
+/// next read reports it instead of returning zeros, and so does every read
+/// after it (the device is not trusted any more).
+#[test]
+fn failed_allocations_reach_the_next_read() {
+    let Some(b) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    let x = b.tensor(&[1.0, 2.0], [1, 2]).unwrap();
+    assert_eq!(block_on(b.read(&x)).unwrap(), [1.0, 2.0]);
+    block_on(b.synchronize()).unwrap();
+    assert!(b.device_error().is_none());
+
+    // Forced error: more than the device can allocate in one buffer.
+    let too_big = b.rt.limits.max_buffer_size.saturating_add(1 << 20);
+    let _buffer = b.rt.alloc(too_big);
+    let error = block_on(b.read(&x)).unwrap_err();
+    assert!(
+        matches!(error, GpuError::Validation(_) | GpuError::OutOfMemory(_)),
+        "{error}"
+    );
+    assert!(block_on(b.synchronize()).is_err());
+    assert!(b.device_error().is_some());
+    // Uploads stop too.
+    assert!(b.tensor(&[1.0], [1, 1]).is_err());
+}
+
+#[test]
+fn a_lost_device_fails_reads() {
+    let Some(b) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    let x = b.tensor(&[3.0], [1, 1]).unwrap();
+    let w = b
+        .upload_weight(HostWeight::from_f32(1, 1, &[2.0], WeightFormat::F32).unwrap())
+        .unwrap();
+    assert_eq!(block_on(b.read(&b.matmul(&x, &w).unwrap())).unwrap(), [6.0]);
+    b.destroy();
+    let y = b.matmul(&x, &w).unwrap();
+    let error = block_on(b.read(&y)).unwrap_err();
+    assert!(error.is_device_lost(), "{error}");
+    assert!(matches!(
+        block_on(b.top_k(&y, 1)),
+        Err(GpuError::DeviceLost(_))
+    ));
+    assert!(block_on(b.synchronize()).unwrap_err().is_device_lost());
 }

@@ -36,6 +36,15 @@ export type WebslmErrorCode =
   | "CACHE"
   /** The worker crashed or could not start. */
   | "WORKER"
+  /**
+   * The model does not fit in GPU memory, by the estimate made before loading or because the
+   * device failed an allocation. `device: "auto"` falls back to the CPU instead (see `deviceNote`).
+   */
+  | "GPU_OUT_OF_MEMORY"
+  /** The GPU device was lost (driver reset, GPU removed): load the model again. */
+  | "GPU_DEVICE_LOST"
+  /** Any other error the GPU device reported (validation, internal). */
+  | "GPU_ERROR"
   /** Any other engine failure. */
   | "ENGINE";
 
@@ -57,6 +66,9 @@ const CODES: ReadonlySet<string> = new Set<WebslmErrorCode>([
   "INTEGRITY",
   "CACHE",
   "WORKER",
+  "GPU_OUT_OF_MEMORY",
+  "GPU_DEVICE_LOST",
+  "GPU_ERROR",
   "ENGINE",
 ]);
 

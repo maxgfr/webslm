@@ -103,7 +103,20 @@ export function hubHeaders(url: string, options: HubOptions, extra?: Record<stri
   return headers;
 }
 
-/** Fetches `url`, mapping failures to {@link WebslmError}s. */
+/**
+ * Whether network access is forbidden: `WEBSLM_OFFLINE` or `HF_HUB_OFFLINE`
+ * set to `1`, `true`, `yes` or `on` in the environment (Node, Bun, Deno), as
+ * for the `webslm` command-line tool. Models already in the cache still load.
+ */
+export function offlineMode(): boolean {
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  if (env === undefined) return false;
+  return ["WEBSLM_OFFLINE", "HF_HUB_OFFLINE"].some((name) =>
+    ["1", "true", "yes", "on"].includes((env[name] ?? "").trim().toLowerCase()),
+  );
+}
+
+/** Fetches `url`, mapping failures to {@link WebslmError}s; refused in {@link offlineMode}. */
 export async function hubFetch(
   url: string,
   options: HubOptions,
@@ -112,6 +125,12 @@ export async function hubFetch(
 ): Promise<Response> {
   const fetchImpl = options.fetch ?? globalThis.fetch;
   if (isAborted(options.signal)) throw abortError(options.signal);
+  if (offlineMode()) {
+    throw new WebslmError(
+      "NETWORK",
+      `offline mode is on (WEBSLM_OFFLINE / HF_HUB_OFFLINE): cannot fetch ${what}; only cached models load`,
+    );
+  }
   let response: Response;
   try {
     const requestInit: RequestInit = { headers: hubHeaders(url, options, init.headers) };
@@ -284,6 +303,21 @@ export function unsupportedReason(modelType: string | undefined): string | undef
 }
 
 /**
+ * Why a checkpoint's dtypes rule it out: pre-quantized weights (MLX, GPTQ,
+ * AWQ, bitsandbytes, FP8) packed in integer or 8-bit float tensors, which
+ * webslm does not read. A few integer buffers (position ids) are fine.
+ */
+export function packedWeightsReason(byDtype: Readonly<Record<string, number>>): string | undefined {
+  const total = Object.values(byDtype).reduce((a, b) => a + b, 0);
+  const packed = Object.entries(byDtype)
+    .filter(([dtype, n]) => !["F32", "F16", "BF16", "F64"].includes(dtype) && n * 100 > total)
+    .map(([dtype]) => dtype)
+    .sort();
+  if (packed.length === 0) return undefined;
+  return `pre-quantized weights (${packed.join(", ")}); webslm converts F32, F16 and BF16 checkpoints itself`;
+}
+
+/**
  * Searches the Hub for models matching `query`, most downloaded first, and
  * tells for each whether webslm can run it. No weights are downloaded.
  */
@@ -323,6 +357,7 @@ function toHubModel(entry: SearchEntry, maxParams: number): HubModel | undefined
   const params = typeof total === "number" ? total : undefined;
   let reason = unsupportedReason(modelType);
   if (reason === undefined && params === undefined) reason = "no safetensors weights";
+  if (reason === undefined) reason = packedWeightsReason(byDtype);
   if (reason === undefined && params !== undefined && params > maxParams) {
     reason = `${formatParams(params)} parameters exceed the ${formatParams(maxParams)} limit`;
   }
@@ -475,6 +510,8 @@ export async function checkModel(repo: string, options: CheckModelOptions = {}):
   if (selected.weights.length > 0 && !hasEmbeddings) {
     reasons.push("unexpected weight layout (no model.embed_tokens.weight)");
   }
+  const packed = packedWeightsReason(dtypes);
+  if (packed !== undefined) reasons.push(packed);
 
   const files = [...selected.side, ...(selected.index ? [selected.index] : []), ...selected.weights];
   const sizes = new Map(info.files.map((f) => [f.name, f.size ?? 0]));

@@ -2,27 +2,39 @@
 
 use std::path::Path;
 
-use webslm_core::checkpoint::Checkpoint;
 use webslm_core::hub::{
     self, ModelInfo, RepoRef, SearchFilter, check_compatibility, estimate_memory, format_bytes,
     format_count,
 };
 use webslm_core::{LocalDirSource, ModelConfig, WeightFormat};
 use webslm_hub::{Cache, HubClient};
-use webslm_models::supported_model_types;
+use webslm_models::{LoadOptions, supported_model_types};
+use webslm_ops::Backend;
 
 use crate::args::{Cli, Command, InfoArgs, PullArgs, RmArgs, SearchArgs};
-use crate::model::{is_local, pull_with_progress};
-use crate::{CliError, CliResult, configure_threads, generate, serve};
+use crate::model::{
+    AUTO_GPU_MIN_PARAMETERS, Device, LoadRequest, Located, checkpoint_parameters,
+    describe_quantized, is_local, load, open_gpu, pull_with_progress,
+};
+use crate::threads::ThreadChoice;
+use crate::{CliError, CliResult, bench, configure_threads, generate, serve};
 
 /// Runs a parsed command line.
 pub fn dispatch(cli: Cli) -> CliResult {
     match cli.command {
         Command::Search(args) => search(args),
-        Command::Pull(args) => pull(args),
+        Command::Pull(args) => {
+            if args.quant.is_some() {
+                configure_threads(cli.threads)?;
+            }
+            pull(args)
+        }
         Command::Ls => ls(),
         Command::Rm(args) => rm(args),
-        Command::Info(args) => info(args),
+        Command::Info(args) => {
+            let threads = configure_threads(cli.threads)?;
+            info(args, &threads)
+        }
         Command::Run(args) => {
             configure_threads(cli.threads)?;
             generate::run(args)
@@ -32,8 +44,13 @@ pub fn dispatch(cli: Cli) -> CliResult {
             generate::chat(args)
         }
         Command::Serve(args) => {
-            configure_threads(cli.threads)?;
+            let threads = configure_threads(cli.threads)?;
+            eprintln!("CPU threads: {} ({})", threads.threads, threads.reason);
             serve::run_cli(args)
+        }
+        Command::Bench(args) => {
+            configure_threads(cli.threads)?;
+            bench::run(args)
         }
     }
 }
@@ -117,20 +134,45 @@ fn search(args: SearchArgs) -> CliResult {
     Ok(())
 }
 
-/// `webslm pull`.
+/// `webslm pull`: downloads the files, and with `--quant` converts the
+/// weights once and caches them, so the first run loads without
+/// converting.
 fn pull(args: PullArgs) -> CliResult {
     let reference: RepoRef = args.repo.parse()?;
     let cache = Cache::from_env()?;
     let snapshot = pull_with_progress(&cache, &reference)?;
+    let format = args.quant.unwrap_or(WeightFormat::Q8_0);
     let parameters = checkpoint_parameters(&snapshot.dir).ok();
     if let Some(n) = parameters {
         println!(
             "{}: {} parameters, ~{} of memory in {}",
             reference.repo,
             format_count(n),
-            format_bytes(estimate_memory(n, args.quant)),
-            args.quant
+            format_bytes(estimate_memory(n, format)),
+            format
         );
+    }
+    if let Some(format) = args.quant {
+        let located = Located {
+            id: reference.repo.clone(),
+            dir: snapshot.dir.clone(),
+            snapshot: Some(snapshot),
+        };
+        let Some(quantized_dir) = located.quantized_dir(format) else {
+            return Ok(());
+        };
+        let loaded = load(&LoadRequest {
+            dir: located.dir.clone(),
+            format,
+            context_length: Some(16),
+            adapter: None,
+            device: Device::Cpu,
+            quantized_dir: Some(quantized_dir),
+        })?;
+        match loaded.quantized.as_ref().and_then(describe_quantized) {
+            Some(line) => println!("{line}"),
+            None => println!("{} weights already cached", format),
+        }
     }
     Ok(())
 }
@@ -191,18 +233,6 @@ fn rm(args: RmArgs) -> CliResult {
     }
 }
 
-/// Total parameter count of the safetensors files in `dir`, from their
-/// headers.
-fn checkpoint_parameters(dir: &Path) -> CliResult<u64> {
-    let checkpoint = pollster::block_on(Checkpoint::open(LocalDirSource::new(dir)))?;
-    Ok(checkpoint
-        .shards()
-        .iter()
-        .flat_map(|s| s.header.tensors.values())
-        .map(|t| t.shape.iter().product::<usize>() as u64)
-        .sum())
-}
-
 /// Prints the `config.json` summary lines.
 fn print_config(config: &ModelConfig) {
     println!("  model_type     {}", config.model_type);
@@ -260,13 +290,91 @@ fn print_support(model_type: &str, problems: &[String]) {
     }
 }
 
+/// Prints the CPU and GPU webslm can run on and, for a model of
+/// `parameters` parameters, where `--device auto` would run it.
+fn print_devices(threads: &ThreadChoice, parameters: Option<u64>) {
+    println!("devices");
+    println!(
+        "  cpu            {} kernels, {} threads ({})",
+        webslm_cpu::CpuBackend.isa(),
+        webslm_cpu::num_threads(),
+        threads.reason
+    );
+    let gpu = open_gpu();
+    match &gpu {
+        Ok(gpu) => {
+            let info = gpu.adapter_info();
+            let limits = gpu.memory_limits();
+            let budget = match (limits.budget, &limits.budget_source) {
+                (Some(b), Some(source)) => format!("{} ({source})", format_bytes(b)),
+                (Some(b), None) => format_bytes(b),
+                _ => "unknown (wgpu does not report it for this adapter)".to_owned(),
+            };
+            let driver = [info.driver.as_str(), info.driver_info.as_str()]
+                .into_iter()
+                .filter(|d| !d.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let driver = if driver.is_empty() {
+                String::new()
+            } else {
+                format!(", driver {driver}")
+            };
+            println!(
+                "  gpu            {} ({:?}, {:?}{driver})",
+                info.name, info.backend, info.device_type
+            );
+            println!(
+                "                 memory budget {budget}, largest buffer {}",
+                limits.max_buffer.map_or("-".to_owned(), format_bytes)
+            );
+        }
+        Err(e) => println!("  gpu            none ({e})"),
+    }
+    if let Some(n) = parameters {
+        let gpu_usable = gpu
+            .as_ref()
+            .is_ok_and(|g| g.adapter_info().device_type != webslm_gpu::wgpu::DeviceType::Cpu);
+        let choice = if n <= AUTO_GPU_MIN_PARAMETERS {
+            format!(
+                "cpu (at most {} parameters run on the CPU)",
+                format_count(AUTO_GPU_MIN_PARAMETERS)
+            )
+        } else if gpu_usable {
+            "gpu (falls back to the CPU if the model does not fit)".to_owned()
+        } else {
+            "cpu (no hardware GPU)".to_owned()
+        };
+        println!("  --device auto  {choice}");
+    }
+}
+
+/// The memory estimate line of a local checkpoint.
+fn print_estimate(dir: &Path, format: WeightFormat) {
+    let options = LoadOptions {
+        weight_format: format,
+        ..LoadOptions::default()
+    };
+    if let Ok(estimate) = pollster::block_on(webslm_models::memory::estimate_source(
+        LocalDirSource::new(dir),
+        &options,
+    )) {
+        println!("  load (est.)    {format}: {}", estimate.describe());
+    }
+}
+
 /// `webslm info`: from a local directory or the cache when possible,
-/// otherwise from the Hub API and `config.json` only (no weights).
-fn info(args: InfoArgs) -> CliResult {
-    let local_dir = if is_local(&args.repo) {
-        Some((args.repo.clone(), Path::new(&args.repo).to_path_buf(), None))
+/// otherwise from the Hub API and `config.json` only (no weights). Ends
+/// with the devices.
+fn info(args: InfoArgs, threads: &ThreadChoice) -> CliResult {
+    let Some(repo) = args.repo.clone() else {
+        print_devices(threads, None);
+        return Ok(());
+    };
+    let local_dir = if is_local(&repo) {
+        Some((repo.clone(), Path::new(&repo).to_path_buf(), None))
     } else {
-        let reference: RepoRef = args.repo.parse()?;
+        let reference: RepoRef = repo.parse()?;
         let cache = Cache::from_env()?;
         cache
             .snapshot(&reference)
@@ -290,25 +398,47 @@ fn info(args: InfoArgs) -> CliResult {
                 config.model_type
             ));
         }
-        match checkpoint_parameters(&dir) {
+        let parameters = match checkpoint_parameters(&dir) {
             Ok(n) => {
                 println!("  parameters     {}", format_count(n));
                 print_memory(n);
+                if problems.is_empty() {
+                    print_estimate(&dir, args.quant);
+                }
+                Some(n)
             }
-            Err(e) => problems.push(e.to_string()),
-        }
+            Err(e) => {
+                problems.push(e.to_string());
+                None
+            }
+        };
         if let Some(s) = &snapshot {
             println!(
                 "  files          {} files, {}",
                 s.manifest.files.len(),
                 format_bytes(s.manifest.bytes())
             );
+            let cached: Vec<&str> = WeightFormat::ALL
+                .iter()
+                .filter(|f| {
+                    s.dir
+                        .join("quantized")
+                        .join(f.as_str())
+                        .join(webslm_hub::QUANTIZED_FILE)
+                        .is_file()
+                })
+                .map(|f| f.as_str())
+                .collect();
+            if !cached.is_empty() {
+                println!("  converted      {} (cached)", cached.join(", "));
+            }
         }
         print_support(&config.model_type, &problems);
+        print_devices(threads, parameters);
         return Ok(());
     }
 
-    let reference: RepoRef = args.repo.parse()?;
+    let reference: RepoRef = repo.parse()?;
     let client = HubClient::from_env();
     let info = client.model_info(&reference.repo, reference.revision())?;
     let sha = info.sha.clone().unwrap_or_default();
@@ -374,5 +504,6 @@ fn info(args: InfoArgs) -> CliResult {
         info.model_type.as_deref().unwrap_or_default(),
         &compatibility.problems,
     );
+    print_devices(threads, info.parameters);
     Ok(())
 }

@@ -36,6 +36,7 @@ use std::rc::Rc;
 use webslm_core::{HostWeight, WeightFormat};
 use webslm_ops::{AttentionParams, Backend, DeltaNetParams, Rope, Shape};
 
+pub mod memory;
 pub mod runtime;
 pub mod weights;
 
@@ -64,9 +65,38 @@ pub enum GpuError {
     /// Writing to a buffer failed.
     #[error("GPU upload failed: {0}")]
     Upload(String),
-    /// Reading a buffer back failed (device lost, mapping error).
+    /// Reading a buffer back failed (mapping error).
     #[error("GPU readback failed: {0}")]
     Readback(String),
+    /// An allocation did not fit in GPU memory (reported by the device).
+    #[error("the GPU ran out of memory: {0}")]
+    OutOfMemory(String),
+    /// The model does not fit the device's memory, by the estimate made
+    /// before loading.
+    #[error("{0}")]
+    InsufficientMemory(String),
+    /// The device was lost (driver reset, GPU removed or destroyed).
+    #[error("the GPU device was lost: {0}")]
+    DeviceLost(String),
+    /// A call broke a WebGPU rule (a buffer above the size limit...).
+    #[error("GPU validation error: {0}")]
+    Validation(String),
+    /// Any other failure of the WebGPU implementation or the driver.
+    #[error("internal GPU error: {0}")]
+    Internal(String),
+}
+
+impl GpuError {
+    /// Whether the error means the model does not fit in GPU memory (it
+    /// may fit on the CPU).
+    pub fn is_out_of_memory(&self) -> bool {
+        matches!(self, Self::OutOfMemory(_) | Self::InsufficientMemory(_))
+    }
+
+    /// Whether the device is unusable from now on.
+    pub fn is_device_lost(&self) -> bool {
+        matches!(self, Self::DeviceLost(_))
+    }
 }
 
 fn shape_error(op: &'static str, detail: impl Into<String>) -> GpuError {
@@ -112,6 +142,9 @@ pub struct GpuOptions {
     /// device's storage binding and buffer limits; tests lower it to
     /// exercise chunked weights.
     pub max_weight_chunk_bytes: Option<u64>,
+    /// Bytes of GPU memory a model may use, replacing the estimate of
+    /// [`memory::budget`] (to leave room for other work, or in tests).
+    pub memory_budget: Option<u64>,
 }
 
 /// An activation tensor: row-major f32, a range of a pooled storage buffer.
@@ -186,6 +219,7 @@ pub struct GpuConvState {
 #[derive(Clone)]
 pub struct GpuBackend {
     rt: Rc<Runtime>,
+    limits: webslm_ops::MemoryLimits,
 }
 
 impl std::fmt::Debug for GpuBackend {
@@ -257,7 +291,23 @@ impl GpuBackend {
         options: &GpuOptions,
     ) -> Result<Self, GpuError> {
         let rt = Runtime::new(adapter, options.max_weight_chunk_bytes).await?;
-        Ok(Self { rt: Rc::new(rt) })
+        let limits = memory::limits(adapter, &rt, options.memory_budget);
+        Ok(Self {
+            rt: Rc::new(rt),
+            limits,
+        })
+    }
+
+    /// Frees the device's memory at once. Every later read fails with
+    /// [`GpuError::DeviceLost`] (also how tests simulate a lost device).
+    pub fn destroy(&self) {
+        self.rt.destroy();
+    }
+
+    /// The first error the device reported, if any (sticky: the device
+    /// is not used once it failed).
+    pub fn device_error(&self) -> Option<GpuError> {
+        self.rt.fault().map(GpuError::from)
     }
 
     /// The adapter in use.
@@ -682,6 +732,15 @@ impl Backend for GpuBackend {
 
     fn supports_format(&self, format: WeightFormat) -> bool {
         SUPPORTED_FORMATS.contains(&format)
+    }
+
+    fn memory_limits(&self) -> webslm_ops::MemoryLimits {
+        self.limits.clone()
+    }
+
+    fn synchronize(&self) -> impl Future<Output = Result<(), GpuError>> {
+        let pending = self.rt.synchronize();
+        async move { pending.await.map(|_| ()) }
     }
 
     fn upload_weight(&self, weight: HostWeight) -> Result<GpuWeight, GpuError> {

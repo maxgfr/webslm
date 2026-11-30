@@ -178,6 +178,20 @@ pub struct AttentionParams {
     pub sliding_window: Option<usize>,
 }
 
+/// What a backend knows about the memory it can use. Every field is
+/// `None` when unknown (the CPU backend leaves memory to the OS).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryLimits {
+    /// Bytes the device can hold with good performance: weights, caches
+    /// and activations together.
+    pub budget: Option<u64>,
+    /// Where [`MemoryLimits::budget`] comes from, for error messages, e.g.
+    /// `"Metal recommendedMaxWorkingSetSize"`.
+    pub budget_source: Option<String>,
+    /// Largest single buffer the device can allocate.
+    pub max_buffer: Option<u64>,
+}
+
 /// A compute backend able to run model graphs.
 ///
 /// Shape errors (mismatched operands, out-of-range ids...) are reported
@@ -215,6 +229,21 @@ pub trait Backend {
     }
 
     // ---- Memory -------------------------------------------------------
+
+    /// The memory the backend can use, checked by loaders before they
+    /// upload anything. The default knows nothing.
+    fn memory_limits(&self) -> MemoryLimits {
+        MemoryLimits::default()
+    }
+
+    /// Waits for the work submitted so far and reports errors the backend
+    /// learns about asynchronously: a GPU reports a failed allocation
+    /// (out of memory) or a lost device after the call that caused it.
+    /// Loaders call it once the weights are uploaded. The default, for
+    /// backends that report errors as they happen, succeeds at once.
+    fn synchronize(&self) -> impl Future<Output = Result<(), Self::Error>> {
+        std::future::ready(Ok(()))
+    }
 
     /// Moves a weight matrix to the backend.
     fn upload_weight(&self, weight: HostWeight) -> Result<Self::Weight, Self::Error>;

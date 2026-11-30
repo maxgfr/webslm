@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { MemoryStore } from "../src/cache/memory.js";
 import { filePath, readManifest } from "../src/cache/models.js";
@@ -65,6 +65,38 @@ describe("prepareHubCheckpoint", () => {
     // A sha revision is served from the cache as well.
     const bySha = await prepareHubCheckpoint(REPO, SHA, { store, fetch: failingFetch });
     expect(bySha.fromCache).toBe(true);
+  });
+
+  describe("offline mode (WEBSLM_OFFLINE)", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it("loads a pulled model without any request, and refuses to download", async () => {
+      const files = repoFiles();
+      const hub = fakeHub({ repo: REPO, sha: SHA, files });
+      const store = new MemoryStore();
+      await prepareHubCheckpoint(REPO, undefined, { store, fetch: hub.fetch, createHasher: nodeHasher });
+      const before = hub.requests.length;
+
+      vi.stubEnv("WEBSLM_OFFLINE", "1");
+      const cached = await prepareHubCheckpoint(REPO, "main", { store, fetch: hub.fetch });
+      expect(cached.fromCache).toBe(true);
+      expect(await cached.read("config.json")).toEqual(files["config.json"]);
+      expect(hub.requests.length).toBe(before);
+
+      // Not pulled: no request either, a NETWORK error that says why.
+      await expect(
+        prepareHubCheckpoint("org/other", "main", { store: new MemoryStore(), fetch: hub.fetch }),
+      ).rejects.toMatchObject({ code: "NETWORK", message: expect.stringContaining("offline mode") });
+      expect(hub.requests.length).toBe(before);
+
+      vi.stubEnv("WEBSLM_OFFLINE", "");
+      vi.stubEnv("HF_HUB_OFFLINE", "true");
+      await expect(
+        prepareHubCheckpoint("org/other", "main", { store: new MemoryStore(), fetch: hub.fetch }),
+      ).rejects.toMatchObject({ code: "NETWORK" });
+    });
   });
 
   it("resumes an interrupted download with a Range request", async () => {

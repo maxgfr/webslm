@@ -176,6 +176,11 @@ impl FromStr for WeightFormat {
     }
 }
 
+/// Version of the quantizers' output. Caches of converted weights
+/// (`WeightCache`) record it and are rebuilt when it changes: bump it with
+/// any change to how a format is computed from the checkpoint's values.
+pub const QUANT_VERSION: u32 = 1;
+
 /// One block of 32 values quantized to 8 bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]

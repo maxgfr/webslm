@@ -17,8 +17,8 @@ Conventions for everyone working on this repository, human or automated.
 | `crates/webslm-gpu`      | WebGPU backend on `wgpu` (browser WebGPU on wasm32, Metal/Vulkan/DX12 natively) |
 | `crates/webslm-cpu`      | CPU backend: a scalar reference and NEON / AVX2 / WebAssembly SIMD kernels chosen per instruction set, split across a rayon pool (native, and the wasm `threads` build); deterministic mode bit-identical across targets |
 | `crates/webslm-wasm`     | wasm-bindgen bindings, the only crate that knows about JavaScript       |
-| `crates/webslm-hub`      | Native Hugging Face client (ureq + rustls): resolve, search, resumable verified downloads, the model cache (not built for wasm32) |
-| `crates/webslm-cli`      | The `webslm` binary: search, pull, ls, rm, info, run, chat, and the OpenAI-compatible `serve` (axum) (not built for wasm32) |
+| `crates/webslm-hub`      | Native Hugging Face client (ureq + rustls): resolve, search, resumable verified downloads, the model cache and its converted-weight files (not built for wasm32) |
+| `crates/webslm-cli`      | The `webslm` binary: search, pull, ls, rm, info, run, chat, bench, and the OpenAI-compatible `serve` (axum), on the CPU or the GPU (`--device`) (not built for wasm32) |
 | `xtask`                  | Build automation: `cargo xtask build-wasm [--release]` (wasm flavours `simd`, `relaxed`, `threads`), `cargo xtask fixtures`, `test-wasm`, `parity`, `bench` |
 | `scripts/wasi`           | Node runner for `wasm32-wasip1` builds (CPU tests, parity checks and benchmarks in wasm) |
 | `scripts/fixtures`       | `uv` script producing golden outputs with `transformers`                |
@@ -27,7 +27,7 @@ Conventions for everyone working on this repository, human or automated.
 | `packages/webslm-react`  | npm package: React hooks                                                |
 | `apps/demo`              | Vite + React demo deployed to GitHub Pages under `/webslm/`             |
 
-Dependencies flow one way: `core` ← `ops` ← `models`/`gpu`/`cpu` ← `wasm`/`cli`, and `core` ← `hub` ← `cli`. Hub logic that both the CLI and the browser need (request paths, search filtering, compatibility, file selection) lives in `webslm-core::hub` without I/O; HTTP stays in `webslm-hub` (native) and the JS packages (browser). The supported `model_type` list comes from `webslm_models::supported_model_types()`. Only `webslm-wasm` uses `wasm-bindgen` directly (`tokenizers` pulls it in through `getrandom` on wasm32); the other library crates compile natively and for `wasm32-unknown-unknown`.
+Dependencies flow one way: `core` ← `ops` ← `models`/`gpu`/`cpu` ← `wasm`/`cli`, and `core` ← `hub` ← `cli`. `.github/workflows/bench.yml` (run by hand) compares `webslm bench` with llama.cpp on 4-vCPU runners; `scripts/bench/report.py` renders its table. Hub logic that both the CLI and the browser need (request paths, search filtering, compatibility, file selection) lives in `webslm-core::hub` without I/O; HTTP stays in `webslm-hub` (native) and the JS packages (browser). The supported `model_type` list comes from `webslm_models::supported_model_types()`. Only `webslm-wasm` uses `wasm-bindgen` directly (`tokenizers` pulls it in through `getrandom` on wasm32); the other library crates compile natively and for `wasm32-unknown-unknown`.
 
 ## Code standard
 
