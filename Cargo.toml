@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "xtask"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -18,6 +18,7 @@ webslm-ops = { path = "crates/webslm-ops" }
 webslm-models = { path = "crates/webslm-models" }
 webslm-gpu = { path = "crates/webslm-gpu" }
 webslm-cpu = { path = "crates/webslm-cpu" }
+webslm-hub = { path = "crates/webslm-hub" }
 
 half = { version = "2.7.1", default-features = false }
 # `unstable_wasm` selects the pure-Rust `fancy-regex` engine (no C `onig`) and
@@ -39,10 +40,25 @@ pollster = "1.0.3"
 # libm differs between native builds and wasm32).
 libm = "0.2.16"
 sha2 = { version = "0.11.2", default-features = false }
+sha1 = { version = "0.11.0", default-features = false }
+
+rayon = "1.12.0"
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+
+# Native-only crates (webslm-hub, webslm-cli). TLS is rustls with the `ring`
+# provider and bundled webpki roots: no OpenSSL, so static musl binaries and
+# distroless images work.
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "query"] }
+tower-http = { version = "0.6", features = ["cors"] }
+futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
+clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
+indicatif = "0.18.6"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 
 # Must match the installed `wasm-bindgen` CLI exactly: the CLI refuses to
 # process a module built with a different schema version. CI installs the

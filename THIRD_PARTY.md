@@ -57,3 +57,9 @@ MIT OR Apache-2.0,
 and `tokenizers`, `minijinja` and `minijinja-contrib`, available under
 Apache-2.0 (compatible with distribution alongside MIT code; their license
 and notices travel with the binary).
+
+The native `webslm` binary and Docker image also statically link, among
+others, `tokio`, `axum`, `hyper`, `clap`, `indicatif`, `rayon` and `ureq`
+(MIT or MIT OR Apache-2.0), `rustls` (Apache-2.0 OR ISC OR MIT),
+`rustls-webpki` (ISC), `ring` (Apache-2.0 AND ISC), and the Mozilla root
+certificates bundled by `webpki-roots` (CDLA-Permissive-2.0). `cargo tree -p webslm-cli -e normal` lists them all.

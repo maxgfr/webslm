@@ -1,0 +1,11 @@
+# Only the Rust workspace is needed to build the image.
+target/
+fixtures/cache/
+node_modules/
+**/node_modules/
+dist/
+apps/
+packages/
+.git/
+.claude/
+.impeccable/

@@ -15,9 +15,10 @@ Conventions for everyone working on this repository, human or automated.
 | `crates/webslm-ops`      | `Backend` trait, scalar reference ops and the backend conformance suite |
 | `crates/webslm-models`   | Architectures and generation sessions, generic over `Backend`, dispatched on `model_type` |
 | `crates/webslm-gpu`      | WebGPU backend on `wgpu` (browser WebGPU on wasm32, Metal/Vulkan/DX12 natively) |
-| `crates/webslm-cpu`      | CPU backend (wasm SIMD128, optional threads)                            |
+| `crates/webslm-cpu`      | CPU backend: scalar kernels, split across a rayon pool on native targets (bit-identical for any thread count); single-threaded on wasm32 |
 | `crates/webslm-wasm`     | wasm-bindgen bindings, the only crate that knows about JavaScript       |
-| `crates/webslm-cli`      | Native command-line runner for development and benchmarks (not built for wasm32) |
+| `crates/webslm-hub`      | Native Hugging Face client (ureq + rustls): resolve, search, resumable verified downloads, the model cache (not built for wasm32) |
+| `crates/webslm-cli`      | The `webslm` binary: search, pull, ls, rm, info, run, chat, and the OpenAI-compatible `serve` (axum) (not built for wasm32) |
 | `xtask`                  | Build automation: `cargo xtask build-wasm [--release]`, `cargo xtask fixtures` |
 | `scripts/fixtures`       | `uv` script producing golden outputs with `transformers`                |
 | `fixtures/golden`        | Committed golden outputs; checkpoints go to the gitignored `fixtures/cache` |
@@ -25,7 +26,7 @@ Conventions for everyone working on this repository, human or automated.
 | `packages/webslm-react`  | npm package: React hooks                                                |
 | `apps/demo`              | Vite + React demo deployed to GitHub Pages under `/webslm/`             |
 
-Dependencies flow one way: `core` ← `ops` ← `models`/`gpu`/`cpu` ← `wasm`/`cli`. Only `webslm-wasm` uses `wasm-bindgen` directly (`tokenizers` pulls it in through `getrandom` on wasm32); the other library crates compile natively and for `wasm32-unknown-unknown`.
+Dependencies flow one way: `core` ← `ops` ← `models`/`gpu`/`cpu` ← `wasm`/`cli`, and `core` ← `hub` ← `cli`. Hub logic that both the CLI and the browser need (request paths, search filtering, compatibility, file selection) lives in `webslm-core::hub` without I/O; HTTP stays in `webslm-hub` (native) and the JS packages (browser). The supported `model_type` list comes from `webslm_models::supported_model_types()`. Only `webslm-wasm` uses `wasm-bindgen` directly (`tokenizers` pulls it in through `getrandom` on wasm32); the other library crates compile natively and for `wasm32-unknown-unknown`.
 
 ## Code standard
 
@@ -34,7 +35,8 @@ Dependencies flow one way: `core` ← `ops` ← `models`/`gpu`/`cpu` ← `wasm`/
 - **Tests are required.** Every change ships with tests: Rust unit tests next to the code (`#[cfg(test)]`), vitest for TypeScript. Kernels are tested against a scalar reference implementation (`webslm_ops::conformance`), models against `transformers` golden outputs (`crates/webslm-models/tests/golden.rs`).
 - **Shapes come from the weights.** Models read tensor shapes from the safetensors header, never from `config.json` (configs can be wrong).
 - **Third-party code**: code adapted from huggingface/candle or other projects keeps a header naming the upstream file and license, and is listed in `THIRD_PARTY.md`.
-- **Generated files are not committed**: `packages/webslm/wasm/`, `dist/`, `apps/demo/public/coi-serviceworker.min.js`.
+- **Generated files are not committed**: `packages/webslm/wasm/`, `dist/`, `apps/demo/public/coi-serviceworker.min.js`, `docker-bin/`.
+- **Native threads keep results bit-identical**: kernels split outputs across threads (each output computed whole by one thread, same reduction order), never a reduction; `webslm-cpu` tests assert identical bits for 1 to 8 threads.
 
 ## Checks
 
@@ -46,6 +48,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --target wasm32-unknown-unknown -p webslm-core -p webslm-ops -p webslm-gpu -p webslm-cpu -p webslm-models -p webslm-wasm -- -D warnings
 cargo test --workspace
 cargo test --release -p webslm-models --test golden   # after `cargo xtask fixtures --download-only`
+cargo test --release -p webslm-cli --test serve       # OpenAI server against SmolLM2-135M (same fixtures)
 cargo xtask build-wasm --release
 pnpm install && pnpm -r build && pnpm -r typecheck && pnpm -r test
 ```
@@ -57,3 +60,7 @@ The `wasm-bindgen` CLI version must match the `wasm-bindgen` crate pinned in the
 - One issue, one branch: `issue-<number>-<slug>`.
 - Commits must be signed (`git log --format='%h %G?' -1` shows `G`). Never disable signing to get a commit through.
 - Commit messages and pull requests describe the change and its reason; no tool attribution trailers.
+
+## Releases
+
+Bump `version` in the root `Cargo.toml` (`[workspace.package]`), then push a `v<version>` tag: `.github/workflows/release.yml` checks that the tag matches, builds the six target binaries, publishes them with `SHA256SUMS` on a GitHub Release and pushes the Docker image to `ghcr.io/maxgfr/webslm`. Then run the `update-webslm` workflow in maxgfr/homebrew-tap (it also runs daily).

@@ -1,0 +1,386 @@
+//! `webslm serve` end to end: a real server on a random port with
+//! SmolLM2-135M-Instruct, called over HTTP with reqwest.
+//!
+//! Needs `fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct` (run
+//! `cargo xtask fixtures --download-only --models smollm2`); skipped with a
+//! message otherwise. Run in release mode for speed:
+//! `cargo test --release -p webslm-cli --test serve`.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use webslm_cli::serve::{ModelSpec, RunningServer, ServerOptions, start};
+use webslm_core::{ChatMessage, LocalDirSource, WeightFormat};
+use webslm_cpu::CpuBackend;
+use webslm_models::{FinishReason, GenerateOptions, LanguageModel, LoadOptions, Session};
+
+const KEY: &str = "test-key";
+const QUESTION: &str = "What is the capital of France? Answer in one sentence.";
+const MAX_TOKENS: usize = 24;
+
+fn model_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct");
+    if dir.join("model.safetensors").is_file() && dir.join("tokenizer.json").is_file() {
+        Some(dir)
+    } else {
+        eprintln!(
+            "skipping: {} is missing; run `cargo xtask fixtures --download-only --models smollm2`",
+            dir.display()
+        );
+        None
+    }
+}
+
+/// What the engine answers directly, greedy: `(text, finish, prompt tokens,
+/// generated tokens)`.
+#[derive(Debug, Clone)]
+struct Expected {
+    text: String,
+    finish: &'static str,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+}
+
+fn engine_output(dir: PathBuf, chat: bool) -> Expected {
+    std::thread::spawn(move || {
+        let options = LoadOptions {
+            weight_format: WeightFormat::Q8_0,
+            ..LoadOptions::default()
+        };
+        let lm = pollster::block_on(LanguageModel::load(
+            LocalDirSource::new(&dir),
+            CpuBackend,
+            &options,
+        ))
+        .unwrap();
+        let mut session = Session::new(Rc::new(lm)).unwrap();
+        let options = GenerateOptions {
+            max_new_tokens: MAX_TOKENS,
+            ..GenerateOptions::default()
+        };
+        let mut generation = if chat {
+            session
+                .chat(&[ChatMessage::user(QUESTION)], options)
+                .unwrap()
+        } else {
+            session
+                .complete("The capital of France is", true, options)
+                .unwrap()
+        };
+        let mut text = String::new();
+        while let Some(step) = pollster::block_on(generation.next()).unwrap() {
+            text.push_str(&step.text);
+        }
+        let stats = generation.stats();
+        Expected {
+            text,
+            finish: match generation.finish_reason().unwrap() {
+                FinishReason::StopToken | FinishReason::StopString => "stop",
+                _ => "length",
+            },
+            prompt_tokens: stats.prompt_tokens,
+            completion_tokens: stats.generated_tokens,
+        }
+    })
+    .join()
+    .unwrap()
+}
+
+async fn start_server(dir: PathBuf, api_key: Option<&str>) -> RunningServer {
+    let options = ServerOptions {
+        addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        api_key: api_key.map(str::to_owned),
+        weight_format: WeightFormat::Q8_0,
+        max_concurrent: 2,
+        context_length: Some(1024),
+        cors: false,
+    };
+    let spec = ModelSpec {
+        id: "HuggingFaceTB/SmolLM2-135M-Instruct".to_owned(),
+        dir,
+    };
+    start(vec![spec], options, std::future::pending())
+        .await
+        .unwrap()
+}
+
+fn chat_body(stream: bool) -> Value {
+    json!({
+        "model": "HuggingFaceTB/SmolLM2-135M-Instruct",
+        "messages": [{"role": "user", "content": QUESTION}],
+        "max_tokens": MAX_TOKENS,
+        "temperature": 0,
+        "stream": stream,
+    })
+}
+
+/// Reads a server-sent event stream into its `data:` payloads.
+async fn sse_events(response: reqwest::Response) -> Vec<String> {
+    assert_eq!(response.status(), 200);
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let mut buffer = String::new();
+    let mut events = Vec::new();
+    let mut body = response.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        buffer.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+        while let Some(end) = buffer.find("\n\n") {
+            let event: String = buffer.drain(..end + 2).collect();
+            for line in event.lines() {
+                if let Some(data) = line.strip_prefix("data:") {
+                    events.push(data.trim_start().to_owned());
+                }
+            }
+        }
+    }
+    events
+}
+
+/// Concatenated content, finish reason and usage of a chat stream.
+fn read_chat_stream(events: &[String]) -> (String, String, Value) {
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+    let mut text = String::new();
+    let mut finish = String::new();
+    let mut usage = Value::Null;
+    for (i, data) in events[..events.len() - 1].iter().enumerate() {
+        let chunk: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(chunk["object"], "chat.completion.chunk");
+        if i == 0 {
+            assert_eq!(chunk["choices"][0]["delta"]["role"], "assistant");
+        }
+        if let Some(choice) = chunk["choices"].get(0) {
+            text.push_str(choice["delta"]["content"].as_str().unwrap_or_default());
+            if let Some(f) = choice["finish_reason"].as_str() {
+                finish = f.to_owned();
+            }
+        }
+        if !chunk["usage"].is_null() {
+            usage = chunk["usage"].clone();
+        }
+    }
+    (text, finish, usage)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serves_the_openai_api() {
+    let Some(dir) = model_dir() else { return };
+    let expected = engine_output(dir.clone(), true);
+    let server = start_server(dir.clone(), Some(KEY)).await;
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::new();
+    let post = |path: &str, body: Value| {
+        client
+            .post(format!("{base}{path}"))
+            .bearer_auth(KEY)
+            .json(&body)
+            .send()
+    };
+
+    // Health is open; /v1 needs the key.
+    let health: Value = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+    let denied = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+    let error: Value = denied.json().await.unwrap();
+    assert_eq!(error["error"]["code"], "invalid_api_key");
+    let models: Value = client
+        .get(format!("{base}/v1/models"))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models["object"], "list");
+    assert_eq!(
+        models["data"][0]["id"],
+        "HuggingFaceTB/SmolLM2-135M-Instruct"
+    );
+    assert_eq!(models["data"][0]["context_length"], 1024);
+
+    // Non-streaming chat: the engine's greedy answer.
+    let response = post("/v1/chat/completions", chat_body(false))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["object"], "chat.completion");
+    assert!(body["id"].as_str().unwrap().starts_with("chatcmpl-"));
+    assert_eq!(body["choices"][0]["message"]["role"], "assistant");
+    assert_eq!(body["choices"][0]["message"]["content"], expected.text);
+    assert_eq!(body["choices"][0]["finish_reason"], expected.finish);
+    assert_eq!(body["usage"]["prompt_tokens"], expected.prompt_tokens);
+    assert_eq!(
+        body["usage"]["completion_tokens"],
+        expected.completion_tokens
+    );
+    assert_eq!(
+        body["usage"]["total_tokens"],
+        expected.prompt_tokens + expected.completion_tokens
+    );
+
+    // Streaming chat: same text, usage on the last chunk.
+    let events = sse_events(post("/v1/chat/completions", chat_body(true)).await.unwrap()).await;
+    let (text, finish, usage) = read_chat_stream(&events);
+    assert_eq!(text, expected.text);
+    assert_eq!(finish, expected.finish);
+    assert_eq!(usage["completion_tokens"], expected.completion_tokens);
+
+    // stream_options.include_usage: a final chunk with empty choices.
+    let mut body = chat_body(true);
+    body["stream_options"] = json!({"include_usage": true});
+    let events = sse_events(post("/v1/chat/completions", body).await.unwrap()).await;
+    let last: Value = serde_json::from_str(&events[events.len() - 2]).unwrap();
+    assert_eq!(last["choices"], json!([]));
+    assert_eq!(last["usage"]["prompt_tokens"], expected.prompt_tokens);
+
+    // Two streams at once are interleaved and both correct.
+    let (a, b) = tokio::join!(
+        post("/v1/chat/completions", chat_body(true)),
+        post("/v1/chat/completions", chat_body(true))
+    );
+    let (a, b) = tokio::join!(sse_events(a.unwrap()), sse_events(b.unwrap()));
+    assert_eq!(read_chat_stream(&a).0, expected.text);
+    assert_eq!(read_chat_stream(&b).0, expected.text);
+
+    // Legacy completions, whole and streamed.
+    let completion = engine_output(dir.clone(), false);
+    let body = json!({
+        "model": "SmolLM2-135M-Instruct",
+        "prompt": "The capital of France is",
+        "max_tokens": MAX_TOKENS,
+        "temperature": 0,
+    });
+    let whole: Value = post("/v1/completions", body.clone())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(whole["object"], "text_completion");
+    assert_eq!(whole["choices"][0]["text"], completion.text);
+    assert_eq!(whole["choices"][0]["finish_reason"], completion.finish);
+    let mut streamed = body;
+    streamed["stream"] = json!(true);
+    let events = sse_events(post("/v1/completions", streamed).await.unwrap()).await;
+    let text: String = events[..events.len() - 1]
+        .iter()
+        .map(|e| {
+            let chunk: Value = serde_json::from_str(e).unwrap();
+            chunk["choices"][0]["text"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(text, completion.text);
+
+    // Errors in the OpenAI shape.
+    let mut two = chat_body(false);
+    two["n"] = json!(2);
+    let response = post("/v1/chat/completions", two).await.unwrap();
+    assert_eq!(response.status(), 400);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert_eq!(error["error"]["param"], "n");
+    let mut unknown = chat_body(false);
+    unknown["model"] = json!("gpt-4o");
+    let response = post("/v1/chat/completions", unknown).await.unwrap();
+    assert_eq!(response.status(), 404);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"]["code"], "model_not_found");
+    let response = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(KEY)
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    let long = json!({
+        "messages": [{"role": "user", "content": "word ".repeat(2000)}],
+        "max_tokens": 4,
+    });
+    let response = post("/v1/chat/completions", long).await.unwrap();
+    assert_eq!(response.status(), 400);
+
+    // A dropped stream cancels its generation: the next request does not
+    // wait for 1000 tokens.
+    let mut endless = chat_body(true);
+    endless["max_tokens"] = json!(1000);
+    endless["messages"][0]["content"] = json!("Write a very long story about a dragon.");
+    endless["temperature"] = json!(0.9);
+    endless["seed"] = json!(1);
+    let mut stream = post("/v1/chat/completions", endless)
+        .await
+        .unwrap()
+        .bytes_stream();
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+    let started = Instant::now();
+    let mut short = chat_body(false);
+    short["max_tokens"] = json!(2);
+    // max_concurrent is 2: fill both slots so the request would queue
+    // behind the dropped one if it were still running.
+    let (x, y) = tokio::join!(
+        post("/v1/chat/completions", short.clone()),
+        post("/v1/chat/completions", short)
+    );
+    assert_eq!(x.unwrap().status(), 200);
+    assert_eq!(y.unwrap().status(), 200);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_server_and_unknown_routes() {
+    let Some(dir) = model_dir() else { return };
+    let server = start_server(dir, None).await;
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::new();
+    // No key configured: no header needed, and `model` may be omitted.
+    let body: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 3}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["usage"]["completion_tokens"], 3);
+    assert_eq!(body["choices"][0]["finish_reason"], "length");
+    let response = client
+        .get(format!("{base}/v2/nothing"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"]["code"], "unknown_url");
+    server.shutdown().await.unwrap();
+}

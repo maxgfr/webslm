@@ -1,6 +1,6 @@
 [package]
 name = "webslm-cpu"
-description = "CPU backend for webslm: portable scalar kernels (wasm SIMD128 kernels to come)."
+description = "CPU backend for webslm: portable scalar kernels, multithreaded on native targets (wasm SIMD128 kernels to come)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,10 @@ webslm-core.workspace = true
 webslm-ops.workspace = true
 thiserror.workspace = true
 libm.workspace = true
+
+# Native targets split kernels across threads; wasm32 stays single-threaded.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true
 
 [dev-dependencies]
 pollster.workspace = true

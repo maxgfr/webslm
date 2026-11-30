@@ -1,0 +1,212 @@
+//! `webslm run` and `webslm chat`.
+
+use std::io::{BufRead, Write};
+use std::rc::Rc;
+use std::time::Instant;
+
+use webslm_core::ChatMessage;
+use webslm_cpu::CpuBackend;
+use webslm_models::{GenerateOptions, Generation, LanguageModel, Session};
+
+use crate::CliResult;
+use crate::args::{ChatArgs, GenerationArgs, RunArgs};
+use crate::model::{default_sampling, load, locate};
+
+/// Loads the model named on the command line and reports it on stderr.
+fn load_for(repo: &str, args: &GenerationArgs) -> CliResult<Rc<LanguageModel<CpuBackend>>> {
+    let located = locate(repo)?;
+    let started = Instant::now();
+    let lm = load(&located.dir, args.quant, args.ctx)?;
+    eprintln!(
+        "loaded {} ({:?}, {} layers, {}) in {:.2} s on {} CPU threads",
+        located.id,
+        lm.model.architecture(),
+        lm.model.layers().len(),
+        lm.model.weight_format(),
+        started.elapsed().as_secs_f64(),
+        webslm_cpu::num_threads()
+    );
+    Ok(Rc::new(lm))
+}
+
+/// Generation options from the flags, on top of the checkpoint's defaults.
+pub fn generate_options(lm: &LanguageModel<CpuBackend>, args: &GenerationArgs) -> GenerateOptions {
+    let mut sampling = default_sampling(&lm.generation_config);
+    if let Some(t) = args.temperature {
+        sampling.temperature = t;
+    }
+    if let Some(k) = args.top_k {
+        sampling.top_k = k;
+    }
+    if let Some(p) = args.top_p {
+        sampling.top_p = p;
+    }
+    if let Some(p) = args.min_p {
+        sampling.min_p = p;
+    }
+    if let Some(r) = args.repetition_penalty {
+        sampling.repetition_penalty = r;
+    }
+    sampling.seed = args.seed;
+    GenerateOptions {
+        max_new_tokens: args.max_tokens,
+        sampling,
+        template_kwargs: args.template_kwargs(),
+        ..GenerateOptions::default()
+    }
+}
+
+/// Timing of one answer.
+struct Timing {
+    start: Instant,
+    first_token: Option<Instant>,
+}
+
+/// Streams a generation to stdout and returns the text and timing.
+fn stream(generation: &mut Generation<'_, CpuBackend>) -> CliResult<(String, Timing)> {
+    let mut timing = Timing {
+        start: Instant::now(),
+        first_token: None,
+    };
+    let mut text = String::new();
+    let mut stdout = std::io::stdout().lock();
+    while let Some(step) = pollster::block_on(generation.next())? {
+        timing.first_token.get_or_insert_with(Instant::now);
+        if !step.text.is_empty() {
+            write!(stdout, "{}", step.text)?;
+            stdout.flush()?;
+            text.push_str(&step.text);
+        }
+    }
+    writeln!(stdout)?;
+    Ok((text, timing))
+}
+
+/// Prints prompt, prefill and decode speeds on stderr.
+fn report(generation: &Generation<'_, CpuBackend>, timing: &Timing) {
+    let end = Instant::now();
+    let stats = generation.stats();
+    let mut line = format!(
+        "prompt {} tokens ({} cached)",
+        stats.prompt_tokens, stats.reused_tokens
+    );
+    if let Some(first) = timing.first_token {
+        let ttft = (first - timing.start).as_secs_f64();
+        let prefilled = stats.prompt_tokens - stats.reused_tokens;
+        line.push_str(&format!(
+            ", first token {:.0} ms ({:.1} prefill tokens/s)",
+            ttft * 1e3,
+            prefilled as f64 / ttft
+        ));
+        let decoded = stats.generated_tokens.saturating_sub(1);
+        let decode_time = (end - first).as_secs_f64();
+        if decoded > 0 && decode_time > 0.0 {
+            line.push_str(&format!(
+                ", {} tokens generated, {:.2} decode tokens/s",
+                stats.generated_tokens,
+                decoded as f64 / decode_time
+            ));
+        }
+    }
+    if let Some(finish) = generation.finish_reason() {
+        line.push_str(&format!(", finish: {finish:?}"));
+    }
+    eprintln!("{line}");
+}
+
+/// `webslm run`.
+pub fn run(args: RunArgs) -> CliResult {
+    let lm = load_for(&args.repo, &args.generation)?;
+    let options = generate_options(&lm, &args.generation);
+    let mut session = Session::new(Rc::clone(&lm))?;
+    let mut generation = if args.raw {
+        session.complete(&args.prompt, true, options)?
+    } else {
+        let mut messages = Vec::new();
+        if let Some(system) = &args.generation.system {
+            messages.push(ChatMessage::system(system));
+        }
+        messages.push(ChatMessage::user(&args.prompt));
+        session.chat(&messages, options)?
+    };
+    let (_, timing) = stream(&mut generation)?;
+    report(&generation, &timing);
+    Ok(())
+}
+
+/// What the user typed at the chat prompt.
+#[derive(Debug, PartialEq, Eq)]
+enum Input {
+    Message(String),
+    Reset,
+    Exit,
+    Help,
+    Empty,
+}
+
+fn parse_input(line: &str) -> Input {
+    match line.trim() {
+        "" => Input::Empty,
+        "/exit" | "/quit" | "/bye" => Input::Exit,
+        "/reset" | "/clear" => Input::Reset,
+        "/help" | "/?" => Input::Help,
+        text => Input::Message(text.to_owned()),
+    }
+}
+
+/// `webslm chat`: a REPL keeping the conversation; earlier turns stay in
+/// the KV cache, so each turn only prefills the new message.
+pub fn chat(args: ChatArgs) -> CliResult {
+    let lm = load_for(&args.repo, &args.generation)?;
+    let options = generate_options(&lm, &args.generation);
+    let mut session = Session::new(Rc::clone(&lm))?;
+    let mut history = Vec::new();
+    let system = args.generation.system.as_ref().map(ChatMessage::system);
+    history.extend(system.clone());
+    eprintln!("type a message; /reset clears the conversation, /exit quits");
+
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    loop {
+        eprint!("> ");
+        std::io::stderr().flush()?;
+        let Some(line) = lines.next() else {
+            eprintln!();
+            return Ok(());
+        };
+        match parse_input(&line?) {
+            Input::Empty => {}
+            Input::Exit => return Ok(()),
+            Input::Help => eprintln!("/reset clears the conversation, /exit quits"),
+            Input::Reset => {
+                history.clear();
+                history.extend(system.clone());
+                session.reset();
+                eprintln!("(conversation cleared)");
+            }
+            Input::Message(text) => {
+                history.push(ChatMessage::user(text));
+                let mut generation = session.chat(&history, options.clone())?;
+                let (answer, timing) = stream(&mut generation)?;
+                report(&generation, &timing);
+                drop(generation);
+                history.push(ChatMessage::assistant(answer));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_chat_commands() {
+        assert_eq!(parse_input("  "), Input::Empty);
+        assert_eq!(parse_input("/exit"), Input::Exit);
+        assert_eq!(parse_input("/quit\n"), Input::Exit);
+        assert_eq!(parse_input("/reset"), Input::Reset);
+        assert_eq!(parse_input("/help"), Input::Help);
+        assert_eq!(parse_input(" hello "), Input::Message("hello".to_owned()));
+    }
+}

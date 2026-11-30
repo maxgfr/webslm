@@ -1,0 +1,334 @@
+//! `pull` against a local mock of the Hub: file selection, redirects,
+//! resume after a dropped connection, integrity checks and the cache.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use webslm_core::hub::RepoRef;
+use webslm_hub::{Cache, HubClient, HubError, PullEvent, pull, resolve_offline};
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn blob_id(content: &[u8]) -> String {
+    let mut h = Sha1::new();
+    h.update(format!("blob {}\0", content.len()).as_bytes());
+    h.update(content);
+    hex(&h.finalize())
+}
+
+#[derive(Default)]
+struct Log {
+    requests: Vec<(String, Option<String>)>,
+    saw_authorization: bool,
+    dropped_once: bool,
+}
+
+struct MockHub {
+    url: String,
+    log: Arc<Mutex<Log>>,
+}
+
+struct Files {
+    config: Vec<u8>,
+    tokenizer: Vec<u8>,
+    weights: Vec<u8>,
+    /// Serve corrupted weights.
+    corrupt: bool,
+}
+
+fn respond(stream: &mut TcpStream, status: &str, headers: &[(&str, String)], body: &[u8]) {
+    let mut head = format!("HTTP/1.1 {status}\r\nconnection: close\r\n");
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn serve(listener: TcpListener, files: Arc<Files>, log: Arc<Mutex<Log>>) {
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { break };
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            continue;
+        }
+        let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+        let mut range = None;
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                break;
+            }
+            let lower = header.to_ascii_lowercase();
+            if lower.starts_with("authorization:") {
+                log.lock().unwrap().saw_authorization = true;
+            }
+            if let Some(value) = lower.strip_prefix("range: bytes=") {
+                range = value.trim().trim_end_matches('-').parse::<usize>().ok();
+            }
+        }
+        log.lock()
+            .unwrap()
+            .requests
+            .push((path.clone(), range.map(|r| r.to_string())));
+
+        let resolve = format!("/Org/Model/resolve/{SHA}/");
+        if path == "/api/models/Org/Model/revision/main?blobs=true" {
+            let weights_sha = hex(&Sha256::digest(&files.weights));
+            let json = serde_json::json!({
+                "id": "Org/Model",
+                "sha": SHA,
+                "config": {"model_type": "llama"},
+                "siblings": [
+                    {"rfilename": "README.md", "size": 3},
+                    {"rfilename": "config.json", "size": files.config.len(), "blobId": blob_id(&files.config)},
+                    {"rfilename": "tokenizer.json", "size": files.tokenizer.len(), "blobId": blob_id(&files.tokenizer)},
+                    {"rfilename": "model.safetensors", "size": files.weights.len(),
+                     "lfs": {"sha256": weights_sha, "size": files.weights.len()}},
+                    {"rfilename": "onnx/model.onnx", "size": 10}
+                ]
+            });
+            let body = json.to_string();
+            respond(
+                &mut stream,
+                "200 OK",
+                &[("content-length", body.len().to_string())],
+                body.as_bytes(),
+            );
+        } else if path == "/api/models/Org/Missing/revision/main?blobs=true" {
+            respond(
+                &mut stream,
+                "404 Not Found",
+                &[
+                    ("x-error-code", "RepoNotFound".to_owned()),
+                    ("content-length", "0".to_owned()),
+                ],
+                b"",
+            );
+        } else if path == format!("{resolve}model.safetensors") {
+            // LFS files redirect to a CDN.
+            respond(
+                &mut stream,
+                "302 Found",
+                &[
+                    ("location", "/cdn/weights".to_owned()),
+                    (
+                        "x-linked-etag",
+                        format!("\"{}\"", hex(&Sha256::digest(&files.weights))),
+                    ),
+                    ("x-linked-size", files.weights.len().to_string()),
+                    ("content-length", "0".to_owned()),
+                ],
+                b"",
+            );
+        } else if path == "/cdn/weights" {
+            let mut body = files.weights.clone();
+            if files.corrupt {
+                body[0] ^= 0xff;
+            }
+            let from = range.unwrap_or(0);
+            let first_full_request = {
+                let mut log = log.lock().unwrap();
+                let first = !log.dropped_once && from == 0;
+                log.dropped_once = true;
+                first
+            };
+            if first_full_request {
+                // Announce everything, send half, hang up.
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body[..body.len() / 2]);
+                let _ = stream.flush();
+                drop(stream);
+                continue;
+            }
+            if from > 0 {
+                respond(
+                    &mut stream,
+                    "206 Partial Content",
+                    &[
+                        ("content-length", (body.len() - from).to_string()),
+                        (
+                            "content-range",
+                            format!("bytes {from}-{}/{}", body.len() - 1, body.len()),
+                        ),
+                    ],
+                    &body[from..],
+                );
+            } else {
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    &[("content-length", body.len().to_string())],
+                    &body,
+                );
+            }
+        } else if let Some(file) = path.strip_prefix(&resolve) {
+            let body = match file {
+                "config.json" => files.config.clone(),
+                "tokenizer.json" => files.tokenizer.clone(),
+                _ => {
+                    respond(
+                        &mut stream,
+                        "404 Not Found",
+                        &[("content-length", "0".to_owned())],
+                        b"",
+                    );
+                    continue;
+                }
+            };
+            respond(
+                &mut stream,
+                "200 OK",
+                &[
+                    ("etag", format!("\"{}\"", blob_id(&body))),
+                    ("content-length", body.len().to_string()),
+                ],
+                &body,
+            );
+        } else {
+            respond(
+                &mut stream,
+                "404 Not Found",
+                &[("content-length", "0".to_owned())],
+                b"",
+            );
+        }
+    }
+}
+
+fn mock_hub(corrupt: bool) -> MockHub {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let files = Arc::new(Files {
+        config: br#"{"model_type": "llama"}"#.to_vec(),
+        tokenizer: br#"{"model": {}}"#.to_vec(),
+        weights: (0..200_000u32).map(|i| (i % 251) as u8).collect(),
+        corrupt,
+    });
+    let log = Arc::new(Mutex::new(Log::default()));
+    let server_log = Arc::clone(&log);
+    std::thread::spawn(move || serve(listener, files, server_log));
+    MockHub { url, log }
+}
+
+fn temp_cache(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("webslm-pull-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn pulls_needed_files_with_resume_and_reuses_the_cache() {
+    let hub = mock_hub(false);
+    let root = temp_cache("ok");
+    let cache = Cache::new(&root);
+    let token = webslm_hub::Token::new("hf_test");
+    let client = HubClient::new(&hub.url, token);
+    let reference: RepoRef = "Org/Model".parse().unwrap();
+
+    let mut events = Vec::new();
+    let snapshot = pull(&client, &cache, &reference, &mut |e| {
+        let tag = match e {
+            PullEvent::Resolved { .. } => "resolved".to_owned(),
+            PullEvent::Start { file, .. } => format!("start {file}"),
+            PullEvent::Progress { .. } => return,
+            PullEvent::Done { file } => format!("done {file}"),
+            PullEvent::Retry { file, .. } => format!("retry {file}"),
+        };
+        events.push(tag);
+    })
+    .unwrap();
+
+    assert_eq!(snapshot.dir, root.join("Org").join("Model").join(SHA));
+    let names: Vec<&str> = snapshot
+        .manifest
+        .files
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["config.json", "tokenizer.json", "model.safetensors"]
+    );
+    let weights = std::fs::read(snapshot.dir.join("model.safetensors")).unwrap();
+    assert_eq!(weights.len(), 200_000);
+    assert!(
+        events.contains(&"retry model.safetensors".to_owned()),
+        "{events:?}"
+    );
+    assert!(!snapshot.dir.join("model.safetensors.incomplete").exists());
+
+    {
+        let log = hub.log.lock().unwrap();
+        // Only the needed files were requested, and the weights resumed
+        // from where the dropped connection stopped.
+        assert!(
+            log.requests
+                .iter()
+                .all(|(p, _)| !p.contains("onnx") && !p.contains("README"))
+        );
+        assert!(
+            log.requests
+                .iter()
+                .any(|(p, r)| p == "/cdn/weights" && r.as_deref() == Some("100000")),
+            "{:?}",
+            log.requests
+        );
+        // The token is only for huggingface.co.
+        assert!(!log.saw_authorization);
+    }
+
+    // A second pull only asks the API and finds the snapshot.
+    let before = hub.log.lock().unwrap().requests.len();
+    let again = pull(&client, &cache, &reference, &mut |_| {}).unwrap();
+    assert_eq!(again, snapshot);
+    assert_eq!(hub.log.lock().unwrap().requests.len(), before + 1);
+
+    // Offline: the ref recorded by the pull is enough.
+    assert_eq!(resolve_offline(&cache, &reference).unwrap(), snapshot);
+    assert_eq!(cache.read_ref("Org/Model", "main").as_deref(), Some(SHA));
+    let listed = cache.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].bytes() >= 200_000);
+
+    // Unknown repositories are reported as such.
+    let missing: RepoRef = "Org/Missing".parse().unwrap();
+    let err = pull(&client, &cache, &missing, &mut |_| {}).unwrap_err();
+    assert!(matches!(err, HubError::RepoNotFound(_)), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn corrupted_downloads_are_rejected() {
+    let hub = mock_hub(true);
+    let root = temp_cache("corrupt");
+    let cache = Cache::new(&root);
+    let client = HubClient::new(&hub.url, None);
+    let reference: RepoRef = "Org/Model".parse().unwrap();
+    let err = pull(&client, &cache, &reference, &mut |_| {}).unwrap_err();
+    assert!(matches!(err, HubError::Integrity { .. }), "{err}");
+    // Nothing is marked complete, and no partial file is left behind.
+    assert!(cache.snapshot(&reference).is_none());
+    assert!(
+        !root
+            .join("Org/Model")
+            .join(SHA)
+            .join("model.safetensors.incomplete")
+            .exists()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -17,4 +17,7 @@ apps/demo/public/coi-serviceworker.min.js
 .DS_Store
 
 # Downloaded model fixtures
-/fixtures/cache/
+/fixtures/cache
+
+# Release binaries staged for the Docker image (release workflow)
+/docker-bin/

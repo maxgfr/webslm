@@ -1,9 +1,13 @@
 //! CPU backend.
 //!
-//! Scalar f32 kernels, single-threaded, identical on native targets and
+//! Scalar f32 kernels, identical on native targets and
 //! `wasm32-unknown-unknown`. Weights stay in their load format (F32, F16,
 //! BF16, Q8_0 or Q4_0) and are expanded block by block inside the matmul.
-//! wasm SIMD128 kernels and optional threads come in a later milestone.
+//!
+//! On native targets, matmul rows and attention heads are split across a
+//! rayon pool ([`parallel`]); results are bit-identical for any thread count.
+//! `wasm32` stays single-threaded. wasm SIMD128 kernels and wasm threads come
+//! in a later milestone.
 
 use std::future::{Future, ready};
 use std::sync::Arc;
@@ -12,6 +16,11 @@ use webslm_core::{HostWeight, WeightFormat};
 use webslm_ops::{AttentionParams, Backend, Rope, Shape};
 
 pub mod kernels;
+pub mod parallel;
+
+pub use parallel::num_threads;
+#[cfg(not(target_arch = "wasm32"))]
+pub use parallel::set_num_threads;
 
 /// Whether this build was compiled with wasm SIMD128 enabled.
 ///
@@ -27,6 +36,10 @@ pub enum CpuError {
     /// Operands have incompatible shapes, or an index is out of range.
     #[error("{op}: {detail}")]
     Shape { op: &'static str, detail: String },
+
+    /// The thread pool cannot be configured.
+    #[error("thread pool: {0}")]
+    ThreadPool(String),
 }
 
 fn shape_error(op: &'static str, detail: impl Into<String>) -> CpuError {
@@ -384,28 +397,36 @@ impl Backend for CpuBackend {
         }
         let group = h / kvh;
         let width = cache.width;
-        let mut out = vec![0f32; m * h * d];
-        let mut scores = Vec::with_capacity(cache.len());
-        for i in 0..m {
-            let pos = p.start_pos + i;
-            let lo = p.sliding_window.map_or(0, |w| (pos + 1).saturating_sub(w));
-            for head in 0..h {
+        // Heads are independent: each one is computed whole by one thread
+        // into its own `[m, d]` block, then interleaved into `[m, h * d]`.
+        let mut by_head = vec![0f32; h * m * d];
+        let work_per_head = m * cache.len() * d * 2;
+        parallel::for_each_chunk(&mut by_head, m * d, work_per_head, |first, chunk| {
+            let mut scores = Vec::with_capacity(cache.len());
+            for (head, block) in (first..).zip(chunk.chunks_exact_mut(m * d)) {
                 let kv = head / group;
-                let qrow = &q.data[i * h * d + head * d..][..d];
-                scores.clear();
-                scores.extend(
-                    (lo..=pos).map(|j| {
+                for (i, orow) in block.chunks_exact_mut(d).enumerate() {
+                    let pos = p.start_pos + i;
+                    let lo = p.sliding_window.map_or(0, |w| (pos + 1).saturating_sub(w));
+                    let qrow = &q.data[i * h * d + head * d..][..d];
+                    scores.clear();
+                    scores.extend((lo..=pos).map(|j| {
                         kernels::dot(qrow, &cache.keys[j * width + kv * d..][..d]) * p.scale
-                    }),
-                );
-                kernels::softmax_in_place(&mut scores);
-                let orow = &mut out[i * h * d + head * d..][..d];
-                for (j, &weight) in (lo..=pos).zip(&scores) {
-                    let vrow = &cache.values[j * width + kv * d..][..d];
-                    for (o, &v) in orow.iter_mut().zip(vrow) {
-                        *o += weight * v;
+                    }));
+                    kernels::softmax_in_place(&mut scores);
+                    for (j, &weight) in (lo..=pos).zip(&scores) {
+                        let vrow = &cache.values[j * width + kv * d..][..d];
+                        for (o, &v) in orow.iter_mut().zip(vrow) {
+                            *o += weight * v;
+                        }
                     }
                 }
+            }
+        });
+        let mut out = vec![0f32; m * h * d];
+        for (head, block) in by_head.chunks_exact(m * d).enumerate() {
+            for (i, row) in block.chunks_exact(d).enumerate() {
+                out[i * h * d + head * d..][..d].copy_from_slice(row);
             }
         }
         Ok(CpuTensor::new(out, [m, h * d]))
@@ -542,5 +563,44 @@ mod tests {
     #[test]
     fn simd128_matches_target() {
         assert_eq!(simd128_enabled(), cfg!(target_arch = "wasm32"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn attention_is_bit_identical_for_any_thread_count() {
+        use webslm_ops::conformance::random;
+        let b = CpuBackend;
+        let (h, kvh, d, len) = (12, 4, 64, 300);
+        let mut cache = b.kv_cache(kvh, d, 512).unwrap();
+        let k = b
+            .tensor(&random(len * kvh * d, 3, 1.0), [len, kvh * d])
+            .unwrap();
+        let v = b
+            .tensor(&random(len * kvh * d, 4, 1.0), [len, kvh * d])
+            .unwrap();
+        b.kv_append(&mut cache, &k, &v).unwrap();
+        for (m, window) in [(1, None), (5, None), (5, Some(64))] {
+            let q = b.tensor(&random(m * h * d, 5, 1.0), [m, h * d]).unwrap();
+            let params = AttentionParams {
+                num_heads: h,
+                num_kv_heads: kvh,
+                head_dim: d,
+                scale: 0.125,
+                start_pos: len - m,
+                sliding_window: window,
+            };
+            let run = |threads: usize| {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let out = pool.install(|| b.attention(&q, &cache, &params).unwrap());
+                out.data().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            let single = run(1);
+            for threads in [2, 3, 4, 8] {
+                assert_eq!(run(threads), single, "m = {m}, {threads} threads");
+            }
+        }
     }
 }
