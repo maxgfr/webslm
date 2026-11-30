@@ -96,6 +96,9 @@ describe.skipIf(!ready)("SmolLM2-135M in wasm (Node)", () => {
       hasChatTemplate: true,
       stopTokens: [2],
     });
+    // `device: "auto"` with a 135M model: WebGPU is wanted but Node has
+    // none, so the engine says why it runs on the CPU.
+    expect(info.deviceNote).toMatch(/WebGPU unavailable/);
     // Its generation_config.json sets no sampling defaults.
     expect(info.generationConfig).toEqual({});
     const weights = info.files.find((f) => f.file === "model.safetensors");

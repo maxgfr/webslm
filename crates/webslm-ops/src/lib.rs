@@ -254,6 +254,115 @@ pub trait Backend {
         len: usize,
     ) -> Result<Self::Tensor, Self::Error>;
 
+    // ---- Fusions ---------------------------------------------------------
+    //
+    // Optional: the defaults compose the ops above, with the same results;
+    // a backend overrides them to save kernel launches and memory traffic
+    // (the GPU backend fuses them on the decode path).
+
+    /// `rms_norm(x, weight, eps, unit_offset) · Wᵀ`.
+    fn rms_norm_matmul(
+        &self,
+        x: &Self::Tensor,
+        weight: &Self::Tensor,
+        eps: f32,
+        unit_offset: bool,
+        w: &Self::Weight,
+    ) -> Result<Self::Tensor, Self::Error> {
+        let normed = self.rms_norm(x, weight, eps, unit_offset)?;
+        self.matmul(&normed, w)
+    }
+
+    /// `residual + x · Wᵀ` (a projection followed by its residual
+    /// connection).
+    fn matmul_add(
+        &self,
+        x: &Self::Tensor,
+        w: &Self::Weight,
+        residual: &Self::Tensor,
+    ) -> Result<Self::Tensor, Self::Error> {
+        let y = self.matmul(x, w)?;
+        self.add(residual, &y)
+    }
+
+    /// `residual + (silu(gate) ⊙ up) · Wᵀ`: the second half of a SwiGLU
+    /// feed-forward block with its residual connection.
+    fn swiglu_matmul_add(
+        &self,
+        gate: &Self::Tensor,
+        up: &Self::Tensor,
+        w: &Self::Weight,
+        residual: &Self::Tensor,
+    ) -> Result<Self::Tensor, Self::Error> {
+        let h = self.swiglu(gate, up)?;
+        self.matmul_add(&h, w, residual)
+    }
+
+    /// Prepares the inputs of [`Backend::attention`] for `m` new positions:
+    /// RMSNorm of each head of `q` and `k` when `head_norms` is given (the
+    /// query and key norm weights, `[1, head_dim]`, and epsilon; Qwen3,
+    /// LFM2), RoPE of both at `positions`, then
+    /// [`kv_append`](Backend::kv_append) of the keys and `v`. Returns the
+    /// rotated queries.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_inputs(
+        &self,
+        q: &Self::Tensor,
+        k: &Self::Tensor,
+        v: &Self::Tensor,
+        head_norms: Option<(&Self::Tensor, &Self::Tensor, f32)>,
+        positions: &[u32],
+        rope: &Rope,
+        cache: &mut Self::KvCache,
+    ) -> Result<Self::Tensor, Self::Error> {
+        let (q, k) = match head_norms {
+            Some((qn, kn, eps)) => (
+                self.rms_norm(q, qn, eps, false)?,
+                self.rms_norm(k, kn, eps, false)?,
+            ),
+            None => (q.clone(), k.clone()),
+        };
+        let q = self.rope(&q, positions, rope)?;
+        let k = self.rope(&k, positions, rope)?;
+        self.kv_append(cache, &k, v)?;
+        Ok(q)
+    }
+
+    /// LFM2's gated short convolution: `c ⊙ causal_conv1d(b ⊙ x)`, all
+    /// three inputs `[m, channels]`; the history holds past `b ⊙ x` rows.
+    fn gated_conv1d(
+        &self,
+        b: &Self::Tensor,
+        c: &Self::Tensor,
+        x: &Self::Tensor,
+        weight: &Self::Tensor,
+        bias: Option<&Self::Tensor>,
+        state: &mut Self::ConvState,
+    ) -> Result<Self::Tensor, Self::Error> {
+        let bx = self.mul(b, x)?;
+        let conv = self.causal_conv1d(&bx, weight, bias, state)?;
+        self.mul(c, &conv)
+    }
+
+    /// The `k` largest values of each row of `x` with their column indices,
+    /// sorted by decreasing value, ties broken by the smaller index (like
+    /// `torch.argmax` for `k = 1`); NaN is never selected, so a row yields
+    /// at most `min(k, cols)` entries.
+    ///
+    /// Greedy and top-k sampling only need these, and a GPU backend can
+    /// compute them without reading a whole vocabulary of logits back. The
+    /// default reads `x` and selects on the host
+    /// ([`reference::top_k`](crate::reference::top_k)).
+    fn top_k(
+        &self,
+        x: &Self::Tensor,
+        k: usize,
+    ) -> impl Future<Output = Result<Vec<Vec<(u32, f32)>>, Self::Error>> {
+        let cols = self.shape(x)[1];
+        let values = self.read(x);
+        async move { Ok(reference::top_k(&values.await?, cols, k)) }
+    }
+
     /// Splits `x` along columns into consecutive pieces of the given widths
     /// (which must sum to `cols`).
     fn split_cols(

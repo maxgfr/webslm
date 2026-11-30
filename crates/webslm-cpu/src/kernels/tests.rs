@@ -281,7 +281,8 @@ fn quantized_dot_stays_within_the_activation_rounding_bound() {
 
 /// The matmul driver with every table, every format, decode and prefill:
 /// bit-identical to the scalar table where the table is unfused or the
-/// format is quantized.
+/// format has an integer panel (Q8_0, Q4_0); the other 4-bit formats are
+/// expanded to f32 rows and follow the f32 panel.
 #[test]
 fn matmul_matches_the_scalar_table() {
     let (n, k) = (37, 96);
@@ -294,7 +295,7 @@ fn matmul_matches_the_scalar_table() {
             for t in tables() {
                 let got = matmul(t, &x, m, &host);
                 let what = format!("{format} m={m}");
-                if format.is_block_quantized() {
+                if matches!(format, WeightFormat::Q8_0 | WeightFormat::Q4_0) {
                     assert_eq!(bits(&got), bits(&expected), "{} {what}", t.isa);
                 } else {
                     check_f32(t, &what, &got, &expected);

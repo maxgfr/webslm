@@ -277,7 +277,7 @@ mod tests {
             panic!("not run")
         };
         assert_eq!(run.repo, "Qwen/Qwen3-0.6B");
-        assert_eq!(run.generation.quant, WeightFormat::Q4_0);
+        assert_eq!(run.generation.quant, WeightFormat::Q4);
         assert_eq!(run.generation.max_tokens, 8);
         assert_eq!(run.generation.temperature, Some(0.7));
         let kwargs = run.generation.template_kwargs();

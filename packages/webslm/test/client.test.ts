@@ -283,14 +283,10 @@ describe("sources and devices", () => {
   });
 
   it("resolves devices", () => {
-    expect(resolveDevice(undefined)).toBe("cpu");
-    expect(resolveDevice("auto")).toBe("cpu");
+    expect(resolveDevice(undefined)).toBe("auto");
+    expect(resolveDevice("auto")).toBe("auto");
     expect(resolveDevice("cpu")).toBe("cpu");
-    expect(() => resolveDevice("webgpu")).toThrow(/not yet available/);
-    try {
-      resolveDevice("webgpu");
-    } catch (error) {
-      expect(error).toMatchObject({ code: "UNSUPPORTED_DEVICE" });
-    }
+    expect(resolveDevice("webgpu")).toBe("webgpu");
+    expect(() => resolveDevice("tpu" as "cpu")).toThrow(WebslmError);
   });
 });

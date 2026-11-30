@@ -1,7 +1,8 @@
 //! CPU backend.
 //!
-//! f32 activations; weights stay in their load format (F32, F16, BF16, Q8_0
-//! or Q4_0). Hot ops run through a kernel table chosen once per instruction
+//! f32 activations; weights stay in their load format (F32, F16, BF16, Q8_0,
+//! Q4_0, or the other 4-bit formats, expanded to f32 rows inside the
+//! matmul). Hot ops run through a kernel table chosen once per instruction
 //! set ([`Isa`]): portable scalar code, NEON (with `dotprod` and `i8mm`),
 //! AVX2 (with AVX-VNNI or AVX-512 VNNI), or WebAssembly SIMD128 and relaxed
 //! SIMD. Quantized weights are multiplied against activations quantized once

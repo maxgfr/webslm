@@ -16,7 +16,7 @@ This runs as is in a browser bundle, a plain Node 20+ script or Bun. The first c
 
 No conversion step, no custom format: webslm reads `config.json`, `tokenizer.json` and `*.safetensors` from the Hub, streaming weights with HTTP Range requests.
 
-**Status: early development.** The engine runs SmolLM2, Qwen2/Qwen3 and LFM2.5 on the CPU, natively (multithreaded) and in the browser through WebAssembly, matching the `transformers` reference (golden tests). The `webslm` and `webslm-react` npm packages wrap it in a worker with an offline cache; the `webslm` command-line tool searches, downloads and runs models and serves them over an OpenAI-compatible API. The CPU kernels use NEON, AVX2 and WebAssembly SIMD (relaxed SIMD and Web Worker threads where the browser allows); WebGPU comes next. Demo: <https://maxgfr.github.io/webslm/>.
+**Status: early development.** The engine runs SmolLM2, Qwen2/Qwen3 and LFM2.5 on WebGPU (in the browser, and natively on Metal, Vulkan or DX12) and on the CPU, natively (multithreaded) and in the browser through WebAssembly, matching the `transformers` reference on both backends (golden tests). The `webslm` and `webslm-react` npm packages wrap it in a worker with an offline cache; the `webslm` command-line tool searches, downloads and runs models and serves them over an OpenAI-compatible API. The CPU kernels use NEON, AVX2 and WebAssembly SIMD (relaxed SIMD and Web Worker threads where the browser allows). Demo: <https://maxgfr.github.io/webslm/>.
 
 ## Command-line tool
 
@@ -59,7 +59,7 @@ webslm chat LiquidAI/LFM2.5-350M       # interactive; /reset clears the history,
 webslm run ./my-checkpoint "Hello"     # a local directory works anywhere a repo id does
 ```
 
-`run` streams the answer to stdout and prints load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults come from the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `q8` (default), `q4`, `f32`, `f16` or `bf16`. Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `lfm2`.
+`run` streams the answer to stdout and prints load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults come from the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `q8` (default), `q4` (4-bit blocks of 16 values; `q4_0`, `q4_1` and `q4_k` select ggml's formats), `f32`, `f16` or `bf16`. Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `lfm2`.
 
 ### OpenAI-compatible server
 
@@ -177,11 +177,15 @@ crates/webslm-cli    the `webslm` command-line tool and OpenAI-compatible server
 xtask                build automation (`cargo xtask build-wasm`, `fixtures`, `test-wasm`, `parity`, `bench`)
 ```
 
-The engine runs in a Web Worker, on the CPU backend today (`device: "auto"` resolves to it; `"webgpu"` reports that it is not available yet). Once the WebGPU backend lands, `"auto"` will pick it when an adapter is available.
+The engine runs in a Web Worker. `device: "auto"` (the default) runs models above ~100M parameters on WebGPU when an adapter is available and smaller ones on the CPU backend; `"webgpu"` falls back to the CPU, with the reason in `ModelInfo.deviceNote`, when no GPU device can be created.
+
+## WebGPU backend
+
+The WebGPU backend (`crates/webslm-gpu`, on `wgpu`: the browser's WebGPU, natively Metal, Vulkan or DX12) runs the same model code as the CPU backend. Ops record compute passes into one command encoder and only reading a result submits; greedy and top-k sampling pick the next token on the GPU, so a decode step reads back a few bytes instead of the vocabulary's logits. Weights stay in their load format (f32, f16, bf16, Q8_0 and the 4-bit formats) and are decoded in registers by the WGSL kernels, which accumulate in f32; matrices larger than one storage binding (Qwen3's 151936 x 1024 embedding) are split by rows. Decode uses matrix-vector kernels fused with the RMSNorm before them and the residual add after them, a single projection for query, key and value (and for gate and up), and split-K flash attention; prefill uses tiled matrix products. On an Apple M5 (Metal), Qwen3-0.6B in Q8 prefills about 1,100 tokens/s and decodes about 90 tokens/s; in Chrome, about 80 tokens/s.
 
 ## CPU backend
 
-The CPU kernels come in one set per instruction set, chosen once at startup: NEON (with `dotprod`, and `i8mm` for prompt processing) and AVX2 (with AVX-VNNI or AVX-512 VNNI) natively, detected at run time; SIMD128 and relaxed SIMD in WebAssembly; a portable scalar set that defines the results. Quantized weights are multiplied against activations quantized once per matmul (14-bit for Q8, 8-bit for Q4) with exact integer dot products, so Q8 keeps the accuracy of f32 activations.
+The CPU kernels come in one set per instruction set, chosen once at startup: NEON (with `dotprod`, and `i8mm` for prompt processing) and AVX2 (with AVX-VNNI or AVX-512 VNNI) natively, detected at run time; SIMD128 and relaxed SIMD in WebAssembly; a portable scalar set that defines the results. Quantized weights are multiplied against activations quantized once per matmul (14-bit for Q8, 8-bit for Q4_0) with exact integer dot products, so Q8 keeps the accuracy of f32 activations; the other 4-bit formats (`q4` included) are expanded to f32 rows for now.
 
 The `webslm` package ships three WebAssembly builds and picks one at run time (`model.info().cpu` reports it):
 

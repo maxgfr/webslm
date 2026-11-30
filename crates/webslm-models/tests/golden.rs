@@ -14,6 +14,15 @@
 //! differences are a few 1e-5 on logits of magnitude 10 to 30 (see the
 //! reported maxima), far from what a wrong kernel produces (> 0.1).
 //!
+//! Every model runs on both backends: the CPU backend and, when a GPU
+//! adapter exists, the WebGPU backend (`*_gpu` tests, skipped without a
+//! GPU). Both are held to the same bars: the GPU also accumulates in f32,
+//! in other orders (tiled and split-K reductions), with differences of the
+//! same order as the CPU's. `cpu_gpu_agree` tests also compare the two
+//! backends directly, position by position, on the same F32 weights (on
+//! Q8_0 weights the CPU quantizes activations and the GPU does not, so only
+//! the golden bars apply there).
+//!
 //! Run with `cargo test --release -p webslm-models --test golden -- --nocapture`
 //! to see the per-model report.
 
@@ -26,7 +35,10 @@ use serde::Deserialize;
 use webslm_core::sampling::argmax;
 use webslm_core::{ChatMessage, LocalDirSource, WeightFormat};
 use webslm_cpu::CpuBackend;
+#[cfg(not(target_arch = "wasm32"))]
+use webslm_gpu::GpuBackend;
 use webslm_models::{ForwardOptions, LanguageModel, LoadOptions, Logits};
+use webslm_ops::Backend;
 
 const ATOL: f32 = 1e-3;
 const RTOL: f32 = 1e-4;
@@ -91,36 +103,85 @@ struct CaseReport {
     hidden_rel_diff: Option<(f32, f32)>,
 }
 
-/// Loads `model` with `format` and compares it with its golden file.
-/// Returns `None` when the checkpoint is not downloaded.
-fn compare(model: &str, format: WeightFormat) -> Option<Vec<CaseReport>> {
+/// The backends a golden test can run on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum On {
+    Cpu,
+    Gpu,
+}
+
+fn golden(model: &str) -> Golden {
     let golden_path = root().join("fixtures/golden").join(format!("{model}.json"));
-    let golden: Golden = serde_json::from_slice(&std::fs::read(&golden_path).expect("golden file"))
-        .expect("golden JSON");
+    serde_json::from_slice(&std::fs::read(&golden_path).expect("golden file")).expect("golden JSON")
+}
+
+/// The checkpoint directory of `model`, if downloaded.
+fn checkpoint(model: &str, golden: &Golden) -> Option<PathBuf> {
     let dir = root()
         .join("fixtures/cache")
         .join(golden.repo.replace('/', "__"));
-    if !dir.join("config.json").exists() {
+    if dir.join("config.json").exists() {
+        Some(dir)
+    } else {
         eprintln!(
-            "SKIPPED {model} ({format}): checkpoint not found in {}; run `cargo xtask fixtures --models {model}`",
+            "SKIPPED {model}: checkpoint not found in {}; run `cargo xtask fixtures --models {model}`",
             dir.display()
         );
-        return None;
+        None
     }
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+fn gpu_backend() -> Option<GpuBackend> {
+    match block_on(GpuBackend::new()) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            eprintln!("SKIPPED: no GPU ({e})");
+            None
+        }
+    }
+}
+
+fn load<B: Backend>(dir: &PathBuf, backend: B, format: WeightFormat) -> Rc<LanguageModel<B>> {
     let options = LoadOptions {
         weight_format: format,
         context_length: Some(256),
         ..LoadOptions::default()
     };
-    let lm = Rc::new(
+    Rc::new(
         block_on(LanguageModel::load(
-            LocalDirSource::new(&dir),
-            CpuBackend,
+            LocalDirSource::new(dir),
+            backend,
             &options,
         ))
         .expect("load model"),
-    );
+    )
+}
+
+/// Loads `model` with `format` on `on` and compares it with its golden
+/// file. Returns `None` when the checkpoint is not downloaded, or when `on`
+/// is the GPU and there is none.
+fn compare(model: &str, format: WeightFormat, on: On) -> Option<Vec<CaseReport>> {
+    let golden = golden(model);
+    let dir = checkpoint(model, &golden)?;
+    Some(match on {
+        On::Cpu => compare_on(model, format, &golden, load(&dir, CpuBackend, format)),
+        #[cfg(not(target_arch = "wasm32"))]
+        On::Gpu => compare_on(model, format, &golden, load(&dir, gpu_backend()?, format)),
+        // The GPU backend is native-only in the wasm32 test builds.
+        #[cfg(target_arch = "wasm32")]
+        On::Gpu => return None,
+    })
+}
+
+fn compare_on<B: Backend>(
+    model: &str,
+    format: WeightFormat,
+    golden: &Golden,
+    lm: Rc<LanguageModel<B>>,
+) -> Vec<CaseReport> {
+    let backend = lm.model.backend().name();
 
     let mut reports = Vec::new();
     for case in &golden.cases {
@@ -229,7 +290,7 @@ fn compare(model: &str, format: WeightFormat) -> Option<Vec<CaseReport>> {
 
     for r in &reports {
         eprintln!(
-            "REPORT {model} {format} {:<10} max|Δlogit|={:.2e} top20_ids_equal={} argmax_in_top5={} position_argmax={}/{}{} greedy={}/32{}",
+            "REPORT {model} {format} {backend:<6} {:<10} max|Δlogit|={:.2e} top20_ids_equal={} argmax_in_top5={} position_argmax={}/{}{} greedy={}/32{}",
             r.name,
             r.max_logit_diff,
             r.top20_ids_equal,
@@ -245,7 +306,7 @@ fn compare(model: &str, format: WeightFormat) -> Option<Vec<CaseReport>> {
                 .unwrap_or_default()
         );
     }
-    Some(reports)
+    reports
 }
 
 /// The top ids agree when they are the same list, allowing neighbours whose
@@ -276,8 +337,8 @@ fn top_ids_agree(ours: &[u32], reference: &[(u32, f32)]) -> bool {
         })
 }
 
-fn assert_f32(model: &str) {
-    let Some(reports) = compare(model, WeightFormat::F32) else {
+fn assert_f32(model: &str, on: On) {
+    let Some(reports) = compare(model, WeightFormat::F32, on) else {
         return;
     };
     for r in reports {
@@ -305,8 +366,8 @@ fn assert_f32(model: &str) {
     }
 }
 
-fn assert_q8(model: &str) {
-    let Some(reports) = compare(model, WeightFormat::Q8_0) else {
+fn assert_q8(model: &str, on: On) {
+    let Some(reports) = compare(model, WeightFormat::Q8_0, on) else {
         return;
     };
     for r in reports {
@@ -323,52 +384,164 @@ fn assert_q8(model: &str) {
     }
 }
 
-fn report_q4(model: &str) {
-    // Q4_0 changes the model too much for token-exact agreement: report only.
-    compare(model, WeightFormat::Q4_0);
+fn report_q4(model: &str, format: WeightFormat, on: On) {
+    // 4-bit formats change the model too much for token-exact agreement:
+    // report only (perplexity is measured by `examples/quant_study.rs`).
+    compare(model, format, on);
 }
 
-#[test]
-fn smollm2_f32() {
-    assert_f32("smollm2");
+/// CPU and GPU on the same F32 weights: logits of every prompt position
+/// and the greedy continuation must agree. Both accumulate in f32 in
+/// different orders (and the CPU may fuse multiply-adds), so logits differ
+/// by about `1e-5` relative to the largest logit; the bound is `1e-4`, and
+/// a position whose argmax differs must be a near-tie.
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_backends_agree(model: &str) {
+    let golden = golden(model);
+    let Some(dir) = checkpoint(model, &golden) else {
+        return;
+    };
+    let Some(gpu) = gpu_backend() else {
+        return;
+    };
+    // One model in memory at a time.
+    let cpu_runs = run_cases(&golden, &load(&dir, CpuBackend, WeightFormat::F32));
+    let gpu_runs = run_cases(&golden, &load(&dir, gpu, WeightFormat::F32));
+    for (case, ((cpu_logits, cpu_greedy), (gpu_logits, gpu_greedy))) in
+        golden.cases.iter().zip(cpu_runs.iter().zip(&gpu_runs))
+    {
+        let vocab = cpu_logits.len() / case.input_ids.len();
+        let mut max_rel = 0f32;
+        let mut argmax_mismatches = 0;
+        for (c, g) in cpu_logits
+            .chunks_exact(vocab)
+            .zip(gpu_logits.chunks_exact(vocab))
+        {
+            let scale = c.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (a, b) in c.iter().zip(g) {
+                max_rel = max_rel.max((a - b).abs() / scale);
+            }
+            let (ca, ga) = (argmax(c), argmax(g));
+            if ca != ga {
+                let gap = (c[ca as usize] - c[ga as usize]).abs();
+                assert!(
+                    gap <= 1e-3 * scale,
+                    "{model}/{}: argmax {ca} vs {ga} with a margin of {gap}",
+                    case.name
+                );
+                argmax_mismatches += 1;
+            }
+        }
+        let same_greedy = cpu_greedy
+            .iter()
+            .zip(gpu_greedy)
+            .take_while(|(a, b)| a == b)
+            .count();
+        eprintln!(
+            "REPORT {model} cpu-vs-gpu f32 {:<10} max|Δlogit|/max|logit|={max_rel:.1e} argmax mismatches={argmax_mismatches}/{} greedy agree={same_greedy}/{}",
+            case.name,
+            case.input_ids.len(),
+            cpu_greedy.len()
+        );
+        assert!(
+            max_rel <= 1e-4,
+            "{model}/{}: logits differ by {max_rel:.2e}",
+            case.name
+        );
+        assert!(
+            same_greedy == 32,
+            "{model}/{}: CPU and GPU greedy agree on {same_greedy} tokens",
+            case.name
+        );
+    }
 }
 
-#[test]
-fn smollm2_q8() {
-    assert_q8("smollm2");
+/// Prefill logits of every position and 32 greedy tokens, per case.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_cases<B: Backend>(golden: &Golden, lm: &LanguageModel<B>) -> Vec<(Vec<f32>, Vec<u32>)> {
+    golden
+        .cases
+        .iter()
+        .map(|case| {
+            let mut state = lm.model.new_state().expect("state");
+            let options = ForwardOptions {
+                logits: Logits::All,
+                hidden_states: Vec::new(),
+            };
+            let all = block_on(
+                lm.model
+                    .forward_with(&mut state, &case.input_ids, 0, &options),
+            )
+            .expect("prefill")
+            .logits
+            .expect("logits");
+            let vocab = lm.model.vocab_size();
+            let mut logits = all[all.len() - vocab..].to_vec();
+            let mut greedy = Vec::new();
+            for step in 0..32 {
+                let token = argmax(&logits);
+                greedy.push(token);
+                if step + 1 < 32 {
+                    let pos = state.len();
+                    logits = block_on(lm.model.forward(&mut state, &[token], pos)).expect("decode");
+                }
+            }
+            (all, greedy)
+        })
+        .collect()
 }
 
-#[test]
-fn smollm2_q4() {
-    report_q4("smollm2");
+macro_rules! golden_tests {
+    ($($model:ident),*) => {
+        $(
+            mod $model {
+                use super::*;
+
+                #[test]
+                fn f32() {
+                    assert_f32(stringify!($model), On::Cpu);
+                }
+
+                #[test]
+                fn q8() {
+                    assert_q8(stringify!($model), On::Cpu);
+                }
+
+                #[test]
+                fn q4() {
+                    for format in [WeightFormat::Q4_0, WeightFormat::Q4_K, WeightFormat::Q4] {
+                        report_q4(stringify!($model), format, On::Cpu);
+                    }
+                }
+
+                #[test]
+                #[cfg(not(target_arch = "wasm32"))]
+                fn f32_gpu() {
+                    assert_f32(stringify!($model), On::Gpu);
+                }
+
+                #[test]
+                #[cfg(not(target_arch = "wasm32"))]
+                fn q8_gpu() {
+                    assert_q8(stringify!($model), On::Gpu);
+                }
+
+                #[test]
+                #[cfg(not(target_arch = "wasm32"))]
+                fn q4_gpu() {
+                    for format in [WeightFormat::Q4_0, WeightFormat::Q4_K, WeightFormat::Q4] {
+                        report_q4(stringify!($model), format, On::Gpu);
+                    }
+                }
+
+                #[test]
+                #[cfg(not(target_arch = "wasm32"))]
+                fn cpu_gpu_agree() {
+                    assert_backends_agree(stringify!($model));
+                }
+            }
+        )*
+    };
 }
 
-#[test]
-fn qwen3_f32() {
-    assert_f32("qwen3");
-}
-
-#[test]
-fn qwen3_q8() {
-    assert_q8("qwen3");
-}
-
-#[test]
-fn qwen3_q4() {
-    report_q4("qwen3");
-}
-
-#[test]
-fn lfm2_f32() {
-    assert_f32("lfm2");
-}
-
-#[test]
-fn lfm2_q8() {
-    assert_q8("lfm2");
-}
-
-#[test]
-fn lfm2_q4() {
-    report_q4("lfm2");
-}
+golden_tests!(smollm2, qwen3, lfm2);

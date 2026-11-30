@@ -14,7 +14,7 @@ use crate::error::BindingError;
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LoadOptionsJs {
-    /// `"q8"` (default), `"q4"`, `"f32"`, `"f16"` or `"bf16"`.
+    /// `"q8"` (default), `"q4"`, `"q4_0"`, `"f32"`, `"f16"` or `"bf16"`.
     pub format: Option<String>,
     /// Largest number of positions a session holds.
     pub context_length: Option<usize>,
@@ -22,11 +22,34 @@ pub struct LoadOptionsJs {
     /// build (see `webslm_cpu`).
     #[serde(default)]
     pub deterministic: bool,
+    /// `"cpu"` (default), `"webgpu"` or `"auto"`.
+    pub device: Option<String>,
+}
+
+/// Where a model runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Device {
+    Cpu,
+    WebGpu,
+    /// WebGPU for models above a size threshold when an adapter exists.
+    Auto,
 }
 
 impl LoadOptionsJs {
     pub fn parse(json: &str) -> Result<Self, BindingError> {
         parse_json(json, "load options")
+    }
+
+    /// The requested device.
+    pub fn device(&self) -> Result<Device, BindingError> {
+        match self.device.as_deref() {
+            None | Some("cpu") => Ok(Device::Cpu),
+            Some("webgpu") => Ok(Device::WebGpu),
+            Some("auto") => Ok(Device::Auto),
+            Some(other) => Err(BindingError::invalid_argument(format!(
+                "device `{other}` (expected cpu, webgpu or auto)"
+            ))),
+        }
     }
 
     pub fn to_load_options(&self) -> Result<LoadOptions, BindingError> {
@@ -245,7 +268,7 @@ mod tests {
             .unwrap()
             .to_load_options()
             .unwrap();
-        assert_eq!(o.weight_format, WeightFormat::Q4_0);
+        assert_eq!(o.weight_format, WeightFormat::Q4);
         assert_eq!(o.context_length, Some(512));
         assert!(!o.deterministic);
         let o = LoadOptionsJs::parse(r#"{"deterministic":true}"#)
@@ -253,6 +276,11 @@ mod tests {
             .to_load_options()
             .unwrap();
         assert!(o.deterministic);
+        let device = |json: &str| LoadOptionsJs::parse(json).unwrap().device();
+        assert_eq!(device("{}").unwrap(), Device::Cpu);
+        assert_eq!(device(r#"{"device":"webgpu"}"#).unwrap(), Device::WebGpu);
+        assert_eq!(device(r#"{"device":"auto"}"#).unwrap(), Device::Auto);
+        assert!(device(r#"{"device":"tpu"}"#).is_err());
         assert!(
             LoadOptionsJs::parse(r#"{"format":"q3"}"#)
                 .unwrap()

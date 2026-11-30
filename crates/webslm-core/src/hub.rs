@@ -371,19 +371,20 @@ fn dtype_bytes(dtype: &str) -> u64 {
 
 /// Estimated resident memory, in bytes, of a model with `parameters`
 /// parameters loaded in `format`: the converted weights (with the embedding
-/// and output matrices kept in Q8_0 when loading in Q4_0, as the engine
+/// and output matrices kept in Q8_0 when loading in 4 bits, as the engine
 /// does) plus 10% and 64 MiB for activations, tokenizer and runtime. The
 /// KV cache comes on top and grows with the context.
 pub fn estimate_memory(parameters: u64, format: WeightFormat) -> u64 {
     // Bytes per value times 32: Q8_0 blocks are 34 bytes per 32 values,
-    // Q4_0 blocks 18 bytes.
+    // Q4_0 and Q4_K 18 bytes, Q4_1 and Q4_0_16 20 bytes.
     let per_32 = match format {
         WeightFormat::F32 => 128,
         WeightFormat::F16 | WeightFormat::BF16 => 64,
         WeightFormat::Q8_0 => 34,
         // Embeddings and the head (often a sixth of a small model) stay in
-        // Q8_0: count 20 bytes per 32 values on average.
-        WeightFormat::Q4_0 => 20,
+        // Q8_0: count 2 more bytes per 32 values on average.
+        WeightFormat::Q4_0 | WeightFormat::Q4_K => 20,
+        WeightFormat::Q4_1 | WeightFormat::Q4_0_16 => 22,
     };
     let weights = parameters.saturating_mul(per_32) / 32;
     weights + weights / 10 + (64 << 20)

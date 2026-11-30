@@ -341,10 +341,12 @@ function ModelDetails({ info }: { readonly info: ModelInfo }) {
         </p>
       )}
       <p className="muted small">
-        {info.cpu === undefined || info.cpu.threads === 1
-          ? "Runs on one CPU thread through WebAssembly."
-          : `Runs on ${info.cpu.threads} CPU threads through WebAssembly.`}{" "}
-        A WebGPU backend comes in a later release.
+        {info.device === "webgpu"
+          ? "Runs on this device's GPU through WebGPU."
+          : info.cpu === undefined || info.cpu.threads === 1
+            ? "Runs on one CPU thread through WebAssembly."
+            : `Runs on ${info.cpu.threads} CPU threads through WebAssembly.`}
+        {info.deviceNote === undefined ? "" : ` ${info.deviceNote}.`}
       </p>
     </section>
   );

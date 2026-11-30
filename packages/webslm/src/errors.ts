@@ -12,7 +12,7 @@ export type WebslmErrorCode =
   | "NETWORK"
   /** The checkpoint's architecture (or format) is not supported by this build. */
   | "UNSUPPORTED_MODEL"
-  /** The requested device is not available (WebGPU is not implemented yet). */
+  /** The requested device is not available. */
   | "UNSUPPORTED_DEVICE"
   /** Malformed checkpoint files (config, safetensors header, tokenizer...). */
   | "INVALID_CHECKPOINT"

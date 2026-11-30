@@ -67,12 +67,29 @@ pub async fn run<B: Backend>(backend: &B) -> Result<(), String> {
     check_attention(backend).await?;
     check_conv(backend).await?;
     check_slicing(backend).await?;
+    check_top_k(backend).await?;
+    check_fusions(backend).await?;
+    check_block_fusions(backend).await?;
     Ok(())
 }
 
-/// Matmul for every supported weight format, decode (`m = 1`) and prefill.
+/// Matmul for every supported weight format, decode (`m = 1`) and prefill,
+/// with rows of 96 values (three 32-value blocks; `Q4_K` falls back to
+/// `Q4_1`) and of 512 values (two `Q4_K` super-blocks).
+///
+/// Tolerance: `1e-4` absolute and relative. The reference sums in f64; a
+/// backend summing at most 512 products of magnitude `<= 0.5` in f32, in
+/// any order, is off by a few `1e-6`. Block-quantized weights may also be
+/// multiplied against quantized activations (see
+/// [`activation_rounding_bound`]); the GPU backend keeps f32 activations.
 pub async fn check_matmul<B: Backend>(backend: &B) -> Result<(), String> {
-    let (k, n) = (96, 40);
+    for (k, n) in [(96, 40), (512, 24)] {
+        check_matmul_shape(backend, k, n).await?;
+    }
+    Ok(())
+}
+
+async fn check_matmul_shape<B: Backend>(backend: &B, k: usize, n: usize) -> Result<(), String> {
     let w = random(n * k, 1, 0.5);
     for format in WeightFormat::ALL {
         if !backend.supports_format(format) {
@@ -94,17 +111,8 @@ pub async fn check_matmul<B: Backend>(backend: &B) -> Result<(), String> {
             }
             let expected = reference::matmul(&x, &wq, m, k, n);
             let got = read(backend, &y).await?;
-            let what = format!("matmul {format} m={m}");
-            if format.is_block_quantized() {
-                let bound = activation_rounding_bound(&x, &wq, m, k, n);
-                for (i, ((&a, &e), &b)) in got.iter().zip(&expected).zip(&bound).enumerate() {
-                    if (a - e).abs() > 1e-4 + 1e-4 * e.abs() + b {
-                        return Err(format!("{what}: element {i} is {a}, expected {e}"));
-                    }
-                }
-            } else {
-                assert_close(&what, &got, &expected, 1e-4, 1e-4)?;
-            }
+            let what = format!("matmul {format} k={k} m={m}");
+            assert_matmul_close(&what, &got, &expected, format, (&x, &wq), (m, k, n))?;
         }
     }
     Ok(())
@@ -136,14 +144,57 @@ fn activation_rounding_bound(x: &[f32], w: &[f32], m: usize, k: usize, n: usize)
     bound
 }
 
-/// Embedding gather from a quantized table.
+/// `got` against the matmul `expected = x · wᵀ` (`(m, k, n)`), within
+/// `1e-4` absolute and relative, plus [`activation_rounding_bound`] for
+/// block-quantized weights.
+fn assert_matmul_close(
+    what: &str,
+    got: &[f32],
+    expected: &[f32],
+    format: WeightFormat,
+    (x, w): (&[f32], &[f32]),
+    (m, k, n): (usize, usize, usize),
+) -> Result<(), String> {
+    if !format.is_block_quantized() {
+        return assert_close(what, got, expected, 1e-4, 1e-4);
+    }
+    if got.len() != expected.len() {
+        return Err(format!(
+            "{what}: {} values, expected {}",
+            got.len(),
+            expected.len()
+        ));
+    }
+    let bound = activation_rounding_bound(x, w, m, k, n);
+    for (i, ((&a, &e), &b)) in got.iter().zip(expected).zip(&bound).enumerate() {
+        // Written so that NaN fails the check.
+        let within = (a - e).abs() <= 1e-4 + 1e-4 * e.abs() + b;
+        if !within {
+            return Err(format!("{what}: element {i} is {a}, expected {e}"));
+        }
+    }
+    Ok(())
+}
+
+/// Embedding gather from a table in every supported format (rows of 256
+/// values, so `Q4_K` is stored as such).
+///
+/// Tolerance: exact for formats whose dequantization is a single rounding
+/// (`q·d`); for `Q4_1` (`q·d + m`) and `Q4_K` (`d·sc·q − dmin·mn`) a
+/// backend may fuse the multiply-add (GPU compilers contract by default),
+/// changing the last bit: `1e-6` relative.
 pub async fn check_embedding<B: Backend>(backend: &B) -> Result<(), String> {
-    let (vocab, dim) = (10, 64);
+    let (vocab, dim) = (10, 256);
     let table = random(vocab * dim, 3, 1.0);
-    for format in [WeightFormat::F32, WeightFormat::Q8_0] {
+    for format in WeightFormat::ALL {
         if !backend.supports_format(format) {
             continue;
         }
+        let rtol = if matches!(format, WeightFormat::Q4_1 | WeightFormat::Q4_K) {
+            1e-6
+        } else {
+            0.0
+        };
         let host = HostWeight::from_f32(vocab, dim, &table, format).map_err(err("quantize"))?;
         let deq = host.dequantize();
         let weight = backend.upload_weight(host).map_err(err("upload"))?;
@@ -157,8 +208,8 @@ pub async fn check_embedding<B: Backend>(backend: &B) -> Result<(), String> {
             &format!("embedding {format}"),
             &read(backend, &y).await?,
             &expected,
-            0.0,
-            0.0,
+            rtol,
+            rtol,
         )?;
         if backend.embedding(&weight, &[10]).is_ok() {
             return Err("embedding accepted an out-of-range id".to_owned());
@@ -391,4 +442,233 @@ pub async fn check_slicing<B: Backend>(backend: &B) -> Result<(), String> {
         return Err("slice_cols accepted an out-of-range slice".to_owned());
     }
     Ok(())
+}
+
+/// Top-k selection, exact: a single row as wide as a small vocabulary
+/// (several selection workgroups on a GPU), a tie on the maximum, and
+/// several rows.
+pub async fn check_top_k<B: Backend>(backend: &B) -> Result<(), String> {
+    let cols = 20_000;
+    let mut x = random(cols, 16, 10.0);
+    x[17_000] = 11.0;
+    x[123] = 11.0;
+    let xt = backend.tensor(&x, [1, cols]).map_err(err("tensor"))?;
+    for k in [1, 5, 40] {
+        let got = backend.top_k(&xt, k).await.map_err(err("top_k"))?;
+        let expected = reference::top_k(&x, cols, k);
+        if got != expected {
+            return Err(format!("top_k k={k}: {got:?}, expected {expected:?}"));
+        }
+    }
+    let rows = random(3 * 50, 17, 1.0);
+    let rt = backend.tensor(&rows, [3, 50]).map_err(err("tensor"))?;
+    let got = backend.top_k(&rt, 4).await.map_err(err("top_k"))?;
+    if got != reference::top_k(&rows, 50, 4) {
+        return Err(format!("top_k of 3 rows: {got:?}"));
+    }
+    Ok(())
+}
+
+/// The optional fused ops against their unfused definitions, for the decode
+/// row and a prefill: `rms_norm_matmul` (with and without `1 + w`) and
+/// `matmul_add`, on F32 and Q8_0 weights. Same tolerances as
+/// [`check_matmul`].
+pub async fn check_fusions<B: Backend>(backend: &B) -> Result<(), String> {
+    let (k, n) = (256, 48);
+    let w = random(n * k, 18, 0.5);
+    let norm = random(k, 19, 1.0);
+    let nt = backend.tensor(&norm, [1, k]).map_err(err("tensor"))?;
+    for format in [WeightFormat::F32, WeightFormat::Q8_0] {
+        if !backend.supports_format(format) {
+            continue;
+        }
+        let host = HostWeight::from_f32(n, k, &w, format).map_err(err("quantize"))?;
+        let wq = host.dequantize();
+        let weight = backend.upload_weight(host).map_err(err("upload"))?;
+        for m in [1, 3] {
+            let x = random(m * k, 20 + m as u64, 2.0);
+            let xt = backend.tensor(&x, [m, k]).map_err(err("tensor"))?;
+            for unit_offset in [false, true] {
+                let y = backend
+                    .rms_norm_matmul(&xt, &nt, 1e-6, unit_offset, &weight)
+                    .map_err(err("rms_norm_matmul"))?;
+                let normed = reference::rms_norm(&x, &norm, 1e-6, unit_offset);
+                assert_matmul_close(
+                    &format!("rms_norm_matmul {format} m={m} offset={unit_offset}"),
+                    &read(backend, &y).await?,
+                    &reference::matmul(&normed, &wq, m, k, n),
+                    format,
+                    (&normed, &wq),
+                    (m, k, n),
+                )?;
+            }
+            let r = random(m * n, 30 + m as u64, 1.0);
+            let rt = backend.tensor(&r, [m, n]).map_err(err("tensor"))?;
+            let y = backend
+                .matmul_add(&xt, &weight, &rt)
+                .map_err(err("matmul_add"))?;
+            let expected: Vec<f32> = reference::matmul(&x, &wq, m, k, n)
+                .iter()
+                .zip(&r)
+                .map(|(a, b)| a + b)
+                .collect();
+            assert_matmul_close(
+                &format!("matmul_add {format} m={m}"),
+                &read(backend, &y).await?,
+                &expected,
+                format,
+                (&x, &wq),
+                (m, k, n),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The fused feed-forward tail, attention input preparation and gated
+/// convolution against their unfused definitions (decode row and prefill).
+pub async fn check_block_fusions<B: Backend>(backend: &B) -> Result<(), String> {
+    let t = |data: &[f32], shape: [usize; 2]| backend.tensor(data, shape).map_err(err("tensor"));
+    // SwiGLU, projection and residual.
+    let (k, n) = (128, 40);
+    let w = random(n * k, 40, 0.5);
+    let host = HostWeight::from_f32(n, k, &w, WeightFormat::Q8_0).map_err(err("quantize"))?;
+    let wq = host.dequantize();
+    let weight = backend.upload_weight(host).map_err(err("upload"))?;
+    for m in [1, 3] {
+        let gate = random(m * k, 41, 2.0);
+        let up = random(m * k, 42, 2.0);
+        let r = random(m * n, 43, 1.0);
+        let y = backend
+            .swiglu_matmul_add(
+                &t(&gate, [m, k])?,
+                &t(&up, [m, k])?,
+                &weight,
+                &t(&r, [m, n])?,
+            )
+            .map_err(err("swiglu_matmul_add"))?;
+        let h = reference::swiglu(&gate, &up);
+        let expected: Vec<f32> = reference::matmul(&h, &wq, m, k, n)
+            .iter()
+            .zip(&r)
+            .map(|(a, b)| a + b)
+            .collect();
+        assert_matmul_close(
+            &format!("swiglu_matmul_add m={m}"),
+            &read(backend, &y).await?,
+            &expected,
+            WeightFormat::Q8_0,
+            (&h, &wq),
+            (m, k, n),
+        )?;
+    }
+
+    // Attention inputs: the rotated queries, and the attention over a cache
+    // filled by `attention_inputs`, against normed and rotated references.
+    let (h, kvh, d) = (4, 2, 16);
+    let rope = Rope {
+        head_dim: d,
+        rotary_dim: d,
+        inv_freq: (0..d / 2)
+            .map(|i| 1.0 / 10_000f32.powf(2.0 * i as f32 / d as f32))
+            .collect(),
+        attention_scaling: 1.0,
+    };
+    let qn = random(d, 44, 1.0);
+    let kn = random(d, 45, 1.0);
+    let (qnt, knt) = (t(&qn, [1, d])?, t(&kn, [1, d])?);
+    for with_norms in [false, true] {
+        let mut cache = backend.kv_cache(kvh, d, 8).map_err(err("kv_cache"))?;
+        let (mut keys, mut values) = (Vec::new(), Vec::new());
+        for (start, len) in [(0, 3), (3, 1), (4, 1)] {
+            let q = random(len * h * d, 46 + start as u64, 1.0);
+            let k = random(len * kvh * d, 47 + start as u64, 1.0);
+            let v = random(len * kvh * d, 48 + start as u64, 1.0);
+            let positions: Vec<u32> = (start..start + len).map(|p| p as u32).collect();
+            let norms = with_norms.then_some((&qnt, &knt, 1e-6));
+            let qr = backend
+                .attention_inputs(
+                    &t(&q, [len, h * d])?,
+                    &t(&k, [len, kvh * d])?,
+                    &t(&v, [len, kvh * d])?,
+                    norms,
+                    &positions,
+                    &rope,
+                    &mut cache,
+                )
+                .map_err(err("attention_inputs"))?;
+            let (q, k) = if with_norms {
+                (
+                    reference::rms_norm(&q, &qn, 1e-6, false),
+                    reference::rms_norm(&k, &kn, 1e-6, false),
+                )
+            } else {
+                (q, k)
+            };
+            let q = reference::rope(&q, h * d, &positions, &rope);
+            keys.extend(reference::rope(&k, kvh * d, &positions, &rope));
+            values.extend(v);
+            assert_close(
+                &format!("attention_inputs queries norms={with_norms} start={start}"),
+                &read(backend, &qr).await?,
+                &q,
+                1e-5,
+                1e-4,
+            )?;
+            let params = AttentionParams {
+                num_heads: h,
+                num_kv_heads: kvh,
+                head_dim: d,
+                scale: 0.25,
+                start_pos: start,
+                sliding_window: None,
+            };
+            let y = backend
+                .attention(&qr, &cache, &params)
+                .map_err(err("attention"))?;
+            assert_close(
+                &format!("attention_inputs cache norms={with_norms} start={start}"),
+                &read(backend, &y).await?,
+                &reference::attention(&q, &keys, &values, &params),
+                1e-5,
+                1e-4,
+            )?;
+        }
+    }
+
+    // Gated convolution, in chunks of 1, 3 and 1 rows.
+    let (c, kernel, m) = (6, 3, 5);
+    let gb = random(m * c, 50, 1.0);
+    let gc = random(m * c, 51, 1.0);
+    let x = random(m * c, 52, 1.0);
+    let w = random(c * kernel, 53, 1.0);
+    let bias = random(c, 54, 1.0);
+    let bx: Vec<f32> = gb.iter().zip(&x).map(|(a, b)| a * b).collect();
+    let (conv, _) = reference::causal_conv1d(
+        &bx,
+        c,
+        &w,
+        kernel,
+        Some(&bias),
+        &vec![0.0; (kernel - 1) * c],
+    );
+    let expected: Vec<f32> = gc.iter().zip(&conv).map(|(a, b)| a * b).collect();
+    let (wt, bt) = (t(&w, [c, kernel])?, t(&bias, [1, c])?);
+    let mut state = backend.conv_state(c, kernel).map_err(err("conv_state"))?;
+    let mut got = Vec::new();
+    for (start, len) in [(0, 1), (1, 3), (4, 1)] {
+        let rows = |v: &[f32]| t(&v[start * c..][..len * c], [len, c]);
+        let y = backend
+            .gated_conv1d(
+                &rows(&gb)?,
+                &rows(&gc)?,
+                &rows(&x)?,
+                &wt,
+                Some(&bt),
+                &mut state,
+            )
+            .map_err(err("gated_conv1d"))?;
+        got.extend(read(backend, &y).await?);
+    }
+    assert_close("gated_conv1d", &got, &expected, 1e-5, 1e-5)
 }

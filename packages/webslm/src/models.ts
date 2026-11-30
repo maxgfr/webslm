@@ -30,17 +30,20 @@ import type {
 
 const QUANTS: readonly Quant[] = ["q8", "q4", "f32"];
 
-/** Resolves `device` to the backend that will run, or throws. */
-export function resolveDevice(device: Device | undefined): "cpu" {
+/**
+ * Validates `device` (default `"auto"`). The engine decides what actually
+ * runs: `"auto"` is WebGPU for models above ~100M parameters when an adapter
+ * is available, the CPU otherwise; `"webgpu"` falls back to the CPU (with
+ * {@link ModelInfo.deviceNote} saying why) when no GPU device can be created.
+ */
+export function resolveDevice(device: Device | undefined): Device {
   switch (device ?? "auto") {
     case "auto":
+      return "auto";
     case "cpu":
       return "cpu";
     case "webgpu":
-      throw new WebslmError(
-        "UNSUPPORTED_DEVICE",
-        'the WebGPU backend is not yet available in this release; use device "cpu" or "auto"',
-      );
+      return "webgpu";
     default:
       throw new WebslmError("INVALID_ARGUMENT", `unknown device "${String(device)}"`);
   }
@@ -168,6 +171,7 @@ export async function loadModel(
         source: wire,
         options: {
           quant,
+          device,
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
           ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
           ...(options.deterministic === true ? { deterministic: true } : {}),
@@ -181,7 +185,7 @@ export async function loadModel(
         ...(normalized.kind === "fetch" ? { onRead: normalized.fetch } : {}),
       },
     );
-    return new Model(client, result.model, { ...result.info, device });
+    return new Model(client, result.model, result.info);
   } catch (error) {
     await client.terminate().catch(() => {});
     if (isAborted(options.signal)) throw abortError(options.signal);

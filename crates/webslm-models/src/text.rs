@@ -36,9 +36,10 @@ pub struct LoadOptions {
     /// always stay in f32.
     pub weight_format: WeightFormat,
     /// Storage format of the embedding matrix and the output projection.
-    /// `None` uses `weight_format`, except that `Q4_0` keeps them in `Q8_0`:
-    /// like llama.cpp, which keeps its output tensor at higher precision,
-    /// because 4-bit logits cost far more accuracy than 4-bit layers.
+    /// `None` uses `weight_format`, except that the 4-bit formats keep them
+    /// in `Q8_0`: like llama.cpp, which keeps its
+    /// output tensor at higher precision, because 4-bit logits cost far
+    /// more accuracy than 4-bit layers.
     pub embedding_format: Option<WeightFormat>,
     /// Largest number of positions a [`State`] holds. Defaults to 4096,
     /// capped by `max_position_embeddings`.
@@ -262,7 +263,7 @@ impl<B: Backend> TextModel<B> {
         let embedding_format = options
             .embedding_format
             .unwrap_or(match options.weight_format {
-                WeightFormat::Q4_0 => WeightFormat::Q8_0,
+                other if other.is_4bit() => WeightFormat::Q8_0,
                 other => other,
             });
         let embedding_loader = Loader {
@@ -512,12 +513,9 @@ impl<B: Backend> TextModel<B> {
             Logits::All => Some(h),
         };
         let logits = rows
-            .map(|rows| {
-                let normed = self.final_norm.forward(b, &rows)?;
-                match &self.lm_head {
-                    Some(head) => head.forward(b, &normed),
-                    None => b.matmul(&normed, &self.embed_tokens).map_err(backend),
-                }
+            .map(|rows| match &self.lm_head {
+                Some(head) => head.forward_normed(b, &rows, &self.final_norm),
+                None => self.final_norm.forward_matmul(b, &rows, &self.embed_tokens),
             })
             .transpose()?;
         Ok(ForwardTensors {

@@ -3,10 +3,10 @@ import { describe, expect, it } from "vitest";
 import { loadModel, MODEL_FAMILIES } from "../src/models.js";
 
 describe("loadModel", () => {
-  it("refuses WebGPU until the backend lands, before starting anything", async () => {
+  it("rejects unknown devices before starting anything", async () => {
     await expect(
-      loadModel("HuggingFaceTB/SmolLM2-135M-Instruct", { device: "webgpu" }),
-    ).rejects.toMatchObject({ code: "UNSUPPORTED_DEVICE" });
+      loadModel("HuggingFaceTB/SmolLM2-135M-Instruct", { device: "tpu" as "cpu" }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
   });
 
   it("validates its arguments", async () => {

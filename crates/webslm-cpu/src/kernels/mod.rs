@@ -154,8 +154,13 @@ pub fn matmul(kernels: &Kernels, x: &[f32], m: usize, w: &HostWeight) -> Vec<f32
                 (kernels.f32_panel)(&values[first * k..(first + rows) * k], x, k, out);
             });
         }
-        WeightData::F16(_) | WeightData::BF16(_) => {
-            // Exact conversion to f32, a bounded number of rows at a time,
+        WeightData::F16(_)
+        | WeightData::BF16(_)
+        | WeightData::Q4_1(_)
+        | WeightData::Q4_K(_)
+        | WeightData::Q4_0_16(_) => {
+            // Exact conversion to f32 (dequantization for the 4-bit formats
+            // without an integer panel), a bounded number of rows at a time,
             // then the f32 panel.
             const ROWS: usize = 16;
             crate::parallel::for_each_chunk(&mut yt, m, m * k, |first, out| {
