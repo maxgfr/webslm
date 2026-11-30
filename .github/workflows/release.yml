@@ -40,12 +40,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Both macOS binaries come from one Apple silicon runner (x86_64 is
+          # cross-compiled), so the release needs a single macOS job.
           - target: aarch64-apple-darwin
             os: macos-latest
-          # Cross-compiled on the Apple silicon runner.
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            cross: true
+            also: x86_64-apple-darwin
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
@@ -62,7 +61,7 @@ jobs:
       - name: Install Rust toolchain
         run: |
           rustup toolchain install
-          rustup target add "${{ matrix.target }}"
+          rustup target add "${{ matrix.target }}" ${{ matrix.also }}
 
       - name: Install musl tools
         if: endsWith(matrix.target, '-musl')
@@ -75,15 +74,21 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p webslm-cli --target "${{ matrix.target }}"
 
+      - name: Build ${{ matrix.also }}
+        if: ${{ matrix.also }}
+        run: cargo build --release --locked -p webslm-cli --target "${{ matrix.also }}"
+
       - name: Package
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/webslm" "dist/webslm-${{ matrix.target }}"
-          chmod +x "dist/webslm-${{ matrix.target }}"
+          if [ -n "${{ matrix.also }}" ]; then
+            cp "target/${{ matrix.also }}/release/webslm" "dist/webslm-${{ matrix.also }}"
+          fi
+          chmod +x dist/webslm-*
 
       - name: Smoke test
-        if: ${{ !matrix.cross }}
         run: |
           "dist/webslm-${{ matrix.target }}" --version
           WEBSLM_CACHE_DIR="$RUNNER_TEMP/cache" "dist/webslm-${{ matrix.target }}" ls
@@ -91,7 +96,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: webslm-${{ matrix.target }}
-          path: dist/webslm-${{ matrix.target }}
+          path: dist/webslm-*
           if-no-files-found: error
 
   release:
