@@ -7,7 +7,7 @@
 //! same ground truth.
 
 use crate::reference;
-use crate::{AttentionParams, Backend, HostWeight, Rope, WeightFormat};
+use crate::{AttentionParams, Backend, DeltaNetParams, HostWeight, Rope, WeightFormat};
 
 /// Deterministic pseudo-random values in `[-scale, scale]`.
 pub fn random(n: usize, seed: u64, scale: f32) -> Vec<f32> {
@@ -65,8 +65,11 @@ pub async fn run<B: Backend>(backend: &B) -> Result<(), String> {
     check_norms(backend).await?;
     check_rope(backend).await?;
     check_attention(backend).await?;
+    check_ring_attention(backend).await?;
     check_conv(backend).await?;
     check_slicing(backend).await?;
+    check_gating(backend).await?;
+    check_delta_net(backend).await?;
     check_top_k(backend).await?;
     check_fusions(backend).await?;
     check_block_fusions(backend).await?;
@@ -304,6 +307,7 @@ pub async fn check_rope<B: Backend>(backend: &B) -> Result<(), String> {
             rotary_dim,
             inv_freq,
             attention_scaling: 1.0,
+            position_axes: Vec::new(),
         };
         let y = backend.rope(&xt, &positions, &rope).map_err(err("rope"))?;
         let expected = reference::rope(&x, c, &positions, &rope);
@@ -314,6 +318,149 @@ pub async fn check_rope<B: Backend>(backend: &B) -> Result<(), String> {
             1e-5,
             1e-5,
         )?;
+    }
+    // M-RoPE (Qwen3.5's interleaved layout over half of each head): the
+    // three axes take different positions in each row.
+    let rope = Rope {
+        position_axes: (0..4).map(|i| [0, 1, 2][i % 3]).collect(),
+        ..Rope::new(
+            head_dim,
+            (0..4)
+                .map(|i| 1.0 / 1_000f32.powf(i as f32 / 4.0))
+                .collect(),
+        )
+    };
+    let positions3 = [0u32, 7, 3, 1000, 5, 9, 2, 1, 40, 0, 6, 999];
+    let y = backend
+        .rope(&xt, &positions3, &rope)
+        .map_err(err("rope mrope"))?;
+    assert_close(
+        "rope mrope",
+        &read(backend, &y).await?,
+        &reference::rope(&x, c, &positions3, &rope),
+        1e-5,
+        1e-5,
+    )?;
+    if backend.rope(&xt, &positions, &rope).is_ok() {
+        return Err("rope accepted one position per row for M-RoPE".to_owned());
+    }
+    Ok(())
+}
+
+/// Sliding-window attention over a ring buffer of 5 slots with a window of
+/// 3, fed in batches of at most `5 - 3 + 1` positions: the ring wraps
+/// several times and must give the same results as attention over every
+/// position. Also through [`Backend::attention_inputs`] (the decode path a
+/// GPU fuses).
+pub async fn check_ring_attention<B: Backend>(backend: &B) -> Result<(), String> {
+    let (h, kvh, d) = (4, 2, 8);
+    let (slots, window) = (5, 3);
+    let batches = [(0, 3), (3, 3), (6, 1), (7, 2), (9, 1), (10, 1), (11, 3)];
+    let total = 14;
+    let q = random(total * h * d, 60, 1.0);
+    let k = random(total * kvh * d, 61, 1.0);
+    let v = random(total * kvh * d, 62, 1.0);
+    let rope = Rope::new(
+        d,
+        (0..d / 2)
+            .map(|i| 1.0 / 10_000f32.powf(2.0 * i as f32 / d as f32))
+            .collect(),
+    );
+    let positions: Vec<u32> = (0..total as u32).collect();
+    let k_rot = reference::rope(&k, kvh * d, &positions, &rope);
+    let q_rot = reference::rope(&q, h * d, &positions, &rope);
+    for fused in [false, true] {
+        let mut cache = backend
+            .kv_cache_ring(kvh, d, slots, 64)
+            .map_err(err("kv_cache_ring"))?;
+        for (start, len) in batches {
+            let t = |x: &[f32], w: usize| {
+                backend
+                    .tensor(&x[start * w..][..len * w], [len, w])
+                    .map_err(err("tensor"))
+            };
+            let qt = if fused {
+                backend
+                    .attention_inputs(
+                        &t(&q, h * d)?,
+                        &t(&k, kvh * d)?,
+                        &t(&v, kvh * d)?,
+                        None,
+                        &positions[start..start + len],
+                        &rope,
+                        &mut cache,
+                    )
+                    .map_err(err("attention_inputs"))?
+            } else {
+                backend
+                    .kv_append(&mut cache, &t(&k, kvh * d)?, &t(&v, kvh * d)?)
+                    .map_err(err("kv_append"))?;
+                t(&q, h * d)?
+            };
+            let params = AttentionParams {
+                num_heads: h,
+                num_kv_heads: kvh,
+                head_dim: d,
+                scale: 1.0 / (d as f32).sqrt(),
+                start_pos: start,
+                sliding_window: Some(window),
+            };
+            let y = backend
+                .attention(&qt, &cache, &params)
+                .map_err(err("ring attention"))?;
+            let (qs, ks) = if fused { (&q_rot, &k_rot) } else { (&q, &k) };
+            let expected = reference::attention(
+                &qs[start * h * d..][..len * h * d],
+                &ks[..(start + len) * kvh * d],
+                &v[..(start + len) * kvh * d],
+                &params,
+            );
+            assert_close(
+                &format!("ring attention fused={fused} start={start}"),
+                &read(backend, &y).await?,
+                &expected,
+                1e-5,
+                1e-4,
+            )?;
+        }
+        if backend.kv_len(&cache) != total {
+            return Err(format!(
+                "ring kv_len {} after {total} positions",
+                backend.kv_len(&cache)
+            ));
+        }
+        // A copy of a wrapped ring attends like the original.
+        if let Some(copy) = backend.kv_copy(&cache) {
+            let copy = copy.map_err(err("kv_copy"))?;
+            let qt = backend
+                .tensor(&q[(total - 1) * h * d..], [1, h * d])
+                .map_err(err("tensor"))?;
+            let params = AttentionParams {
+                num_heads: h,
+                num_kv_heads: kvh,
+                head_dim: d,
+                scale: 1.0 / (d as f32).sqrt(),
+                start_pos: total - 1,
+                sliding_window: Some(window),
+            };
+            let original = backend
+                .attention(&qt, &cache, &params)
+                .map_err(err("attention"))?;
+            let copied = backend
+                .attention(&qt, &copy, &params)
+                .map_err(err("attention"))?;
+            assert_close(
+                &format!("ring copy fused={fused}"),
+                &read(backend, &copied).await?,
+                &read(backend, &original).await?,
+                0.0,
+                0.0,
+            )?;
+        }
+        backend.kv_truncate(&mut cache, 0);
+        if backend.kv_len(&cache) != 0 {
+            return Err("ring kv_len after reset".to_owned());
+        }
     }
     Ok(())
 }
@@ -444,6 +591,125 @@ pub async fn check_slicing<B: Backend>(backend: &B) -> Result<(), String> {
     Ok(())
 }
 
+/// `sigmoid_mul` per value and per group of columns, and `concat_rows`.
+pub async fn check_gating<B: Backend>(backend: &B) -> Result<(), String> {
+    let (m, c) = (3, 24);
+    let x = random(m * c, 63, 2.0);
+    let xt = backend.tensor(&x, [m, c]).map_err(err("tensor"))?;
+    for groups in [c, 4, 1] {
+        let g = random(m * groups, 64, 4.0);
+        let gt = backend.tensor(&g, [m, groups]).map_err(err("tensor"))?;
+        let y = backend.sigmoid_mul(&xt, &gt).map_err(err("sigmoid_mul"))?;
+        assert_close(
+            &format!("sigmoid_mul groups={groups}"),
+            &read(backend, &y).await?,
+            &reference::sigmoid_mul(&x, c, &g, groups),
+            1e-6,
+            1e-5,
+        )?;
+    }
+    let bad = backend.tensor(&x[..m * 5], [m, 5]).map_err(err("tensor"))?;
+    if backend.sigmoid_mul(&xt, &bad).is_ok() {
+        return Err("sigmoid_mul accepted 5 groups of 24 columns".to_owned());
+    }
+
+    let parts: Vec<B::Tensor> = [(0, 1), (1, 0), (1, 2)]
+        .iter()
+        .map(|&(start, len)| backend.slice_rows(&xt, start, len))
+        .collect::<Result<_, _>>()
+        .map_err(err("slice_rows"))?;
+    let y = backend.concat_rows(&parts).map_err(err("concat_rows"))?;
+    if backend.shape(&y) != [m, c] {
+        return Err(format!("concat_rows shape {:?}", backend.shape(&y)));
+    }
+    assert_close("concat_rows", &read(backend, &y).await?, &x, 0.0, 0.0)?;
+    let narrow = backend.tensor(&x[..5], [1, 5]).map_err(err("tensor"))?;
+    if backend.concat_rows(&[xt, narrow]).is_ok() {
+        return Err("concat_rows accepted different widths".to_owned());
+    }
+    Ok(())
+}
+
+/// The Gated DeltaNet recurrence: a prefill split into batches of 3, 1 and
+/// 4 positions must match the reference over all 8 at once, with two value
+/// heads per key head; the state handle passed in keeps its values.
+///
+/// Tolerance: `1e-4` absolute and relative; the reference runs in f64.
+pub async fn check_delta_net<B: Backend>(backend: &B) -> Result<(), String> {
+    let p = DeltaNetParams {
+        num_k_heads: 2,
+        num_v_heads: 4,
+        k_head_dim: 16,
+        v_head_dim: 8,
+    };
+    let (nv, width) = (p.num_v_heads, p.qkv_width());
+    let m = 8;
+    let qkv = random(m * width, 65, 2.0);
+    let a = random(m * nv, 66, 3.0);
+    let b = random(m * nv, 67, 3.0);
+    let a_log = random(nv, 68, 1.0);
+    let dt_bias = random(nv, 69, 1.0);
+    let [sr, sc] = p.state_shape();
+    let initial = random(sr * sc, 70, 0.5);
+    let (expected, expected_state) =
+        reference::gated_delta_net(&qkv, &a, &b, &a_log, &dt_bias, &initial, &p);
+
+    let t = |x: &[f32], shape: [usize; 2]| backend.tensor(x, shape).map_err(err("tensor"));
+    let (a_log_t, dt_t) = (t(&a_log, [1, nv])?, t(&dt_bias, [1, nv])?);
+    let first = t(&initial, [sr, sc])?;
+    let mut state = first.clone();
+    let mut got = Vec::new();
+    for (start, len) in [(0, 3), (3, 1), (4, 4)] {
+        let (y, next) = backend
+            .gated_delta_net(
+                &t(&qkv[start * width..][..len * width], [len, width])?,
+                &t(&a[start * nv..][..len * nv], [len, nv])?,
+                &t(&b[start * nv..][..len * nv], [len, nv])?,
+                &a_log_t,
+                &dt_t,
+                state,
+                &p,
+            )
+            .map_err(err("gated_delta_net"))?;
+        if backend.shape(&y) != [len, nv * p.v_head_dim] {
+            return Err(format!("gated_delta_net output {:?}", backend.shape(&y)));
+        }
+        got.extend(read(backend, &y).await?);
+        state = next;
+    }
+    assert_close("gated_delta_net", &got, &expected, 1e-4, 1e-4)?;
+    assert_close(
+        "gated_delta_net state",
+        &read(backend, &state).await?,
+        &expected_state,
+        1e-4,
+        1e-4,
+    )?;
+    assert_close(
+        "gated_delta_net input state untouched",
+        &read(backend, &first).await?,
+        &initial,
+        0.0,
+        0.0,
+    )?;
+    let wrong = t(&qkv[..width - 1], [1, width - 1])?;
+    if backend
+        .gated_delta_net(
+            &wrong,
+            &t(&a[..nv], [1, nv])?,
+            &t(&b[..nv], [1, nv])?,
+            &a_log_t,
+            &dt_t,
+            first,
+            &p,
+        )
+        .is_ok()
+    {
+        return Err("gated_delta_net accepted a narrow input".to_owned());
+    }
+    Ok(())
+}
+
 /// Top-k selection, exact: a single row as wide as a small vocabulary
 /// (several selection workgroups on a GPU), a tie on the maximum, and
 /// several rows.
@@ -566,14 +832,12 @@ pub async fn check_block_fusions<B: Backend>(backend: &B) -> Result<(), String> 
     // Attention inputs: the rotated queries, and the attention over a cache
     // filled by `attention_inputs`, against normed and rotated references.
     let (h, kvh, d) = (4, 2, 16);
-    let rope = Rope {
-        head_dim: d,
-        rotary_dim: d,
-        inv_freq: (0..d / 2)
+    let rope = Rope::new(
+        d,
+        (0..d / 2)
             .map(|i| 1.0 / 10_000f32.powf(2.0 * i as f32 / d as f32))
             .collect(),
-        attention_scaling: 1.0,
-    };
+    );
     let qn = random(d, 44, 1.0);
     let kn = random(d, 45, 1.0);
     let (qnt, knt) = (t(&qn, [1, d])?, t(&kn, [1, d])?);

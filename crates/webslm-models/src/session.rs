@@ -4,8 +4,11 @@
 //! A [`Session`] owns one [`State`]. Each call renders the whole conversation
 //! with the chat template, tokenizes it and reuses the longest prefix already
 //! in the state, so a multi-turn chat only prefills the new turn. Models with
-//! recurrent layers (LFM2 convolutions) cannot rewind; when the new prompt
-//! diverges inside the cached tokens their state is rebuilt from scratch.
+//! recurrent layers (LFM2 and LFM3 convolutions, Qwen3.5 Gated DeltaNet,
+//! LFM3's sliding-window ring buffers) cannot rewind: when the new prompt
+//! diverges inside the cached tokens, their state is recomputed from the
+//! shared prefix (see [`TextModel::truncate_state`]), which costs as much as
+//! prefilling the whole prompt.
 //!
 //! Generation is pull-based: [`Generation::next`] yields one token and the
 //! text it completes. Timing is left to the caller (`std::time::Instant`
@@ -373,15 +376,15 @@ impl<B: Backend> Session<B> {
     }
 
     /// Keeps only the first `len` cached positions. Models with recurrent
-    /// layers (LFM2 convolutions) can only be truncated to their current
-    /// length or reset; other lengths are an error for them.
+    /// layers (see [`TextModel::has_recurrent_state`]) recompute their state
+    /// for those positions, a prefill of `len` tokens; the error case is a
+    /// failure of that recomputation, which leaves the cache empty.
     pub fn truncate(&mut self, len: usize) -> Result<()> {
         if self.model.model.truncate_state(&mut self.state, len) {
             Ok(())
         } else {
             Err(ModelError::State(format!(
-                "this model has recurrent layers and cannot rewind from {} to {len} positions; reset instead",
-                self.state.len()
+                "recomputing the recurrent state for {len} positions failed; the cache was reset"
             )))
         }
     }

@@ -13,7 +13,16 @@ export const DEFAULT_HUB_URL = "https://huggingface.co";
  * `model_type` values (from `config.json`) of the architectures this release
  * runs. Kept in sync with the engine's `supportedModelTypes()` by a test.
  */
-export const SUPPORTED_MODEL_TYPES: readonly string[] = ["llama", "mistral", "qwen2", "qwen3", "lfm2"];
+export const SUPPORTED_MODEL_TYPES: readonly string[] = [
+  "llama",
+  "mistral",
+  "qwen2",
+  "qwen3",
+  "lfm2",
+  "lfm3",
+  "qwen3_5",
+  "qwen3_5_text",
+];
 
 /** Files read besides the weights, when the repository has them. */
 export const CHECKPOINT_SIDE_FILES: readonly string[] = [

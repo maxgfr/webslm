@@ -1,14 +1,16 @@
 //! Reusable layers, generic over the backend: linear projections, RMSNorm,
-//! attention, LFM2 short convolution, SwiGLU MLP and the pre-norm decoder
-//! layer that combines them.
+//! attention (with optional output gates and sliding windows), LFM2 short
+//! convolution, Qwen3.5 Gated DeltaNet, SwiGLU MLP and the pre-norm decoder
+//! layer that combines them (with optional "sandwich" norms after each
+//! block).
 //!
 //! Each block is loaded from tensor names and takes every size from the
 //! safetensors header, never from `config.json`.
 //!
 //! Projections that read the same input are stored as one matrix (query,
-//! key and value; gate and up), and each block takes the norm that
-//! precedes it and returns its residual sum, so backends can fuse the norm
-//! into the first projection and the residual add into the last one
+//! key, value and output gate; gate and up), and each block takes the norm
+//! that precedes it and returns its residual sum, so backends can fuse the
+//! norm into the first projection and the residual add into the last one
 //! ([`Backend::rms_norm_matmul`], [`Backend::matmul_add`]). With the
 //! default (unfused) implementations the results are the same as separate
 //! ops.
@@ -17,11 +19,12 @@
 // qwen3.rs and llama.rs), licensed under MIT OR Apache-2.0. See
 // THIRD_PARTY.md.
 
+use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 
 use webslm_core::checkpoint::Checkpoint;
-use webslm_core::{HostWeight, TensorTransform, WeightFormat, WeightSource};
-use webslm_ops::{AttentionParams, Backend, Rope};
+use webslm_core::{HostWeight, RopeConfig, TensorTransform, WeightFormat, WeightSource};
+use webslm_ops::{AttentionParams, Backend, DeltaNetParams, Rope};
 
 use crate::error::{ModelError, Result, backend};
 
@@ -56,6 +59,11 @@ impl<S: WeightSource, B: Backend> Loader<'_, S, B> {
         Ok(self.checkpoint.require(name)?.shape.clone())
     }
 
+    /// Number of values of tensor `name`.
+    pub fn num_elements(&self, name: &str) -> Result<usize> {
+        Ok(self.checkpoint.require(name)?.num_elements())
+    }
+
     /// A weight matrix, converted to the load format (F32 when the backend
     /// cannot store that format).
     pub async fn weight(&self, name: &str) -> Result<B::Weight> {
@@ -82,21 +90,36 @@ impl<S: WeightSource, B: Backend> Loader<'_, S, B> {
     }
 
     /// A small f32 parameter as a `[rows, cols]` tensor; the tensor's total
-    /// size must be `rows * cols`.
-    pub async fn tensor(&self, name: &str, rows: usize, cols: usize) -> Result<B::Tensor> {
-        let values = self.checkpoint.read_f32(name).await?;
+    /// size must be `rows * cols`. `shift` is added to every value (`1` for
+    /// norms stored as `w` but applied as `1 + w`).
+    pub async fn tensor_shifted(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        shift: f32,
+    ) -> Result<B::Tensor> {
+        let mut values = self.checkpoint.read_f32(name).await?;
         if values.len() != rows * cols {
             return Err(ModelError::Weights(format!(
                 "`{name}` has {} values, expected {rows}x{cols}",
                 values.len()
             )));
         }
+        if shift != 0.0 {
+            values.iter_mut().for_each(|v| *v += shift);
+        }
         self.backend.tensor(&values, [rows, cols]).map_err(backend)
+    }
+
+    /// A small f32 parameter as a `[rows, cols]` tensor.
+    pub async fn tensor(&self, name: &str, rows: usize, cols: usize) -> Result<B::Tensor> {
+        self.tensor_shifted(name, rows, cols, 0.0).await
     }
 
     /// A 1-D parameter (norm weight, bias) as a `[1, n]` tensor.
     pub async fn vector(&self, name: &str) -> Result<B::Tensor> {
-        let n = self.checkpoint.require(name)?.num_elements();
+        let n = self.num_elements(name)?;
         self.tensor(name, 1, n).await
     }
 
@@ -117,8 +140,91 @@ pub struct LinearPart {
     /// Module name, e.g. `model.layers.0.self_attn.q_proj` (the weight is
     /// `<name>.weight` in the checkpoint).
     pub name: String,
-    /// Rows this part contributes.
+    /// Rows of the checkpoint matrix.
     pub out_features: usize,
+    /// The rows of the checkpoint matrix this part keeps, in order, when it
+    /// does not keep them all: Qwen3.5's `q_proj` interleaves each head's
+    /// query and output gate, stored as two parts of the stacked projection.
+    pub rows: Option<Vec<usize>>,
+}
+
+impl LinearPart {
+    /// Rows this part contributes to the stacked weight.
+    pub fn len(&self) -> usize {
+        self.rows.as_ref().map_or(self.out_features, Vec::len)
+    }
+
+    /// Whether the part contributes no row.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// One projection read into host memory, before it is stacked with others
+/// ([`Linear::stack`]).
+pub(crate) struct Part {
+    host: HostWeight,
+    bias: Option<Vec<f32>>,
+    name: String,
+    /// Rows of the checkpoint matrix.
+    source_rows: usize,
+    /// Rows of the checkpoint matrix kept, when not all.
+    rows: Option<Vec<usize>>,
+}
+
+impl Part {
+    /// Reads `{prefix}.weight` and, when present, `{prefix}.bias`.
+    pub(crate) async fn read<S: WeightSource, B: Backend>(
+        loader: &Loader<'_, S, B>,
+        prefix: &str,
+    ) -> Result<Self> {
+        let name = format!("{prefix}.weight");
+        let shape = loader.shape(&name)?;
+        let [out, _] = shape[..] else {
+            return Err(ModelError::Weights(format!(
+                "`{name}` has shape {shape:?}, expected 2-D"
+            )));
+        };
+        let bias_name = format!("{prefix}.bias");
+        let bias = if loader.has(&bias_name) {
+            let values = loader.checkpoint.read_f32(&bias_name).await?;
+            if values.len() != out {
+                return Err(ModelError::Weights(format!(
+                    "`{bias_name}` has {} values, expected {out}",
+                    values.len()
+                )));
+            }
+            Some(values)
+        } else {
+            None
+        };
+        Ok(Self {
+            host: loader.host_weight(&name).await?,
+            bias,
+            name: prefix.to_owned(),
+            source_rows: out,
+            rows: None,
+        })
+    }
+
+    /// Output size.
+    pub(crate) fn rows(&self) -> usize {
+        self.host.rows
+    }
+
+    /// The rows `rows` of this projection (and of its bias), in that order.
+    pub(crate) fn gather(&self, rows: &[usize]) -> Result<Self> {
+        Ok(Self {
+            host: self.host.gather_rows(rows)?,
+            bias: self
+                .bias
+                .as_ref()
+                .map(|b| rows.iter().map(|&r| b[r]).collect()),
+            name: self.name.clone(),
+            source_rows: self.source_rows,
+            rows: Some(rows.to_vec()),
+        })
+    }
 }
 
 /// `y = x·Wᵀ + b`.
@@ -159,6 +265,7 @@ impl<B: Backend> Linear<B> {
             parts: vec![LinearPart {
                 name: prefix.to_owned(),
                 out_features,
+                rows: None,
             }],
             format: loader.stored_format(),
         })
@@ -209,71 +316,56 @@ impl<B: Backend> Linear<B> {
         loader: &Loader<'_, S, B>,
         prefixes: &[String],
     ) -> Result<(Self, Vec<usize>)> {
-        let mut widths = Vec::with_capacity(prefixes.len());
         let mut parts = Vec::with_capacity(prefixes.len());
-        let mut biases = Vec::with_capacity(prefixes.len());
-        let mut in_features = None;
         for prefix in prefixes {
-            let name = format!("{prefix}.weight");
-            let shape = loader.shape(&name)?;
-            let [out, inp] = shape[..] else {
-                return Err(ModelError::Weights(format!(
-                    "`{name}` has shape {shape:?}, expected 2-D"
-                )));
-            };
-            if *in_features.get_or_insert(inp) != inp {
-                return Err(ModelError::Weights(format!(
-                    "`{name}` takes {inp} inputs, unlike {}",
-                    prefixes[0]
-                )));
-            }
-            widths.push(out);
-            parts.push(loader.host_weight(&name).await?);
-            let bias_name = format!("{prefix}.bias");
-            biases.push(if loader.has(&bias_name) {
-                let values = loader.checkpoint.read_f32(&bias_name).await?;
-                if values.len() != out {
-                    return Err(ModelError::Weights(format!(
-                        "`{bias_name}` has {} values, expected {out}",
-                        values.len()
-                    )));
-                }
-                Some(values)
-            } else {
-                None
-            });
+            parts.push(Part::read(loader, prefix).await?);
         }
+        Self::stack(loader, parts)
+    }
+
+    /// Stacks projections read with [`Part::read`] into one, in order.
+    pub(crate) fn stack<S: WeightSource>(
+        loader: &Loader<'_, S, B>,
+        parts: Vec<Part>,
+    ) -> Result<(Self, Vec<usize>)> {
+        let b = loader.backend;
+        let Some(first) = parts.first() else {
+            return Err(ModelError::Weights("no projection to stack".to_owned()));
+        };
+        let in_features = first.host.cols;
+        if let Some(p) = parts.iter().find(|p| p.host.cols != in_features) {
+            return Err(ModelError::Weights(format!(
+                "`{}` takes {} inputs, unlike `{}`",
+                p.name, p.host.cols, first.name
+            )));
+        }
+        let widths: Vec<usize> = parts.iter().map(Part::rows).collect();
         let out_features = widths.iter().sum();
-        let bias = if biases.iter().any(Option::is_some) {
-            let values: Vec<f32> = biases
-                .into_iter()
-                .zip(&widths)
-                .flat_map(|(b, &w)| b.unwrap_or_else(|| vec![0.0; w]))
+        let bias = if parts.iter().any(|p| p.bias.is_some()) {
+            let values: Vec<f32> = parts
+                .iter()
+                .flat_map(|p| p.bias.clone().unwrap_or_else(|| vec![0.0; p.rows()]))
                 .collect();
-            Some(
-                loader
-                    .backend
-                    .tensor(&values, [1, out_features])
-                    .map_err(backend)?,
-            )
+            Some(b.tensor(&values, [1, out_features]).map_err(backend)?)
         } else {
             None
         };
-        let host = HostWeight::concat_rows(parts)?;
+        let linear_parts = parts
+            .iter()
+            .map(|p| LinearPart {
+                name: p.name.clone(),
+                out_features: p.source_rows,
+                rows: p.rows.clone(),
+            })
+            .collect();
+        let host = HostWeight::concat_rows(parts.into_iter().map(|p| p.host).collect())?;
         Ok((
             Self {
-                weight: RefCell::new(loader.backend.upload_weight(host).map_err(backend)?),
+                weight: RefCell::new(b.upload_weight(host).map_err(backend)?),
                 bias,
                 out_features,
-                in_features: in_features.unwrap_or(0),
-                parts: prefixes
-                    .iter()
-                    .zip(&widths)
-                    .map(|(name, &out_features)| LinearPart {
-                        name: name.clone(),
-                        out_features,
-                    })
-                    .collect(),
+                in_features,
+                parts: linear_parts,
                 format: loader.stored_format(),
             },
             widths,
@@ -311,19 +403,25 @@ impl<B: Backend> Linear<B> {
         self.with_bias(b, y)
     }
 
-    /// `residual + self(x)`.
+    /// `residual + self(x)`, or `residual + post_norm(self(x))` with a
+    /// sandwich norm (LFM3).
     pub(crate) fn forward_residual(
         &self,
         b: &B,
         x: &B::Tensor,
         residual: &B::Tensor,
+        post_norm: Option<&RmsNorm<B>>,
     ) -> Result<B::Tensor> {
-        match &self.bias {
-            None => b
+        match (&self.bias, post_norm) {
+            (None, None) => b
                 .matmul_add(x, &self.weight.borrow(), residual)
                 .map_err(backend),
-            Some(_) => {
+            (_, None) => {
                 let y = self.forward(b, x)?;
+                b.add(residual, &y).map_err(backend)
+            }
+            (_, Some(norm)) => {
+                let y = norm.forward(b, &self.forward(b, x)?)?;
                 b.add(residual, &y).map_err(backend)
             }
         }
@@ -343,8 +441,22 @@ impl<B: Backend> RmsNorm<B> {
         name: &str,
         eps: f64,
     ) -> Result<Self> {
+        Self::load_with(loader, name, eps, false).await
+    }
+
+    /// Loads a norm, applied as `1 + w` when `unit_offset` (Qwen3.5's
+    /// zero-centered norms; the 1 is added once at load time, which gives
+    /// the same f32 values as adding it at every call).
+    pub(crate) async fn load_with<S: WeightSource>(
+        loader: &Loader<'_, S, B>,
+        name: &str,
+        eps: f64,
+        unit_offset: bool,
+    ) -> Result<Self> {
+        let n = loader.num_elements(name)?;
+        let shift = if unit_offset { 1.0 } else { 0.0 };
         Ok(Self {
-            weight: loader.vector(name).await?,
+            weight: loader.tensor_shifted(name, 1, n, shift).await?,
             eps: eps as f32,
             unit_offset: false,
         })
@@ -370,16 +482,34 @@ pub(crate) struct AttentionNames {
     pub o: &'static str,
     pub q_norm: &'static str,
     pub k_norm: &'static str,
+    /// Per-head output gate projection (LFM3's `self_attn.gate_proj`), used
+    /// when the checkpoint has it.
+    pub gate: Option<&'static str>,
+}
+
+/// How the attention output is gated before the output projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputGate {
+    /// No gate.
+    None,
+    /// One sigmoid gate per head, from its own projection of the layer
+    /// input (LFM3).
+    PerHead,
+    /// One sigmoid gate per value, from the second half of each query
+    /// head's projection (Qwen3.5 `attn_output_gate`).
+    PerValue,
 }
 
 /// Grouped-query causal self-attention with optional per-head q/k RMSNorm
-/// (Qwen3, LFM2), optional projection biases (Qwen2) and an optional sliding
-/// window.
+/// (Qwen3, LFM2), optional projection biases (Qwen2), an optional sigmoid
+/// output gate (LFM3, Qwen3.5) and an optional sliding window, kept in a
+/// ring buffer of `2 * window - 1` positions.
 pub struct Attention<B: Backend> {
-    /// Query, key and value projections stacked.
-    qkv: Linear<B>,
-    /// Output widths of the query, key and value parts.
-    qkv_widths: [usize; 3],
+    /// Query, key, value (and output gate) projections stacked.
+    proj: Linear<B>,
+    /// Output widths of the stacked parts.
+    widths: Vec<usize>,
+    gate: OutputGate,
     o_proj: Linear<B>,
     q_norm: Option<RmsNorm<B>>,
     k_norm: Option<RmsNorm<B>>,
@@ -396,7 +526,14 @@ pub(crate) struct AttentionConfig {
     /// norm weight gives it.
     pub head_dim: usize,
     pub norm_eps: f64,
-    pub rope: webslm_core::RopeConfig,
+    /// Keep LFM3's partial-rotary layout ([`RopeConfig::inv_freq_zero_tail`]).
+    pub zero_tail_rope: bool,
+    /// Query projections may interleave each head's query and output gate
+    /// (Qwen3.5 `attn_output_gate`): they do when they are twice as wide as
+    /// the attention output.
+    pub gated_query: bool,
+    /// q/k norms are applied as `1 + w` (Qwen3.5).
+    pub unit_offset_norms: bool,
 }
 
 impl<B: Backend> Attention<B> {
@@ -405,33 +542,23 @@ impl<B: Backend> Attention<B> {
         prefix: &str,
         names: &AttentionNames,
         config: &AttentionConfig,
+        rope: &RopeConfig,
         sliding_window: Option<usize>,
     ) -> Result<Self> {
-        let (qkv, widths) = Linear::load_stacked(
-            loader,
-            &[names.q, names.k, names.v].map(|n| format!("{prefix}.{n}")),
-        )
-        .await?;
-        let [q_width, k_width, v_width] = widths[..] else {
-            return Err(ModelError::Weights(format!(
-                "{prefix}: expected three projections"
-            )));
-        };
-        let o_proj = Linear::load(loader, &format!("{prefix}.{}", names.o)).await?;
         let q_norm_name = format!("{prefix}.{}.weight", names.q_norm);
         let k_norm_name = format!("{prefix}.{}.weight", names.k_norm);
         let (q_norm, k_norm) = if loader.has(&q_norm_name) && loader.has(&k_norm_name) {
+            let offset = config.unit_offset_norms;
             (
-                Some(RmsNorm::load(loader, &q_norm_name, config.norm_eps).await?),
-                Some(RmsNorm::load(loader, &k_norm_name, config.norm_eps).await?),
+                Some(RmsNorm::load_with(loader, &q_norm_name, config.norm_eps, offset).await?),
+                Some(RmsNorm::load_with(loader, &k_norm_name, config.norm_eps, offset).await?),
             )
         } else {
             (None, None)
         };
-
         // The per-head norm weight is the most reliable source of head_dim.
         let head_dim = if loader.has(&q_norm_name) {
-            loader.checkpoint.require(&q_norm_name)?.num_elements()
+            loader.num_elements(&q_norm_name)?
         } else {
             config.head_dim
         };
@@ -444,6 +571,35 @@ impl<B: Backend> Attention<B> {
                 Ok(width / head_dim)
             }
         };
+
+        let q = Part::read(loader, &format!("{prefix}.{}", names.q)).await?;
+        let k = Part::read(loader, &format!("{prefix}.{}", names.k)).await?;
+        let v = Part::read(loader, &format!("{prefix}.{}", names.v)).await?;
+        let o_proj = Linear::load(loader, &format!("{prefix}.{}", names.o)).await?;
+        // A query projection twice as wide as the attention output holds a
+        // gate per value.
+        let (q, gate_part, gate) = if config.gated_query && q.rows() == 2 * o_proj.in_features() {
+            // Rows of head h: its query, then its gate.
+            let num_heads = heads(q.rows(), "gated query")? / 2;
+            let rows = |offset: usize| -> Vec<usize> {
+                (0..num_heads)
+                    .flat_map(|h| (0..head_dim).map(move |i| 2 * h * head_dim + offset + i))
+                    .collect()
+            };
+            let (query, gate) = (q.gather(&rows(0))?, q.gather(&rows(head_dim))?);
+            (query, Some(gate), OutputGate::PerValue)
+        } else {
+            let gate_prefix = names.gate.map(|g| format!("{prefix}.{g}"));
+            match gate_prefix.filter(|g| loader.has(&format!("{g}.weight"))) {
+                Some(g) => (q, Some(Part::read(loader, &g).await?), OutputGate::PerHead),
+                None => (q, None, OutputGate::None),
+            }
+        };
+        let (q_width, k_width, v_width) = (q.rows(), k.rows(), v.rows());
+        let gate_width = gate_part.as_ref().map(Part::rows);
+        let mut parts = vec![q, k, v];
+        parts.extend(gate_part);
+        let (proj, widths) = Linear::stack(loader, parts)?;
         let num_heads = heads(q_width, "query")?;
         let num_kv_heads = heads(k_width, "key")?;
         if num_kv_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) || v_width != k_width {
@@ -458,15 +614,31 @@ impl<B: Backend> Attention<B> {
                 num_heads * head_dim
             )));
         }
-        let rope = Rope {
-            head_dim,
-            rotary_dim: config.rope.rotary_dim(head_dim),
-            inv_freq: config.rope.inv_freq(head_dim),
-            attention_scaling: 1.0,
+        let expected_gate = match gate {
+            OutputGate::None => None,
+            OutputGate::PerHead => Some(num_heads),
+            OutputGate::PerValue => Some(num_heads * head_dim),
+        };
+        if gate_width != expected_gate {
+            return Err(ModelError::Weights(format!(
+                "{prefix}: output gate of {gate_width:?} values for {num_heads} heads"
+            )));
+        }
+        let rope = if config.zero_tail_rope {
+            Rope::new(head_dim, rope.inv_freq_zero_tail(head_dim))
+        } else {
+            Rope {
+                head_dim,
+                rotary_dim: rope.rotary_dim(head_dim),
+                inv_freq: rope.inv_freq(head_dim),
+                attention_scaling: 1.0,
+                position_axes: rope.mrope_axes(head_dim),
+            }
         };
         Ok(Self {
-            qkv,
-            qkv_widths: [q_width, k_width, v_width],
+            proj,
+            widths,
+            gate,
             o_proj,
             q_norm,
             k_norm,
@@ -474,13 +646,19 @@ impl<B: Backend> Attention<B> {
             num_kv_heads,
             head_dim,
             rope,
-            sliding_window,
+            sliding_window: sliding_window.filter(|&w| w > 0),
         })
     }
 
-    /// The stacked q/k/v projection and the output projection.
+    /// The stacked projection (queries, keys, values and output gate) and
+    /// the output projection.
     pub fn linears(&self) -> [&Linear<B>; 2] {
-        [&self.qkv, &self.o_proj]
+        [&self.proj, &self.o_proj]
+    }
+
+    /// Number of query heads.
+    pub fn num_heads(&self) -> usize {
+        self.num_heads
     }
 
     /// Number of key/value heads.
@@ -493,7 +671,40 @@ impl<B: Backend> Attention<B> {
         self.head_dim
     }
 
-    /// `x + attention(norm(x))`.
+    /// The window of a sliding-window layer.
+    pub fn sliding_window(&self) -> Option<usize> {
+        self.sliding_window
+    }
+
+    /// The output gate.
+    pub fn output_gate(&self) -> OutputGate {
+        self.gate
+    }
+
+    /// The rotary embedding.
+    pub fn rope(&self) -> &Rope {
+        &self.rope
+    }
+
+    /// Positions a sliding-window layer keeps: `2 * window - 1`, so that a
+    /// batch of up to `window` new positions can be appended and attended
+    /// at once (each of them sees the `window - 1` before it).
+    pub fn ring_slots(&self) -> Option<usize> {
+        self.sliding_window.map(|w| 2 * w - 1)
+    }
+
+    /// A fresh cache for this layer: a ring buffer for sliding-window
+    /// layers, a growing cache otherwise.
+    pub(crate) fn new_cache(&self, b: &B, capacity: usize) -> Result<B::KvCache> {
+        match self.ring_slots() {
+            Some(slots) => b.kv_cache_ring(self.num_kv_heads, self.head_dim, slots, capacity),
+            None => b.kv_cache(self.num_kv_heads, self.head_dim, capacity),
+        }
+        .map_err(backend)
+    }
+
+    /// `x + attention(norm(x))` (or `x + post_norm(attention(norm(x)))`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward(
         &self,
         b: &B,
@@ -502,25 +713,69 @@ impl<B: Backend> Attention<B> {
         cache: &mut B::KvCache,
         positions: &[u32],
         start_pos: usize,
+        post_norm: Option<&RmsNorm<B>>,
     ) -> Result<B::Tensor> {
-        let qkv = self.qkv.forward_normed(b, x, norm)?;
-        let [q, k, v] = split3(b, &qkv, &self.qkv_widths)?;
+        let proj = self.proj.forward_normed(b, x, norm)?;
+        let parts = b.split_cols(&proj, &self.widths).map_err(backend)?;
+        let (q, k, v) = (&parts[0], &parts[1], &parts[2]);
+        let m = positions.len();
+        let y = match self.sliding_window {
+            // A ring holds `2 * window - 1` positions: attend at most
+            // `window` new ones at a time.
+            Some(window) if m > window => {
+                let mut outputs = Vec::with_capacity(m.div_ceil(window));
+                for start in (0..m).step_by(window) {
+                    let len = window.min(m - start);
+                    let rows = |t: &B::Tensor| b.slice_rows(t, start, len).map_err(backend);
+                    outputs.push(self.attend(
+                        b,
+                        (&rows(q)?, &rows(k)?, &rows(v)?),
+                        cache,
+                        &positions[start..start + len],
+                        start_pos + start,
+                    )?);
+                }
+                b.concat_rows(&outputs).map_err(backend)?
+            }
+            _ => self.attend(b, (q, k, v), cache, positions, start_pos)?,
+        };
+        let y = match parts.get(3) {
+            Some(gate) => b.sigmoid_mul(&y, gate).map_err(backend)?,
+            None => y,
+        };
+        self.o_proj.forward_residual(b, &y, x, post_norm)
+    }
+
+    /// Norms and RoPE of `q` and `k`, append to the cache, attention.
+    fn attend(
+        &self,
+        b: &B,
+        (q, k, v): (&B::Tensor, &B::Tensor, &B::Tensor),
+        cache: &mut B::KvCache,
+        positions: &[u32],
+        start_pos: usize,
+    ) -> Result<B::Tensor> {
+        let positions: Cow<'_, [u32]> = if self.rope.axes() > 1 {
+            Cow::Owned(self.rope.expand_positions(positions))
+        } else {
+            Cow::Borrowed(positions)
+        };
         let q = match (&self.q_norm, &self.k_norm) {
             (Some(qn), Some(kn)) if qn.eps == kn.eps && !qn.unit_offset && !kn.unit_offset => b
                 .attention_inputs(
-                    &q,
-                    &k,
-                    &v,
+                    q,
+                    k,
+                    v,
                     Some((&qn.weight, &kn.weight, qn.eps)),
-                    positions,
+                    &positions,
                     &self.rope,
                     cache,
                 ),
             (Some(qn), Some(kn)) => {
-                let (q, k) = (qn.forward(b, &q)?, kn.forward(b, &k)?);
-                b.attention_inputs(&q, &k, &v, None, positions, &self.rope, cache)
+                let (q, k) = (qn.forward(b, q)?, kn.forward(b, k)?);
+                b.attention_inputs(&q, &k, v, None, &positions, &self.rope, cache)
             }
-            _ => b.attention_inputs(&q, &k, &v, None, positions, &self.rope, cache),
+            _ => b.attention_inputs(q, k, v, None, &positions, &self.rope, cache),
         }
         .map_err(backend)?;
         let params = AttentionParams {
@@ -531,8 +786,7 @@ impl<B: Backend> Attention<B> {
             start_pos,
             sliding_window: self.sliding_window,
         };
-        let y = b.attention(&q, cache, &params).map_err(backend)?;
-        self.o_proj.forward_residual(b, &y, x)
+        b.attention(&q, cache, &params).map_err(backend)
     }
 }
 
@@ -541,6 +795,28 @@ fn split3<B: Backend>(b: &B, x: &B::Tensor, widths: &[usize; 3]) -> Result<[B::T
     let parts = b.split_cols(x, widths).map_err(backend)?;
     <[_; 3]>::try_from(parts)
         .map_err(|_| ModelError::Weights("split did not yield three parts".to_owned()))
+}
+
+/// Reads a depthwise Conv1d weight `[channels, 1, kernel]` as a
+/// `[channels, kernel]` tensor.
+async fn conv_weight<S: WeightSource, B: Backend>(
+    loader: &Loader<'_, S, B>,
+    name: &str,
+) -> Result<(B::Tensor, usize, usize)> {
+    let shape = loader.shape(name)?;
+    let (channels, kernel) = match shape[..] {
+        [c, 1, k] | [c, k] => (c, k),
+        _ => {
+            return Err(ModelError::Weights(format!(
+                "`{name}` has shape {shape:?}, expected [channels, 1, kernel]"
+            )));
+        }
+    };
+    Ok((
+        loader.tensor(name, channels, kernel).await?,
+        channels,
+        kernel,
+    ))
 }
 
 /// LFM2 gated short convolution:
@@ -562,17 +838,8 @@ impl<B: Backend> ShortConv<B> {
     ) -> Result<Self> {
         let in_proj = Linear::load(loader, &format!("{prefix}.in_proj")).await?;
         let out_proj = Linear::load(loader, &format!("{prefix}.out_proj")).await?;
-        let conv_name = format!("{prefix}.conv.weight");
-        // Stored as Conv1d weights: [channels, 1, kernel].
-        let shape = loader.shape(&conv_name)?;
-        let (channels, kernel) = match shape[..] {
-            [c, 1, k] | [c, k] => (c, k),
-            _ => {
-                return Err(ModelError::Weights(format!(
-                    "`{conv_name}` has shape {shape:?}, expected [channels, 1, kernel]"
-                )));
-            }
-        };
+        let (conv_weight, channels, kernel) =
+            conv_weight(loader, &format!("{prefix}.conv.weight")).await?;
         if in_proj.out_features() != 3 * channels || out_proj.in_features() != channels {
             return Err(ModelError::Weights(format!(
                 "{prefix}: in_proj yields {} values and out_proj takes {}, conv has {channels} channels",
@@ -581,7 +848,7 @@ impl<B: Backend> ShortConv<B> {
             )));
         }
         Ok(Self {
-            conv_weight: loader.tensor(&conv_name, channels, kernel).await?,
+            conv_weight,
             conv_bias: loader
                 .optional_vector(&format!("{prefix}.conv.bias"))
                 .await?,
@@ -607,13 +874,14 @@ impl<B: Backend> ShortConv<B> {
         self.kernel
     }
 
-    /// `x + conv(norm(x))`.
+    /// `x + conv(norm(x))` (or `x + post_norm(conv(norm(x)))`).
     pub(crate) fn forward(
         &self,
         b: &B,
         x: &B::Tensor,
         norm: &RmsNorm<B>,
         state: &mut B::ConvState,
+        post_norm: Option<&RmsNorm<B>>,
     ) -> Result<B::Tensor> {
         let bcx = self.in_proj.forward_normed(b, x, norm)?;
         let c = self.channels;
@@ -628,7 +896,153 @@ impl<B: Backend> ShortConv<B> {
                 state,
             )
             .map_err(backend)?;
-        self.out_proj.forward_residual(b, &y, x)
+        self.out_proj.forward_residual(b, &y, x, post_norm)
+    }
+}
+
+/// Tensor names of a Gated DeltaNet block, relative to its prefix.
+pub(crate) const DELTA_NET_NAMES: [&str; 4] =
+    ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"];
+
+/// Qwen3.5 Gated DeltaNet linear attention:
+/// `out_proj(silu(z) ⊙ norm(deltanet(conv(qkv), a, b)))` with
+/// `[qkv, z, b, a] = in_proj(input)`, a short causal convolution (SiLU
+/// applied inside [`Backend::gated_delta_net`]) and a per-head RMSNorm.
+pub struct DeltaNet<B: Backend> {
+    /// `in_proj_qkv`, `in_proj_z`, `in_proj_b` and `in_proj_a` stacked.
+    in_proj: Linear<B>,
+    widths: [usize; 4],
+    /// `[conv_dim, kernel]`.
+    conv_weight: B::Tensor,
+    kernel: usize,
+    a_log: B::Tensor,
+    dt_bias: B::Tensor,
+    /// Per-head RMSNorm of the outputs, before the SiLU gate.
+    norm: RmsNorm<B>,
+    out_proj: Linear<B>,
+    params: DeltaNetParams,
+}
+
+impl<B: Backend> DeltaNet<B> {
+    /// Loads a block. `k_head_dim` comes from the config
+    /// (`linear_key_head_dim`): the weights give the value head size (the
+    /// norm), the number of value heads (`in_proj_a`) and the total key
+    /// width, but not how that width splits into heads.
+    pub(crate) async fn load<S: WeightSource>(
+        loader: &Loader<'_, S, B>,
+        prefix: &str,
+        k_head_dim: Option<usize>,
+        norm_eps: f64,
+    ) -> Result<Self> {
+        let names = DELTA_NET_NAMES.map(|n| format!("{prefix}.{n}"));
+        let (in_proj, widths) = Linear::load_stacked(loader, &names).await?;
+        let [qkv_width, z_width, b_width, a_width] = widths[..] else {
+            return Err(ModelError::Weights(format!(
+                "{prefix}: expected four input projections"
+            )));
+        };
+        let norm = RmsNorm::load(loader, &format!("{prefix}.norm.weight"), norm_eps).await?;
+        let v_head_dim = loader.num_elements(&format!("{prefix}.norm.weight"))?;
+        let num_v_heads = a_width;
+        let key_width = qkv_width.saturating_sub(z_width) / 2;
+        let k_head_dim = k_head_dim.unwrap_or(v_head_dim);
+        let params = DeltaNetParams {
+            num_k_heads: key_width.checked_div(k_head_dim).unwrap_or(0),
+            num_v_heads,
+            k_head_dim,
+            v_head_dim,
+        };
+        let (conv_weight, channels, kernel) =
+            conv_weight(loader, &format!("{prefix}.conv1d.weight")).await?;
+        let out_proj = Linear::load(loader, &format!("{prefix}.out_proj")).await?;
+        if !params.is_valid()
+            || b_width != num_v_heads
+            || z_width != num_v_heads * v_head_dim
+            || params.qkv_width() != qkv_width
+            || channels != qkv_width
+            || out_proj.in_features() != z_width
+            || loader.num_elements(&format!("{prefix}.A_log"))? != num_v_heads
+            || loader.num_elements(&format!("{prefix}.dt_bias"))? != num_v_heads
+        {
+            return Err(ModelError::Weights(format!(
+                "{prefix}: inconsistent Gated DeltaNet shapes (in_proj widths {widths:?}, conv of {channels} channels, \
+                 {num_v_heads} value heads of {v_head_dim}, key heads of {k_head_dim})"
+            )));
+        }
+        Ok(Self {
+            in_proj,
+            widths: [qkv_width, z_width, b_width, a_width],
+            conv_weight,
+            kernel,
+            a_log: loader.vector(&format!("{prefix}.A_log")).await?,
+            dt_bias: loader.vector(&format!("{prefix}.dt_bias")).await?,
+            norm,
+            out_proj,
+            params,
+        })
+    }
+
+    /// The stacked input projection and the output projection.
+    pub fn linears(&self) -> [&Linear<B>; 2] {
+        [&self.in_proj, &self.out_proj]
+    }
+
+    /// Head counts and sizes.
+    pub fn params(&self) -> &DeltaNetParams {
+        &self.params
+    }
+
+    /// Kernel size of the short convolution.
+    pub fn kernel(&self) -> usize {
+        self.kernel
+    }
+
+    /// A zeroed recurrent state.
+    pub(crate) fn zero_state(&self, b: &B) -> Result<B::Tensor> {
+        let shape = self.params.state_shape();
+        b.tensor(&vec![0.0; shape[0] * shape[1]], shape)
+            .map_err(backend)
+    }
+
+    /// `x + deltanet(norm(x))` (or `x + post_norm(deltanet(norm(x)))`);
+    /// updates the convolution history and the recurrent state.
+    pub(crate) fn forward(
+        &self,
+        b: &B,
+        x: &B::Tensor,
+        norm: &RmsNorm<B>,
+        conv: &mut B::ConvState,
+        state: &mut Option<B::Tensor>,
+        post_norm: Option<&RmsNorm<B>>,
+    ) -> Result<B::Tensor> {
+        let proj = self.in_proj.forward_normed(b, x, norm)?;
+        let parts = b.split_cols(&proj, &self.widths).map_err(backend)?;
+        let [qkv, z, gate_b, gate_a] = <[_; 4]>::try_from(parts)
+            .map_err(|_| ModelError::Weights("split did not yield four parts".to_owned()))?;
+        let qkv = b
+            .causal_conv1d(&qkv, &self.conv_weight, None, conv)
+            .map_err(backend)?;
+        // Taken out of the layer state so the backend may update it in
+        // place when nothing else holds it.
+        let current = match state.take() {
+            Some(s) => s,
+            None => self.zero_state(b)?,
+        };
+        let (y, next) = b
+            .gated_delta_net(
+                &qkv,
+                &gate_a,
+                &gate_b,
+                &self.a_log,
+                &self.dt_bias,
+                current,
+                &self.params,
+            )
+            .map_err(backend)?;
+        *state = Some(next);
+        let y = self.norm.forward(b, &y)?;
+        let y = b.swiglu(&z, &y).map_err(backend)?;
+        self.out_proj.forward_residual(b, &y, x, post_norm)
     }
 }
 
@@ -677,21 +1091,27 @@ impl<B: Backend> Mlp<B> {
         self.hidden
     }
 
-    /// `x + mlp(norm(x))`.
-    pub(crate) fn forward(&self, b: &B, x: &B::Tensor, norm: &RmsNorm<B>) -> Result<B::Tensor> {
+    /// `x + mlp(norm(x))` (or `x + post_norm(mlp(norm(x)))`).
+    pub(crate) fn forward(
+        &self,
+        b: &B,
+        x: &B::Tensor,
+        norm: &RmsNorm<B>,
+        post_norm: Option<&RmsNorm<B>>,
+    ) -> Result<B::Tensor> {
         let gate_up = self.gate_up.forward_normed(b, x, norm)?;
         let parts = b
             .split_cols(&gate_up, &[self.hidden, self.hidden])
             .map_err(backend)?;
         let [gate, up] = <[_; 2]>::try_from(parts)
             .map_err(|_| ModelError::Weights("split did not yield two parts".to_owned()))?;
-        if self.down.bias.is_none() {
+        if self.down.bias.is_none() && post_norm.is_none() {
             return b
                 .swiglu_matmul_add(&gate, &up, &self.down.weight.borrow(), x)
                 .map_err(backend);
         }
         let h = b.swiglu(&gate, &up).map_err(backend)?;
-        self.down.forward_residual(b, &h, x)
+        self.down.forward_residual(b, &h, x, post_norm)
     }
 }
 
@@ -699,21 +1119,46 @@ impl<B: Backend> Mlp<B> {
 pub enum Mixer<B: Backend> {
     Attention(Attention<B>),
     ShortConv(ShortConv<B>),
+    DeltaNet(DeltaNet<B>),
+}
+
+impl<B: Backend> Mixer<B> {
+    /// Whether the layer carries state that cannot be rewound to an earlier
+    /// position: convolution histories, DeltaNet states, and ring buffers
+    /// (which drop old positions).
+    pub fn is_recurrent(&self) -> bool {
+        match self {
+            Self::Attention(attn) => attn.sliding_window().is_some(),
+            Self::ShortConv(_) | Self::DeltaNet(_) => true,
+        }
+    }
 }
 
 /// Per-layer inference state matching a [`Mixer`].
 pub enum LayerState<B: Backend> {
+    /// Keys and values (a ring buffer for sliding-window layers).
     Attention(B::KvCache),
+    /// Short-convolution history.
     Conv(B::ConvState),
+    /// Convolution history and recurrent state (`None`: zeros, allocated on
+    /// first use).
+    DeltaNet {
+        conv: B::ConvState,
+        state: Option<B::Tensor>,
+    },
 }
 
 /// Pre-norm decoder layer:
-/// `h = x + mixer(norm(x))`, `out = h + mlp(norm(h))`.
+/// `h = x + mixer(norm(x))`, `out = h + mlp(norm(h))`, with optional norms
+/// of the mixer and MLP outputs before their residual adds (LFM3's
+/// sandwich norms).
 pub struct DecoderLayer<B: Backend> {
     pub(crate) mixer_norm: RmsNorm<B>,
     pub(crate) mixer: Mixer<B>,
+    pub(crate) post_mixer_norm: Option<RmsNorm<B>>,
     pub(crate) mlp_norm: RmsNorm<B>,
     pub(crate) mlp: Mlp<B>,
+    pub(crate) post_mlp_norm: Option<RmsNorm<B>>,
 }
 
 impl<B: Backend> DecoderLayer<B> {
@@ -732,22 +1177,32 @@ impl<B: Backend> DecoderLayer<B> {
         let mut linears: Vec<&Linear<B>> = match &self.mixer {
             Mixer::Attention(attn) => attn.linears().to_vec(),
             Mixer::ShortConv(conv) => conv.linears().to_vec(),
+            Mixer::DeltaNet(net) => net.linears().to_vec(),
         };
         linears.extend(self.mlp.linears());
         linears
     }
 
+    /// Whether the mixer and MLP outputs are normalized before their
+    /// residual adds.
+    pub fn has_sandwich_norms(&self) -> bool {
+        self.post_mixer_norm.is_some()
+    }
+
     /// A fresh state for this layer.
     pub(crate) fn new_state(&self, b: &B, capacity: usize) -> Result<LayerState<B>> {
         Ok(match &self.mixer {
-            Mixer::Attention(attn) => LayerState::Attention(
-                b.kv_cache(attn.num_kv_heads(), attn.head_dim(), capacity)
-                    .map_err(backend)?,
-            ),
+            Mixer::Attention(attn) => LayerState::Attention(attn.new_cache(b, capacity)?),
             Mixer::ShortConv(conv) => LayerState::Conv(
                 b.conv_state(conv.channels(), conv.kernel())
                     .map_err(backend)?,
             ),
+            Mixer::DeltaNet(net) => LayerState::DeltaNet {
+                conv: b
+                    .conv_state(net.params().qkv_width(), net.kernel())
+                    .map_err(backend)?,
+                state: None,
+            },
         })
     }
 
@@ -759,12 +1214,16 @@ impl<B: Backend> DecoderLayer<B> {
         positions: &[u32],
         start_pos: usize,
     ) -> Result<B::Tensor> {
+        let post = self.post_mixer_norm.as_ref();
         let h = match (&self.mixer, state) {
             (Mixer::Attention(attn), LayerState::Attention(cache)) => {
-                attn.forward(b, x, &self.mixer_norm, cache, positions, start_pos)?
+                attn.forward(b, x, &self.mixer_norm, cache, positions, start_pos, post)?
             }
             (Mixer::ShortConv(conv), LayerState::Conv(conv_state)) => {
-                conv.forward(b, x, &self.mixer_norm, conv_state)?
+                conv.forward(b, x, &self.mixer_norm, conv_state, post)?
+            }
+            (Mixer::DeltaNet(net), LayerState::DeltaNet { conv, state }) => {
+                net.forward(b, x, &self.mixer_norm, conv, state, post)?
             }
             _ => {
                 return Err(ModelError::State(
@@ -772,6 +1231,7 @@ impl<B: Backend> DecoderLayer<B> {
                 ));
             }
         };
-        self.mlp.forward(b, &h, &self.mlp_norm)
+        self.mlp
+            .forward(b, &h, &self.mlp_norm, self.post_mlp_norm.as_ref())
     }
 }

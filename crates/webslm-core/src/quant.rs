@@ -902,6 +902,40 @@ impl HostWeight {
         Ok(Self { rows, cols, data })
     }
 
+    /// A matrix made of rows `rows` of this one, in that order (e.g. to
+    /// de-interleave a projection whose output rows alternate between two
+    /// roles). Values are copied, not converted.
+    pub fn gather_rows(&self, rows: &[usize]) -> Result<Self> {
+        if let Some(&bad) = rows.iter().find(|&&r| r >= self.rows) {
+            return Err(Error::Quantization {
+                name: String::new(),
+                reason: format!("row {bad} of a {}-row matrix", self.rows),
+            });
+        }
+        fn pick<T: Copy>(values: &[T], total: usize, rows: &[usize]) -> Vec<T> {
+            let per_row = values.len() / total.max(1);
+            rows.iter()
+                .flat_map(|&r| values[r * per_row..(r + 1) * per_row].iter().copied())
+                .collect()
+        }
+        let n = self.rows;
+        let data = match &self.data {
+            WeightData::F32(v) => WeightData::F32(pick(v, n, rows)),
+            WeightData::F16(v) => WeightData::F16(pick(v, n, rows)),
+            WeightData::BF16(v) => WeightData::BF16(pick(v, n, rows)),
+            WeightData::Q8_0(v) => WeightData::Q8_0(pick(v, n, rows)),
+            WeightData::Q4_0(v) => WeightData::Q4_0(pick(v, n, rows)),
+            WeightData::Q4_1(v) => WeightData::Q4_1(pick(v, n, rows)),
+            WeightData::Q4_K(v) => WeightData::Q4_K(pick(v, n, rows)),
+            WeightData::Q4_0_16(v) => WeightData::Q4_0_16(pick(v, n, rows)),
+        };
+        Ok(Self {
+            rows: rows.len(),
+            cols: self.cols,
+            data,
+        })
+    }
+
     /// The storage format.
     pub fn format(&self) -> WeightFormat {
         self.data.format()
@@ -1240,6 +1274,28 @@ mod tests {
         let other = HostWeight::from_f32(1, 64, &values(64, 13, 1.0), WeightFormat::F32).unwrap();
         assert!(HostWeight::concat_rows(vec![a, other]).is_err());
         assert!(HostWeight::concat_rows(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn gathered_rows_dequantize_like_the_originals() {
+        for format in [
+            WeightFormat::F32,
+            WeightFormat::BF16,
+            WeightFormat::Q8_0,
+            WeightFormat::Q4_K,
+        ] {
+            let w = HostWeight::from_f32(4, 256, &values(1024, 21, 1.0), format).unwrap();
+            let full = w.dequantize();
+            let picked = w.gather_rows(&[3, 0, 3]).unwrap();
+            assert_eq!((picked.rows, picked.cols), (3, 256));
+            assert_eq!(picked.format(), w.format());
+            let mut expected = full[768..].to_vec();
+            expected.extend_from_slice(&full[..256]);
+            expected.extend_from_slice(&full[768..]);
+            assert_eq!(picked.dequantize(), expected, "{format}");
+        }
+        let w = HostWeight::from_f32(2, 32, &values(64, 22, 1.0), WeightFormat::F32).unwrap();
+        assert!(w.gather_rows(&[2]).is_err());
     }
 
     #[test]

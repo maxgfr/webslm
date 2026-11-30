@@ -5,7 +5,7 @@
 //! the ground truth [`conformance`](crate::conformance) checks every backend
 //! against.
 
-use crate::{AttentionParams, Rope};
+use crate::{AttentionParams, DeltaNetParams, Rope};
 
 /// `x · Wᵀ` with `x: [m, k]` and `w: [n, k]`.
 pub fn matmul(x: &[f32], w: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
@@ -65,14 +65,17 @@ pub fn softmax(x: &[f32], cols: usize) -> Vec<f32> {
     y
 }
 
-/// RoPE on `[positions.len(), cols]`, heads of `rope.head_dim`.
+/// RoPE on `[rows, cols]`, heads of `rope.head_dim`, with
+/// `positions` laid out as described in [`Rope`] (`rows` per axis).
 pub fn rope(x: &[f32], cols: usize, positions: &[u32], rope: &Rope) -> Vec<f32> {
     let half = rope.rotary_dim / 2;
+    let rows = positions.len() / rope.axes();
     let mut y = x.to_vec();
-    for (row, &pos) in positions.iter().enumerate() {
+    for row in 0..rows {
         for head in 0..cols / rope.head_dim {
             let base = row * cols + head * rope.head_dim;
             for i in 0..half {
+                let pos = rope.position(positions, rows, row, i);
                 let angle = f64::from(pos as f32 * rope.inv_freq[i]);
                 let (sin, cos) = angle.sin_cos();
                 let (cos, sin) = (
@@ -155,6 +158,74 @@ pub fn causal_conv1d(
     (y, new_history)
 }
 
+/// `x ⊙ sigmoid(gate)` for `x` with rows of `cols` values and `gate` with
+/// rows of `gate_cols` values, each covering `cols / gate_cols` columns.
+pub fn sigmoid_mul(x: &[f32], cols: usize, gate: &[f32], gate_cols: usize) -> Vec<f32> {
+    let group = cols / gate_cols;
+    x.iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let g = f64::from(gate[(i / cols) * gate_cols + (i % cols) / group]);
+            (f64::from(v) / (1.0 + (-g).exp())) as f32
+        })
+        .collect()
+}
+
+/// The Gated DeltaNet recurrence of
+/// [`Backend::gated_delta_net`](crate::Backend::gated_delta_net), in f64:
+/// returns the outputs (`[m, num_v_heads * v_head_dim]`) and the new state.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_net(
+    qkv: &[f32],
+    a: &[f32],
+    b: &[f32],
+    a_log: &[f32],
+    dt_bias: &[f32],
+    state: &[f32],
+    p: &DeltaNetParams,
+) -> (Vec<f32>, Vec<f32>) {
+    let (nk, nv, dk, dv) = (p.num_k_heads, p.num_v_heads, p.k_head_dim, p.v_head_dim);
+    let width = p.qkv_width();
+    let m = qkv.len() / width;
+    let silu = |x: f64| x / (1.0 + (-x).exp());
+    let mut s: Vec<f64> = state.iter().map(|&v| f64::from(v)).collect();
+    let mut out = vec![0f32; m * nv * dv];
+    for t in 0..m {
+        let row: Vec<f64> = qkv[t * width..][..width]
+            .iter()
+            .map(|&v| silu(f64::from(v)))
+            .collect();
+        let normalized = |base: usize, scale: f64| -> Vec<f64> {
+            let x = &row[base..base + dk];
+            let inv = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() + 1e-6).sqrt();
+            x.iter().map(|v| v * inv * scale).collect()
+        };
+        for h in 0..nv {
+            let kh = h / (nv / nk);
+            let q = normalized(kh * dk, 1.0 / (dk as f64).sqrt());
+            let k = normalized(nk * dk + kh * dk, 1.0);
+            let v = &row[2 * nk * dk + h * dv..][..dv];
+            let beta = 1.0 / (1.0 + (-f64::from(b[t * nv + h])).exp());
+            let x = f64::from(a[t * nv + h]) + f64::from(dt_bias[h]);
+            let softplus = if x > 20.0 { x } else { x.exp().ln_1p() };
+            let g = -f64::from(a_log[h]).exp() * softplus;
+            let decay = g.exp();
+            let sh = &mut s[h * dk * dv..][..dk * dv];
+            sh.iter_mut().for_each(|v| *v *= decay);
+            for j in 0..dv {
+                let kv: f64 = (0..dk).map(|i| sh[i * dv + j] * k[i]).sum();
+                let delta = (v[j] - kv) * beta;
+                for i in 0..dk {
+                    sh[i * dv + j] += k[i] * delta;
+                }
+                let o: f64 = (0..dk).map(|i| sh[i * dv + j] * q[i]).sum();
+                out[t * nv * dv + h * dv + j] = o as f32;
+            }
+        }
+    }
+    (out, s.into_iter().map(|v| v as f32).collect())
+}
+
 /// The `k` largest values of each row of width `cols`, with their column
 /// indices, sorted by decreasing value then increasing index; NaN values
 /// are skipped.
@@ -214,14 +285,45 @@ mod tests {
 
     #[test]
     fn rope_rotates_pairs() {
-        let r = Rope {
-            head_dim: 2,
-            rotary_dim: 2,
-            inv_freq: vec![1.0],
-            attention_scaling: 1.0,
-        };
+        let r = Rope::new(2, vec![1.0]);
         let y = rope(&[1.0, 0.0], 2, &[1], &r);
         assert!((y[0] - 1f32.cos()).abs() < 1e-6 && (y[1] - 1f32.sin()).abs() < 1e-6);
+        // M-RoPE: the second frequency reads the height position (row 1 of
+        // the axis-major positions).
+        let r = Rope {
+            position_axes: vec![0, 1],
+            ..Rope::new(4, vec![1.0, 1.0])
+        };
+        let y = rope(&[1.0, 1.0, 0.0, 0.0], 4, &[1, 2, 3], &r);
+        assert!((y[0] - 1f32.cos()).abs() < 1e-6 && (y[2] - 1f32.sin()).abs() < 1e-6);
+        assert!((y[1] - 2f32.cos()).abs() < 1e-6 && (y[3] - 2f32.sin()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sigmoid_gates_per_value_and_per_group() {
+        let y = sigmoid_mul(&[2.0, 2.0, 2.0, 2.0], 4, &[0.0, 100.0], 2);
+        assert_eq!(y, [1.0, 1.0, 2.0, 2.0]);
+        let y = sigmoid_mul(&[2.0, 2.0], 2, &[0.0, -100.0], 2);
+        assert_eq!(y[0], 1.0);
+        assert!(y[1].abs() < 1e-30);
+    }
+
+    #[test]
+    fn delta_rule_writes_and_reads_one_association() {
+        // One head of 2: a value written under a unit key is read back by
+        // the same query, scaled by β and by the query normalization.
+        let p = DeltaNetParams {
+            num_k_heads: 1,
+            num_v_heads: 1,
+            k_head_dim: 2,
+            v_head_dim: 1,
+        };
+        let big = 50.0f32; // silu(50) = 50
+        let qkv = [big, 0.0, big, 0.0, big];
+        // a = -1e4: no decay (softplus ~ 0); b = 1e4: β = 1.
+        let (out, state) = gated_delta_net(&qkv, &[-1e4], &[1e4], &[0.0], &[0.0], &[0.0, 0.0], &p);
+        assert!((state[0] - big).abs() < 1e-3 && state[1].abs() < 1e-6);
+        assert!((out[0] - big / 2f32.sqrt()).abs() < 1e-3);
     }
 
     #[test]

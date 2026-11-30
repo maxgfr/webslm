@@ -66,6 +66,8 @@ MODELS = {
     "smollm2": ("HuggingFaceTB/SmolLM2-135M-Instruct", "12fd25f77366fa6b3b4b768ec3050bf629380bac"),
     "qwen3": ("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca"),
     "lfm2": ("LiquidAI/LFM2.5-350M", "9921cd4d82c0e3986887aa4b376f9446729ef8a3"),
+    "lfm3": ("LiquidAI/LFM3-1.7B", "1da06bec6a819da10b54c67e5c90972b46d81871"),
+    "qwen35": ("Qwen/Qwen3.5-0.8B", "2fc06364715b967f1860aea9cf38778875588b17"),
 }
 
 ALLOW_PATTERNS = [
@@ -132,6 +134,16 @@ MULTI_TURN = [
     {"role": "assistant", "content": "Hat."},
     {"role": "user", "content": "Now give me two more, as a comma-separated list."},
 ]
+# A prompt of about 600 tokens for the models whose layers only look back a
+# fixed distance or carry recurrent state (LFM3's 256-position sliding
+# window, Qwen3.5's Gated DeltaNet): long enough for the window to slide and
+# for webslm's ring buffers to wrap several times.
+LONG = PLAIN + " The numbers from one up: " + ", ".join(str(i) for i in range(1, 241)) + ","
+# Models with a long case.
+LONG_CASE = {"lfm3", "qwen35"}
+# Models kept in bfloat16 and run in float32 a module at a time (see
+# `upcast_while_running`): same results as a float32 load, half the memory.
+LEAN = {"lfm3"}
 
 
 def cache_path(repo: str) -> Path:
@@ -147,13 +159,46 @@ def download(repo: str, revision: str) -> Path:
 
 
 def cases_for(key: str) -> list[dict]:
-    # The multi-turn case also checks that template kwargs are passed through.
-    multi_kwargs = {"enable_thinking": False} if key == "qwen3" else {}
-    return [
+    # The multi-turn case also checks that template kwargs are passed through:
+    # it turns thinking off for the models that think by default (Qwen3,
+    # LFM3) and on for Qwen3.5, whose small checkpoints do not.
+    multi_kwargs = {
+        "qwen3": {"enable_thinking": False},
+        "lfm3": {"enable_thinking": False},
+        "qwen35": {"enable_thinking": True},
+    }.get(key, {})
+    cases = [
         {"name": "chat", "messages": CHAT, "template_kwargs": {}},
         {"name": "plain", "text": PLAIN},
         {"name": "multi_turn", "messages": MULTI_TURN, "template_kwargs": multi_kwargs},
     ]
+    if key in LONG_CASE:
+        cases.append({"name": "long", "text": LONG})
+    return cases
+
+
+def fix_lfm3_rope(model) -> None:
+    """Gives LFM3's full-attention layers the partial RoPE of the checkpoint.
+
+    `transformers` 5.24.1 builds LFM3's default RoPE over the whole head and
+    ignores `partial_rotary_factor` (0.5 on full-attention layers). The
+    checkpoint's own `modeling_lfm3.py` and llama.cpp (which divides the tail
+    frequencies by 1e30) keep the frequency progression of the whole head and
+    zero the second half of the frequencies, so those dimensions are not
+    rotated. Reproduce that here; webslm implements the same layout.
+    """
+    import torch
+
+    config = model.config
+    rotary = model.model.rotary_emb
+    head_dim = config.head_dim
+    params = config.rope_parameters["full_attention"]
+    angles = int(params.get("partial_rotary_factor", 1.0) * head_dim) // 2
+    base = params["rope_theta"]
+    inv_freq = 1.0 / (base ** (torch.arange(0, 2 * angles, 2, dtype=torch.float) / head_dim))
+    inv_freq = torch.cat((inv_freq, torch.zeros(head_dim // 2 - angles)))
+    rotary.full_attention_inv_freq.copy_(inv_freq)
+    rotary.full_attention_original_inv_freq.copy_(inv_freq)
 
 
 def hidden_state_summary(hidden_states) -> list[dict]:
@@ -179,15 +224,49 @@ def hidden_state_summary(hidden_states) -> list[dict]:
     return summary
 
 
-def load_reference(path: Path):
+def upcast_while_running(model) -> None:
+    """Runs a bfloat16-loaded model in float32, one module at a time.
+
+    Each module holding parameters is converted to float32 right before it
+    runs and back to bfloat16 after. Converting bfloat16 to float32 is exact,
+    so every op sees the same float32 weights as a float32 load and the
+    results are identical, while memory holds the bfloat16 checkpoint plus
+    one module in float32 (a float32 LFM3-1.7B needs 7 GB).
+    """
+    import torch
+
+    def before(module, args):
+        module.float()
+
+    def after(module, args, output):
+        module.to(torch.bfloat16)
+
+    # Every module up to a quarter of the model (decoder layers, embeddings,
+    # projections...), its children included: some modules read their
+    # children's weights without calling them (`self.conv.weight`).
+    total = sum(p.numel() for p in model.parameters())
+    for module in model.modules():
+        size = sum(p.numel() for p in module.parameters())
+        if 0 < size <= total // 4:
+            module.register_forward_pre_hook(before)
+            module.register_forward_hook(after)
+
+
+def load_reference(path: Path, key: str = ""):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    torch.set_num_threads(2)
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "2")))
     torch.manual_seed(0)
     tokenizer = AutoTokenizer.from_pretrained(path)
-    model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32)
+    if key in LEAN:
+        model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16)
+        upcast_while_running(model)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32)
     model.eval()
+    if key == "lfm3":
+        fix_lfm3_rope(model)
     return tokenizer, model
 
 
@@ -223,7 +302,7 @@ def make_golden(key: str, repo: str, revision: str, path: Path, adapter: Path | 
     import torch
     import transformers
 
-    tokenizer, model = load_reference(path)
+    tokenizer, model = load_reference(path, key)
     extra = {}
     if adapter is not None:
         import peft
@@ -272,11 +351,21 @@ def make_golden(key: str, repo: str, revision: str, path: Path, adapter: Path | 
             if case["name"] == "chat":
                 out["hidden_states"] = hidden_state_summary(result.hidden_states)
 
-            # Full recompute at every step: no cache implementation involved.
-            # Stop tokens are ignored so every model yields exactly 32 tokens.
+            # Full recompute at every step: no cache implementation involved
+            # (the long case decodes with the cache, for time). Stop tokens
+            # are ignored so every model yields exactly 32 tokens.
             greedy, margins = [], []
-            for _ in range(GREEDY_TOKENS):
-                step = model(torch.tensor([seq])).logits[0, -1]
+            cache = None
+            step = all_logits[-1]
+            for i in range(GREEDY_TOKENS):
+                if i > 0 and case["name"] == "long":
+                    if cache is None:
+                        cache = model(torch.tensor([seq[:-1]]), use_cache=True).cache
+                    result = model(torch.tensor([seq[-1:]]), cache=cache, use_cache=True)
+                    cache = result.cache
+                    step = result.logits[0, -1]
+                elif i > 0:
+                    step = model(torch.tensor([seq])).logits[0, -1]
                 best = torch.topk(step, 2)
                 token = int(best.indices[0])
                 greedy.append(token)

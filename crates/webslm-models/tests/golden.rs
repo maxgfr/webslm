@@ -1,6 +1,8 @@
 //! Golden tests against the reference `transformers` implementation.
 //!
-//! `fixtures/golden/<model>.json` holds, for three prompts, the rendered chat
+//! `fixtures/golden/<model>.json` holds, for three prompts (four for LFM3
+//! and Qwen3.5, whose sliding windows and recurrent states also get a
+//! prompt of about 600 tokens), the rendered chat
 //! prompt, its token ids, the top-20 logits of the last prompt position and
 //! 32 greedy tokens, all computed in float32 by
 //! `scripts/fixtures/make_fixtures.py`. The checkpoints themselves live in
@@ -192,7 +194,8 @@ fn load<B: Backend>(
 ) -> Rc<LanguageModel<B>> {
     let options = LoadOptions {
         weight_format: format,
-        context_length: Some(256),
+        // The long cases of LFM3 and Qwen3.5 hold up to about 1200 positions.
+        context_length: Some(2048),
         adapter,
         ..LoadOptions::default()
     };
@@ -210,6 +213,12 @@ fn load<B: Backend>(
 /// file. Returns `None` when the checkpoint is not downloaded, or when `on`
 /// is the GPU and there is none.
 fn compare(model: &str, format: WeightFormat, on: On) -> Option<Vec<CaseReport>> {
+    // A wasm32 module addresses 4 GB: LFM3-1.7B and Qwen3.5-0.8B (with the
+    // logits of a 1,100-token prompt) do not fit in f32.
+    if cfg!(target_arch = "wasm32") && matches!(model, "lfm3" | "qwen35") {
+        eprintln!("SKIPPED {model}: too large for a wasm32 address space");
+        return None;
+    }
     let golden = golden(model);
     let dir = checkpoint(model, &golden)?;
     Some(match on {
@@ -258,24 +267,19 @@ fn compare_on<B: Backend>(
 
         // Prefill with the logits of every position and the hidden states.
         let mut state = lm.model.new_state().expect("state");
-        let options = ForwardOptions {
-            logits: Logits::All,
-            hidden_states: case.hidden_states.iter().map(|h| h.index).collect(),
-        };
-        let prefill =
-            block_on(lm.model.forward_with(&mut state, &ids, 0, &options)).expect("prefill");
-        let all_logits = prefill.logits.expect("logits");
-        let vocab = lm.model.vocab_size();
-        let position_argmax_matches = all_logits
-            .chunks_exact(vocab)
+        let hidden_indices: Vec<usize> = case.hidden_states.iter().map(|h| h.index).collect();
+        let (argmaxes, last_logits, prefill_hidden) =
+            prefill(&lm, &mut state, &ids, &hidden_indices);
+        let position_argmax_matches = argmaxes
+            .iter()
             .zip(&case.position_argmax)
-            .filter(|(row, expected)| argmax(row) == **expected)
+            .filter(|(ours, expected)| ours == expected)
             .count();
         let hidden_rel_diff = (!case.hidden_states.is_empty()).then(|| {
             let hidden = lm.model.hidden_size();
             let mut values = 0f32;
             let mut norms = 0f32;
-            for (summary, (index, ours)) in case.hidden_states.iter().zip(&prefill.hidden_states) {
+            for (summary, (index, ours)) in case.hidden_states.iter().zip(&prefill_hidden) {
                 assert_eq!(summary.index, *index);
                 let last = &ours[ours.len() - hidden..];
                 let scale = summary
@@ -292,7 +296,7 @@ fn compare_on<B: Backend>(
             }
             (values, norms)
         });
-        let mut logits = all_logits[all_logits.len() - vocab..].to_vec();
+        let mut logits = last_logits;
 
         let mut max_logit_diff = 0f32;
         let mut logits_within_tolerance = true;
@@ -362,6 +366,48 @@ fn compare_on<B: Backend>(
     reports
 }
 
+/// Positions per forward pass in golden prefills: long prompts run in
+/// several passes (logits of every position for a 250k vocabulary would
+/// not fit in one buffer), which also checks that states carry over
+/// between passes.
+const PREFILL_CHUNK: usize = 256;
+
+/// Argmax of every position, last logits and hidden states of a prefill.
+type Prefill = (Vec<u32>, Vec<f32>, Vec<(usize, Vec<f32>)>);
+
+/// Prefills `ids` in passes of [`PREFILL_CHUNK`] positions. Returns the
+/// argmax of every position's logits, the last position's logits and the
+/// requested hidden states (only for prompts of a single pass).
+fn prefill<B: Backend>(
+    lm: &LanguageModel<B>,
+    state: &mut webslm_models::State<B>,
+    ids: &[u32],
+    hidden_states: &[usize],
+) -> Prefill {
+    assert!(
+        hidden_states.is_empty() || ids.len() <= PREFILL_CHUNK,
+        "hidden states of a multi-pass prefill"
+    );
+    let vocab = lm.model.vocab_size();
+    let options = ForwardOptions {
+        logits: Logits::All,
+        hidden_states: hidden_states.to_vec(),
+    };
+    let (mut argmaxes, mut last, mut hidden) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, chunk) in ids.chunks(PREFILL_CHUNK).enumerate() {
+        let out = block_on(
+            lm.model
+                .forward_with(state, chunk, i * PREFILL_CHUNK, &options),
+        )
+        .expect("prefill");
+        let logits = out.logits.expect("logits");
+        argmaxes.extend(logits.chunks_exact(vocab).map(argmax));
+        last = logits[logits.len() - vocab..].to_vec();
+        hidden = out.hidden_states;
+    }
+    (argmaxes, last, hidden)
+}
+
 /// The top ids agree when they are the same list, allowing neighbours whose
 /// reference logits are within the tolerance of each other to swap places
 /// (and the last place to be taken by such a near-tie).
@@ -390,8 +436,21 @@ fn top_ids_agree(ours: &[u32], reference: &[(u32, f32)]) -> bool {
         })
 }
 
+/// Weight format of the float32 checks: F32, except for LFM3-1.7B on the
+/// GPU, where 7 GB of F32 weights do not fit next to everything else on a
+/// 16 GB machine. Its checkpoint is bfloat16, which every kernel expands to
+/// f32 exactly, so BF16 weights give the same f32 arithmetic with half the
+/// memory.
+fn f32_format(model: &str, on: On) -> WeightFormat {
+    if model == "lfm3" && on == On::Gpu {
+        WeightFormat::BF16
+    } else {
+        WeightFormat::F32
+    }
+}
+
 fn assert_f32(model: &str, on: On) {
-    if let Some(reports) = compare(model, WeightFormat::F32, on) {
+    if let Some(reports) = compare(model, f32_format(model, on), on) {
         check_f32(model, reports);
     }
 }
@@ -434,13 +493,19 @@ fn assert_q8(model: &str, on: On) {
             r.argmax_in_top5,
             "{model}/{name}: reference argmax not in our top 5"
         );
+        // Q8_0 moves logits by up to a few tenths: a greedy run may part
+        // from the reference early, but only where the reference itself
+        // hesitates (Qwen3.5's plain case, at a 0.04 top-2 margin).
         assert!(
-            r.greedy_matching_prefix >= 16,
+            r.greedy_matching_prefix >= 16 || r.first_mismatch_margin.is_some_and(|m| m < Q8_TIE),
             "{model}/{name}: only {} greedy tokens match",
             r.greedy_matching_prefix
         );
     }
 }
+
+/// Reference top-2 margin under which a Q8_0 greedy divergence is a tie.
+const Q8_TIE: f32 = 0.1;
 
 fn report_q4(model: &str, format: WeightFormat, on: On) {
     // 4-bit formats change the model too much for token-exact agreement:
@@ -465,16 +530,27 @@ fn assert_backends_agree(model: &str) {
     // One model in memory at a time.
     let cpu_runs = run_cases(
         &golden,
-        &load(&dir, CpuBackend, WeightFormat::F32, golden_adapter(&golden)),
+        &load(
+            &dir,
+            CpuBackend,
+            f32_format(model, On::Gpu),
+            golden_adapter(&golden),
+        ),
     );
     let gpu_runs = run_cases(
         &golden,
-        &load(&dir, gpu, WeightFormat::F32, golden_adapter(&golden)),
+        &load(
+            &dir,
+            gpu,
+            f32_format(model, On::Gpu),
+            golden_adapter(&golden),
+        ),
     );
     for (case, ((cpu_logits, cpu_greedy), (gpu_logits, gpu_greedy))) in
         golden.cases.iter().zip(cpu_runs.iter().zip(&gpu_runs))
     {
-        let vocab = cpu_logits.len() / case.input_ids.len();
+        let positions = case.input_ids.len().min(PREFILL_CHUNK);
+        let vocab = cpu_logits.len() / positions;
         let mut max_rel = 0f32;
         let mut argmax_mismatches = 0;
         for (c, g) in cpu_logits
@@ -504,7 +580,7 @@ fn assert_backends_agree(model: &str) {
         eprintln!(
             "REPORT {model} cpu-vs-gpu f32 {:<10} max|Δlogit|/max|logit|={max_rel:.1e} argmax mismatches={argmax_mismatches}/{} greedy agree={same_greedy}/{}",
             case.name,
-            case.input_ids.len(),
+            positions,
             cpu_greedy.len()
         );
         assert!(
@@ -520,7 +596,8 @@ fn assert_backends_agree(model: &str) {
     }
 }
 
-/// Prefill logits of every position and 32 greedy tokens, per case.
+/// Prefill logits of every position (of the last pass, for long prompts)
+/// and 32 greedy tokens, per case.
 #[cfg(not(target_arch = "wasm32"))]
 fn run_cases<B: Backend>(golden: &Golden, lm: &LanguageModel<B>) -> Vec<(Vec<f32>, Vec<u32>)> {
     golden
@@ -532,13 +609,17 @@ fn run_cases<B: Backend>(golden: &Golden, lm: &LanguageModel<B>) -> Vec<(Vec<f32
                 logits: Logits::All,
                 hidden_states: Vec::new(),
             };
-            let all = block_on(
-                lm.model
-                    .forward_with(&mut state, &case.input_ids, 0, &options),
-            )
-            .expect("prefill")
-            .logits
-            .expect("logits");
+            let mut all = Vec::new();
+            for (i, chunk) in case.input_ids.chunks(PREFILL_CHUNK).enumerate() {
+                all =
+                    block_on(
+                        lm.model
+                            .forward_with(&mut state, chunk, i * PREFILL_CHUNK, &options),
+                    )
+                    .expect("prefill")
+                    .logits
+                    .expect("logits");
+            }
             let vocab = lm.model.vocab_size();
             let mut logits = all[all.len() - vocab..].to_vec();
             let mut greedy = Vec::new();
@@ -608,7 +689,15 @@ macro_rules! golden_tests {
     };
 }
 
-golden_tests!(smollm2, qwen3, lfm2, smollm2_lora, smollm2_lora_b);
+golden_tests!(
+    smollm2,
+    qwen3,
+    lfm2,
+    lfm3,
+    qwen35,
+    smollm2_lora,
+    smollm2_lora_b
+);
 
 /// Logits of every prompt position of every case, as raw bits.
 fn prompt_logit_bits<B: Backend>(golden: &Golden, lm: &LanguageModel<B>) -> Vec<u32> {

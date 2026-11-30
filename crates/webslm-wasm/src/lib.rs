@@ -31,7 +31,16 @@ pub use model::{WasmModel, WasmSession};
 pub use source::JsSource;
 
 /// `model_type` values of the text architectures this build runs.
-pub const SUPPORTED_MODEL_TYPES: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "lfm2"];
+pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
+    "llama",
+    "mistral",
+    "qwen2",
+    "qwen3",
+    "lfm2",
+    "lfm3",
+    "qwen3_5",
+    "qwen3_5_text",
+];
 
 /// Version of the Rust engine, as declared in `Cargo.toml`.
 #[wasm_bindgen]
@@ -143,6 +152,10 @@ mod tests {
             assert!(!arch.is_vision_language(), "{model_type}");
         }
         assert_eq!(supported_model_types().len(), SUPPORTED_MODEL_TYPES.len());
+        assert_eq!(
+            SUPPORTED_MODEL_TYPES,
+            webslm_models::supported_model_types()
+        );
     }
 
     #[test]

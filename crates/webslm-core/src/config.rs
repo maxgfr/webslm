@@ -85,13 +85,79 @@ pub struct RopeConfig {
     pub partial_rotary_factor: f64,
     /// Frequency scaling.
     pub scaling: RopeScaling,
+    /// Multimodal RoPE (`mrope_section`, Qwen2-VL and Qwen3.5): how many
+    /// of the `rotary_dim / 2` frequencies follow the temporal, height and
+    /// width positions. `None` for plain RoPE.
+    pub mrope_section: Option<[usize; 3]>,
+    /// `mrope_interleaved` (Qwen3.5): the three axes alternate across the
+    /// frequencies (`t h w t h w ...`) instead of taking consecutive
+    /// sections.
+    pub mrope_interleaved: bool,
 }
 
 impl RopeConfig {
+    /// The position axis (0 temporal, 1 height, 2 width) of each of the
+    /// `rotary_dim / 2` frequencies under multimodal RoPE, or an empty list
+    /// for plain RoPE.
+    ///
+    /// Sectioned layout (Qwen2-VL): the first `mrope_section[0]` frequencies
+    /// read the temporal position, the next `mrope_section[1]` the height,
+    /// the rest the width. Interleaved layout (Qwen3.5, `transformers`'
+    /// `recomposition_frequencies`): frequency `i` reads the height when
+    /// `i % 3 == 1` and `i < 3 * mrope_section[1]`, the width when
+    /// `i % 3 == 2` and `i < 3 * mrope_section[2]`, the temporal position
+    /// otherwise.
+    pub fn mrope_axes(&self, head_dim: usize) -> Vec<u8> {
+        let Some([t, h, w]) = self.mrope_section else {
+            return Vec::new();
+        };
+        let half = self.rotary_dim(head_dim) / 2;
+        (0..half)
+            .map(|i| {
+                if self.mrope_interleaved {
+                    match i % 3 {
+                        1 if i < 3 * h => 1,
+                        2 if i < 3 * w => 2,
+                        _ => 0,
+                    }
+                } else if i < t {
+                    0
+                } else if i < t + h {
+                    1
+                } else {
+                    2
+                }
+            })
+            .collect()
+    }
+
     /// Number of rotated dimensions of a head of `head_dim` (always even).
     pub fn rotary_dim(&self, head_dim: usize) -> usize {
         let dim = (head_dim as f64 * self.partial_rotary_factor) as usize;
         dim - dim % 2
+    }
+
+    /// LFM3's partial rotary: `head_dim / 2` inverse frequencies following
+    /// the progression of the *whole* head, `θ^(-2i/head_dim)`, of which
+    /// only the first `rotary_dim / 2` are kept and the rest set to zero
+    /// (the tail dimensions then rotate by a zero angle). Applied with
+    /// rotate-half over the whole head, this is the layout of LFM3's own
+    /// modeling code and of llama.cpp (which divides the tail frequencies by
+    /// 1e30), unlike the usual partial rotary that rotates the first
+    /// `rotary_dim` dimensions with frequencies spread over `rotary_dim`.
+    /// Only plain (unscaled) RoPE is supported.
+    pub fn inv_freq_zero_tail(&self, head_dim: usize) -> Vec<f32> {
+        let kept = self.rotary_dim(head_dim) / 2;
+        let base = self.theta as f32;
+        (0..head_dim / 2)
+            .map(|i| {
+                if i < kept {
+                    1.0 / libm::powf(base, (2 * i) as f32 / head_dim as f32)
+                } else {
+                    0.0
+                }
+            })
+            .collect()
     }
 
     /// Inverse frequencies `θ^(-2i/d)` for `i < rotary_dim/2`, computed in
@@ -163,6 +229,19 @@ pub struct TextConfig {
     pub conv_bias: bool,
     /// Window of [`LayerType::SlidingAttention`] layers.
     pub sliding_window: Option<usize>,
+    /// RoPE of [`LayerType::SlidingAttention`] layers when the config gives
+    /// one per layer type (LFM3's `rope_parameters.sliding_attention`);
+    /// `rope` then holds the `full_attention` entry.
+    pub sliding_rope: Option<RopeConfig>,
+    /// Whether LFM3-style models scale each attention head by a sigmoid gate
+    /// (`use_attention_gate`), when the config says.
+    pub attention_gate: Option<bool>,
+    /// Size of the key heads of linear-attention layers
+    /// (`linear_key_head_dim`, Qwen3.5 Gated DeltaNet).
+    pub linear_key_head_dim: Option<usize>,
+    /// Number of key heads of linear-attention layers
+    /// (`linear_num_key_heads`).
+    pub linear_num_key_heads: Option<usize>,
     pub bos_token_id: Option<u32>,
     /// `eos_token_id`, as a list (it may be an integer or a list).
     pub eos_token_ids: Vec<u32>,
@@ -271,6 +350,30 @@ pub(crate) fn token_ids(value: Option<&Value>) -> Vec<u32> {
     }
 }
 
+/// `rope_parameters` given per layer type (LFM3): `{"full_attention":
+/// {...}, "sliding_attention": {...}}`.
+fn per_layer_type_rope(map: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    lookup(map, &["rope_parameters"])
+        .and_then(|(_, v)| v.as_object())
+        .filter(|params| {
+            ["full_attention", "sliding_attention"]
+                .iter()
+                .any(|k| params.get(*k).is_some_and(Value::is_object))
+        })
+}
+
+/// The RoPE of the layers of type `layer_type` when the config gives one
+/// RoPE per layer type, else the model-wide RoPE.
+fn rope_for(map: &Map<String, Value>, layer_type: &str) -> Result<Option<RopeConfig>> {
+    match per_layer_type_rope(map) {
+        Some(params) => match params.get(layer_type).and_then(Value::as_object) {
+            Some(own) => rope_params(&Map::new(), own).map(Some),
+            None => Ok(None),
+        },
+        None => rope_config(map).map(Some),
+    }
+}
+
 fn rope_config(map: &Map<String, Value>) -> Result<RopeConfig> {
     // transformers >= 5 groups everything under `rope_parameters`; older
     // configs use top-level `rope_theta` plus an optional `rope_scaling`.
@@ -278,6 +381,12 @@ fn rope_config(map: &Map<String, Value>) -> Result<RopeConfig> {
         .and_then(|(_, v)| v.as_object())
         .cloned()
         .unwrap_or_default();
+    rope_params(map, &params)
+}
+
+/// RoPE from the top-level keys of `map` and the `params` object.
+fn rope_params(map: &Map<String, Value>, params: &Map<String, Value>) -> Result<RopeConfig> {
+    let params = params.clone();
     let theta = opt_f64(map, &["rope_theta"])?
         .or(opt_f64(&params, &["rope_theta"])?)
         .unwrap_or(10_000.0);
@@ -308,10 +417,32 @@ fn rope_config(map: &Map<String, Value>) -> Result<RopeConfig> {
             return Err(Error::Unsupported(format!("rope_type `{other}`")));
         }
     };
+    let mrope_section = match lookup(&params, &["mrope_section"]) {
+        Some((_, Value::Array(items))) => {
+            let sizes: Vec<usize> = items
+                .iter()
+                .map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                .collect::<Option<_>>()
+                .ok_or_else(|| field_error("mrope_section", "expected integers"))?;
+            Some(
+                <[usize; 3]>::try_from(sizes)
+                    .map_err(|_| field_error("mrope_section", "expected three sizes"))?,
+            )
+        }
+        Some((_, other)) => {
+            return Err(field_error(
+                "mrope_section",
+                format!("expected a list, got {other}"),
+            ));
+        }
+        None => None,
+    };
     Ok(RopeConfig {
         theta,
         partial_rotary_factor,
         scaling,
+        mrope_section,
+        mrope_interleaved: opt_bool(&params, &["mrope_interleaved"])?.unwrap_or(false),
     })
 }
 
@@ -384,13 +515,20 @@ fn text_config(map: &Map<String, Value>) -> Result<TextConfig> {
             ],
         )?
         .unwrap_or(1e-6),
-        rope: rope_config(map)?,
+        rope: rope_for(map, "full_attention")?.map_or_else(|| rope_config(&Map::new()), Ok)?,
         max_position_embeddings: opt_usize(map, &["max_position_embeddings"])?,
         tie_word_embeddings: opt_bool(map, &["tie_word_embeddings", "tie_embedding"])?,
         layer_types,
         conv_kernel: opt_usize(map, &["conv_L_cache", "conv_l_cache", "conv_kernel_size"])?,
         conv_bias: opt_bool(map, &["conv_bias"])?.unwrap_or(false),
         sliding_window,
+        sliding_rope: match per_layer_type_rope(map) {
+            Some(_) => rope_for(map, "sliding_attention")?,
+            None => None,
+        },
+        attention_gate: opt_bool(map, &["use_attention_gate"])?,
+        linear_key_head_dim: opt_usize(map, &["linear_key_head_dim"])?,
+        linear_num_key_heads: opt_usize(map, &["linear_num_key_heads"])?,
         bos_token_id: lookup(map, &["bos_token_id"]).and_then(|(_, v)| token_id(v)),
         eos_token_ids: token_ids(lookup(map, &["eos_token_id"]).map(|(_, v)| v)),
         pad_token_id: lookup(map, &["pad_token_id"]).and_then(|(_, v)| token_id(v)),
@@ -550,6 +688,8 @@ mod tests {
             theta: 10_000.0,
             partial_rotary_factor: 0.5,
             scaling: RopeScaling::None,
+            mrope_section: None,
+            mrope_interleaved: false,
         };
         assert_eq!(rope.rotary_dim(64), 32);
         let inv = rope.inv_freq(64);
@@ -572,6 +712,8 @@ mod tests {
                 high_freq_factor: 4.0,
                 original_max_position_embeddings: 8192.0,
             },
+            mrope_section: None,
+            mrope_interleaved: false,
         };
         let inv = llama3.inv_freq(128);
         // High frequencies are untouched, the lowest are divided by 8.
@@ -582,6 +724,69 @@ mod tests {
         }
         .inv_freq(128);
         assert!((inv[63] - plain[63] / 8.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rope_per_layer_type() {
+        // LFM3: one RoPE per attention layer type.
+        let config = ModelConfig::from_json(
+            r#"{"model_type": "lfm3", "hidden_size": 8, "num_hidden_layers": 3,
+                "num_attention_heads": 2, "sliding_window": 256, "use_attention_gate": true,
+                "layer_types": ["conv", "full_attention", "sliding_attention"],
+                "rope_parameters": {
+                    "full_attention": {"partial_rotary_factor": 0.5, "rope_theta": 1000000.0, "rope_type": "default"},
+                    "sliding_attention": {"rope_theta": 10000, "rope_type": "default"}}}"#,
+        )
+        .unwrap();
+        let text = config.text().unwrap();
+        assert_eq!(text.rope.theta, 1e6);
+        assert_eq!(text.rope.partial_rotary_factor, 0.5);
+        let sliding = text.sliding_rope.unwrap();
+        assert_eq!(sliding.theta, 1e4);
+        assert_eq!(sliding.partial_rotary_factor, 1.0);
+        assert_eq!(text.attention_gate, Some(true));
+        assert_eq!(text.layer_types[2], LayerType::SlidingAttention);
+    }
+
+    #[test]
+    fn multimodal_rope_layouts() {
+        // Qwen3.5: interleaved M-RoPE over a quarter of 256-wide heads.
+        let config = ModelConfig::from_json(
+            r#"{"model_type": "qwen3_5", "text_config": {"hidden_size": 8, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "linear_key_head_dim": 128, "linear_num_key_heads": 16,
+                "layer_types": ["linear_attention"],
+                "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10],
+                    "rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25}}}"#,
+        )
+        .unwrap();
+        let text = config.text().unwrap();
+        assert_eq!(text.layer_types, [LayerType::LinearAttention]);
+        assert_eq!(text.linear_key_head_dim, Some(128));
+        assert_eq!(text.linear_num_key_heads, Some(16));
+        let rope = &text.rope;
+        assert_eq!(rope.mrope_section, Some([11, 11, 10]));
+        assert!(rope.mrope_interleaved);
+        let axes = rope.mrope_axes(256);
+        assert_eq!(axes.len(), 32);
+        assert_eq!(&axes[..7], [0, 1, 2, 0, 1, 2, 0]);
+        // Height covers 1, 4, ..., 31; width 2, 5, ..., 29; time the rest.
+        assert_eq!(axes.iter().filter(|&&a| a == 0).count(), 11);
+        assert_eq!(axes.iter().filter(|&&a| a == 1).count(), 11);
+        assert_eq!(axes.iter().filter(|&&a| a == 2).count(), 10);
+        assert_eq!(axes[30], 0);
+        assert_eq!(axes[31], 1);
+
+        let sectioned = RopeConfig {
+            mrope_interleaved: false,
+            mrope_section: Some([2, 1, 1]),
+            ..rope.clone()
+        };
+        assert_eq!(sectioned.mrope_axes(32), [0, 0, 1, 2]);
+        let plain = RopeConfig {
+            mrope_section: None,
+            ..rope.clone()
+        };
+        assert!(plain.mrope_axes(256).is_empty());
     }
 
     #[test]

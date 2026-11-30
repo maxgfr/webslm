@@ -27,12 +27,14 @@
 //! # Op set
 //!
 //! Embedding gather, matmul against a (quantized) weight, element-wise add
-//! and multiply, RMSNorm (whole rows or per head, optional `1 + w` weight),
-//! SwiGLU, RoPE (rotate-half layout, partial rotary, per-token positions),
-//! softmax, GQA causal attention over a KV cache (optional sliding window),
-//! depthwise causal conv1d with a rolling state, and column/row slicing.
-//! Later milestones add the Gated DeltaNet step, GELU and LayerNorm, and
-//! image patch embedding.
+//! and multiply, sigmoid gating, RMSNorm (whole rows or per head, optional
+//! `1 + w` weight), SwiGLU, RoPE (rotate-half layout, partial rotary,
+//! per-token positions, multimodal M-RoPE), softmax, GQA causal attention
+//! over a KV cache (optional sliding window, over a ring buffer of the last
+//! positions), depthwise causal conv1d with a rolling state, the Gated
+//! DeltaNet recurrence (Qwen3.5 linear attention), and column/row slicing
+//! and row concatenation. Later milestones add GELU and LayerNorm, and image
+//! patch embedding.
 
 use std::future::Future;
 
@@ -48,9 +50,17 @@ pub type Shape = [usize; 2];
 ///
 /// Uses the "rotate half" layout of Hugging Face Llama, Qwen and LFM: within
 /// each head, dimension `i < rotary_dim / 2` is rotated together with
-/// dimension `i + rotary_dim / 2` by the angle `position * inv_freq[i]`.
-/// Dimensions from `rotary_dim` to `head_dim` pass through unchanged
-/// (partial rotary).
+/// dimension `i + rotary_dim / 2` by the angle `position * inv_freq[i]`
+/// (the product rounded to f32, like `transformers`). Dimensions from
+/// `rotary_dim` to `head_dim` pass through unchanged (partial rotary).
+///
+/// **Positions.** Ops taking a `Rope` take `positions` too: one per row for
+/// plain RoPE. Multimodal RoPE (M-RoPE, Qwen2-VL and Qwen3.5) gives each
+/// row a temporal, a height and a width position, and each frequency reads
+/// one of them ([`Rope::position_axes`]); `positions` then holds one block
+/// of `rows` positions per axis, `positions[axis * rows + row]` (the layout
+/// of `transformers`' `[3, seq]` position ids). Text tokens use the same
+/// position on every axis ([`Rope::expand_positions`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rope {
     /// Size of one head.
@@ -61,6 +71,90 @@ pub struct Rope {
     pub inv_freq: Vec<f32>,
     /// Factor applied to cos and sin (1 except for some scaled RoPE types).
     pub attention_scaling: f32,
+    /// M-RoPE: the position axis (0 temporal, 1 height, 2 width) of each
+    /// inverse frequency. Empty for plain RoPE.
+    pub position_axes: Vec<u8>,
+}
+
+impl Rope {
+    /// Plain RoPE with `inv_freq.len() * 2` rotated dimensions.
+    pub fn new(head_dim: usize, inv_freq: Vec<f32>) -> Self {
+        Self {
+            head_dim,
+            rotary_dim: inv_freq.len() * 2,
+            inv_freq,
+            attention_scaling: 1.0,
+            position_axes: Vec::new(),
+        }
+    }
+
+    /// Number of positions given per row: 3 with M-RoPE, else 1.
+    pub fn axes(&self) -> usize {
+        if self.position_axes.is_empty() { 1 } else { 3 }
+    }
+
+    /// Checks that `positions` holds [`Rope::axes`] positions for each of
+    /// `rows` rows, and that the frequencies fit the head.
+    pub fn check(&self, positions: &[u32], rows: usize) -> bool {
+        let half = self.rotary_dim / 2;
+        positions.len() == self.axes() * rows
+            && self.head_dim > 0
+            && self.rotary_dim <= self.head_dim
+            && self.inv_freq.len() == half
+            && (self.position_axes.is_empty()
+                || (self.position_axes.len() == half && self.position_axes.iter().all(|&a| a < 3)))
+    }
+
+    /// The position frequency `i` of row `row` rotates by, from `positions`
+    /// laid out for `rows` rows (see [`Rope`]).
+    pub fn position(&self, positions: &[u32], rows: usize, row: usize, i: usize) -> u32 {
+        match self.position_axes.get(i) {
+            Some(&axis) => positions[axis as usize * rows + row],
+            None => positions[row],
+        }
+    }
+
+    /// Positions of text tokens: `positions` itself for plain RoPE, repeated
+    /// once per axis for M-RoPE.
+    pub fn expand_positions(&self, positions: &[u32]) -> Vec<u32> {
+        positions.repeat(self.axes())
+    }
+}
+
+/// Shapes of [`Backend::gated_delta_net`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeltaNetParams {
+    /// Number of query/key heads.
+    pub num_k_heads: usize,
+    /// Number of value heads (a multiple of `num_k_heads`); value head `h`
+    /// reads query/key head `h / (num_v_heads / num_k_heads)`.
+    pub num_v_heads: usize,
+    /// Size of a query/key head.
+    pub k_head_dim: usize,
+    /// Size of a value head.
+    pub v_head_dim: usize,
+}
+
+impl DeltaNetParams {
+    /// Width of the convolved `[q | k | v]` input.
+    pub fn qkv_width(&self) -> usize {
+        2 * self.num_k_heads * self.k_head_dim + self.num_v_heads * self.v_head_dim
+    }
+
+    /// Shape of the recurrent state: one `k_head_dim x v_head_dim` matrix
+    /// per value head, row-major.
+    pub fn state_shape(&self) -> Shape {
+        [self.num_v_heads, self.k_head_dim * self.v_head_dim]
+    }
+
+    /// Whether the head counts are consistent.
+    pub fn is_valid(&self) -> bool {
+        self.num_k_heads > 0
+            && self.k_head_dim > 0
+            && self.v_head_dim > 0
+            && self.num_v_heads.is_multiple_of(self.num_k_heads)
+            && self.num_v_heads > 0
+    }
 }
 
 /// Parameters of [`Backend::attention`].
@@ -155,6 +249,16 @@ pub trait Backend {
     /// Element-wise `a * b`, with the same broadcasting as [`Backend::add`].
     fn mul(&self, a: &Self::Tensor, b: &Self::Tensor) -> Result<Self::Tensor, Self::Error>;
 
+    /// `x ⊙ sigmoid(gate)`: an output gate. `gate` is `[rows, cols]` (one
+    /// gate per value, Qwen3.5 attention) or `[rows, groups]` with `groups`
+    /// dividing `cols` (one gate per group of `cols / groups` consecutive
+    /// columns: per-head gates, LFM3 attention).
+    fn sigmoid_mul(
+        &self,
+        x: &Self::Tensor,
+        gate: &Self::Tensor,
+    ) -> Result<Self::Tensor, Self::Error>;
+
     /// RMSNorm over groups of `d` consecutive columns, where `d` is the
     /// length of `weight` (`[1, d]`): `x / sqrt(mean(x²) + eps) * w`, or
     /// `* (1 + w)` with `unit_offset` (Gemma). With `d == cols` this is the
@@ -192,6 +296,33 @@ pub trait Backend {
         head_dim: usize,
         capacity: usize,
     ) -> Result<Self::KvCache, Self::Error>;
+
+    /// An empty KV cache for a sliding-window layer that only needs the last
+    /// `slots` positions: a ring buffer whose memory does not grow with the
+    /// sequence (position `p` lives in slot `p % slots`). `capacity` is the
+    /// largest number of positions it will see.
+    ///
+    /// [`kv_len`](Backend::kv_len) still counts every position appended, and
+    /// [`attention`](Backend::attention) reads position `p` from its slot,
+    /// so callers must not let a query look back further than the ring
+    /// holds: with a window `w`, at most `slots - w + 1` positions can be
+    /// appended and attended at once. [`kv_truncate`](Backend::kv_truncate)
+    /// only rewinds the count; positions overwritten since are not
+    /// restored, so a ring can only be truncated to a length whose last
+    /// `w - 1` positions are still held (or to 0).
+    ///
+    /// The default keeps every position, like [`Backend::kv_cache`], which
+    /// gives the same results with more memory.
+    fn kv_cache_ring(
+        &self,
+        num_kv_heads: usize,
+        head_dim: usize,
+        slots: usize,
+        capacity: usize,
+    ) -> Result<Self::KvCache, Self::Error> {
+        let _ = slots;
+        self.kv_cache(num_kv_heads, head_dim, capacity)
+    }
 
     /// Number of positions held.
     fn kv_len(&self, cache: &Self::KvCache) -> usize;
@@ -269,6 +400,44 @@ pub trait Backend {
         len: usize,
     ) -> Result<Self::Tensor, Self::Error>;
 
+    /// Stacks tensors with the same number of columns, rows of `parts[0]`
+    /// first. `parts` must not be empty.
+    fn concat_rows(&self, parts: &[Self::Tensor]) -> Result<Self::Tensor, Self::Error>;
+
+    /// The Gated DeltaNet recurrence (Qwen3.5 linear attention) over `m` new
+    /// positions.
+    ///
+    /// - `qkv`: `[m, p.qkv_width()]`, the output of the layer's causal
+    ///   convolution *before* its SiLU: queries, keys, then values, each a
+    ///   run of heads;
+    /// - `a`, `b`: `[m, num_v_heads]`, the decay and update-strength
+    ///   projections; `a_log`, `dt_bias`: `[1, num_v_heads]` parameters;
+    /// - `state`: `[num_v_heads, k_head_dim * v_head_dim]` (see
+    ///   [`DeltaNetParams::state_shape`]), `S[h][i][j]` at column
+    ///   `i * v_head_dim + j`; zeros for a new sequence.
+    ///
+    /// For each position: `q, k, v = silu(qkv)`; `q` and `k` multiplied by
+    /// `1 / sqrt(Σ x² + 1e-6)` per head, then `q` by `1 / sqrt(k_head_dim)`;
+    /// `β = sigmoid(b)`, `g = -exp(a_log) · softplus(a + dt_bias)`; then for
+    /// each value head `S ← exp(g) S`, `S ← S + k ⊗ β (v - Sᵀk)` and the
+    /// output is `Sᵀq` (`transformers`' `torch_recurrent_gated_delta_rule`).
+    ///
+    /// Returns the outputs `[m, num_v_heads * v_head_dim]` and the new
+    /// state. The state is taken by value and returned, never modified in
+    /// place: a handle cloned before the call (a snapshot) keeps the old
+    /// values.
+    #[allow(clippy::too_many_arguments)]
+    fn gated_delta_net(
+        &self,
+        qkv: &Self::Tensor,
+        a: &Self::Tensor,
+        b: &Self::Tensor,
+        a_log: &Self::Tensor,
+        dt_bias: &Self::Tensor,
+        state: Self::Tensor,
+        p: &DeltaNetParams,
+    ) -> Result<(Self::Tensor, Self::Tensor), Self::Error>;
+
     // ---- Fusions ---------------------------------------------------------
     //
     // Optional: the defaults compose the ops above, with the same results;
@@ -316,7 +485,8 @@ pub trait Backend {
     /// Prepares the inputs of [`Backend::attention`] for `m` new positions:
     /// RMSNorm of each head of `q` and `k` when `head_norms` is given (the
     /// query and key norm weights, `[1, head_dim]`, and epsilon; Qwen3,
-    /// LFM2), RoPE of both at `positions`, then
+    /// LFM2), RoPE of both at `positions` (laid out as described in
+    /// [`Rope`]), then
     /// [`kv_append`](Backend::kv_append) of the keys and `v`. Returns the
     /// rotated queries.
     #[allow(clippy::too_many_arguments)]

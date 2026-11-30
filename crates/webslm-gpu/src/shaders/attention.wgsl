@@ -7,6 +7,8 @@
 // spread one query over the GPU; prefill and short decode contexts use a
 // single split, which writes the normalized output directly (no second
 // pass).
+// Ring-buffer caches (sliding-window layers) map position j to row
+// j % slots.
 // After ggml's WebGPU `flash_attn_vec_split.wgsl` / `_reduce.wgsl`, MIT.
 
 struct Params {
@@ -19,7 +21,7 @@ struct Params {
     keys_per_split: u32,
     scale: f32,
     direct: u32,      // 1: a single split, write the normalized output
-    _pad0: u32,
+    slots: u32,       // ring buffer size, 0: position j in row j
     _pad1: u32,
     _pad2: u32,
 }
@@ -33,6 +35,14 @@ struct Params {
 const WG: u32 = 64u;
 const MAX_DIM: u32 = 256u;
 const NEG: f32 = -1.0e30;
+
+// The cache row of position j (a ring buffer holds it in row j % slots).
+fn cache_row(j: u32) -> u32 {
+    if (P.slots > 0u) {
+        return j % P.slots;
+    }
+    return j;
+}
 
 var<workgroup> qs: array<f32, MAX_DIM>;
 var<workgroup> p: array<f32, WG>;
@@ -95,7 +105,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
         let j = base + tid;
         var score = NEG;
         if (j < s1) {
-            let kb = j * width + kv * d;
+            let kb = cache_row(j) * width + kv * d;
             var s = 0.0;
             for (var t = 0u; t < d; t++) {
                 s += qs[t] * keys[kb + t];
@@ -114,7 +124,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
         let n = min(WG, s1 - base);
         var add = vec4<f32>(0.0);
         for (var jj = 0u; jj < n; jj++) {
-            let vb = (base + jj) * width + kv * d;
+            let vb = cache_row(base + jj) * width + kv * d;
             let pj = p[jj];
             for (var c = 0u; c < 4u; c++) {
                 let t = tid + c * WG;

@@ -127,7 +127,7 @@ fn a_callback_can_stop_generation() {
 
 #[test]
 fn seeded_sampling_is_reproducible() {
-    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+    for source in all_checkpoints() {
         let lm = lm(&source, 256);
         let sample = |seed: u64| {
             let options = GenerateOptions {
@@ -258,7 +258,7 @@ fn thinking_budget_forces_the_closing_tag() {
 
 #[test]
 fn json_output_follows_the_schema() {
-    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+    for source in all_checkpoints() {
         let lm = lm(&source, 512);
         let schema = serde_json::json!({
             "type": "object",
@@ -319,7 +319,7 @@ fn json_waits_for_the_end_of_a_reasoning_block() {
 
 #[test]
 fn prefill_in_pieces_gives_the_same_tokens() {
-    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+    for source in all_checkpoints() {
         let lm = lm(&source, 256);
         let prompt: Vec<u32> = (0..23).map(|i| (i * 37 % 250) as u32).collect();
         let mut session = Session::new(Rc::clone(&lm)).unwrap();
@@ -348,7 +348,7 @@ fn prefill_in_pieces_gives_the_same_tokens() {
 
 #[test]
 fn continuations_share_one_computed_prefix() {
-    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+    for source in all_checkpoints() {
         let lm = lm(&source, 64);
         let prefix = [3u32, 14, 15, 92, 65, 35];
         let continuations = vec![vec![89u32, 79, 32], vec![38], vec![46, 26, 43, 38], vec![]];
@@ -405,7 +405,7 @@ fn continuations_share_one_computed_prefix() {
 
 #[test]
 fn forks_continue_from_the_same_prefix() {
-    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+    for source in all_checkpoints() {
         let lm = lm(&source, 64);
         let mut base = Session::new(Rc::clone(&lm)).unwrap();
         block_on(base.score(&PROMPT, &ForwardOptions::default())).unwrap();
@@ -438,7 +438,7 @@ fn forks_continue_from_the_same_prefix() {
 
 #[test]
 fn context_shift_keeps_long_generations_going() {
-    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+    for source in all_checkpoints() {
         let lm = lm(&source, 16);
         let mut session = Session::new(Rc::clone(&lm)).unwrap();
         let options = GenerateOptions {
@@ -486,7 +486,7 @@ fn context_shift_keeps_long_generations_going() {
 
 #[test]
 fn explicit_context_shift_matches_a_fresh_computation() {
-    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+    for source in all_checkpoints() {
         let lm = lm(&source, 64);
         let ids: Vec<u32> = (0..20).map(|i| (i * 11 % 250) as u32).collect();
         let mut session = Session::new(Rc::clone(&lm)).unwrap();

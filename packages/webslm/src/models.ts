@@ -777,7 +777,10 @@ export class Session extends Conversation {
     });
   }
 
-  /** Keeps the first `length` positions (recurrent models such as LFM2 can only `reset`). */
+  /**
+   * Keeps the first `length` positions. Recurrent models (LFM2, LFM3, Qwen3.5) recompute their
+   * state for those positions, which costs a prefill of `length` tokens.
+   */
   async truncate(length: number): Promise<void> {
     this.#length = await this.client.request<number>({
       type: "truncate",
@@ -834,8 +837,20 @@ export const MODEL_FAMILIES: readonly ModelFamily[] = [
     exampleRepo: "LiquidAI/LFM2.5-350M",
     status: "supported",
   },
-  { name: "Qwen3.5", modality: "text", status: "planned" },
-  { name: "LFM3", modality: "text", status: "planned" },
+  {
+    name: "Qwen3.5",
+    modelType: "qwen3_5",
+    modality: "text",
+    exampleRepo: "Qwen/Qwen3.5-0.8B",
+    status: "supported",
+  },
+  {
+    name: "LFM3",
+    modelType: "lfm3",
+    modality: "text",
+    exampleRepo: "LiquidAI/LFM3-1.7B",
+    status: "supported",
+  },
   {
     name: "SmolVLM",
     modelType: "idefics3",

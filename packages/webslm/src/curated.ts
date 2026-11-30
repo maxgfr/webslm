@@ -17,8 +17,8 @@ export interface CuratedModel {
 }
 
 /**
- * Checkpoints validated against `transformers` and quick enough on a laptop
- * CPU, smallest first. Any supported repository works too: see
+ * Checkpoints validated against `transformers`, smallest first: the first
+ * ones are quick on a laptop CPU, the largest (LFM3 1.7B) wants WebGPU. Any supported repository works too: see
  * `searchModels` and `checkModel` for the others.
  */
 export const CURATED_MODELS: readonly CuratedModel[] = [
@@ -48,7 +48,23 @@ export const CURATED_MODELS: readonly CuratedModel[] = [
     name: "Qwen3 0.6B",
     params: "0.6B",
     sizeBytes: 1_503_300_328,
-    note: "Strongest of the four. Can think step by step.",
+    note: "Can think step by step.",
+    thinking: true,
+  },
+  {
+    repo: "Qwen/Qwen3.5-0.8B",
+    name: "Qwen3.5 0.8B",
+    params: "0.8B",
+    sizeBytes: 1_746_942_600,
+    note: "Linear-attention (Gated DeltaNet) hybrid. Thinks when asked.",
+    thinking: true,
+  },
+  {
+    repo: "LiquidAI/LFM3-1.7B",
+    name: "LFM3 1.7B",
+    params: "1.7B",
+    sizeBytes: 3_457_635_448,
+    note: "Strongest here, best on WebGPU. Thinks by default.",
     thinking: true,
   },
 ];
