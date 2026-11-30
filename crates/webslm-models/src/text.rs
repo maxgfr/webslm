@@ -9,12 +9,20 @@
 //!
 //! [`State`] holds the per-layer KV caches and convolution histories, so one
 //! model can serve several independent sessions.
+//!
+//! A LoRA adapter can be merged at load ([`LoadOptions::adapter`]) or later
+//! ([`TextModel::apply_adapter`], see [`crate::adapter`]). Changing the
+//! weights invalidates every state: a state filled before the change reads
+//! as empty afterwards and is cleared by its next forward pass.
 
 // Adapted from huggingface/candle (candle-transformers/src/models/lfm2.rs and
 // llama.rs), licensed under MIT OR Apache-2.0. See THIRD_PARTY.md.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use webslm_core::checkpoint::Checkpoint;
 use webslm_core::{
@@ -23,6 +31,7 @@ use webslm_core::{
 use webslm_ops::Backend;
 
 use crate::Architecture;
+use crate::adapter::{AdapterOptions, AdapterReport, ChainTransform};
 use crate::blocks::{
     Attention, AttentionConfig, AttentionNames, DecoderLayer, LayerState, Linear, Loader, Mixer,
     Mlp, RmsNorm, ShortConv,
@@ -44,9 +53,15 @@ pub struct LoadOptions {
     /// Largest number of positions a [`State`] holds. Defaults to 4096,
     /// capped by `max_position_embeddings`.
     pub context_length: Option<usize>,
-    /// Edits weight matrices in f32 before they are quantized (LoRA merges).
-    /// Its [`TensorTransform::finish`] runs once loading is done.
+    /// Edits weight matrices in f32 before they are quantized. Its
+    /// [`TensorTransform::finish`] runs once loading is done. Weights that
+    /// [`TextModel::apply_adapter`] or [`TextModel::remove_adapter`] read
+    /// again later do not go through it.
     pub transform: Option<Rc<dyn TensorTransform>>,
+    /// A LoRA adapter merged into the weights as they load, in f32 before
+    /// quantization (see [`crate::adapter`]). It can be removed or swapped
+    /// later like one applied with [`TextModel::apply_adapter`].
+    pub adapter: Option<AdapterOptions>,
     /// Run on kernels whose results are bit-identical on every target the
     /// backend supports (see [`Backend::set_deterministic`]; on the CPU,
     /// native and wasm32 builds produce the same logits). Loading fails on
@@ -61,6 +76,7 @@ impl Default for LoadOptions {
             embedding_format: None,
             context_length: None,
             transform: None,
+            adapter: None,
             deterministic: false,
         }
     }
@@ -73,6 +89,7 @@ impl fmt::Debug for LoadOptions {
             .field("embedding_format", &self.embedding_format)
             .field("context_length", &self.context_length)
             .field("transform", &self.transform.as_ref().map(|_| "..."))
+            .field("adapter", &self.adapter)
             .field("deterministic", &self.deterministic)
             .finish()
     }
@@ -171,22 +188,32 @@ pub struct State<B: Backend> {
     layers: Vec<LayerState<B>>,
     tokens: Vec<u32>,
     capacity: usize,
+    /// Version of the model weights the caches were computed with.
+    version: u64,
+    /// The model's current weights version.
+    model_version: Arc<AtomicU64>,
 }
 
 impl<B: Backend> State<B> {
-    /// Number of positions processed.
+    /// Whether the model's weights changed (an adapter was applied or
+    /// removed) since the caches were filled.
+    pub fn is_stale(&self) -> bool {
+        self.version != self.model_version.load(Ordering::Acquire)
+    }
+
+    /// Number of positions processed (0 once the state is stale).
     pub fn len(&self) -> usize {
-        self.tokens.len()
+        self.tokens().len()
     }
 
     /// Whether no token was processed yet.
     pub fn is_empty(&self) -> bool {
-        self.tokens.is_empty()
+        self.tokens().is_empty()
     }
 
-    /// The tokens processed, in order.
+    /// The tokens processed, in order (none once the state is stale).
     pub fn tokens(&self) -> &[u32] {
-        &self.tokens
+        if self.is_stale() { &[] } else { &self.tokens }
     }
 
     /// Largest number of positions this state can hold.
@@ -208,6 +235,10 @@ pub struct TextModel<B: Backend> {
     vocab_size: usize,
     context_length: usize,
     weight_format: WeightFormat,
+    /// Bumped every time an adapter changes the weights.
+    pub(crate) weights_version: Arc<AtomicU64>,
+    /// The adapter merged into the weights.
+    pub(crate) adapter: RefCell<Option<AdapterReport>>,
 }
 
 impl<B: Backend> TextModel<B> {
@@ -234,11 +265,22 @@ impl<B: Backend> TextModel<B> {
             }
         };
         let text = config.text()?;
+        let merge = options.adapter.as_ref().map(AdapterOptions::merge);
+        let chain;
+        let transform: Option<&dyn TensorTransform> =
+            match (merge.as_ref(), options.transform.as_deref()) {
+                (Some(merge), Some(user)) => {
+                    chain = ChainTransform([merge as &dyn TensorTransform, user]);
+                    Some(&chain)
+                }
+                (Some(merge), None) => Some(merge),
+                (None, user) => user,
+            };
         let loader = Loader {
             checkpoint,
             backend: &backend,
             format: options.weight_format,
-            transform: options.transform.as_deref(),
+            transform,
         };
 
         let embed_name = "model.embed_tokens.weight";
@@ -299,7 +341,7 @@ impl<B: Backend> TextModel<B> {
         } else {
             WeightFormat::F32
         };
-        Ok(Self {
+        let model = Self {
             backend,
             architecture,
             embed_tokens,
@@ -310,7 +352,14 @@ impl<B: Backend> TextModel<B> {
             vocab_size,
             context_length,
             weight_format,
-        })
+            weights_version: Arc::new(AtomicU64::new(0)),
+            adapter: RefCell::new(None),
+        };
+        if let (Some(adapter), Some(merge)) = (&options.adapter, &merge) {
+            let report = model.check_merged_adapter(adapter, merge)?;
+            *model.adapter.borrow_mut() = Some(report);
+        }
+        Ok(model)
     }
 
     /// The backend the model runs on.
@@ -348,6 +397,20 @@ impl<B: Backend> TextModel<B> {
         &self.layers
     }
 
+    /// Every linear layer, decoder layers first, then the output projection
+    /// when it is not tied to the embeddings.
+    pub fn linears(&self) -> Vec<&Linear<B>> {
+        let mut linears: Vec<&Linear<B>> =
+            self.layers.iter().flat_map(DecoderLayer::linears).collect();
+        linears.extend(self.lm_head.as_ref());
+        linears
+    }
+
+    /// The adapter merged into the weights, if any.
+    pub fn adapter(&self) -> Option<AdapterReport> {
+        self.adapter.borrow().clone()
+    }
+
     /// Whether the output projection reuses the embedding matrix.
     pub fn ties_embeddings(&self) -> bool {
         self.lm_head.is_none()
@@ -377,6 +440,8 @@ impl<B: Backend> TextModel<B> {
             layers,
             tokens: Vec::new(),
             capacity,
+            version: self.weights_version.load(Ordering::Acquire),
+            model_version: Arc::clone(&self.weights_version),
         })
     }
 
@@ -389,12 +454,17 @@ impl<B: Backend> TextModel<B> {
             }
         }
         state.tokens.clear();
+        state.version = self.weights_version.load(Ordering::Acquire);
     }
 
     /// Rewinds a state to its first `len` positions. Returns `false`, leaving
     /// the state untouched, when that is impossible (recurrent layers can
     /// only be reset, see [`TextModel::has_recurrent_state`]).
     pub fn truncate_state(&self, state: &mut State<B>, len: usize) -> bool {
+        if state.is_stale() {
+            self.reset_state(state);
+            return true;
+        }
         if len >= state.len() {
             return true;
         }
@@ -438,6 +508,10 @@ impl<B: Backend> TextModel<B> {
     ) -> Result<ForwardTensors<B>> {
         if tokens.is_empty() {
             return Err(ModelError::State("no tokens to process".to_owned()));
+        }
+        if state.is_stale() {
+            // The weights changed since the caches were filled.
+            self.reset_state(state);
         }
         if start_pos != state.len() {
             return Err(ModelError::State(format!(

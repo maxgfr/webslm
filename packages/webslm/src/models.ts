@@ -7,11 +7,14 @@ import type {
   LoadResult,
   WireGenerateOptions,
   WireGenerationResult,
+  WireLoraResult,
   WireScoreResult,
   WireSource,
 } from "./protocol.js";
 import { isNode } from "./runtime.js";
 import type {
+  AdapterSource,
+  ApplyAdapterOptions,
   ChatMessage,
   ChatStream,
   CompletionOptions,
@@ -20,6 +23,7 @@ import type {
   GenerateOptions,
   GenerationResult,
   LoadModelOptions,
+  LoraInfo,
   ModelInfo,
   ModelSource,
   Quant,
@@ -108,6 +112,50 @@ export function normalizeSource(source: string | ModelSource, revision?: string)
   return { kind: "fetch", fetch: source.fetch };
 }
 
+/**
+ * Checks a LoRA adapter source: like {@link normalizeSource}, but `files`
+ * must hold `adapter_config.json` and `adapter_model.safetensors`.
+ */
+export function normalizeAdapterSource(source: AdapterSource, revision?: string): NormalizedSource {
+  if (typeof source === "object" && source !== null && "files" in source) {
+    const files = source.files;
+    if (typeof files !== "object" || files === null) {
+      throw new WebslmError("INVALID_ARGUMENT", "`files` must map file names to bytes");
+    }
+    for (const name of ["adapter_config.json", "adapter_model.safetensors"]) {
+      if (!(name in files)) throw new WebslmError("INVALID_ARGUMENT", `adapter \`files\` must include ${name}`);
+    }
+    // Reuse the byte checks, which require a config.json.
+    normalizeSource({ files: { ...files, "config.json": new Uint8Array() } });
+    return { kind: "files", files };
+  }
+  return normalizeSource(source, revision);
+}
+
+/** The form of a normalized source posted to the engine. */
+function toWire(normalized: NormalizedSource, token?: string): WireSource {
+  switch (normalized.kind) {
+    case "hub":
+      return {
+        kind: "hub",
+        repo: normalized.repo,
+        ...(normalized.revision === undefined ? {} : { revision: normalized.revision }),
+        ...(normalized.hubUrl === undefined ? {} : { hubUrl: normalized.hubUrl }),
+        ...(token === undefined ? {} : { token }),
+      };
+    case "files":
+      return { kind: "files", files: normalized.files };
+    case "fetch":
+      return { kind: "fetch" };
+  }
+}
+
+function checkScale(scale: number | undefined): void {
+  if (scale !== undefined && (typeof scale !== "number" || !Number.isFinite(scale))) {
+    throw new WebslmError("INVALID_ARGUMENT", "the adapter scale must be a finite number");
+  }
+}
+
 let persistRequested = false;
 
 /** Asks the browser to keep the cache under storage pressure (once per page). */
@@ -142,36 +190,23 @@ export async function loadModel(
     throw new WebslmError("INVALID_ARGUMENT", `quant must be one of ${QUANTS.join(", ")}`);
   }
   const normalized = normalizeSource(source, options.revision);
+  const adapter = options.adapter === undefined ? undefined : normalizeAdapterSource(options.adapter);
+  checkScale(options.adapterScale);
   if (isAborted(options.signal)) throw abortError(options.signal);
   if (normalized.kind === "hub" && !isNode()) requestPersistentStorage();
 
   const client = await EngineClient.start(options.worker === false ? { worker: false } : {});
-  let wire: WireSource;
-  switch (normalized.kind) {
-    case "hub":
-      wire = {
-        kind: "hub",
-        repo: normalized.repo,
-        ...(normalized.revision === undefined ? {} : { revision: normalized.revision }),
-        ...(normalized.hubUrl === undefined ? {} : { hubUrl: normalized.hubUrl }),
-        ...(options.token === undefined ? {} : { token: options.token }),
-      };
-      break;
-    case "files":
-      wire = { kind: "files", files: normalized.files };
-      break;
-    case "fetch":
-      wire = { kind: "fetch" };
-      break;
-  }
+  const wire = toWire(normalized, options.token);
   try {
     const result = await client.request<LoadResult>(
       {
         type: "load",
         source: wire,
+        ...(adapter === undefined ? {} : { adapter: toWire(adapter, options.token) }),
         options: {
           quant,
           device,
+          ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
           ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
           ...(options.deterministic === true ? { deterministic: true } : {}),
@@ -183,9 +218,13 @@ export async function loadModel(
         ...(options.onProgress === undefined ? {} : { onProgress: options.onProgress }),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
         ...(normalized.kind === "fetch" ? { onRead: normalized.fetch } : {}),
+        ...(adapter?.kind === "fetch" ? { onAdapterRead: adapter.fetch } : {}),
       },
     );
-    return new Model(client, result.model, result.info);
+    return new Model(client, result.model, result.info, {
+      ...(normalized.kind === "fetch" ? { fetch: normalized.fetch } : {}),
+      ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
+    });
   } catch (error) {
     await client.terminate().catch(() => {});
     if (isAborted(options.signal)) throw abortError(options.signal);
@@ -390,15 +429,25 @@ abstract class Conversation {
 
 /** A loaded model. Its own `chat`/`generate` use a default session. */
 export class Model extends Conversation {
-  readonly #info: ModelInfo;
+  #info: ModelInfo;
+  readonly #base: { readonly fetch?: FetchFile; readonly cacheDir?: string };
   readonly #sessions = new Set<Session>();
   #unloaded = false;
   protected readonly sessionId = undefined;
 
-  /** @internal */
-  constructor(client: EngineClient, modelId: number, info: ModelInfo) {
+  /**
+   * @internal `base` holds what later reads of the model's own files need:
+   * the custom store of a `fetch` source and the Node cache directory.
+   */
+  constructor(
+    client: EngineClient,
+    modelId: number,
+    info: ModelInfo,
+    base: { readonly fetch?: FetchFile; readonly cacheDir?: string } = {},
+  ) {
     super(client, modelId);
     this.#info = info;
+    this.#base = base;
   }
 
   protected get hasChatTemplate(): boolean {
@@ -415,6 +464,66 @@ export class Model extends Conversation {
   /** Clears the default session's cache. */
   async reset(): Promise<void> {
     await this.client.request({ type: "reset", model: this.modelId });
+  }
+
+  /**
+   * Merges a PEFT LoRA adapter (`adapter_config.json` and
+   * `adapter_model.safetensors`, as published on the Hub) into the weights,
+   * replacing the adapter applied before, if any. The affected base
+   * matrices are read again from the model's source and merged in f32
+   * before quantization: decoding runs at the base model's speed.
+   *
+   * Rejects with `INVALID_ADAPTER`, leaving the model unchanged, when the
+   * adapter does not fit the model (a module it does not have, other
+   * shapes, or a target without weights). Every session (the default one
+   * included) starts over at its next call.
+   *
+   * ```ts
+   * const lora = await model.applyAdapter("user/my-lora", { scale: 0.8 });
+   * console.log(lora.modules.length, "modules adapted");
+   * ```
+   */
+  async applyAdapter(source: AdapterSource, options: ApplyAdapterOptions = {}): Promise<LoraInfo> {
+    const adapter = normalizeAdapterSource(source, options.revision);
+    checkScale(options.scale);
+    const lora = await this.client.request<WireLoraResult>(
+      {
+        type: "applyAdapter",
+        model: this.modelId,
+        source: toWire(adapter, options.token),
+        options: {
+          ...(options.scale === undefined ? {} : { scale: options.scale }),
+          ...(this.#base.cacheDir === undefined ? {} : { cacheDir: this.#base.cacheDir }),
+        },
+      },
+      {
+        ...(options.onProgress === undefined ? {} : { onProgress: options.onProgress }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+        ...(this.#base.fetch === undefined ? {} : { onRead: this.#base.fetch }),
+        ...(adapter.kind === "fetch" ? { onAdapterRead: adapter.fetch } : {}),
+      },
+    );
+    this.#info = { ...this.#info, lora };
+    return lora;
+  }
+
+  /**
+   * Removes the LoRA adapter, restoring the base weights exactly (the
+   * logits are bit-identical to those of the base model). Resolves to the
+   * adapter removed, or `undefined` when there was none.
+   */
+  async removeAdapter(options: { readonly signal?: AbortSignal } = {}): Promise<LoraInfo | undefined> {
+    const removed = await this.client.request<WireLoraResult | null>(
+      { type: "removeAdapter", model: this.modelId },
+      {
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+        ...(this.#base.fetch === undefined ? {} : { onRead: this.#base.fetch }),
+      },
+    );
+    const { lora: _lora, ...info } = this.#info;
+    void _lora;
+    this.#info = info;
+    return removed ?? undefined;
   }
 
   /** Starts an independent session (its own KV cache) for low-level use. */

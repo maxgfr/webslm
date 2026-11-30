@@ -7,6 +7,7 @@ import {
   fileUrl,
   formatParams,
   hubHeaders,
+  isAdapterListing,
   searchModels,
   selectCheckpointFiles,
 } from "../src/hub.js";
@@ -190,6 +191,11 @@ describe("hub helpers", () => {
       weights: ["model.safetensors"],
     });
     expect(selectCheckpointFiles(["a.safetensors", "sub/b.safetensors"]).weights).toEqual(["a.safetensors"]);
+    // A PEFT LoRA adapter repository: only its two files.
+    expect(
+      selectCheckpointFiles(["README.md", "adapter_config.json", "adapter_model.safetensors", "tokenizer.json"]),
+    ).toEqual({ side: ["adapter_config.json"], weights: ["adapter_model.safetensors"] });
+    expect(isAdapterListing(["adapter_config.json", "adapter_model.safetensors", "config.json"])).toBe(false);
   });
 
   it("formats and estimates sizes", () => {

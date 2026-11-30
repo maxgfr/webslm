@@ -57,19 +57,24 @@ webslm run HuggingFaceTB/SmolLM2-360M-Instruct "Write a haiku about the sea." \
   --system "You are a poet." --max-tokens 64 --temperature 0.7 --seed 1 --quant q4
 webslm chat LiquidAI/LFM2.5-350M       # interactive; /reset clears the history, /exit quits
 webslm run ./my-checkpoint "Hello"     # a local directory works anywhere a repo id does
+webslm run HuggingFaceTB/SmolLM2-135M-Instruct "Hi" --adapter user/my-lora --adapter-scale 0.8
 ```
 
 `run` streams the answer to stdout and prints load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults come from the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `q8` (default), `q4` (4-bit blocks of 16 values; `q4_0`, `q4_1` and `q4_k` select ggml's formats), `f32`, `f16` or `bf16`. Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `lfm2`.
+
+### LoRA adapters
+
+`--adapter <repo|dir>` (on `run`, `chat` and `serve`) merges a PEFT LoRA adapter, as published on the Hub (`adapter_config.json` and `adapter_model.safetensors`), into the model at load: `W' = W + (lora_alpha / r) · scale · B·A` (`lora_alpha / sqrt(r)` with `use_rslora`), computed in f32 before the weights are quantized, so decoding runs at the speed of the base model. `--adapter-scale` multiplies the adapter's effect (default 1). An adapter repository is pulled like a model (only its two files). The configuration's `target_modules` (a list of module names, a regular expression or `"all-linear"`), `exclude_modules`, `layers_to_transform` / `layers_pattern`, `rank_pattern` and `alpha_pattern` are honoured; DoRA, LoRA biases, `modules_to_save` and embedding adapters are refused. Loading fails, naming the modules, when the adapter does not fit the model: a module the model does not have, other shapes, or a targeted layer without weights (an adapter for another base model). Any linear layer works, including LFM2's `self_attn.out_proj`, `conv.in_proj` / `conv.out_proj` and `feed_forward.w1` / `w2` / `w3`. Results match `peft`'s `PeftModel` (golden tests).
 
 ### OpenAI-compatible server
 
 ```sh
 webslm serve HuggingFaceTB/SmolLM2-360M-Instruct Qwen/Qwen3-0.6B \
   [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--quant q8] [--threads N] \
-  [--max-concurrent 4] [--ctx 4096] [--cors]
+  [--max-concurrent 4] [--ctx 4096] [--cors] [--adapter <repo|dir> [--adapter-scale 1]]
 ```
 
-Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` (both with `stream: true` server-sent events ending with `data: [DONE]`, and `usage`), `GET /health`. Requests accept `model`, `messages`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`, `n` (1 only), `stream_options.include_usage`, and the extras `top_k`, `min_p`, `repetition_penalty` and `chat_template_kwargs` (e.g. `{"enable_thinking": false}`). Errors use the OpenAI error shape. With `--api-key` (or `WEBSLM_API_KEY`), `/v1` routes require `Authorization: Bearer <key>`; `--cors` allows browser clients from any origin. SIGINT or SIGTERM stops accepting connections and lets running requests finish.
+Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` (both with `stream: true` server-sent events ending with `data: [DONE]`, and `usage`), `GET /health`. Requests accept `model`, `messages`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`, `n` (1 only), `stream_options.include_usage`, and the extras `top_k`, `min_p`, `repetition_penalty` and `chat_template_kwargs` (e.g. `{"enable_thinking": false}`). Errors use the OpenAI error shape. With `--api-key` (or `WEBSLM_API_KEY`), `/v1` routes require `Authorization: Bearer <key>`; `--cors` allows browser clients from any origin. SIGINT or SIGTERM stops accepting connections and lets running requests finish. `--adapter` (or `WEBSLM_ADAPTER`, with `WEBSLM_ADAPTER_SCALE`) merges a LoRA adapter into every served model; `/v1/models` lists it under each model's `adapter` (`id`, `scale`, `rank`, `modules`).
 
 Each model runs on its own thread. Requests to a model are taken in FIFO order and up to `--max-concurrent` generations run at once, interleaved token by token; later requests wait. A client that disconnects cancels its generation. Each generation reuses the KV cache of an earlier request when it shares a prompt prefix, so a multi-turn conversation only prefills its new turn.
 
@@ -156,6 +161,20 @@ await model.unload();
 
 The engine runs in a module Worker in browsers and a `worker_threads` worker in Node. Hub downloads are resumable and SHA-256 checked.
 
+LoRA adapters (PEFT format, from the Hub, files or a custom store) are merged into the weights at load or later, swapped and removed without reloading the base model:
+
+```ts
+import { load, loadModel } from "webslm";
+
+const llm = await load("HuggingFaceTB/SmolLM2-135M-Instruct", { adapter: "user/my-lora" });
+const model = await loadModel("HuggingFaceTB/SmolLM2-135M-Instruct");
+await model.applyAdapter("user/nightly-lora", { scale: 0.8 }); // merged in f32, then quantized
+await model.applyAdapter({ files: { "adapter_config.json": config, "adapter_model.safetensors": weights } }); // swap
+await model.removeAdapter(); // the base model again, bit for bit
+```
+
+Applying or removing an adapter reads the affected base matrices again from the model's source (the cache for Hub models) and re-uploads them, on the CPU or WebGPU; sessions start over at their next call. In Rust, `LoadOptions::adapter` and `LanguageModel::apply_adapter` / `remove_adapter` (with `webslm_core::LoraAdapter::load`) do the same.
+
 ## Models
 
 Running today: SmolLM2 (and other Llama-style or Mistral checkpoints), Qwen2, Qwen3 and LFM2 / LFM2.5, from safetensors. Planned: Qwen3.5, LFM3 and SmolVLM.
@@ -238,7 +257,7 @@ WEBSLM_CPU_KERNELS=scalar cargo test --release -p webslm-models --test golden   
 
 ### Golden tests
 
-`cargo xtask fixtures` downloads the reference checkpoints and regenerates `fixtures/golden/*.json` with `transformers` in float32 (rendered prompt, token ids, top-20 logits, per-position argmax, a few hidden states, 32 greedy tokens). `cargo test --release -p webslm-models --test golden -- --nocapture` compares the engine against them; tests whose checkpoint is not downloaded are skipped. CI runs the SmolLM2 tests, and the `webslm serve` integration tests (`cargo test --release -p webslm-cli --test serve`), which start a server on SmolLM2-135M and check its greedy answers against the engine.
+`cargo xtask fixtures` downloads the reference checkpoints and regenerates `fixtures/golden/*.json` with `transformers` in float32 (rendered prompt, token ids, top-20 logits, per-position argmax, a few hidden states, 32 greedy tokens). `cargo test --release -p webslm-models --test golden -- --nocapture` compares the engine against them; tests whose checkpoint is not downloaded are skipped. The LoRA goldens (`smollm2_lora`, `smollm2_lora_b`) hold the outputs of `peft`'s `PeftModel` with random adapters that the script saves, from a fixed seed, under `fixtures/cache/adapters/`; `lora_swap_and_remove` applies, swaps and removes them on a loaded model and requires the base logits back bit for bit, in f32, Q8_0 and Q4 on the CPU and on WebGPU. CI runs the SmolLM2 and LoRA tests, and the `webslm serve` integration tests (`cargo test --release -p webslm-cli --test serve`), which start a server on SmolLM2-135M and check its greedy answers against the engine.
 
 ### Releases
 

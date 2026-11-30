@@ -5,6 +5,10 @@
  * It runs in a dedicated Worker in browsers, a `worker_threads` worker in
  * Node, or on the calling thread when `worker: false`. One engine can hold
  * several models, each with several sessions.
+ *
+ * A model keeps reading its source after the load: applying or removing a
+ * LoRA adapter reads the affected base matrices again. Reads of a `fetch`
+ * source are forwarded to the page under the request being served.
  */
 
 import type { WasmModel, WasmSession } from "../wasm/simd/webslm_wasm.js";
@@ -18,13 +22,14 @@ import type {
   WireLoadOptions,
   Response,
   WireGenerationResult,
+  WireLoraResult,
   WireScoreResult,
   WireSource,
 } from "./protocol.js";
 import { scoreTransferables } from "./protocol.js";
 import { installNodeWebWorker, nodePoolAvailable } from "./node-web-worker.js";
 import { isNode, now, yieldToEventLoop } from "./runtime.js";
-import type { CpuInfo, FileData, LoadedFile, LoadProgress, ModelInfo } from "./types.js";
+import type { CpuInfo, FileData, LoadedFile, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
 import {
   defaultThreadCount,
   type FlavourBindings,
@@ -41,10 +46,31 @@ export interface EngineHost {
 
 type Reader = (path: string, start?: number, end?: number) => Promise<Uint8Array | null>;
 
+/** The request a model's source reads currently serve. */
+interface ActiveRequest {
+  id: number;
+  signal: AbortSignal;
+}
+
 interface LoadedModel {
   readonly wasm: WasmModel;
   readonly sessions: Map<number, WasmSession>;
-  readonly info: ModelInfo;
+  info: ModelInfo;
+  /** Where reads of the model's source report progress and forward `fetch` reads. */
+  readonly active: ActiveRequest;
+  /** Applies and removals of adapters, one at a time. */
+  adapterQueue: Promise<unknown>;
+}
+
+/** A source opened for the engine: reads, and what is known of its files. */
+interface OpenedSource {
+  readonly read: Reader;
+  readonly list?: string[];
+  readonly sizes: Map<string, number>;
+  readonly hashes: Map<string, string>;
+  readonly repo?: string;
+  readonly revision?: string;
+  readonly fromCache: boolean;
 }
 
 /** The instantiated engine: its bindings and how it runs. */
@@ -194,7 +220,11 @@ export class Engine {
   async #dispatch(request: Request, signal: AbortSignal): Promise<[unknown, Transferable[]?]> {
     switch (request.type) {
       case "load":
-        return [await this.#load(request.id, request.source, request.options, signal)];
+        return [await this.#load(request.id, request.source, request.adapter, request.options, signal)];
+      case "applyAdapter":
+        return [await this.#applyAdapter(request, signal)];
+      case "removeAdapter":
+        return [await this.#removeAdapter(request.id, request.model, signal)];
       case "chat":
       case "generate":
         return [await this.#generate(request, signal)];
@@ -302,79 +332,93 @@ export class Engine {
     };
   }
 
-  async #load(
-    requestId: number,
+  /**
+   * Opens a source: downloads a hub checkpoint (or adapter) into the cache,
+   * hashes files held by the page, or forwards reads to the page. `active`
+   * names the request reads are served for (it changes after the load).
+   */
+  async #openSource(
+    active: ActiveRequest,
     source: WireSource,
-    options: WireLoadOptions,
-    signal: AbortSignal,
-  ): Promise<LoadResult> {
-    const started = now();
-    const progress = (p: LoadProgress) => this.#host.post({ type: "progress", id: requestId, progress: p });
-    const engine = await initEngineWasm({
-      ...(options.wasmFlavour === undefined ? {} : { flavour: options.wasmFlavour }),
-      ...(options.threads === undefined ? {} : { threads: options.threads }),
-    });
-    const { JsSource, Sha256Hasher, WasmModel } = engine.bindings;
-
-    let reader: Reader;
-    let list: string[] | undefined;
+    cacheDir: string | undefined,
+    progress: (p: LoadProgress) => void,
+    bindings: EngineWasm["bindings"],
+    target?: "adapter",
+  ): Promise<OpenedSource> {
+    const { Sha256Hasher } = bindings;
     const sizes = new Map<string, number>();
     const hashes = new Map<string, string>();
-    let repo: string | undefined;
-    let revision: string | undefined;
-    let fromCache = false;
-
     switch (source.kind) {
       case "hub": {
-        const store = await openStore(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir });
+        const store = await openStore(cacheDir === undefined ? {} : { cacheDir });
         const hubOptions: Parameters<typeof prepareHubCheckpoint>[2] = {
           store,
-          signal,
+          signal: active.signal,
           onProgress: progress,
           createHasher: () => new Sha256Hasher(),
           ...(source.hubUrl === undefined ? {} : { hubUrl: source.hubUrl }),
           ...(source.token === undefined ? {} : { token: source.token }),
         };
         const checkpoint = await prepareHubCheckpoint(source.repo, source.revision, hubOptions);
-        reader = checkpoint.read;
-        list = [...checkpoint.files];
         for (const [file, info] of Object.entries(checkpoint.info)) {
           sizes.set(file, info.size);
           if (info.sha256 !== undefined) hashes.set(file, info.sha256);
         }
-        repo = checkpoint.repo;
-        revision = checkpoint.sha;
-        fromCache = checkpoint.fromCache;
-        break;
+        return {
+          read: checkpoint.read,
+          list: [...checkpoint.files],
+          sizes,
+          hashes,
+          repo: checkpoint.repo,
+          revision: checkpoint.sha,
+          fromCache: checkpoint.fromCache,
+        };
       }
       case "files": {
         const files = source.files;
-        list = Object.keys(files);
         for (const [name, data] of Object.entries(files)) {
           sizes.set(name, fileSize(data));
-          if (signal.aborted) throw abortError(signal);
+          if (active.signal.aborted) throw abortError(active.signal);
           hashes.set(name, await hashFile(data, () => new Sha256Hasher()));
         }
-        reader = async (path, start, end) => {
-          const data = files[path];
-          return data === undefined ? null : readFileData(data, start, end);
+        return {
+          read: async (path, start, end) => {
+            const data = files[path];
+            return data === undefined ? null : readFileData(data, start, end);
+          },
+          list: Object.keys(files),
+          sizes,
+          hashes,
+          fromCache: true,
         };
-        fromCache = true;
-        break;
       }
       case "fetch":
-        reader = (path, start, end) => this.#remoteRead(requestId, path, start, end);
-        break;
+        return {
+          read: (path, start, end) => this.#remoteRead(active.id, path, start, end, target),
+          sizes,
+          hashes,
+          fromCache: false,
+        };
     }
+  }
 
-    // Count weight bytes read, for the "load" phase.
-    const weightFiles = (list ?? []).filter((f) => f.endsWith(".safetensors"));
-    const weightTotal = weightFiles.reduce((n, f) => n + (sizes.get(f) ?? 0), 0);
+  /**
+   * The engine-side source of `opened`: honours the active request's
+   * signal and reports the weight bytes read as the `"load"` phase.
+   */
+  #jsSource(
+    opened: OpenedSource,
+    active: ActiveRequest,
+    progress: (p: LoadProgress) => void,
+    bindings: EngineWasm["bindings"],
+  ): { source: InstanceType<EngineWasm["bindings"]["JsSource"]>; weightTotal: number } {
+    const weightFiles = (opened.list ?? []).filter((f) => f.endsWith(".safetensors"));
+    const weightTotal = weightFiles.reduce((n, f) => n + (opened.sizes.get(f) ?? 0), 0);
     let weightRead = 0;
     let lastReport = 0;
     const read = async (path: string, start?: number, end?: number) => {
-      if (signal.aborted) throw abortError(signal);
-      const bytes = await reader(path, start, end);
+      if (active.signal.aborted) throw abortError(active.signal);
+      const bytes = await opened.read(path, start, end);
       if (bytes !== null && path.endsWith(".safetensors") && path !== SAFETENSORS_INDEX) {
         weightRead += bytes.length;
         const t = now();
@@ -392,8 +436,32 @@ export class Engine {
       }
       return bytes;
     };
+    const list = opened.list;
+    return { source: new bindings.JsSource(read, list === undefined ? undefined : () => list), weightTotal };
+  }
 
-    const jsSource = new JsSource(read, list === undefined ? undefined : () => list);
+  async #load(
+    requestId: number,
+    source: WireSource,
+    adapterSource: WireSource | undefined,
+    options: WireLoadOptions,
+    signal: AbortSignal,
+  ): Promise<LoadResult> {
+    const started = now();
+    const active: ActiveRequest = { id: requestId, signal };
+    const progress = (p: LoadProgress) => this.#host.post({ type: "progress", id: active.id, progress: p });
+    const engine = await initEngineWasm({
+      ...(options.wasmFlavour === undefined ? {} : { flavour: options.wasmFlavour }),
+      ...(options.threads === undefined ? {} : { threads: options.threads }),
+    });
+    const { WasmModel } = engine.bindings;
+
+    const opened = await this.#openSource(active, source, options.cacheDir, progress, engine.bindings);
+    const adapter =
+      adapterSource === undefined
+        ? undefined
+        : await this.#openSource(active, adapterSource, options.cacheDir, progress, engine.bindings, "adapter");
+    const { source: jsSource, weightTotal } = this.#jsSource(opened, active, progress, engine.bindings);
     const wasm = await WasmModel.load(
       jsSource,
       JSON.stringify({
@@ -401,7 +469,9 @@ export class Engine {
         device: options.device ?? "auto",
         ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
         ...(options.deterministic === true ? { deterministic: true } : {}),
+        ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
       }),
+      adapter === undefined ? undefined : this.#jsSource(adapter, active, () => {}, engine.bindings).source,
     );
     if (signal.aborted) {
       wasm.free();
@@ -419,6 +489,7 @@ export class Engine {
       | "loadTimeMs"
       | "files"
       | "cpu"
+      | "lora"
     > & {
       backend: string;
       weightFormat: string;
@@ -427,11 +498,12 @@ export class Engine {
       threads: number;
       deviceNote?: string;
       adapter?: string;
+      lora?: LoraInfo;
       files: { file: string; sha256?: string | null; bytesRead: number; reads: number }[];
     };
     const files: LoadedFile[] = raw.files.map((f) => {
-      const sha256 = f.sha256 ?? hashes.get(f.file);
-      const size = sizes.get(f.file);
+      const sha256 = f.sha256 ?? opened.hashes.get(f.file);
+      const size = opened.sizes.get(f.file);
       return {
         file: f.file,
         bytesRead: f.bytesRead,
@@ -439,26 +511,38 @@ export class Engine {
         ...(size === undefined ? {} : { sizeBytes: size }),
       };
     });
-    const { weightFormat, kernels, deterministic, threads, backend, deviceNote, adapter, files: _files, ...rest } =
-      raw;
+    const {
+      weightFormat,
+      kernels,
+      deterministic,
+      threads,
+      backend,
+      deviceNote,
+      adapter: gpuAdapter,
+      lora,
+      files: _files,
+      ...rest
+    } = raw;
     void _files;
     const cpu: CpuInfo = { flavour: engine.flavour, kernels, threads, deterministic };
     const gpu = backend === "webgpu";
+    const { repo, revision } = opened;
     const info: ModelInfo = {
       ...rest,
       ...(repo === undefined ? {} : { repo }),
       ...(revision === undefined ? {} : { revision }),
       device: gpu ? "webgpu" : "cpu",
-      backend: gpu ? `WebGPU${adapter === undefined ? "" : ` (${adapter})`}` : describeCpu(cpu),
+      backend: gpu ? `WebGPU${gpuAdapter === undefined ? "" : ` (${gpuAdapter})`}` : describeCpu(cpu),
       ...(gpu ? {} : { cpu }),
       ...(deviceNote === undefined ? {} : { deviceNote }),
+      ...(lora === undefined || adapter === undefined ? {} : { lora: withOrigin(lora, adapter) }),
       quant: weightFormat,
       files,
-      fromCache,
+      fromCache: opened.fromCache,
       loadTimeMs: now() - started,
     };
     const id = this.#nextModel++;
-    this.#models.set(id, { wasm, sessions: new Map(), info });
+    this.#models.set(id, { wasm, sessions: new Map(), info, active, adapterQueue: Promise.resolve() });
     progress({
       phase: "ready",
       loadedBytes: weightTotal,
@@ -469,7 +553,62 @@ export class Engine {
     return { model: id, info };
   }
 
-  #remoteRead(requestId: number, path: string, start?: number, end?: number): Promise<Uint8Array | null> {
+  /**
+   * Runs `run` once the model's previous adapter change is done, with the
+   * model's source reads attributed to request `id`.
+   */
+  #exclusive<T>(model: LoadedModel, id: number, signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+    const next = model.adapterQueue.then(async () => {
+      model.active.id = id;
+      model.active.signal = signal;
+      return run();
+    });
+    model.adapterQueue = next.catch(() => {});
+    return next;
+  }
+
+  async #applyAdapter(
+    request: Extract<Request, { type: "applyAdapter" }>,
+    signal: AbortSignal,
+  ): Promise<WireLoraResult> {
+    const model = this.#model(request.model);
+    return this.#exclusive(model, request.id, signal, async () => {
+      const engine = await initEngineWasm();
+      const progress = (p: LoadProgress) => this.#host.post({ type: "progress", id: request.id, progress: p });
+      const active: ActiveRequest = { id: request.id, signal };
+      const opened = await this.#openSource(
+        active,
+        request.source,
+        request.options.cacheDir,
+        progress,
+        engine.bindings,
+        "adapter",
+      );
+      const adapter = this.#jsSource(opened, active, () => {}, engine.bindings).source;
+      const options = JSON.stringify(request.options.scale === undefined ? {} : { scale: request.options.scale });
+      const lora = withOrigin((await model.wasm.applyAdapter(adapter, options)) as LoraInfo, opened);
+      model.info = { ...model.info, lora };
+      return lora;
+    });
+  }
+
+  async #removeAdapter(id: number, modelId: number, signal: AbortSignal): Promise<WireLoraResult | null> {
+    const model = this.#model(modelId);
+    return this.#exclusive(model, id, signal, async () => {
+      const removed = (await model.wasm.removeAdapter()) as LoraInfo | null;
+      const { lora, ...info } = model.info;
+      model.info = info;
+      return removed === null ? null : (lora ?? removed);
+    });
+  }
+
+  #remoteRead(
+    requestId: number,
+    path: string,
+    start?: number,
+    end?: number,
+    target?: "adapter",
+  ): Promise<Uint8Array | null> {
     const readId = this.#nextRead++;
     return new Promise((resolve, reject) => {
       this.#pendingReads.set(readId, { resolve, reject });
@@ -480,9 +619,19 @@ export class Engine {
         path,
         ...(start === undefined ? {} : { start }),
         ...(end === undefined ? {} : { end }),
+        ...(target === undefined ? {} : { target }),
       });
     });
   }
+}
+
+/** `lora` with the hub repository and revision it came from, when known. */
+function withOrigin(lora: LoraInfo, source: OpenedSource): LoraInfo {
+  return {
+    ...lora,
+    ...(source.repo === undefined ? {} : { repo: source.repo }),
+    ...(source.revision === undefined ? {} : { revision: source.revision }),
+  };
 }
 
 function fileSize(data: FileData): number {

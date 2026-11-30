@@ -12,8 +12,8 @@
 //! - [`chat`]: the checkpoint's Jinja chat template;
 //! - [`sampling`]: next-token selection;
 //! - [`quant`]: weight formats and load-time quantization;
-//! - [`transform`]: hooks that edit weights in f32 before quantization
-//!   (LoRA merges).
+//! - [`transform`]: hooks that edit weights in f32 before quantization;
+//! - [`lora`]: PEFT LoRA adapters and their merge into the weights.
 //!
 //! It compiles for native targets and for `wasm32-unknown-unknown` alike.
 
@@ -22,6 +22,7 @@ pub mod checkpoint;
 pub mod config;
 pub mod error;
 pub mod hub;
+pub mod lora;
 pub mod quant;
 pub mod safetensors;
 pub mod sampling;
@@ -33,6 +34,7 @@ pub use chat::{ChatMessage, ChatTemplate, RenderOptions};
 pub use checkpoint::Checkpoint;
 pub use config::{GenerationConfig, LayerType, ModelConfig, RopeConfig, RopeScaling, TextConfig};
 pub use error::{Error, Result};
+pub use lora::{LoraAdapter, LoraConfig, LoraMerge};
 pub use quant::{HostWeight, WeightData, WeightFormat};
 pub use safetensors::{Dtype, SafetensorsHeader, TensorInfo};
 pub use sampling::{Sampler, SamplingParams};

@@ -3,6 +3,7 @@
 # dependencies = [
 #   "torch==2.15.0",
 #   "transformers==5.24.1",
+#   "peft==0.22.0",
 #   "huggingface_hub>=1.0",
 #   "jinja2>=3.1",
 # ]
@@ -32,9 +33,16 @@ Run from anywhere with `uv run scripts/fixtures/make_fixtures.py` (or
    ids, and for the first prompt a summary of the hidden states after a few
    layers.
 
+LoRA entries (`smollm2_lora`, `smollm2_lora_b`) create a small random PEFT
+adapter for their base model, deterministically (fixed seed), save it under
+`fixtures/cache/adapters/<name>/` (gitignored) and write the same golden
+outputs computed by `peft`'s `PeftModel` (unmerged, float32) loaded from the
+saved files.
+
 Options:
   --models a,b      subset of models to process (default: all)
-  --download-only   only download the checkpoints, keep the committed goldens
+  --download-only   only download the checkpoints and create the adapters,
+                    keep the committed goldens
 """
 
 from __future__ import annotations
@@ -73,6 +81,46 @@ ALLOW_PATTERNS = [
     "model-*.safetensors",
     "model.safetensors-*.safetensors",
 ]
+
+# Small random LoRA adapters on SmolLM2-135M (30 layers). `cases` limits the
+# prompts kept in the golden file.
+ADAPTERS = {
+    # Rank 8 on the attention q/v and the MLP of the upper ten layers.
+    "smollm2_lora": {
+        "base": "smollm2",
+        "dir": "adapters/smollm2-lora-upper",
+        "seed": 13,
+        "config": {
+            "r": 8,
+            "lora_alpha": 16,
+            "target_modules": ["q_proj", "v_proj", "gate_proj", "up_proj", "down_proj"],
+            "layers_to_transform": list(range(20, 30)),
+            "layers_pattern": "layers",
+        },
+        "cases": None,
+    },
+    # A second adapter to swap to: attention of every layer through a
+    # regex, rsLoRA scaling and per-module rank and alpha.
+    "smollm2_lora_b": {
+        "base": "smollm2",
+        "dir": "adapters/smollm2-lora-attention",
+        "seed": 34,
+        "config": {
+            "r": 8,
+            "lora_alpha": 16,
+            "target_modules": r".*\.self_attn\.(q_proj|v_proj|o_proj)",
+            "use_rslora": True,
+            "rank_pattern": {"o_proj": 4},
+            "alpha_pattern": {"o_proj": 4},
+        },
+        "cases": ["chat"],
+    },
+}
+
+# Standard deviation of the random lora_B factors (lora_A uses 1/sqrt(in)):
+# large enough to change the greedy answers, small enough to keep them
+# fluent.
+LORA_B_STD = 0.02
 
 TOP_K = 20
 GREEDY_TOKENS = 32
@@ -131,9 +179,8 @@ def hidden_state_summary(hidden_states) -> list[dict]:
     return summary
 
 
-def make_golden(key: str, repo: str, revision: str, path: Path) -> dict:
+def load_reference(path: Path):
     import torch
-    import transformers
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     torch.set_num_threads(2)
@@ -141,9 +188,60 @@ def make_golden(key: str, repo: str, revision: str, path: Path) -> dict:
     tokenizer = AutoTokenizer.from_pretrained(path)
     model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32)
     model.eval()
+    return tokenizer, model
 
+
+def make_adapter(key: str, repo: str, path: Path) -> Path:
+    """Creates the random adapter `key` for the checkpoint in `path`."""
+    import torch
+    from peft import LoraConfig, get_peft_model
+
+    spec = ADAPTERS[key]
+    _, model = load_reference(path)
+    config = LoraConfig(lora_dropout=0.0, bias="none", task_type="CAUSAL_LM", **spec["config"])
+    peft_model = get_peft_model(model, config)
+    generator = torch.Generator().manual_seed(spec["seed"])
+    with torch.no_grad():
+        for name, param in sorted(peft_model.named_parameters()):
+            if ".lora_A." in name:
+                std = param.shape[1] ** -0.5
+            elif ".lora_B." in name:
+                std = LORA_B_STD
+            else:
+                continue
+            param.copy_(torch.randn(param.shape, generator=generator) * std)
+    # Name the base by repository, not by the local path it was read from.
+    peft_model.peft_config["default"].base_model_name_or_path = repo
+    target = CACHE_DIR / spec["dir"]
+    peft_model.save_pretrained(target)
+    size = sum(f.stat().st_size for f in target.iterdir())
+    print(f"{key}: wrote adapter {target.relative_to(ROOT)} ({size} bytes)")
+    return target
+
+
+def make_golden(key: str, repo: str, revision: str, path: Path, adapter: Path | None = None) -> dict:
+    import torch
+    import transformers
+
+    tokenizer, model = load_reference(path)
+    extra = {}
+    if adapter is not None:
+        import peft
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, adapter)
+        model.eval()
+        extra = {
+            "adapter": {"dir": str(adapter.relative_to(CACHE_DIR)), "scale": 1.0},
+            "peft_version": peft.__version__,
+        }
+
+    keep = ADAPTERS[key]["cases"] if key in ADAPTERS else None
+    base_key = ADAPTERS[key]["base"] if key in ADAPTERS else key
     cases = []
-    for case in cases_for(key):
+    for case in cases_for(base_key):
+        if keep is not None and case["name"] not in keep:
+            continue
         out = dict(case)
         if "messages" in case:
             prompt = tokenizer.apply_chat_template(
@@ -197,30 +295,34 @@ def make_golden(key: str, repo: str, revision: str, path: Path) -> dict:
         "dtype": "float32",
         "torch_version": torch.__version__,
         "transformers_version": transformers.__version__,
+        **extra,
         "cases": cases,
     }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--models", default=",".join(MODELS), help="comma-separated subset of: " + ", ".join(MODELS))
-    parser.add_argument("--download-only", action="store_true", help="only download checkpoints")
+    everything = [*MODELS, *ADAPTERS]
+    parser.add_argument("--models", default=",".join(everything), help="comma-separated subset of: " + ", ".join(everything))
+    parser.add_argument("--download-only", action="store_true", help="only download checkpoints and create adapters")
     args = parser.parse_args()
 
     keys = [k.strip() for k in args.models.split(",") if k.strip()]
-    unknown = [k for k in keys if k not in MODELS]
+    unknown = [k for k in keys if k not in everything]
     if unknown:
         parser.error(f"unknown models: {', '.join(unknown)}")
 
     GOLDEN_DIR.mkdir(parents=True, exist_ok=True)
     for key in keys:
-        repo, revision = MODELS[key]
+        base = ADAPTERS[key]["base"] if key in ADAPTERS else key
+        repo, revision = MODELS[base]
         print(f"{key}: downloading {repo}@{revision[:8]}")
         path = download(repo, revision)
+        adapter = make_adapter(key, repo, path) if key in ADAPTERS else None
         if args.download_only:
             continue
         print(f"{key}: computing golden outputs in float32")
-        golden = make_golden(key, repo, revision, path)
+        golden = make_golden(key, repo, revision, path, adapter)
         dest = GOLDEN_DIR / f"{key}.json"
         dest.write_text(json.dumps(golden, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         print(f"{key}: wrote {dest.relative_to(ROOT)} ({dest.stat().st_size} bytes)")

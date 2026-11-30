@@ -17,6 +17,8 @@
 // qwen3.rs and llama.rs), licensed under MIT OR Apache-2.0. See
 // THIRD_PARTY.md.
 
+use std::cell::{Ref, RefCell};
+
 use webslm_core::checkpoint::Checkpoint;
 use webslm_core::{HostWeight, TensorTransform, WeightFormat, WeightSource};
 use webslm_ops::{AttentionParams, Backend, Rope};
@@ -61,16 +63,21 @@ impl<S: WeightSource, B: Backend> Loader<'_, S, B> {
         self.backend.upload_weight(host).map_err(backend)
     }
 
-    /// A weight matrix in host memory, converted like [`Loader::weight`].
-    async fn host_weight(&self, name: &str) -> Result<HostWeight> {
-        let format = if self.backend.supports_format(self.format) {
+    /// The format weights are stored in: the load format, or F32 when the
+    /// backend cannot store it.
+    pub fn stored_format(&self) -> WeightFormat {
+        if self.backend.supports_format(self.format) {
             self.format
         } else {
             WeightFormat::F32
-        };
+        }
+    }
+
+    /// A weight matrix in host memory, converted like [`Loader::weight`].
+    async fn host_weight(&self, name: &str) -> Result<HostWeight> {
         Ok(self
             .checkpoint
-            .read_weight_with(name, format, self.transform)
+            .read_weight_with(name, self.stored_format(), self.transform)
             .await?)
     }
 
@@ -103,12 +110,32 @@ impl<S: WeightSource, B: Backend> Loader<'_, S, B> {
     }
 }
 
+/// One checkpoint matrix of a [`Linear`] (several when projections are
+/// stacked).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinearPart {
+    /// Module name, e.g. `model.layers.0.self_attn.q_proj` (the weight is
+    /// `<name>.weight` in the checkpoint).
+    pub name: String,
+    /// Rows this part contributes.
+    pub out_features: usize,
+}
+
 /// `y = x·Wᵀ + b`.
+///
+/// The weight sits in a `RefCell` so a LoRA adapter can be merged or
+/// removed while sessions share the model (see
+/// [`TextModel::apply_adapter`](crate::TextModel::apply_adapter)); it is
+/// only borrowed for the duration of one op.
 pub struct Linear<B: Backend> {
-    weight: B::Weight,
+    weight: RefCell<B::Weight>,
     bias: Option<B::Tensor>,
     out_features: usize,
     in_features: usize,
+    /// The checkpoint matrices stacked into the weight, in row order.
+    parts: Vec<LinearPart>,
+    /// Format the weight is stored in.
+    format: WeightFormat,
 }
 
 impl<B: Backend> Linear<B> {
@@ -125,10 +152,15 @@ impl<B: Backend> Linear<B> {
             )));
         };
         Ok(Self {
-            weight: loader.weight(&name).await?,
+            weight: RefCell::new(loader.weight(&name).await?),
             bias: loader.optional_vector(&format!("{prefix}.bias")).await?,
             out_features,
             in_features,
+            parts: vec![LinearPart {
+                name: prefix.to_owned(),
+                out_features,
+            }],
+            format: loader.stored_format(),
         })
     }
 
@@ -143,8 +175,29 @@ impl<B: Backend> Linear<B> {
     }
 
     /// The weight handle.
-    pub fn weight(&self) -> &B::Weight {
-        &self.weight
+    pub fn weight(&self) -> Ref<'_, B::Weight> {
+        self.weight.borrow()
+    }
+
+    /// The checkpoint matrices stacked into the weight, in row order.
+    pub fn parts(&self) -> &[LinearPart] {
+        &self.parts
+    }
+
+    /// Format the weight is stored in.
+    pub fn format(&self) -> WeightFormat {
+        self.format
+    }
+
+    /// Replaces the weight, returning the previous one.
+    pub(crate) fn replace_weight(&self, weight: B::Weight) -> Result<B::Weight> {
+        let mut slot = self.weight.try_borrow_mut().map_err(|_| {
+            ModelError::State(format!(
+                "`{}` is in use and cannot be replaced",
+                self.parts[0].name
+            ))
+        })?;
+        Ok(std::mem::replace(&mut *slot, weight))
     }
 
     /// Loads the matrices `{prefix}.weight` of every prefix, which must
@@ -209,10 +262,19 @@ impl<B: Backend> Linear<B> {
         let host = HostWeight::concat_rows(parts)?;
         Ok((
             Self {
-                weight: loader.backend.upload_weight(host).map_err(backend)?,
+                weight: RefCell::new(loader.backend.upload_weight(host).map_err(backend)?),
                 bias,
                 out_features,
                 in_features: in_features.unwrap_or(0),
+                parts: prefixes
+                    .iter()
+                    .zip(&widths)
+                    .map(|(name, &out_features)| LinearPart {
+                        name: name.clone(),
+                        out_features,
+                    })
+                    .collect(),
+                format: loader.stored_format(),
             },
             widths,
         ))
@@ -226,7 +288,7 @@ impl<B: Backend> Linear<B> {
     }
 
     pub(crate) fn forward(&self, b: &B, x: &B::Tensor) -> Result<B::Tensor> {
-        let y = b.matmul(x, &self.weight).map_err(backend)?;
+        let y = b.matmul(x, &self.weight.borrow()).map_err(backend)?;
         self.with_bias(b, y)
     }
 
@@ -238,7 +300,13 @@ impl<B: Backend> Linear<B> {
         norm: &RmsNorm<B>,
     ) -> Result<B::Tensor> {
         let y = b
-            .rms_norm_matmul(x, &norm.weight, norm.eps, norm.unit_offset, &self.weight)
+            .rms_norm_matmul(
+                x,
+                &norm.weight,
+                norm.eps,
+                norm.unit_offset,
+                &self.weight.borrow(),
+            )
             .map_err(backend)?;
         self.with_bias(b, y)
     }
@@ -251,7 +319,9 @@ impl<B: Backend> Linear<B> {
         residual: &B::Tensor,
     ) -> Result<B::Tensor> {
         match &self.bias {
-            None => b.matmul_add(x, &self.weight, residual).map_err(backend),
+            None => b
+                .matmul_add(x, &self.weight.borrow(), residual)
+                .map_err(backend),
             Some(_) => {
                 let y = self.forward(b, x)?;
                 b.add(residual, &y).map_err(backend)
@@ -408,6 +478,11 @@ impl<B: Backend> Attention<B> {
         })
     }
 
+    /// The stacked q/k/v projection and the output projection.
+    pub fn linears(&self) -> [&Linear<B>; 2] {
+        [&self.qkv, &self.o_proj]
+    }
+
     /// Number of key/value heads.
     pub fn num_kv_heads(&self) -> usize {
         self.num_kv_heads
@@ -517,6 +592,11 @@ impl<B: Backend> ShortConv<B> {
         })
     }
 
+    /// The input and output projections.
+    pub fn linears(&self) -> [&Linear<B>; 2] {
+        [&self.in_proj, &self.out_proj]
+    }
+
     /// Number of channels.
     pub fn channels(&self) -> usize {
         self.channels
@@ -587,6 +667,11 @@ impl<B: Backend> Mlp<B> {
         })
     }
 
+    /// The stacked gate/up projection and the down projection.
+    pub fn linears(&self) -> [&Linear<B>; 2] {
+        [&self.gate_up, &self.down]
+    }
+
     /// Hidden width, as found in the weights.
     pub fn intermediate_size(&self) -> usize {
         self.hidden
@@ -602,7 +687,7 @@ impl<B: Backend> Mlp<B> {
             .map_err(|_| ModelError::Weights("split did not yield two parts".to_owned()))?;
         if self.down.bias.is_none() {
             return b
-                .swiglu_matmul_add(&gate, &up, &self.down.weight, x)
+                .swiglu_matmul_add(&gate, &up, &self.down.weight.borrow(), x)
                 .map_err(backend);
         }
         let h = b.swiglu(&gate, &up).map_err(backend)?;
@@ -640,6 +725,16 @@ impl<B: Backend> DecoderLayer<B> {
     /// The feed-forward block.
     pub fn mlp(&self) -> &Mlp<B> {
         &self.mlp
+    }
+
+    /// Every linear layer: the mixer's projections, then the MLP's.
+    pub fn linears(&self) -> Vec<&Linear<B>> {
+        let mut linears: Vec<&Linear<B>> = match &self.mixer {
+            Mixer::Attention(attn) => attn.linears().to_vec(),
+            Mixer::ShortConv(conv) => conv.linears().to_vec(),
+        };
+        linears.extend(self.mlp.linears());
+        linears
     }
 
     /// A fresh state for this layer.

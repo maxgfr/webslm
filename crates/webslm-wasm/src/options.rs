@@ -24,6 +24,8 @@ pub struct LoadOptionsJs {
     pub deterministic: bool,
     /// `"cpu"` (default), `"webgpu"` or `"auto"`.
     pub device: Option<String>,
+    /// Scale of the LoRA adapter passed to `WasmModel.load` (default 1).
+    pub adapter_scale: Option<f32>,
 }
 
 /// Where a model runs.
@@ -52,6 +54,11 @@ impl LoadOptionsJs {
         }
     }
 
+    /// The adapter scale (1 when unset); must be finite.
+    pub fn adapter_scale(&self) -> Result<f32, BindingError> {
+        adapter_scale(self.adapter_scale)
+    }
+
     pub fn to_load_options(&self) -> Result<LoadOptions, BindingError> {
         let weight_format = match &self.format {
             Some(format) => format
@@ -70,6 +77,35 @@ impl LoadOptionsJs {
             deterministic: self.deterministic,
             ..LoadOptions::default()
         })
+    }
+}
+
+/// Options of `WasmModel.applyAdapter`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdapterOptionsJs {
+    /// Multiplies the adapter's delta (default 1).
+    pub scale: Option<f32>,
+}
+
+impl AdapterOptionsJs {
+    pub fn parse(json: &str) -> Result<Self, BindingError> {
+        parse_json(json, "adapter options")
+    }
+
+    /// The scale (1 when unset); must be finite.
+    pub fn scale(&self) -> Result<f32, BindingError> {
+        adapter_scale(self.scale)
+    }
+}
+
+fn adapter_scale(scale: Option<f32>) -> Result<f32, BindingError> {
+    match scale {
+        None => Ok(1.0),
+        Some(s) if s.is_finite() => Ok(s),
+        Some(s) => Err(BindingError::invalid_argument(format!(
+            "adapter scale must be a finite number, got {s}"
+        ))),
     }
 }
 

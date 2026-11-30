@@ -19,7 +19,7 @@ const FFN: usize = 96;
 const VOCAB: usize = 259;
 
 /// Serializes F32 tensors into a safetensors file.
-fn safetensors(tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
+pub(crate) fn safetensors(tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
     let mut header = serde_json::Map::new();
     let mut data = Vec::new();
     for (name, shape, values) in tensors {
@@ -121,7 +121,7 @@ fn tokenizer_json() -> String {
 
 const CHATML: &str = "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}";
 
-fn llama_checkpoint() -> FilesSource {
+pub(crate) fn llama_checkpoint() -> FilesSource {
     let mut b = Builder {
         tensors: Vec::new(),
         seed: 0,
@@ -158,7 +158,7 @@ fn llama_checkpoint() -> FilesSource {
     source
 }
 
-fn lfm2_checkpoint() -> FilesSource {
+pub(crate) fn lfm2_checkpoint() -> FilesSource {
     let mut b = Builder {
         tensors: Vec::new(),
         seed: 100,
@@ -220,7 +220,7 @@ fn load_text(source: &FilesSource, format: WeightFormat) -> TextModel<CpuBackend
     block_on(TextModel::load(&config, &checkpoint, CpuBackend, &options)).unwrap()
 }
 
-fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn max_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
         .zip(b)
         .map(|(x, y)| (x - y).abs())
@@ -488,7 +488,7 @@ fn generation_stops_when_the_context_is_full() {
     assert_eq!(generation.finish_reason(), Some(FinishReason::ContextFull));
 }
 
-fn load_lm(source: &FilesSource, options: LoadOptions) -> Rc<LanguageModel<CpuBackend>> {
+pub(crate) fn load_lm(source: &FilesSource, options: LoadOptions) -> Rc<LanguageModel<CpuBackend>> {
     Rc::new(block_on(LanguageModel::load(source, CpuBackend, &options)).unwrap())
 }
 
@@ -767,7 +767,7 @@ fn supported_model_types_are_implemented() {
 }
 
 /// Logits of a whole prefill plus decode steps, as raw bits.
-fn forward_bits(model: &TextModel<CpuBackend>) -> Vec<u32> {
+pub(crate) fn forward_bits(model: &TextModel<CpuBackend>) -> Vec<u32> {
     let tokens = [5u32, 77, 200, 13, 42, 9, 101, 3, 250, 17];
     let mut state = model.new_state().unwrap();
     let mut out = block_on(model.forward(&mut state, &tokens[..6], 0)).unwrap();

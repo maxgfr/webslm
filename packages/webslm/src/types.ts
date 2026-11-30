@@ -34,6 +34,41 @@ export type ModelSource =
   /** A custom store. */
   | { readonly fetch: FetchFile };
 
+/**
+ * A PEFT LoRA adapter: a Hugging Face repository id (a string or
+ * `{ hub }`), files by name (`adapter_config.json` and
+ * `adapter_model.safetensors`) or a custom store.
+ */
+export type AdapterSource = string | ModelSource;
+
+/** Options of {@link Model.applyAdapter}. */
+export interface ApplyAdapterOptions {
+  /** Multiplies the adapter's effect: `1` (default) applies it as trained, `0` leaves the base unchanged. */
+  readonly scale?: number;
+  /** Revision of a hub adapter given as a string. */
+  readonly revision?: string;
+  /** Hugging Face access token for a gated or private adapter repository. */
+  readonly token?: string;
+  /** Reports downloading the adapter and reading the affected base weights. */
+  readonly onProgress?: (progress: LoadProgress) => void;
+  readonly signal?: AbortSignal;
+}
+
+/** A LoRA adapter merged into a model's weights. */
+export interface LoraInfo {
+  /** Modules whose weights changed, e.g. `"model.layers.0.self_attn.q_proj"`. */
+  readonly modules: readonly string[];
+  readonly scale: number;
+  /** Largest rank over the modules. */
+  readonly rank: number;
+  /** `base_model_name_or_path` from `adapter_config.json`. */
+  readonly baseModel?: string;
+  /** Hub repository id, when the adapter came from the hub. */
+  readonly repo?: string;
+  /** Commit sha of the hub revision, when the adapter came from the hub. */
+  readonly revision?: string;
+}
+
 /** Progress of a model load. */
 export interface LoadProgress {
   /**
@@ -73,6 +108,14 @@ export interface LoadModelOptions {
   readonly token?: string;
   /** Largest number of positions a session holds. Defaults to min(4096, model maximum). */
   readonly contextLength?: number;
+  /**
+   * A PEFT LoRA adapter merged into the weights as they load (in f32,
+   * before quantization). It can be swapped or removed later with
+   * {@link Model.applyAdapter} and {@link Model.removeAdapter}.
+   */
+  readonly adapter?: AdapterSource;
+  /** Scale of {@link LoadModelOptions.adapter} (default `1`). */
+  readonly adapterScale?: number;
   readonly onProgress?: (progress: LoadProgress) => void;
   readonly signal?: AbortSignal;
   /**
@@ -261,6 +304,8 @@ export interface ModelInfo {
   readonly cpu?: CpuInfo;
   /** Why the requested device was not used, when it was not (no WebGPU, small model under `"auto"`). */
   readonly deviceNote?: string;
+  /** The LoRA adapter merged into the weights, if any. */
+  readonly lora?: LoraInfo;
   readonly quant: string;
   readonly hiddenSize: number;
   readonly numLayers: number;

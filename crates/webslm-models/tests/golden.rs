@@ -23,21 +23,29 @@
 //! Q8_0 weights the CPU quantizes activations and the GPU does not, so only
 //! the golden bars apply there).
 //!
+//! LoRA goldens (`smollm2_lora`, `smollm2_lora_b`) hold the outputs of
+//! `peft`'s `PeftModel` with a random adapter the fixture script saves under
+//! `fixtures/cache/adapters/`; they run through the same tests with the
+//! adapter merged at load, and `lora_swap_and_remove` applies, swaps and
+//! removes adapters on a loaded model (removal must give the base logits
+//! bit for bit).
+//!
 //! Run with `cargo test --release -p webslm-models --test golden -- --nocapture`
 //! to see the per-model report.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use pollster::block_on;
 use serde::Deserialize;
 use webslm_core::sampling::argmax;
-use webslm_core::{ChatMessage, LocalDirSource, WeightFormat};
+use webslm_core::{ChatMessage, LocalDirSource, LoraAdapter, WeightFormat};
 use webslm_cpu::CpuBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use webslm_gpu::GpuBackend;
-use webslm_models::{ForwardOptions, LanguageModel, LoadOptions, Logits};
+use webslm_models::{AdapterOptions, ForwardOptions, LanguageModel, LoadOptions, Logits};
 use webslm_ops::Backend;
 
 const ATOL: f32 = 1e-3;
@@ -50,7 +58,17 @@ const HIDDEN_RTOL: f32 = 1e-4;
 #[derive(Deserialize)]
 struct Golden {
     repo: String,
+    /// The LoRA adapter the reference ran with (`peft`'s `PeftModel`).
+    #[serde(default)]
+    adapter: Option<GoldenAdapter>,
     cases: Vec<Case>,
+}
+
+/// A LoRA adapter under `fixtures/cache/`, made by the fixture script.
+#[derive(Deserialize)]
+struct GoldenAdapter {
+    dir: String,
+    scale: f32,
 }
 
 #[derive(Deserialize)]
@@ -116,11 +134,25 @@ fn golden(model: &str) -> Golden {
     serde_json::from_slice(&std::fs::read(&golden_path).expect("golden file")).expect("golden JSON")
 }
 
-/// The checkpoint directory of `model`, if downloaded.
+/// The checkpoint directory of `model`, if downloaded (with its adapter,
+/// for LoRA goldens).
 fn checkpoint(model: &str, golden: &Golden) -> Option<PathBuf> {
     let dir = root()
         .join("fixtures/cache")
         .join(golden.repo.replace('/', "__"));
+    if let Some(adapter) = &golden.adapter
+        && !root()
+            .join("fixtures/cache")
+            .join(&adapter.dir)
+            .join("adapter_model.safetensors")
+            .exists()
+    {
+        eprintln!(
+            "SKIPPED {model}: adapter {} not found; run `cargo xtask fixtures --download-only --models {model}`",
+            adapter.dir
+        );
+        return None;
+    }
     if dir.join("config.json").exists() {
         Some(dir)
     } else {
@@ -143,10 +175,25 @@ fn gpu_backend() -> Option<GpuBackend> {
     }
 }
 
-fn load<B: Backend>(dir: &PathBuf, backend: B, format: WeightFormat) -> Rc<LanguageModel<B>> {
+/// The adapter of a LoRA golden, read from `fixtures/cache/`.
+fn golden_adapter(golden: &Golden) -> Option<AdapterOptions> {
+    golden.adapter.as_ref().map(|a| {
+        let dir = root().join("fixtures/cache").join(&a.dir);
+        let lora = block_on(LoraAdapter::load(LocalDirSource::new(dir))).expect("load adapter");
+        AdapterOptions::new(lora).with_scale(a.scale)
+    })
+}
+
+fn load<B: Backend>(
+    dir: &PathBuf,
+    backend: B,
+    format: WeightFormat,
+    adapter: Option<AdapterOptions>,
+) -> Rc<LanguageModel<B>> {
     let options = LoadOptions {
         weight_format: format,
         context_length: Some(256),
+        adapter,
         ..LoadOptions::default()
     };
     Rc::new(
@@ -166,9 +213,15 @@ fn compare(model: &str, format: WeightFormat, on: On) -> Option<Vec<CaseReport>>
     let golden = golden(model);
     let dir = checkpoint(model, &golden)?;
     Some(match on {
-        On::Cpu => compare_on(model, format, &golden, load(&dir, CpuBackend, format)),
+        On::Cpu => {
+            let lm = load(&dir, CpuBackend, format, golden_adapter(&golden));
+            compare_on(model, format, &golden, lm)
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        On::Gpu => compare_on(model, format, &golden, load(&dir, gpu_backend()?, format)),
+        On::Gpu => {
+            let lm = load(&dir, gpu_backend()?, format, golden_adapter(&golden));
+            compare_on(model, format, &golden, lm)
+        }
         // The GPU backend is native-only in the wasm32 test builds.
         #[cfg(target_arch = "wasm32")]
         On::Gpu => return None,
@@ -338,9 +391,14 @@ fn top_ids_agree(ours: &[u32], reference: &[(u32, f32)]) -> bool {
 }
 
 fn assert_f32(model: &str, on: On) {
-    let Some(reports) = compare(model, WeightFormat::F32, on) else {
-        return;
-    };
+    if let Some(reports) = compare(model, WeightFormat::F32, on) {
+        check_f32(model, reports);
+    }
+}
+
+/// The f32 bars: logits within tolerance, same top-20 ids, same argmax at
+/// every position, close hidden states, 32 identical greedy tokens.
+fn check_f32(model: &str, reports: Vec<CaseReport>) {
     for r in reports {
         let name = &r.name;
         assert!(
@@ -405,8 +463,14 @@ fn assert_backends_agree(model: &str) {
         return;
     };
     // One model in memory at a time.
-    let cpu_runs = run_cases(&golden, &load(&dir, CpuBackend, WeightFormat::F32));
-    let gpu_runs = run_cases(&golden, &load(&dir, gpu, WeightFormat::F32));
+    let cpu_runs = run_cases(
+        &golden,
+        &load(&dir, CpuBackend, WeightFormat::F32, golden_adapter(&golden)),
+    );
+    let gpu_runs = run_cases(
+        &golden,
+        &load(&dir, gpu, WeightFormat::F32, golden_adapter(&golden)),
+    );
     for (case, ((cpu_logits, cpu_greedy), (gpu_logits, gpu_greedy))) in
         golden.cases.iter().zip(cpu_runs.iter().zip(&gpu_runs))
     {
@@ -544,4 +608,90 @@ macro_rules! golden_tests {
     };
 }
 
-golden_tests!(smollm2, qwen3, lfm2);
+golden_tests!(smollm2, qwen3, lfm2, smollm2_lora, smollm2_lora_b);
+
+/// Logits of every prompt position of every case, as raw bits.
+fn prompt_logit_bits<B: Backend>(golden: &Golden, lm: &LanguageModel<B>) -> Vec<u32> {
+    let options = ForwardOptions {
+        logits: Logits::All,
+        hidden_states: Vec::new(),
+    };
+    let mut bits = Vec::new();
+    for case in &golden.cases {
+        let mut state = lm.model.new_state().expect("state");
+        let out = block_on(
+            lm.model
+                .forward_with(&mut state, &case.input_ids, 0, &options),
+        )
+        .expect("prefill");
+        bits.extend(out.logits.expect("logits").iter().map(|v| v.to_bits()));
+    }
+    bits
+}
+
+/// On a loaded base model: apply the first adapter (matches `PeftModel`),
+/// swap to the second (matches its `PeftModel`), remove it (the base logits,
+/// bit for bit). In f32 against the goldens, and the exact removal in Q8_0
+/// and Q4 too.
+fn assert_swap_and_remove<B: Backend>(on: On, backend: impl Fn() -> Option<B>) {
+    let (golden_a, golden_b, base) = (
+        golden("smollm2_lora"),
+        golden("smollm2_lora_b"),
+        golden("smollm2"),
+    );
+    let (Some(dir), Some(_)) = (
+        checkpoint("smollm2_lora", &golden_a),
+        checkpoint("smollm2_lora_b", &golden_b),
+    ) else {
+        return;
+    };
+    let adapter_a = Arc::clone(&golden_adapter(&golden_a).expect("adapter").adapter);
+    let adapter_b = Arc::clone(&golden_adapter(&golden_b).expect("adapter").adapter);
+    let source = || LocalDirSource::new(&dir);
+    for format in [WeightFormat::F32, WeightFormat::Q8_0, WeightFormat::Q4] {
+        let Some(b) = backend() else { return };
+        let lm = load(&dir, b, format, None);
+        let plain = prompt_logit_bits(&base, &lm);
+
+        let report = block_on(lm.apply_adapter(source(), &adapter_a, 1.0)).expect("apply");
+        assert_eq!(
+            report.modules.len(),
+            50,
+            "q, v, gate, up and down of ten layers"
+        );
+        if format == WeightFormat::F32 {
+            check_f32(
+                "smollm2_lora (applied)",
+                compare_on("smollm2_lora", format, &golden_a, Rc::clone(&lm)),
+            );
+        }
+        let report = block_on(lm.apply_adapter(source(), &adapter_b, 1.0)).expect("swap");
+        assert_eq!(report.modules.len(), 90, "q, v and o of thirty layers");
+        if format == WeightFormat::F32 {
+            check_f32(
+                "smollm2_lora_b (swapped)",
+                compare_on("smollm2_lora_b", format, &golden_b, Rc::clone(&lm)),
+            );
+        }
+        block_on(lm.remove_adapter(source())).expect("remove");
+        assert!(lm.adapter().is_none());
+        assert!(
+            prompt_logit_bits(&base, &lm) == plain,
+            "{on:?} {format}: logits after removal differ from the base"
+        );
+        eprintln!(
+            "REPORT lora swap/remove {on:?} {format}: removal restores the base logits bit for bit"
+        );
+    }
+}
+
+#[test]
+fn lora_swap_and_remove() {
+    assert_swap_and_remove(On::Cpu, || Some(CpuBackend));
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn lora_swap_and_remove_gpu() {
+    assert_swap_and_remove(On::Gpu, gpu_backend);
+}

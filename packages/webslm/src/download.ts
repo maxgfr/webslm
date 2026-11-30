@@ -26,6 +26,7 @@ import {
   fetchRevision,
   fileUrl,
   hubFetch,
+  isAdapterListing,
   selectCheckpointFiles,
   type HubOptions,
 } from "./hub.js";
@@ -132,7 +133,7 @@ export async function prepareHubCheckpoint(
     if (selected.weights.length === 0) {
       throw new WebslmError("UNSUPPORTED_MODEL", `${repo}@${rev} has no safetensors weights`);
     }
-    if (!names.includes("config.json")) {
+    if (!names.includes("config.json") && !isAdapterListing(names)) {
       throw new WebslmError("INVALID_CHECKPOINT", `${repo}@${rev} has no config.json`);
     }
     const files = [...selected.side, ...(selected.index ? [selected.index] : []), ...selected.weights];

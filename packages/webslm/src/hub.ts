@@ -29,6 +29,20 @@ export const CHECKPOINT_SIDE_FILES: readonly string[] = [
 export const SAFETENSORS_INDEX = "model.safetensors.index.json";
 export const SAFETENSORS_SINGLE = "model.safetensors";
 
+/** Configuration of a PEFT LoRA adapter. */
+export const ADAPTER_CONFIG = "adapter_config.json";
+/** Weights of a PEFT LoRA adapter. */
+export const ADAPTER_WEIGHTS = "adapter_model.safetensors";
+
+/**
+ * Whether a repository file list is a PEFT LoRA adapter rather than a model:
+ * `adapter_config.json` and `adapter_model.safetensors`, no `config.json`.
+ */
+export function isAdapterListing(names: readonly string[]): boolean {
+  const present = new Set(names);
+  return present.has(ADAPTER_CONFIG) && present.has(ADAPTER_WEIGHTS) && !present.has("config.json");
+}
+
 /** Options shared by the Hub helpers. */
 export interface HubOptions {
   /** Hub endpoint (mirrors, self-hosting). Defaults to `https://huggingface.co`. */
@@ -163,6 +177,8 @@ export function selectCheckpointFiles(
   names: readonly string[],
   index?: { weight_map?: Record<string, string> },
 ): { side: string[]; weights: string[]; index?: string } {
+  // A LoRA adapter needs only its two files.
+  if (isAdapterListing(names)) return { side: [ADAPTER_CONFIG], weights: [ADAPTER_WEIGHTS] };
   const present = new Set(names);
   const side = CHECKPOINT_SIDE_FILES.filter((f) => present.has(f));
   if (present.has(SAFETENSORS_INDEX) && index !== undefined) {

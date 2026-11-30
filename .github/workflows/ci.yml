@@ -63,19 +63,22 @@ jobs:
         id: smollm2
         uses: actions/cache@v6
         with:
-          path: fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct
+          path: |
+            fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct
+            fixtures/cache/adapters
           key: fixtures-smollm2-${{ hashFiles('scripts/fixtures/make_fixtures.py') }}
 
       - uses: astral-sh/setup-uv@v10.4.0
         if: steps.smollm2.outputs.cache-hit != 'true'
 
-      # Downloads only: the committed goldens stay the reference.
+      # Downloads only (and recreates the random LoRA adapters, from a fixed
+      # seed): the committed goldens stay the reference.
       - name: Download SmolLM2 checkpoint
         if: steps.smollm2.outputs.cache-hit != 'true'
-        run: uv run scripts/fixtures/make_fixtures.py --models smollm2 --download-only
+        run: uv run scripts/fixtures/make_fixtures.py --models smollm2,smollm2_lora,smollm2_lora_b --download-only
 
       - name: Golden tests
-        run: cargo test --release --locked -p webslm-models --test golden smollm2 -- --nocapture
+        run: cargo test --release --locked -p webslm-models --test golden -- --nocapture smollm2 lora
 
       # Starts `webslm serve` on SmolLM2-135M and calls it over HTTP.
       - name: Server integration tests
@@ -125,7 +128,9 @@ jobs:
         id: smollm2
         uses: actions/cache@v6
         with:
-          path: fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct
+          path: |
+            fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct
+            fixtures/cache/adapters
           key: fixtures-smollm2-${{ hashFiles('scripts/fixtures/make_fixtures.py') }}
 
       - uses: astral-sh/setup-uv@v10.4.0
@@ -133,7 +138,7 @@ jobs:
 
       - name: Download SmolLM2 checkpoint
         if: steps.smollm2.outputs.cache-hit != 'true'
-        run: uv run scripts/fixtures/make_fixtures.py --models smollm2 --download-only
+        run: uv run scripts/fixtures/make_fixtures.py --models smollm2,smollm2_lora,smollm2_lora_b --download-only
 
       - uses: pnpm/action-setup@v6
 

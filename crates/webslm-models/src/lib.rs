@@ -15,11 +15,13 @@
 
 use webslm_core::ModelConfig;
 
+pub mod adapter;
 pub mod blocks;
 pub mod error;
 pub mod session;
 pub mod text;
 
+pub use adapter::{AdapterOptions, AdapterReport};
 pub use error::{ModelError, Result};
 pub use session::{
     FinishReason, GenerateOptions, Generation, GenerationOutput, GenerationStats, LanguageModel,

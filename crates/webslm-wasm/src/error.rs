@@ -25,6 +25,8 @@ pub const BUSY: &str = "BUSY";
 pub const READ_FAILED: &str = "READ_FAILED";
 /// Malformed checkpoint files.
 pub const INVALID_CHECKPOINT: &str = "INVALID_CHECKPOINT";
+/// A LoRA adapter that is malformed or does not fit the model.
+pub const INVALID_ADAPTER: &str = "INVALID_ADAPTER";
 /// Anything else raised by the engine.
 pub const ENGINE: &str = "ENGINE";
 
@@ -96,6 +98,7 @@ pub fn core_error_code(error: &webslm_core::Error) -> &'static str {
         E::NotFound { .. } => NOT_FOUND,
         E::Read { .. } => READ_FAILED,
         E::Unsupported(_) => UNSUPPORTED_MODEL,
+        E::Adapter(_) => INVALID_ADAPTER,
         E::MissingHeaderLength { .. }
         | E::HeaderTooLarge { .. }
         | E::TruncatedHeader { .. }
@@ -136,6 +139,12 @@ mod tests {
         assert_eq!(
             model_error_code(&ModelError::State("x".to_owned())),
             INVALID_STATE
+        );
+        assert_eq!(
+            model_error_code(&ModelError::Core(webslm_core::Error::Adapter(
+                "x".to_owned()
+            ))),
+            INVALID_ADAPTER
         );
         let err = BindingError::from(webslm_core::Error::NoWeights {
             looked_for: "x".to_owned(),

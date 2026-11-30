@@ -33,8 +33,10 @@ export interface ChannelHandlers {
 export interface RequestHooks {
   readonly onProgress?: (progress: LoadProgress) => void;
   readonly onDelta?: (text: string, token: number) => void;
-  /** Serves reads of a `fetch` source during a load. */
+  /** Serves reads of a `fetch` model source. */
   readonly onRead?: FetchFile;
+  /** Serves reads of a `fetch` LoRA adapter source. */
+  readonly onAdapterRead?: FetchFile;
   readonly signal?: AbortSignal;
   readonly transfer?: Transferable[];
 }
@@ -129,7 +131,10 @@ export class EngineClient {
         pending.hooks.onDelta?.(message.text, message.token);
         break;
       case "read":
-        void this.#serveRead(pending.hooks.onRead, message);
+        void this.#serveRead(
+          message.target === "adapter" ? pending.hooks.onAdapterRead : pending.hooks.onRead,
+          message,
+        );
         break;
     }
   }
