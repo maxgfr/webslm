@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>webslm with Vite</title>
+  </head>
+  <body>
+    <main>
+      <h1>webslm with Vite</h1>
+      <p id="status">Not loaded</p>
+      <p id="backend"></p>
+      <button id="load" type="button">Load</button>
+      <form id="form">
+        <input id="prompt" value="What is the capital of France?" aria-label="Prompt" />
+        <button id="ask" type="submit" disabled>Ask</button>
+      </form>
+      <pre id="answer"></pre>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { resolveObjectURL } from "node:buffer";
 
-import { EngineClient, type ChannelHandlers } from "../src/client.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { browserWorkerChannel, EngineClient, type ChannelHandlers } from "../src/client.js";
 import { WebslmError } from "../src/errors.js";
 import { Model, normalizeSource, resolveDevice } from "../src/models.js";
 import { fakeEngine, INFO, summary } from "./fake-engine.js";
@@ -288,5 +290,60 @@ describe("sources and devices", () => {
     expect(resolveDevice("cpu")).toBe("cpu");
     expect(resolveDevice("webgpu")).toBe("webgpu");
     expect(() => resolveDevice("tpu" as "cpu")).toThrow(WebslmError);
+  });
+});
+
+describe("browser worker", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const handlers: ChannelHandlers = { message: () => {}, fatal: () => {} };
+
+  /** A `Worker` whose constructor throws `refuse(url)`, as browsers do for cross-origin scripts. */
+  function stubWorker(refuse: (url: URL | string) => Error | undefined) {
+    const started: { url: URL | string; options: WorkerOptions }[] = [];
+    class FakeWorker {
+      constructor(url: URL | string, options: WorkerOptions) {
+        const error = refuse(url);
+        if (error !== undefined) throw error;
+        started.push({ url, options });
+      }
+      addEventListener() {}
+      postMessage() {}
+      terminate() {}
+    }
+    vi.stubGlobal("Worker", FakeWorker);
+    return started;
+  }
+
+  it("starts the worker script next to the module", async () => {
+    const started = stubWorker(() => undefined);
+    const channel = browserWorkerChannel()(handlers);
+    expect(String(started[0]?.url)).toBe(new URL("../src/worker.js", import.meta.url).href);
+    expect(started[0]?.options).toEqual({ type: "module", name: "webslm" });
+    await channel.terminate();
+  });
+
+  it("imports a cross-origin worker script (a CDN) from a same-origin blob: worker", async () => {
+    const started = stubWorker((url) => {
+      if (typeof url === "string" && url.startsWith("blob:")) return undefined;
+      return Object.assign(new Error("cannot be accessed from origin"), { name: "SecurityError" });
+    });
+    const channel = browserWorkerChannel()(handlers);
+    const url = String(started[0]?.url);
+    expect(url).toMatch(/^blob:/);
+    expect(started[0]?.options).toEqual({ type: "module", name: "webslm" });
+    const script = new URL("../src/worker.js", import.meta.url).href;
+    expect(await resolveObjectURL(url)?.text()).toBe(`import ${JSON.stringify(script)};\n`);
+    await channel.terminate();
+    expect(resolveObjectURL(url)).toBeUndefined();
+  });
+
+  it("reports other failures as WORKER errors", () => {
+    stubWorker(() => new TypeError("workers are disabled"));
+    expect(() => browserWorkerChannel()(handlers)).toThrow(
+      expect.objectContaining({ code: "WORKER", message: expect.stringContaining("workers are disabled") }),
+    );
   });
 });

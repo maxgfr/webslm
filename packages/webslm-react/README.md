@@ -13,7 +13,7 @@ const { ask } = useLLM(); // loads webslm's DEFAULT_MODEL
 <button onClick={async () => alert(await ask("Write a haiku about the sea"))}>Ask</button>;
 ```
 
-Peer dependencies: `react` 18 or later and `webslm`. See the webslm README for the bundler settings (Vite: `optimizeDeps.exclude: ["webslm"]` and `worker.format: "es"`).
+Peer dependencies: `react` 18 or later and `webslm`. See the webslm README for the bundler settings (Vite: `optimizeDeps.exclude: ["webslm"]` and `worker.format: "es"`). The hooks load models in effects, so server rendering (Next.js and others) never starts one; in the Next.js App Router, use them from client components (`"use client"`). Guide: <https://github.com/maxgfr/webslm/blob/main/docs/nextjs.md>.
 
 ## useLLM
 

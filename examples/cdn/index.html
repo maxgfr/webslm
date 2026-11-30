@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>webslm from a CDN</title>
+    <!--
+      No bundler, no install: webslm is imported from jsDelivr, which serves
+      the npm package's files as published (the worker and the WebAssembly
+      builds next to the module). The import map lets the code below write
+      `from "webslm"`; importing the URL directly works too.
+    -->
+    <script type="importmap">
+      { "imports": { "webslm": "https://cdn.jsdelivr.net/npm/webslm@0.1/dist/index.js" } }
+    </script>
+  </head>
+  <body>
+    <main>
+      <h1>webslm from a CDN</h1>
+      <p id="status">Not loaded</p>
+      <p id="backend"></p>
+      <button id="load" type="button">Load</button>
+      <form id="form">
+        <input id="prompt" value="What is the capital of France?" aria-label="Prompt" />
+        <button id="ask" type="submit" disabled>Ask</button>
+      </form>
+      <pre id="answer"></pre>
+    </main>
+    <script type="module">
+      import { load } from "webslm";
+
+      const MODEL = "HuggingFaceTB/SmolLM2-135M-Instruct";
+      const $ = (id) => document.getElementById(id);
+      let llm;
+
+      $("load").addEventListener("click", async () => {
+        $("load").disabled = true;
+        $("status").textContent = "Loading…";
+        try {
+          llm = await load(MODEL, {
+            device: "auto", // WebGPU when the browser has an adapter, else the CPU (WebAssembly)
+            onProgress: (p) => {
+              if (p.overallTotalBytes > 0) {
+                const percent = Math.round((100 * p.overallLoadedBytes) / p.overallTotalBytes);
+                $("status").textContent = `Loading… ${percent}%`;
+              }
+            },
+          });
+          $("backend").textContent = llm.info.backend;
+          $("backend").dataset.flavour = llm.info.cpu?.flavour ?? "";
+          $("status").textContent = "Ready";
+          $("ask").disabled = false;
+        } catch (error) {
+          $("status").textContent = `Error: ${error.message}`;
+          $("load").disabled = false;
+        }
+      });
+
+      $("form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (llm === undefined) return;
+        $("ask").disabled = true;
+        $("status").textContent = "Answering…";
+        $("answer").textContent = "";
+        try {
+          for await (const text of llm.stream($("prompt").value, { maxTokens: 128, temperature: 0 })) {
+            $("answer").textContent += text;
+          }
+          $("status").textContent = "Ready";
+        } catch (error) {
+          $("status").textContent = `Error: ${error.message}`;
+        }
+        $("ask").disabled = false;
+      });
+    </script>
+  </body>
+</html>

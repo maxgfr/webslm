@@ -80,8 +80,19 @@ export interface RevisionInfo {
   readonly gated: false | "auto" | "manual";
 }
 
+/**
+ * The Hub endpoint: `hubUrl`, else `HF_ENDPOINT` from the environment (Node,
+ * Bun, Deno; a mirror or a local stand-in, as for the `webslm` command-line
+ * tool and `huggingface_hub`), else {@link DEFAULT_HUB_URL}.
+ */
 export function hubBase(hubUrl?: string): string {
-  return (hubUrl ?? DEFAULT_HUB_URL).replace(/\/+$/, "");
+  return (hubUrl ?? endpointFromEnv() ?? DEFAULT_HUB_URL).replace(/\/+$/, "");
+}
+
+function endpointFromEnv(): string | undefined {
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  const value = env?.HF_ENDPOINT?.trim();
+  return value === undefined || value === "" ? undefined : value;
 }
 
 function encodePath(path: string): string {

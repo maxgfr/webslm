@@ -1,0 +1,13 @@
+{
+  "name": "webslm-examples",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "pack": "node scripts/pack.mjs",
+    "test": "node scripts/test-all.mjs"
+  }
+}

@@ -112,6 +112,15 @@ jobs:
       - name: Server integration tests
         run: cargo test --release --locked -p webslm-cli --test serve
 
+      # The `webslm` binary the server tests built, for the examples job
+      # (the official `openai` client against `webslm serve`).
+      - name: Upload the CLI
+        uses: actions/upload-artifact@v7
+        with:
+          name: webslm-cli
+          path: target/release/webslm
+          retention-days: 1
+
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -149,6 +158,14 @@ jobs:
 
       - name: Build wasm
         run: cargo xtask build-wasm --release
+
+      # The three flavours, for the examples job.
+      - name: Upload the wasm builds
+        uses: actions/upload-artifact@v7
+        with:
+          name: webslm-wasm
+          path: packages/webslm/wasm
+          retention-days: 1
 
       # Same cache entry as the golden job: the wasm smoke test and the
       # end-to-end test load SmolLM2-135M from fixtures/cache/.
@@ -209,4 +226,92 @@ jobs:
         with:
           name: playwright-report
           path: apps/demo/test-results
+          if-no-files-found: ignore
+
+  examples:
+    # Each project in examples/ installs the packed webslm and webslm-react
+    # tarballs, as an application would from npm, and runs its end-to-end
+    # test with SmolLM2-135M served by a stand-in for huggingface.co.
+    name: Examples (Next.js, Node servers, Bun, Deno, bundlers, CDN)
+    needs: [web, golden]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download the wasm builds
+        uses: actions/download-artifact@v8
+        with:
+          name: webslm-wasm
+          path: packages/webslm/wasm
+
+      - name: Download the CLI
+        uses: actions/download-artifact@v8
+        with:
+          name: webslm-cli
+          path: target/release
+
+      - name: Make the CLI executable
+        run: chmod +x target/release/webslm
+
+      - name: Cache SmolLM2 checkpoint
+        id: smollm2
+        uses: actions/cache@v6
+        with:
+          path: |
+            fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct
+            fixtures/cache/adapters
+          key: fixtures-smollm2-${{ hashFiles('scripts/fixtures/make_fixtures.py') }}
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        if: steps.smollm2.outputs.cache-hit != 'true'
+
+      - name: Download SmolLM2 checkpoint
+        if: steps.smollm2.outputs.cache-hit != 'true'
+        run: uv run scripts/fixtures/make_fixtures.py --models smollm2,smollm2_lora,smollm2_lora_b --download-only
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Build the packages
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter webslm --filter webslm-react build
+
+      - name: Pack the packages
+        run: node examples/scripts/pack.mjs
+
+      # No lockfile: the examples resolve the latest releases of Next.js,
+      # Vite, webpack and the rest, as a new project would.
+      - name: Install the examples
+        working-directory: examples
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Typecheck the examples
+        working-directory: examples
+        run: pnpm -r --workspace-concurrency=1 --if-present typecheck
+
+      - name: Install Chromium
+        working-directory: examples/vite-vanilla
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Test the examples
+        working-directory: examples
+        run: node scripts/test-all.mjs
+
+      - name: Upload Playwright traces
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: examples-test-results
+          path: examples/*/test-results
           if-no-files-found: ignore

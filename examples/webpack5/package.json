@@ -1,0 +1,20 @@
+{
+  "name": "example-webpack5",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "NODE_ENV=development webpack serve",
+    "build": "webpack",
+    "test": "webpack && playwright test"
+  },
+  "dependencies": {
+    "webslm": "file:../.tarballs/webslm.tgz"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "html-webpack-plugin": "^5.6.8",
+    "webpack": "^5.113.0",
+    "webpack-cli": "^7.3.1",
+    "webpack-dev-server": "^6.1.0"
+  }
+}

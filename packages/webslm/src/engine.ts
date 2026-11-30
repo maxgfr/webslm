@@ -28,6 +28,7 @@ import type {
 } from "./protocol.js";
 import { scoreTransferables } from "./protocol.js";
 import { installNodeWebWorker, nodePoolAvailable } from "./node-web-worker.js";
+import { installPoolWorkerFactory } from "./pool.js";
 import { isNode, now, yieldToEventLoop } from "./runtime.js";
 import type { CpuInfo, FileData, LoadedFile, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
 import {
@@ -130,6 +131,7 @@ export function initEngineWasm(options: EngineWasmOptions = {}): Promise<EngineW
     let threads = 1;
     if (flavour === "threads" && bindings.startThreadPool !== undefined) {
       threads = options.threads ?? (await defaultThreadCount());
+      installPoolWorkerFactory();
       await bindings.startThreadPool(threads);
     }
     return { bindings, flavour, threads };
