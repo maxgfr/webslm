@@ -251,7 +251,7 @@ The WebGPU backend (`crates/webslm-gpu`, on `wgpu`: the browser's WebGPU, native
 
 ## CPU backend
 
-The CPU kernels come in one set per instruction set, chosen once at startup: NEON (with `dotprod`, and `i8mm` for prompt processing) and AVX2 (with AVX-VNNI or AVX-512 VNNI) natively, detected at run time; SIMD128 and relaxed SIMD in WebAssembly; a portable scalar set that defines the results. Quantized weights are multiplied against activations quantized once per matmul (14-bit for Q8, 8-bit for Q4_0) with exact integer dot products, so Q8 keeps the accuracy of f32 activations; the other 4-bit formats (`q4` included) are expanded to f32 rows for now.
+The CPU kernels come in one set per instruction set, chosen once at startup: NEON (with `dotprod`, and `i8mm` for prompt processing) and AVX2 (with AVX-VNNI or AVX-512 VNNI) natively, detected at run time; SIMD128 and relaxed SIMD in WebAssembly; a portable scalar set that defines the results. Quantized weights are multiplied against activations quantized once per matmul (14-bit for Q8, 8-bit for every 4-bit format: `q4`, `q4_0`, `q4_1`, `q4_k`) with exact integer dot products, so Q8 keeps the accuracy of f32 activations.
 
 The `webslm` package ships three WebAssembly builds and picks one at run time (`model.info().cpu` reports it):
 
@@ -297,7 +297,7 @@ The earlier development syntax, `--model <dir> --prompt <text> [--format q8]`, s
 
 ```sh
 cargo xtask test-wasm   # ops, CPU kernels and golden tests built for wasm32-wasip1 (SIMD128, relaxed SIMD), run under Node
-cargo xtask parity      # deterministic logits of SmolLM2 (f32, q8): every native kernel set and wasm build, bit for bit
+cargo xtask parity      # deterministic logits of SmolLM2 (f32, q8, q4): every native kernel set and wasm build, bit for bit
 cargo xtask bench       # prefill and decode tokens/s natively (1 and 4 threads) and in wasm under Node
 WEBSLM_CPU_KERNELS=scalar cargo test --release -p webslm-models --test golden   # force a kernel set natively
 ```

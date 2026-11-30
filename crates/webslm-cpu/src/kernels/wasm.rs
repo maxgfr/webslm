@@ -20,9 +20,9 @@
 
 use core::arch::wasm32::*;
 
-use webslm_core::quant::{BlockQ4_0, BlockQ8_0};
+use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK};
 
-use super::act::{BlockQ8x, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET};
+use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET};
 use super::{F32Tile, Kernels, f32_panel_tiled, scalar};
 use crate::isa::Isa;
 
@@ -47,6 +47,9 @@ static SIMD128: Kernels = Kernels {
     f32_panel: f32_panel::<false>,
     q8_0,
     q4_0: q4_0_simd128,
+    q4_1: q4_1_simd128,
+    q4_k: q4_k_simd128,
+    q4_0_16: q4_0_16_simd128,
 };
 
 // ---- f32 -------------------------------------------------------------
@@ -281,7 +284,13 @@ fn scales4(h: [&u16; 4]) -> v128 {
         let v = v128_load16_lane::<2>(v, h[2]);
         v128_load16_lane::<3>(v, h[3])
     };
-    let h = u32x4_extend_low_u16x8(h);
+    f16_lanes(u32x4_extend_low_u16x8(h))
+}
+
+/// f16 bits, zero-extended to 32-bit lanes, to f32 (exact; see
+/// `act::f16_to_f32`).
+#[inline(always)]
+fn f16_lanes(h: v128) -> v128 {
     let magnitude = i32x4_shl(v128_and(h, u32x4_splat(0x7fff)), 13);
     let scaled = f32x4_mul(magnitude, f32x4_splat(F16_RESCALE));
     let sign = i32x4_shl(v128_and(h, u32x4_splat(0x8000)), 16);
@@ -459,13 +468,40 @@ fn tile<F: Format, const C: usize>(w: [&[F::Block]; 4], x: [&[F::Act]; C]) -> [v
     acc
 }
 
-/// Groups of four weight rows (the last one padded by repeating its last
-/// row) against pairs of activation rows, then the odd one.
+/// A tile of four weight rows against `C` activation rows: lane `j` of
+/// output `c` is `w_j · x_c`.
+trait Tile {
+    type B;
+    type A;
+    fn tile<const C: usize>(w: [&[Self::B]; 4], x: [&[Self::A]; C]) -> [v128; C];
+}
+
+/// [`tile`] of a [`Format`].
+struct FormatTile<F>(core::marker::PhantomData<F>);
+
+impl<F: Format> Tile for FormatTile<F> {
+    type B = F::Block;
+    type A = F::Act;
+
+    #[inline(always)]
+    fn tile<const C: usize>(w: [&[F::Block]; 4], x: [&[F::Act]; C]) -> [v128; C] {
+        tile::<F, C>(w, x)
+    }
+}
+
 #[inline(always)]
 fn panel<F: Format>(w: &[F::Block], x: &[F::Act], nb: usize, out: &mut [f32]) {
+    panel_tiled::<FormatTile<F>>(w, nb, x, nb, out);
+}
+
+/// Groups of four weight rows of `wn` blocks (the last group padded by
+/// repeating its last row) against pairs of activation rows of `nb`
+/// blocks, then the odd one.
+#[inline(always)]
+fn panel_tiled<T: Tile>(w: &[T::B], wn: usize, x: &[T::A], nb: usize, out: &mut [f32]) {
     let m = x.len() / nb;
-    let rows = w.len() / nb;
-    let row = |r: usize| &w[r * nb..(r + 1) * nb];
+    let rows = w.len() / wn;
+    let row = |r: usize| &w[r * wn..(r + 1) * wn];
     let xr = |i: usize| &x[i * nb..(i + 1) * nb];
     let mut store = |r: usize, i: usize, y: v128| {
         let lanes = [
@@ -489,13 +525,13 @@ fn panel<F: Format>(w: &[F::Block], x: &[F::Act], nb: usize, out: &mut [f32]) {
         ];
         let mut i = 0;
         while i + 2 <= m {
-            let y = tile::<F, 2>(group, [xr(i), xr(i + 1)]);
+            let y = T::tile::<2>(group, [xr(i), xr(i + 1)]);
             store(r, i, y[0]);
             store(r, i + 1, y[1]);
             i += 2;
         }
         if i < m {
-            store(r, i, tile::<F, 1>(group, [xr(i)])[0]);
+            store(r, i, T::tile::<1>(group, [xr(i)])[0]);
         }
         r += 4;
     }
@@ -507,6 +543,343 @@ fn q8_0(w: &[BlockQ8_0], x: &[BlockQ14x], nb: usize, out: &mut [f32]) {
 
 fn q4_0_simd128(w: &[BlockQ4_0], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
     panel::<Q4>(w, x, nb, out);
+}
+
+// ---- 4-bit formats with unsigned nibbles (Q4_0_16, Q4_1, Q4_K) --------
+
+/// The nibbles of 16 bytes as unsigned values: `(low, high)`.
+#[inline(always)]
+fn split_nibbles(q: v128) -> (v128, v128) {
+    (v128_and(q, u8x16_splat(0x0f)), u8x16_shr(q, 4))
+}
+
+/// A pair of `Q4_0_16` blocks `2b`, `2b + 1` of a row (20 bytes: `d_2b`,
+/// `qs_2b`, `d_2b+1`, `qs_2b+1`): its first 16 bytes, which hold both
+/// scales (see [`pair_scales`]), and its nibbles loaded as one vector
+/// `[qs_2b, qs_2b+1]`, unsigned, in the order of [`BlockQ8x16::qs`] (low
+/// nibbles against its first 16 values, high nibbles against the last
+/// 16).
+#[inline(always)]
+fn q4_16_pair(pair: &[BlockQ4_0x16; 2]) -> (v128, (v128, v128)) {
+    let p = pair.as_ptr().cast::<u8>();
+    // SAFETY: bytes `0..16`, `2..10` and `12..20` of the 20-byte pair
+    // (these loads have no alignment requirement).
+    let (head, qs) = unsafe {
+        let qs = v128_load64_zero(p.add(2).cast());
+        (
+            v128_load(p.cast()),
+            v128_load64_lane::<1>(qs, p.add(12).cast()),
+        )
+    };
+    (head, split_nibbles(qs))
+}
+
+/// The scales of two rows' pairs from their first 16 bytes (see
+/// [`q4_16_pair`]): `[d_2b, d_2b+1]` of row `a`, then of row `b`.
+///
+/// As 32-bit lanes, a head holds `d_2b` in the low half of lane 0 and
+/// `d_2b+1` in the high half of lane 2: lanes 0 and 2 of both heads, the
+/// first ones shifted up, put every scale in the high half of a lane for
+/// [`f16_high_lanes`]. Whole-lane shuffles, shifts and selects compile to
+/// single instructions, unlike byte shuffles or lane loads.
+#[inline(always)]
+fn pair_scales(a: v128, b: v128) -> v128 {
+    f16_high_lanes(i8x16_shuffle::<
+        0,
+        1,
+        0,
+        1,
+        10,
+        11,
+        10,
+        11,
+        16,
+        17,
+        16,
+        17,
+        26,
+        27,
+        26,
+        27,
+    >(a, b))
+}
+
+/// f16 bits in the high half of each 32-bit lane (the low half is
+/// ignored) to f32, with the same results as `act::f16_to_f32` for every
+/// input: an arithmetic shift by 3 puts the exponent and mantissa in
+/// place below the sign, the mask clears the copies of the sign and the
+/// ignored bits, and `2^112` rescales the exponent (exactly, normal and
+/// subnormal halves alike).
+#[inline(always)]
+fn f16_high_lanes(h: v128) -> v128 {
+    let bits = v128_and(i32x4_shr(h, 3), u32x4_splat(0x8fff_e000));
+    f32x4_mul(bits, f32x4_splat(F16_RESCALE))
+}
+
+/// `[a0 + a1, a2 + a3, b0 + b1, b2 + b3]` (exact): two rows' `[2b, 2b,
+/// 2b+1, 2b+1]` partial sums to `[a 2b, a 2b+1, b 2b, b 2b+1]`.
+#[cfg(target_feature = "relaxed-simd")]
+#[inline(always)]
+fn row_pairs(a: v128, b: v128) -> v128 {
+    i32x4_add(
+        i32x4_shuffle::<0, 2, 4, 6>(a, b),
+        i32x4_shuffle::<1, 3, 5, 7>(a, b),
+    )
+}
+
+/// How a kernel set multiplies two rows' `Q4_0_16` block pairs with an
+/// activation block.
+trait Q4x16 {
+    /// Unpacked activations.
+    type X: Copy;
+    fn x(a: &BlockQ8x16) -> Self::X;
+    /// `Σ q · x` of blocks `2b` and `2b + 1` of rows `a` and `b` (offsets
+    /// included): `[a 2b, a 2b+1, b 2b, b 2b+1]`.
+    fn isum2(a: &(v128, v128), b: &(v128, v128), x: &Self::X) -> v128;
+}
+
+/// SIMD128: widening multiplies of the signed values `n - 8` (no offsets;
+/// on unsigned nibbles LLVM proves them non-negative and replaces the
+/// widening multiplies with extensions and 16-bit multiplies, which run
+/// far slower), the low 8 bytes of each nibble vector being block `2b` and
+/// the high 8 bytes block `2b + 1`. A product fits in 16 bits, and so does
+/// the sum of two.
+struct Q4x16Simd;
+
+impl Q4x16 for Q4x16Simd {
+    type X = (v128, v128);
+
+    #[inline(always)]
+    fn x(a: &BlockQ8x16) -> Self::X {
+        (load16_bytes(&a.qs, 0), load16_bytes(&a.qs, 16))
+    }
+
+    #[inline(always)]
+    fn isum2(a: &(v128, v128), b: &(v128, v128), x: &Self::X) -> v128 {
+        let eight = i8x16_splat(8);
+        let row = |w: &(v128, v128)| {
+            let (lo, hi) = (i8x16_sub(w.0, eight), i8x16_sub(w.1, eight));
+            let even = i16x8_add(
+                i16x8_extmul_low_i8x16(lo, x.0),
+                i16x8_extmul_low_i8x16(hi, x.1),
+            );
+            let odd = i16x8_add(
+                i16x8_extmul_high_i8x16(lo, x.0),
+                i16x8_extmul_high_i8x16(hi, x.1),
+            );
+            (
+                i32x4_extadd_pairwise_i16x8(even),
+                i32x4_extadd_pairwise_i16x8(odd),
+            )
+        };
+        let (a, b) = (row(a), row(b));
+        hsum4([a.0, a.1, b.0, b.1])
+    }
+}
+
+/// Four `Q4_0_16` weight rows (as pairs of blocks) against `C` activation
+/// rows: lane `j` of output `c` is `w_j · x_c`, in the reference order
+/// (see `super`).
+#[inline(always)]
+fn tile_q4_16<F: Q4x16, const C: usize>(
+    w: [&[[BlockQ4_0x16; 2]]; 4],
+    x: [&[BlockQ8x16]; C],
+) -> [v128; C] {
+    let nb = x[0].len();
+    assert!(w.iter().all(|r| r.len() == nb) && x.iter().all(|r| r.len() == nb));
+    let mut acc = [f32x4_splat(0.0); C];
+    for b in 0..nb {
+        // SAFETY: every row holds `nb` pairs or blocks (checked above).
+        let (pairs, acts) =
+            unsafe { (w.map(|r| r.get_unchecked(b)), x.map(|r| r.get_unchecked(b))) };
+        let loaded = pairs.map(q4_16_pair);
+        let wv = loaded.map(|(_, w)| w);
+        let dw = [
+            pair_scales(loaded[0].0, loaded[1].0),
+            pair_scales(loaded[2].0, loaded[3].0),
+        ];
+        for c in 0..C {
+            let xv = F::x(acts[c]);
+            let s = [F::isum2(&wv[0], &wv[1], &xv), F::isum2(&wv[2], &wv[3], &xv)];
+            let dx = f32x4_splat(acts[c].d);
+            let t0 = f32x4_mul(f32x4_mul(dw[0], dx), f32x4_convert_i32x4(s[0]));
+            let t1 = f32x4_mul(f32x4_mul(dw[1], dx), f32x4_convert_i32x4(s[1]));
+            // Each row's two terms are adjacent; add them, then the
+            // running sum.
+            let terms = f32x4_add(
+                i32x4_shuffle::<0, 2, 4, 6>(t0, t1),
+                i32x4_shuffle::<1, 3, 5, 7>(t0, t1),
+            );
+            acc[c] = f32x4_add(acc[c], terms);
+        }
+    }
+    acc
+}
+
+/// `acc + ((s · d_x) · isum + (o · d_x) · Σ q_x)`, the reference term of an
+/// affine 4-bit block (see `super`).
+#[inline(always)]
+fn affine(acc: v128, s: v128, o: v128, x: &BlockQ8x, isum: v128) -> v128 {
+    let dx = f32x4_splat(x.d);
+    let t = f32x4_mul(f32x4_mul(s, dx), f32x4_convert_i32x4(isum));
+    let u = f32x4_mul(f32x4_mul(o, dx), f32x4_splat(x.sum as f32));
+    f32x4_add(acc, f32x4_add(t, u))
+}
+
+/// How a kernel set multiplies 32 unsigned nibbles with 8-bit activations.
+trait Nibbles {
+    /// Unpacked activations.
+    type X: Copy;
+    fn x(a: &BlockQ8x) -> Self::X;
+    /// `Σ n · x` as four partial sums; `w` holds values `0..16` and
+    /// `16..32`.
+    fn isum(w: &(v128, v128), x: &Self::X) -> v128;
+}
+
+/// SIMD128: `Σ n · x = Σ (n - 8) · x + 8 · Σ x`, the correction starting
+/// lane 0. Signed values keep the widening multiplies (see [`Q4x16Simd`]).
+struct NibblesSimd;
+
+impl Nibbles for NibblesSimd {
+    type X = (v128, v128, v128);
+
+    #[inline(always)]
+    fn x(a: &BlockQ8x) -> Self::X {
+        let correction = i32x4_replace_lane::<0>(i32x4_splat(0), 8 * a.sum);
+        (load16_bytes(&a.qs, 0), load16_bytes(&a.qs, 16), correction)
+    }
+
+    #[inline(always)]
+    fn isum(w: &(v128, v128), x: &Self::X) -> v128 {
+        let eight = i8x16_splat(8);
+        let (lo, hi) = (i8x16_sub(w.0, eight), i8x16_sub(w.1, eight));
+        i32x4_add(i32x4_add(idot16(lo, x.0), idot16(hi, x.1)), x.2)
+    }
+}
+
+/// Four Q4_1 weight rows against `C` activation rows.
+#[inline(always)]
+fn tile_q4_1<N: Nibbles, const C: usize>(w: [&[BlockQ4_1]; 4], x: [&[BlockQ8x]; C]) -> [v128; C] {
+    let nb = x[0].len();
+    assert!(w.iter().all(|r| r.len() == nb) && x.iter().all(|r| r.len() == nb));
+    let mut acc = [f32x4_splat(0.0); C];
+    for b in 0..nb {
+        // SAFETY: every row holds `nb` blocks (checked above).
+        let (blocks, acts) =
+            unsafe { (w.map(|r| r.get_unchecked(b)), x.map(|r| r.get_unchecked(b))) };
+        let wv = blocks.map(|blk| split_nibbles(load16_bytes(&blk.qs, 0)));
+        let s = scales4(blocks.map(|blk| &blk.d));
+        let o = scales4(blocks.map(|blk| &blk.m));
+        for c in 0..C {
+            let xv = N::x(acts[c]);
+            let p = [
+                N::isum(&wv[0], &xv),
+                N::isum(&wv[1], &xv),
+                N::isum(&wv[2], &xv),
+                N::isum(&wv[3], &xv),
+            ];
+            acc[c] = affine(acc[c], s, o, acts[c], hsum4(p));
+        }
+    }
+    acc
+}
+
+/// Four Q4_K weight rows against `C` activation rows. The sub-block scales
+/// and offsets are unpacked once per super-block with the scalar code
+/// (exact products, see `scalar::q4_k_scales`).
+#[inline(always)]
+fn tile_q4_k<N: Nibbles, const C: usize>(w: [&[BlockQ4K]; 4], x: [&[BlockQ8x]; C]) -> [v128; C] {
+    const SUBS: usize = scalar::Q4K_SUBS;
+    let nt = w[0].len();
+    assert!(w.iter().all(|r| r.len() == nt) && x.iter().all(|r| r.len() == nt * SUBS));
+    let mut acc = [f32x4_splat(0.0); C];
+    for t in 0..nt {
+        // SAFETY: every row holds `nt` super-blocks (checked above).
+        let blocks = unsafe { w.map(|r| r.get_unchecked(t)) };
+        let mut s = [[0f32; 4]; SUBS];
+        let mut o = [[0f32; 4]; SUBS];
+        for (r, blk) in blocks.iter().enumerate() {
+            let (sr, or) = scalar::q4_k_scales(blk);
+            for j in 0..SUBS {
+                s[j][r] = sr[j];
+                o[j][r] = or[j];
+            }
+        }
+        for g in 0..SUBS / 2 {
+            let q = blocks.map(|blk| {
+                let (a, b) = (
+                    split_nibbles(load16_bytes(&blk.qs, QK * g)),
+                    split_nibbles(load16_bytes(&blk.qs, QK * g + 16)),
+                );
+                ((a.0, b.0), (a.1, b.1))
+            });
+            for h in 0..2 {
+                let j = 2 * g + h;
+                // SAFETY: `s[j]` and `o[j]` hold four floats.
+                let (sj, oj) = unsafe {
+                    (
+                        v128_load(s[j].as_ptr().cast()),
+                        v128_load(o[j].as_ptr().cast()),
+                    )
+                };
+                for c in 0..C {
+                    let a = &x[c][t * SUBS + j];
+                    let xv = N::x(a);
+                    let p = q.map(|(lo, hi)| N::isum(if h == 0 { &lo } else { &hi }, &xv));
+                    acc[c] = affine(acc[c], sj, oj, a, hsum4(p));
+                }
+            }
+        }
+    }
+    acc
+}
+
+/// [`Tile`] of the 4-bit formats with unsigned nibbles, for the integer
+/// dot products `F` (Q4_0_16) and `N` (Q4_1, Q4_K).
+struct Q4_16Tile<F>(core::marker::PhantomData<F>);
+struct Q4_1Tile<N>(core::marker::PhantomData<N>);
+struct Q4KTile<N>(core::marker::PhantomData<N>);
+
+impl<F: Q4x16> Tile for Q4_16Tile<F> {
+    type B = [BlockQ4_0x16; 2];
+    type A = BlockQ8x16;
+
+    #[inline(always)]
+    fn tile<const C: usize>(w: [&[Self::B]; 4], x: [&[Self::A]; C]) -> [v128; C] {
+        tile_q4_16::<F, C>(w, x)
+    }
+}
+
+impl<N: Nibbles> Tile for Q4_1Tile<N> {
+    type B = BlockQ4_1;
+    type A = BlockQ8x;
+
+    #[inline(always)]
+    fn tile<const C: usize>(w: [&[Self::B]; 4], x: [&[Self::A]; C]) -> [v128; C] {
+        tile_q4_1::<N, C>(w, x)
+    }
+}
+
+impl<N: Nibbles> Tile for Q4KTile<N> {
+    type B = BlockQ4K;
+    type A = BlockQ8x;
+
+    #[inline(always)]
+    fn tile<const C: usize>(w: [&[Self::B]; 4], x: [&[Self::A]; C]) -> [v128; C] {
+        tile_q4_k::<N, C>(w, x)
+    }
+}
+
+fn q4_0_16_simd128(w: &[BlockQ4_0x16], x: &[BlockQ8x16], nb: usize, out: &mut [f32]) {
+    panel_tiled::<Q4_16Tile<Q4x16Simd>>(w.as_chunks::<2>().0, nb, x, nb, out);
+}
+
+fn q4_1_simd128(w: &[BlockQ4_1], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+    panel_tiled::<Q4_1Tile<NibblesSimd>>(w, nb, x, nb, out);
+}
+
+fn q4_k_simd128(w: &[BlockQ4K], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+    panel_tiled::<Q4KTile<NibblesSimd>>(w, nb / scalar::Q4K_SUBS, x, nb, out);
 }
 
 #[cfg(target_feature = "relaxed-simd")]
@@ -523,6 +896,9 @@ mod relaxed {
         f32_panel: f32_panel::<true>,
         q8_0: q8_0_relaxed,
         q4_0,
+        q4_1,
+        q4_k,
+        q4_0_16,
     };
 
     /// Relaxed integer dot products are exact here, so only the f32
@@ -537,6 +913,9 @@ mod relaxed {
         f32_panel: f32_panel::<false>,
         q8_0: q8_0_relaxed,
         q4_0,
+        q4_1,
+        q4_k,
+        q4_0_16,
     };
 
     /// Q4_0 with `relaxed_dot`: `Σ (n - 8) · q = Σ n · q - 8 · Σ q`, the
@@ -580,6 +959,63 @@ mod relaxed {
 
     fn q4_0(w: &[BlockQ4_0], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
         panel::<Q4Relaxed>(w, x, nb, out);
+    }
+
+    /// Q4_0_16 with `relaxed_dot`, the unsigned nibbles being the `0..=127`
+    /// operand: lanes 0 and 1 gather block `2b`, lanes 2 and 3 block `2b +
+    /// 1`, starting from the offsets `[off[0], 0, off[1], 0]`.
+    struct Q4x16Relaxed;
+
+    impl Q4x16 for Q4x16Relaxed {
+        type X = (v128, v128, v128);
+
+        #[inline(always)]
+        fn x(a: &BlockQ8x16) -> Self::X {
+            // SAFETY: `off` holds two i32; zero-extending each to 64 bits
+            // puts it in lanes 0 and 2.
+            let off = u64x2_extend_low_u32x4(unsafe { v128_load64_zero(a.off.as_ptr().cast()) });
+            (load16_bytes(&a.qs, 0), load16_bytes(&a.qs, 16), off)
+        }
+
+        #[inline(always)]
+        fn isum2(a: &(v128, v128), b: &(v128, v128), x: &Self::X) -> v128 {
+            let row = |w: &(v128, v128)| {
+                let acc = i32x4_relaxed_dot_i8x16_i7x16_add(x.0, w.0, x.2);
+                i32x4_relaxed_dot_i8x16_i7x16_add(x.1, w.1, acc)
+            };
+            row_pairs(row(a), row(b))
+        }
+    }
+
+    /// Unsigned nibbles with `relaxed_dot`, the nibbles being the `0..=127`
+    /// operand.
+    struct NibblesRelaxed;
+
+    impl Nibbles for NibblesRelaxed {
+        type X = (v128, v128);
+
+        #[inline(always)]
+        fn x(a: &BlockQ8x) -> (v128, v128) {
+            (load16_bytes(&a.qs, 0), load16_bytes(&a.qs, 16))
+        }
+
+        #[inline(always)]
+        fn isum(w: &(v128, v128), x: &(v128, v128)) -> v128 {
+            let acc = i32x4_relaxed_dot_i8x16_i7x16_add(x.0, w.0, i32x4_splat(0));
+            i32x4_relaxed_dot_i8x16_i7x16_add(x.1, w.1, acc)
+        }
+    }
+
+    fn q4_0_16(w: &[BlockQ4_0x16], x: &[BlockQ8x16], nb: usize, out: &mut [f32]) {
+        panel_tiled::<Q4_16Tile<Q4x16Relaxed>>(w.as_chunks::<2>().0, nb, x, nb, out);
+    }
+
+    fn q4_1(w: &[BlockQ4_1], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+        panel_tiled::<Q4_1Tile<NibblesRelaxed>>(w, nb, x, nb, out);
+    }
+
+    fn q4_k(w: &[BlockQ4K], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+        panel_tiled::<Q4KTile<NibblesRelaxed>>(w, nb / scalar::Q4K_SUBS, x, nb, out);
     }
 
     /// Q8_0 with `relaxed_dot` on the unsigned digits of the activations:

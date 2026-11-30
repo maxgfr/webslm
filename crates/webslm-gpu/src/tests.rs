@@ -90,7 +90,8 @@ fn chunked_weights_match_whole_weights() {
         for m in [1, 3] {
             let x = random(m * k, 22 + m as u64, 1.0);
             // The f32 reference on the dequantized weight: the CPU backend
-            // quantizes activations for Q8_0 and Q4_0, the GPU does not.
+            // quantizes activations for block-quantized weights, the GPU
+            // does not.
             let expected = webslm_ops::reference::matmul(&x, &host.dequantize(), m, k, n);
             let got = small
                 .matmul(&small.tensor(&x, [m, k]).unwrap(), &gw)
@@ -121,8 +122,9 @@ fn chunked_weights_match_whole_weights() {
 /// Runs the same small layer (norm, projections, RoPE, attention over a
 /// growing cache, SwiGLU MLP, conv) on both backends and compares every
 /// intermediate result. Weight formats are those both backends multiply
-/// against f32 activations (the CPU quantizes activations for Q8_0 and
-/// Q4_0; `webslm_ops::conformance` covers those against the reference).
+/// against f32 activations (the CPU quantizes activations for the
+/// block-quantized formats; `webslm_ops::conformance` covers those against
+/// the reference).
 #[test]
 fn matches_the_cpu_backend_op_by_op() {
     let Some(g) = gpu(&GpuOptions::default()) else {
@@ -139,7 +141,7 @@ fn matches_the_cpu_backend_op_by_op() {
             HostWeight::from_f32(rows, cols, &random(rows * cols, seed, 0.2), format).unwrap();
         (g.upload_weight(host.clone()).unwrap(), host)
     };
-    for format in [WeightFormat::F32, WeightFormat::Q4_K, WeightFormat::Q4_0_16] {
+    for format in [WeightFormat::F32, WeightFormat::F16, WeightFormat::BF16] {
         let (wq, cq) = weight(heads * head_dim, dim, 30, format);
         let (wk, ck) = weight(kv_heads * head_dim, dim, 31, format);
         let (wg, cg) = weight(ff, dim, 32, format);

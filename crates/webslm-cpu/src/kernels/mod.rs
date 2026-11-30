@@ -28,10 +28,22 @@
 //! - **Quantized weights**: activations are quantized once per matmul, in
 //!   blocks of 32 with an f32 scale and rounding to nearest even, like
 //!   ggml's `vec_dot_type`: to 14 bits for Q8_0 weights ([`BlockQ14x`]),
-//!   to 8 bits for Q4_0 weights ([`BlockQ8x`]). Each block's integer dot
-//!   product is exact (no instruction set rounds or saturates in range),
-//!   and an output is `Σ_b (d_w[b] · d_x[b]) · f32(isum[b])`, summed over
-//!   blocks in order from `0.0`.
+//!   to 8 bits for the 4-bit formats ([`BlockQ8x`], reordered as
+//!   [`BlockQ8x16`] for `Q4_0_16`). Each weight block's integer dot product
+//!   `isum` with the activations it covers is exact (no instruction set
+//!   rounds or saturates in range), and an output is a sum over the
+//!   activation blocks of a row, in order from `0.0`, of one term per
+//!   activation block:
+//!   - Q8_0 and Q4_0 (32 values): `(d_w · d_x) · f32(isum)`;
+//!   - Q4_0_16, two 16-value blocks per activation block: `(d_0 · d_x) ·
+//!     f32(isum_0) + (d_1 · d_x) · f32(isum_1)`;
+//!   - Q4_1 (`x ≈ n · d + m`) and each 32-value sub-block of Q4_K (`x ≈ n
+//!     · s + o` with `s = d · sc`, `o = -(dmin · mn)`, both exact):
+//!     `(s · d_x) · f32(isum) + (o · d_x) · f32(Σ q_x)`, `isum` being over
+//!     the unsigned nibbles `n`.
+//!
+//!   The two products of a term are added together before the running
+//!   sum, which halves its chain of dependent additions.
 //!
 //! In **deterministic** tables the f32 multiply-adds are an explicit
 //! multiply then add (two roundings) on every instruction set, so every
@@ -45,7 +57,7 @@
 //! contraction (Rust never fuses `a * b + c`), with `exp`, `sin` and `cos`
 //! from the pure-Rust `libm` crate, so they match across targets too.
 
-use webslm_core::quant::{BlockQ4_0, BlockQ8_0, QK};
+use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK, QK_K};
 use webslm_core::{HostWeight, WeightData};
 
 use crate::isa::Isa;
@@ -63,15 +75,17 @@ mod x86;
 #[cfg(test)]
 mod tests;
 
-pub use act::{BlockQ8x, BlockQ14x};
+pub use act::{BlockQ8x, BlockQ8x16, BlockQ14x};
 
 /// `out[r * m + i] = x_i · w_r` for every weight row `r` of `w` (`k` values
 /// each) and activation row `i` of `x` (`m = x.len() / k` rows).
 pub type F32Panel = fn(w: &[f32], x: &[f32], k: usize, out: &mut [f32]);
 
-/// `out[r * m + i] = x_i · w_r` for every weight row `r` of `w` (`nb`
-/// blocks of type `B` each) and quantized activation row `i` of `x` (`m =
-/// x.len() / nb` rows of blocks of type `A`).
+/// `out[r * m + i] = x_i · w_r` for every weight row `r` of `w` and
+/// quantized activation row `i` of `x` (`m = x.len() / nb` rows of `nb`
+/// blocks of type `A`). Weight rows hold as many blocks of type `B` as
+/// cover `nb` activation blocks: `nb` for 32-value blocks, `2 · nb` for
+/// `Q4_0_16`, `nb / 8` for `Q4_K`.
 pub type QuantPanel<B, A> = fn(w: &[B], x: &[A], nb: usize, out: &mut [f32]);
 
 /// Quantizes rows of f32 activations (length a multiple of [`QK`]) into
@@ -99,6 +113,12 @@ pub struct Kernels {
     pub q8_0: QuantPanel<BlockQ8_0, BlockQ14x>,
     /// Matmul against Q4_0 weight rows (8-bit activations).
     pub q4_0: QuantPanel<BlockQ4_0, BlockQ8x>,
+    /// Matmul against Q4_1 weight rows (8-bit activations).
+    pub q4_1: QuantPanel<BlockQ4_1, BlockQ8x>,
+    /// Matmul against Q4_K weight rows (8-bit activations).
+    pub q4_k: QuantPanel<BlockQ4K, BlockQ8x>,
+    /// Matmul against Q4_0_16 weight rows (8-bit activations, reordered).
+    pub q4_0_16: QuantPanel<BlockQ4_0x16, BlockQ8x16>,
 }
 
 impl Kernels {
@@ -154,13 +174,8 @@ pub fn matmul(kernels: &Kernels, x: &[f32], m: usize, w: &HostWeight) -> Vec<f32
                 (kernels.f32_panel)(&values[first * k..(first + rows) * k], x, k, out);
             });
         }
-        WeightData::F16(_)
-        | WeightData::BF16(_)
-        | WeightData::Q4_1(_)
-        | WeightData::Q4_K(_)
-        | WeightData::Q4_0_16(_) => {
-            // Exact conversion to f32 (dequantization for the 4-bit formats
-            // without an integer panel), a bounded number of rows at a time,
+        WeightData::F16(_) | WeightData::BF16(_) => {
+            // Exact conversion to f32, a bounded number of rows at a time,
             // then the f32 panel.
             const ROWS: usize = 16;
             crate::parallel::for_each_chunk(&mut yt, m, m * k, |first, out| {
@@ -175,26 +190,29 @@ pub fn matmul(kernels: &Kernels, x: &[f32], m: usize, w: &HostWeight) -> Vec<f32
                 }
             });
         }
-        WeightData::Q8_0(blocks) => quantized(
-            kernels.quantize14,
-            BlockQ14x::ZERO,
-            kernels.q8_0,
-            blocks,
-            x,
-            m,
-            k,
-            &mut yt,
-        ),
-        WeightData::Q4_0(blocks) => quantized(
-            kernels.quantize8,
-            BlockQ8x::ZERO,
-            kernels.q4_0,
-            blocks,
-            x,
-            m,
-            k,
-            &mut yt,
-        ),
+        WeightData::Q8_0(blocks) => {
+            let xq = quantize(kernels.quantize14, BlockQ14x::ZERO, x, m, k);
+            quantized(kernels.q8_0, blocks, &xq, 1, 1, m, k, &mut yt);
+        }
+        WeightData::Q4_0(blocks) => {
+            let xq = quantize(kernels.quantize8, BlockQ8x::ZERO, x, m, k);
+            quantized(kernels.q4_0, blocks, &xq, 1, 1, m, k, &mut yt);
+        }
+        WeightData::Q4_1(blocks) => {
+            let xq = quantize(kernels.quantize8, BlockQ8x::ZERO, x, m, k);
+            quantized(kernels.q4_1, blocks, &xq, 1, 1, m, k, &mut yt);
+        }
+        WeightData::Q4_K(blocks) => {
+            let xq = quantize(kernels.quantize8, BlockQ8x::ZERO, x, m, k);
+            quantized(kernels.q4_k, blocks, &xq, 1, QK_K / QK, m, k, &mut yt);
+        }
+        WeightData::Q4_0_16(blocks) => {
+            let xq: Vec<BlockQ8x16> = quantize(kernels.quantize8, BlockQ8x::ZERO, x, m, k)
+                .iter()
+                .map(BlockQ8x16::from_q8x)
+                .collect();
+            quantized(kernels.q4_0_16, blocks, &xq, 2, 1, m, k, &mut yt);
+        }
     }
     if m == 1 {
         return yt;
@@ -270,25 +288,33 @@ pub(crate) unsafe fn f32_panel_tiled<T: F32Tile>(w: &[f32], x: &[f32], k: usize,
     }
 }
 
-/// Quantizes the activations once, then runs `panel` over thread chunks of
-/// weight rows.
+/// Quantizes `m` rows of `k` activations once per matmul.
+fn quantize<A: Copy>(quantize: Quantize<A>, zero: A, x: &[f32], m: usize, k: usize) -> Vec<A> {
+    let mut xq = vec![zero; m * (k / QK)];
+    quantize(x, &mut xq);
+    xq
+}
+
+/// Runs `panel` over thread chunks of weight rows, against activations
+/// quantized once. A weight row holds `k / QK * per / over` blocks (`per`
+/// weight blocks per activation block, or one per `over` activation
+/// blocks).
 #[allow(clippy::too_many_arguments)]
-fn quantized<B: Sync, A: Copy + Sync>(
-    quantize: Quantize<A>,
-    zero: A,
+fn quantized<B: Sync, A: Sync>(
     panel: QuantPanel<B, A>,
     blocks: &[B],
-    x: &[f32],
+    xq: &[A],
+    per: usize,
+    over: usize,
     m: usize,
     k: usize,
     yt: &mut [f32],
 ) {
     let nb = k / QK;
-    let mut xq = vec![zero; m * nb];
-    quantize(x, &mut xq);
+    let row = nb * per / over;
     crate::parallel::for_each_chunk(yt, m, m * k, |first, out| {
         let rows = out.len() / m;
-        panel(&blocks[first * nb..(first + rows) * nb], &xq, nb, out);
+        panel(&blocks[first * row..(first + rows) * row], xq, nb, out);
     });
 }
 

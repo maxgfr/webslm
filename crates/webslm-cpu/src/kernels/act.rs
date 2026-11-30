@@ -2,13 +2,15 @@
 
 use webslm_core::quant::QK;
 
-/// 32 activations quantized to 8 bits, the right-hand side of quantized
-/// matmuls (ggml's `vec_dot_type` for Q8_0 and Q4_0).
+/// 32 activations quantized to 8 bits, the right-hand side of 4-bit
+/// matmuls (ggml's `vec_dot_type` for Q4_0; `Q4_0_16` reads them reordered
+/// as [`BlockQ8x16`]).
 ///
 /// `x ≈ qs · d` with `d = max|x| / 127` and `qs = round(x / d)` (to nearest,
 /// ties to even), so `qs ∈ [-127, 127]`. Unlike ggml's `block_q8_0`, the
-/// scale stays in f32, and the block carries the sum of its `qs` (Q4_0
-/// kernels that multiply unsigned nibbles use it to remove the offset).
+/// scale stays in f32, and the block carries the sum of its `qs` (kernels
+/// that multiply unsigned nibbles use it to remove the offset, and Q4_1 and
+/// Q4_K kernels to apply the block minimum).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct BlockQ8x {
@@ -27,6 +29,54 @@ impl BlockQ8x {
         sum: 0,
         qs: [0; QK],
     };
+}
+
+/// The 32 activations of a [`BlockQ8x`], laid out for `Q4_0_16` weights.
+///
+/// Two consecutive `Q4_0_16` blocks of a weight row (16 values each) cover
+/// one activation block. Their 8 + 8 nibble bytes, loaded as one 16-byte
+/// vector, hold the weights of values `[0..8, 16..24]` in their low nibbles
+/// and of values `[8..16, 24..32]` in their high nibbles, so `qs` stores the
+/// values in that order: every kernel set then multiplies the masked or
+/// shifted nibbles in place, with no shuffle. Kernels multiply the unsigned
+/// nibbles `n = q + 8` and add `off[h] = -8 · Σ` of the values of weight
+/// block `h` (values `16h..16h + 16`): `Σ q · x = Σ n · x + off[h]`.
+///
+/// The values are those of the 8-bit block, so `Q4_0_16` matmuls use the
+/// same activation quantization as `Q4_0` ones; only the order changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct BlockQ8x16 {
+    /// Scale.
+    pub d: f32,
+    /// `-8 ·` the sum of values `0..16` and of values `16..32`.
+    pub off: [i32; 2],
+    /// Quantized values, in the order `[0..8, 16..24, 8..16, 24..32]`.
+    pub qs: [i8; QK],
+}
+
+impl BlockQ8x16 {
+    /// An all-zero block.
+    pub const ZERO: Self = Self {
+        d: 0.0,
+        off: [0; 2],
+        qs: [0; QK],
+    };
+
+    /// Reorders an 8-bit block (exact: the values are only moved).
+    #[inline]
+    pub fn from_q8x(b: &BlockQ8x) -> Self {
+        let mut qs = [0i8; QK];
+        for (dst, src) in [(0, 0), (8, 16), (16, 8), (24, 24)] {
+            qs[dst..dst + 8].copy_from_slice(&b.qs[src..src + 8]);
+        }
+        let first: i32 = b.qs[..QK / 2].iter().map(|&q| i32::from(q)).sum();
+        Self {
+            d: b.d,
+            off: [-8 * first, -8 * (b.sum - first)],
+            qs,
+        }
+    }
 }
 
 /// 32 activations quantized to 14 bits, the right-hand side of Q8_0

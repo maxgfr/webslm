@@ -245,8 +245,8 @@ fn native_kernel_sets() -> Vec<&'static str> {
 const F32_REFERENCE_TOLERANCE: f64 = 5e-4;
 
 /// `cargo xtask parity [--model smollm2]`: deterministic logits of every
-/// native kernel set and every wasm flavour must be bit-identical, for f32
-/// and q8 weights, and f32 logits within 5e-4 of `transformers`.
+/// native kernel set and every wasm flavour must be bit-identical, for f32,
+/// q8 and q4 weights, and f32 logits within 5e-4 of `transformers`.
 pub fn parity(args: &[String]) -> Result {
     let mut model = "smollm2".to_owned();
     let mut it = args.iter();
@@ -283,7 +283,7 @@ pub fn parity(args: &[String]) -> Result {
     }
 
     let mut failures = Vec::new();
-    for format in ["f32", "q8"] {
+    for format in ["f32", "q8", "q4"] {
         let args: Vec<String> = [
             "logits",
             &checkpoint.display().to_string(),
