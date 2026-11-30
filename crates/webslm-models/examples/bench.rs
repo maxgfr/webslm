@@ -67,13 +67,8 @@ fn parse() -> Result<Args, String> {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
         let number = |v: String| v.parse::<usize>().map_err(|e| format!("{flag}: {e}"));
         match flag.as_str() {
-            "--format" => {
-                args.format = match value()?.as_str() {
-                    "q8" => WeightFormat::Q8_0,
-                    "q4" => WeightFormat::Q4_0,
-                    other => other.parse().map_err(|e| format!("--format: {e}"))?,
-                }
-            }
+            // `q8` is Q8_0 and `q4` the default 4-bit format (Q4_0_16).
+            "--format" => args.format = value()?.parse().map_err(|e| format!("--format: {e}"))?,
             "--threads" => args.threads = Some(number(value()?)?),
             "--prefill" => args.prefill = number(value()?)?,
             "--decode" => args.decode = number(value()?)?,

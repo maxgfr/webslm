@@ -5,10 +5,12 @@
 //! deterministic tables). They are plain loops over lane arrays, which LLVM
 //! vectorizes without reordering anything.
 
-use webslm_core::quant::{BlockQ4_0, BlockQ8_0, QK};
+use webslm_core::quant::{
+    BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK, QK_K, q4k_scale_min,
+};
 
 use super::Kernels;
-use super::act::{BlockQ8x, BlockQ14x, Q14_MAX, f16_to_f32, q14_digits};
+use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, Q14_MAX, f16_to_f32, q14_digits};
 use crate::isa::Isa;
 
 /// The scalar table (fast and deterministic are the same: no FMA).
@@ -22,6 +24,9 @@ pub(crate) static KERNELS: Kernels = Kernels {
     f32_panel,
     q8_0: q8_0_panel,
     q4_0: q4_0_panel,
+    q4_1: q4_1_panel,
+    q4_k: q4_k_panel,
+    q4_0_16: q4_0_16_panel,
 };
 
 /// Lanes of f32 dot products.
@@ -188,6 +193,133 @@ pub fn q4_0_panel(w: &[BlockQ4_0], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
     for (wrow, o) in w.chunks_exact(nb).zip(out.chunks_exact_mut(m)) {
         for (xrow, y) in x.chunks_exact(nb).zip(o) {
             *y = quant_dot(wrow, xrow, |w, x| (w.d, x.d), isum_q4_0);
+        }
+    }
+}
+
+/// Exact integer dot product of `Q4_0_16` block `h` (0 or 1) of the pair
+/// covering an activation block with its 16 activations (see
+/// [`BlockQ8x16`] for their order).
+#[inline(always)]
+pub fn isum_q4_0_16(w: &BlockQ4_0x16, x: &BlockQ8x16, h: usize) -> i32 {
+    let lo = &x.qs[8 * h..8 * h + 8];
+    let hi = &x.qs[16 + 8 * h..24 + 8 * h];
+    let mut sum = 0i32;
+    for (j, &q) in w.qs.iter().enumerate() {
+        sum += (i32::from(q & 0x0f) - 8) * i32::from(lo[j])
+            + (i32::from(q >> 4) - 8) * i32::from(hi[j]);
+    }
+    sum
+}
+
+/// Q4_0_16 matmul panel (8-bit activations, reordered): weight rows hold
+/// `2 · nb` blocks; blocks `2b` and `2b + 1` against activation block `b`
+/// add `(d_0 · d_x) · isum_0 + (d_1 · d_x) · isum_1` to the running sum
+/// (the two products added together first).
+pub fn q4_0_16_panel(w: &[BlockQ4_0x16], x: &[BlockQ8x16], nb: usize, out: &mut [f32]) {
+    let m = x.len() / nb;
+    for (wrow, o) in w.chunks_exact(2 * nb).zip(out.chunks_exact_mut(m)) {
+        for (xrow, y) in x.chunks_exact(nb).zip(o) {
+            let mut acc = 0f32;
+            for ([w0, w1], xb) in wrow.as_chunks::<2>().0.iter().zip(xrow) {
+                let t0 = (f16_to_f32(w0.d) * xb.d) * isum_q4_0_16(w0, xb, 0) as f32;
+                let t1 = (f16_to_f32(w1.d) * xb.d) * isum_q4_0_16(w1, xb, 1) as f32;
+                acc += t0 + t1;
+            }
+            *y = acc;
+        }
+    }
+}
+
+/// Exact integer dot product of 32 unsigned nibbles (the low or high
+/// nibbles of `qs`, as `shift` selects) with 8-bit activations.
+#[inline(always)]
+pub fn isum_nibbles(qs: &[u8; QK], shift: u32, x: &BlockQ8x) -> i32 {
+    qs.iter()
+        .zip(&x.qs)
+        .map(|(&q, &v)| i32::from((q >> shift) & 0x0f) * i32::from(v))
+        .sum()
+}
+
+/// Exact integer dot product of the unsigned nibbles of one Q4_1 block
+/// with 8-bit activations.
+#[inline(always)]
+pub fn isum_q4_1(w: &BlockQ4_1, x: &BlockQ8x) -> i32 {
+    let (lo_x, hi_x) = x.qs.split_at(QK / 2);
+    let mut sum = 0i32;
+    for (j, &q) in w.qs.iter().enumerate() {
+        sum += i32::from(q & 0x0f) * i32::from(lo_x[j]) + i32::from(q >> 4) * i32::from(hi_x[j]);
+    }
+    sum
+}
+
+/// One block of an affine 4-bit format (`x ≈ n · s + o`, unsigned nibbles
+/// `n`) against 8-bit activations, added to `acc` in the reference order:
+/// `acc + ((s · d_x) · isum + (o · d_x) · Σ q_x)`.
+#[inline(always)]
+pub fn affine_term(acc: f32, s: f32, o: f32, x: &BlockQ8x, isum: i32) -> f32 {
+    acc + ((s * x.d) * isum as f32 + (o * x.d) * x.sum as f32)
+}
+
+/// Q4_1 matmul panel (8-bit activations): `s = d`, `o = m`.
+pub fn q4_1_panel(w: &[BlockQ4_1], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+    let m = x.len() / nb;
+    for (wrow, o) in w.chunks_exact(nb).zip(out.chunks_exact_mut(m)) {
+        for (xrow, y) in x.chunks_exact(nb).zip(o) {
+            let mut acc = 0f32;
+            for (wb, xb) in wrow.iter().zip(xrow) {
+                acc = affine_term(
+                    acc,
+                    f16_to_f32(wb.d),
+                    f16_to_f32(wb.m),
+                    xb,
+                    isum_q4_1(wb, xb),
+                );
+            }
+            *y = acc;
+        }
+    }
+}
+
+/// Sub-blocks of 32 values in a Q4_K super-block.
+pub const Q4K_SUBS: usize = QK_K / QK;
+
+/// The scales `s = d · sc` and offsets `o = -(dmin · mn)` of the eight
+/// sub-blocks of a Q4_K super-block. Both products are exact (an f16 times
+/// a 6-bit integer), so every kernel set computes the same values however
+/// it multiplies them.
+#[inline(always)]
+pub fn q4_k_scales(b: &BlockQ4K) -> ([f32; Q4K_SUBS], [f32; Q4K_SUBS]) {
+    let d = f16_to_f32(b.d);
+    let dmin = f16_to_f32(b.dmin);
+    let mut s = [0f32; Q4K_SUBS];
+    let mut o = [0f32; Q4K_SUBS];
+    for j in 0..Q4K_SUBS {
+        let (sc, mn) = q4k_scale_min(j, &b.scales);
+        s[j] = d * f32::from(sc);
+        o[j] = -(dmin * f32::from(mn));
+    }
+    (s, o)
+}
+
+/// Q4_K matmul panel (8-bit activations): weight rows hold `nb / 8`
+/// super-blocks; sub-block `j` of super-block `t` (the low nibbles of bytes
+/// `32·(j/2)..` for even `j`, the high ones for odd `j`) is one affine
+/// term against activation block `8t + j`.
+pub fn q4_k_panel(w: &[BlockQ4K], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+    let m = x.len() / nb;
+    for (wrow, o) in w.chunks_exact(nb / Q4K_SUBS).zip(out.chunks_exact_mut(m)) {
+        for (xrow, y) in x.chunks_exact(nb).zip(o) {
+            let mut acc = 0f32;
+            for (wb, xs) in wrow.iter().zip(xrow.as_chunks::<Q4K_SUBS>().0) {
+                let (s, off) = q4_k_scales(wb);
+                let groups = wb.qs.as_chunks::<QK>().0;
+                for (j, xb) in xs.iter().enumerate() {
+                    let isum = isum_nibbles(&groups[j / 2], 4 * (j as u32 % 2), xb);
+                    acc = affine_term(acc, s[j], off[j], xb, isum);
+                }
+            }
+            *y = acc;
         }
     }
 }

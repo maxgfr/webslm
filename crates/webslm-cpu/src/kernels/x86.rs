@@ -13,9 +13,9 @@
 
 use core::arch::x86_64::*;
 
-use webslm_core::quant::{BlockQ4_0, BlockQ8_0};
+use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK};
 
-use super::act::{BlockQ8x, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET};
+use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET};
 use super::{F32Tile, Kernels, f32_panel_tiled, scalar};
 use crate::isa::Isa;
 
@@ -31,7 +31,7 @@ pub(super) fn table(isa: Isa, deterministic: bool) -> &'static Kernels {
 }
 
 macro_rules! tables {
-    ($fast:ident, $det:ident, $isa:expr, $q8:path, $q4:path) => {
+    ($fast:ident, $det:ident, $isa:expr, $q4:path, $q41:path, $q4k:path, $q416:path) => {
         static $fast: Kernels = Kernels {
             isa: $isa,
             fused: true,
@@ -40,8 +40,11 @@ macro_rules! tables {
             quantize8,
             quantize14,
             f32_panel: f32_panel_fma,
-            q8_0: $q8,
+            q8_0: q8_0_avx2,
             q4_0: $q4,
+            q4_1: $q41,
+            q4_k: $q4k,
+            q4_0_16: $q416,
         };
         static $det: Kernels = Kernels {
             isa: $isa,
@@ -51,26 +54,41 @@ macro_rules! tables {
             quantize8,
             quantize14,
             f32_panel: f32_panel_det,
-            q8_0: $q8,
+            q8_0: q8_0_avx2,
             q4_0: $q4,
+            q4_1: $q41,
+            q4_k: $q4k,
+            q4_0_16: $q416,
         };
     };
 }
 
-tables!(AVX2_FAST, AVX2_DET, Isa::Avx2, q8_0_avx2, q4_0_avx2);
+tables!(
+    AVX2_FAST,
+    AVX2_DET,
+    Isa::Avx2,
+    q4_0_avx2,
+    q4_1_avx2,
+    q4_k_avx2,
+    q4_0_16_avx2
+);
 tables!(
     AVXVNNI_FAST,
     AVXVNNI_DET,
     Isa::AvxVnni,
-    q8_0_avx2,
-    q4_0_avxvnni
+    q4_0_avxvnni,
+    q4_1_avxvnni,
+    q4_k_avxvnni,
+    q4_0_16_avxvnni
 );
 tables!(
     AVX512VNNI_FAST,
     AVX512VNNI_DET,
     Isa::Avx512Vnni,
-    q8_0_avx2,
-    q4_0_avx512vnni
+    q4_0_avx512vnni,
+    q4_1_avx512vnni,
+    q4_k_avx512vnni,
+    q4_0_16_avx512vnni
 );
 
 // Every function below that uses AVX2 instructions is compiled with
@@ -390,6 +408,12 @@ trait IntDot {
     /// # Safety
     /// Requires the instruction set of the implementation.
     unsafe fn idot(w: __m256i, x: __m256i) -> __m256i;
+
+    /// The same for unsigned `u <= 15` (nibbles) and signed `x`.
+    ///
+    /// # Safety
+    /// Requires the instruction set of the implementation.
+    unsafe fn udot(u: __m256i, x: __m256i) -> __m256i;
 }
 
 /// `vpmaddubsw` then `vpmaddwd` (AVX2).
@@ -410,6 +434,13 @@ impl IntDot for Avx2Dot {
             _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), _mm256_set1_epi16(1))
         }
     }
+
+    #[inline(always)]
+    unsafe fn udot(u: __m256i, x: __m256i) -> __m256i {
+        // SAFETY: the caller guarantees AVX2. Pair sums are at most
+        // 2·15·127: no saturation.
+        unsafe { _mm256_madd_epi16(_mm256_maddubs_epi16(u, x), _mm256_set1_epi16(1)) }
+    }
 }
 
 impl IntDot for AvxVnniDot {
@@ -422,6 +453,12 @@ impl IntDot for AvxVnniDot {
             _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), aw, sx)
         }
     }
+
+    #[inline(always)]
+    unsafe fn udot(u: __m256i, x: __m256i) -> __m256i {
+        // SAFETY: the caller guarantees AVX2 and AVX-VNNI.
+        unsafe { _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, x) }
+    }
 }
 
 impl IntDot for Avx512VnniDot {
@@ -433,6 +470,12 @@ impl IntDot for Avx512VnniDot {
             let sx = _mm256_sign_epi8(x, w);
             _mm256_dpbusd_epi32(_mm256_setzero_si256(), aw, sx)
         }
+    }
+
+    #[inline(always)]
+    unsafe fn udot(u: __m256i, x: __m256i) -> __m256i {
+        // SAFETY: the caller guarantees AVX2, AVX-512 VNNI and VL.
+        unsafe { _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, x) }
     }
 }
 
@@ -492,9 +535,30 @@ unsafe fn panel<B, A>(
     scales: impl Fn(&B, &A) -> (u16, f32) + Copy,
     isum: impl Fn(&B, &A) -> __m256i + Copy,
 ) {
+    // SAFETY: guaranteed by the caller.
+    unsafe { panel4(w, nb, x, nb, out, |g, xr| rows4(g, xr, scales, isum)) }
+}
+
+/// Groups of four weight rows of `wn` blocks (the last group padded by
+/// repeating its last row) against every activation row of `nb` blocks,
+/// one output per lane of `rows4`.
+///
+/// # Safety
+///
+/// The CPU must support what `rows4` uses; `rows4` must accept rows of
+/// `wn` blocks against `nb` activation blocks.
+#[inline(always)]
+unsafe fn panel4<B, A>(
+    w: &[B],
+    wn: usize,
+    x: &[A],
+    nb: usize,
+    out: &mut [f32],
+    rows4: impl Fn([&[B]; 4], &[A]) -> __m128,
+) {
     let m = x.len() / nb;
-    let rows = w.len() / nb;
-    let row = |r: usize| &w[r * nb..(r + 1) * nb];
+    let rows = w.len() / wn;
+    let row = |r: usize| &w[r * wn..(r + 1) * wn];
     let mut r = 0;
     while r < rows {
         let last = rows - 1;
@@ -506,9 +570,9 @@ unsafe fn panel<B, A>(
         ];
         for i in 0..m {
             let mut lanes = [0f32; 4];
-            // SAFETY: guaranteed by the caller; rows hold `nb` blocks.
+            // SAFETY: guaranteed by the caller.
             unsafe {
-                let y = rows4(group, &x[i * nb..(i + 1) * nb], scales, isum);
+                let y = rows4(group, &x[i * nb..(i + 1) * nb]);
                 _mm_storeu_ps(lanes.as_mut_ptr(), y);
             }
             for (j, &v) in lanes.iter().enumerate().take(rows - r) {
@@ -564,6 +628,276 @@ unsafe fn q4_0_panel_avx512vnni(w: &[BlockQ4_0], x: &[BlockQ8x], nb: usize, out:
     // SAFETY: AVX2 and AVX-512 VNNI with VL are enabled in this function.
     unsafe { q4_0_panel::<Avx512VnniDot>(w, x, nb, out) }
 }
+
+// ---- 4-bit formats with unsigned nibbles (Q4_0_16, Q4_1, Q4_K) --------
+
+/// f16 scales of eight blocks to f32 (exact; see `act::f16_to_f32`), as
+/// lanes `0..4` and `4..8`.
+///
+/// # Safety
+///
+/// The CPU must support AVX2.
+#[inline(always)]
+unsafe fn scales8(h: [u16; 8]) -> (__m128, __m128) {
+    // SAFETY: the caller guarantees AVX2.
+    unsafe {
+        let h = _mm256_cvtepu16_epi32(_mm_loadu_si128(h.as_ptr().cast()));
+        let magnitude = _mm256_slli_epi32::<13>(_mm256_and_si256(h, _mm256_set1_epi32(0x7fff)));
+        let scaled = _mm256_mul_ps(_mm256_castsi256_ps(magnitude), _mm256_set1_ps(F16_RESCALE));
+        let sign = _mm256_slli_epi32::<16>(_mm256_and_si256(h, _mm256_set1_epi32(0x8000)));
+        let f = _mm256_or_ps(scaled, _mm256_castsi256_ps(sign));
+        (_mm256_castps256_ps128(f), _mm256_extractf128_ps::<1>(f))
+    }
+}
+
+/// The nibbles of 16 bytes as 32 unsigned bytes: low nibbles, then high.
+///
+/// # Safety
+///
+/// The CPU must support AVX2.
+#[inline(always)]
+unsafe fn nibbles(q: __m128i) -> __m256i {
+    // SAFETY: the caller guarantees AVX2.
+    unsafe {
+        let mask = _mm_set1_epi8(0x0f);
+        _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16::<4>(q), mask),
+            _mm_and_si128(q, mask),
+        )
+    }
+}
+
+/// The nibbles of the `Q4_0_16` blocks `2b` and `2b + 1` of a row, loaded
+/// as one vector `[qs_2b, qs_2b+1]`: unsigned, in the order of
+/// [`BlockQ8x16::qs`].
+///
+/// # Safety
+///
+/// The CPU must support AVX2.
+#[inline(always)]
+unsafe fn q4_16_nibbles(pair: &[BlockQ4_0x16; 2]) -> __m256i {
+    // SAFETY: each block holds 8 nibble bytes; the caller guarantees AVX2.
+    unsafe {
+        nibbles(_mm_unpacklo_epi64(
+            _mm_loadl_epi64(pair[0].qs.as_ptr().cast()),
+            _mm_loadl_epi64(pair[1].qs.as_ptr().cast()),
+        ))
+    }
+}
+
+/// Four rows' eight partial sums of [`q4_16_nibbles`] products (lanes `0,
+/// 1, 4, 5` belong to block `2b`, lanes `2, 3, 6, 7` to block `2b + 1`) to
+/// the totals of each block, offsets added (exact): `[r0 2b, r0 2b+1, r1
+/// 2b, r1 2b+1]` and the same for rows 2 and 3.
+///
+/// # Safety
+///
+/// The CPU must support AVX2.
+#[inline(always)]
+unsafe fn row_pairs(p: [__m256i; 4], x: &BlockQ8x16) -> [__m128i; 2] {
+    // SAFETY: `off` holds two i32; the caller guarantees AVX2.
+    unsafe {
+        let off = _mm_loadl_epi64(x.off.as_ptr().cast());
+        let off = _mm_unpacklo_epi64(off, off);
+        let half = |h: __m256i| {
+            _mm_add_epi32(
+                _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h)),
+                off,
+            )
+        };
+        [
+            half(_mm256_hadd_epi32(p[0], p[1])),
+            half(_mm256_hadd_epi32(p[2], p[3])),
+        ]
+    }
+}
+
+/// Four `Q4_0_16` weight rows (as pairs of blocks) against one activation
+/// row, one output per lane, in the reference order (see `super`).
+///
+/// # Safety
+///
+/// The CPU must support AVX2 and the instruction set of `D`; every row
+/// holds `x.len()` pairs.
+#[inline(always)]
+unsafe fn rows4_q4_16<D: IntDot>(w: [&[[BlockQ4_0x16; 2]]; 4], x: &[BlockQ8x16]) -> __m128 {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let mut acc = _mm_setzero_ps();
+        for (b, xb) in x.iter().enumerate() {
+            debug_assert!(w.iter().all(|r| r.len() == x.len()));
+            let p = w.map(|r| r.get_unchecked(b));
+            let xv = _mm256_loadu_si256(xb.qs.as_ptr().cast());
+            let s = row_pairs(p.map(|pair| D::udot(q4_16_nibbles(pair), xv)), xb);
+            let dw = scales8([
+                p[0][0].d, p[0][1].d, p[1][0].d, p[1][1].d, p[2][0].d, p[2][1].d, p[3][0].d,
+                p[3][1].d,
+            ]);
+            // Each row's two terms are adjacent: `hadd` adds them before
+            // the running sum.
+            let dx = _mm_set1_ps(xb.d);
+            let t0 = _mm_mul_ps(_mm_mul_ps(dw.0, dx), _mm_cvtepi32_ps(s[0]));
+            let t1 = _mm_mul_ps(_mm_mul_ps(dw.1, dx), _mm_cvtepi32_ps(s[1]));
+            acc = _mm_add_ps(acc, _mm_hadd_ps(t0, t1));
+        }
+        acc
+    }
+}
+
+/// `acc + ((s · d_x) · isum + (o · d_x) · Σ q_x)`, the reference term of an
+/// affine 4-bit block (see `super`).
+///
+/// # Safety
+///
+/// None beyond SSE2, which x86_64 always has.
+#[inline(always)]
+unsafe fn affine(acc: __m128, s: __m128, o: __m128, x: &BlockQ8x, isum: __m128i) -> __m128 {
+    // SAFETY: SSE2 is part of x86_64.
+    unsafe {
+        let dx = _mm_set1_ps(x.d);
+        let t = _mm_mul_ps(_mm_mul_ps(s, dx), _mm_cvtepi32_ps(isum));
+        let u = _mm_mul_ps(_mm_mul_ps(o, dx), _mm_set1_ps(x.sum as f32));
+        _mm_add_ps(acc, _mm_add_ps(t, u))
+    }
+}
+
+/// Four Q4_1 weight rows against one activation row, one output per lane.
+///
+/// # Safety
+///
+/// The CPU must support AVX2 and the instruction set of `D`; every row
+/// holds `x.len()` blocks.
+#[inline(always)]
+unsafe fn rows4_q4_1<D: IntDot>(w: [&[BlockQ4_1]; 4], x: &[BlockQ8x]) -> __m128 {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let mut acc = _mm_setzero_ps();
+        for (b, xb) in x.iter().enumerate() {
+            debug_assert!(w.iter().all(|r| r.len() == x.len()));
+            let blocks = w.map(|r| r.get_unchecked(b));
+            let xv = _mm256_loadu_si256(xb.qs.as_ptr().cast());
+            let p = blocks.map(|blk| D::udot(nibbles(_mm_loadu_si128(blk.qs.as_ptr().cast())), xv));
+            let (s, o) = scales8([
+                blocks[0].d,
+                blocks[1].d,
+                blocks[2].d,
+                blocks[3].d,
+                blocks[0].m,
+                blocks[1].m,
+                blocks[2].m,
+                blocks[3].m,
+            ]);
+            acc = affine(acc, s, o, xb, hsum4(p));
+        }
+        acc
+    }
+}
+
+/// Four Q4_K weight rows against one activation row, one output per lane.
+/// The sub-block scales and offsets are unpacked once per super-block with
+/// the scalar code (exact products, see `scalar::q4_k_scales`).
+///
+/// # Safety
+///
+/// The CPU must support AVX2 and the instruction set of `D`; every row
+/// holds `x.len() / 8` super-blocks.
+#[inline(always)]
+unsafe fn rows4_q4_k<D: IntDot>(w: [&[BlockQ4K]; 4], x: &[BlockQ8x]) -> __m128 {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let mut acc = _mm_setzero_ps();
+        let mask = _mm256_set1_epi8(0x0f);
+        for (t, xs) in x.as_chunks::<{ scalar::Q4K_SUBS }>().0.iter().enumerate() {
+            debug_assert!(w.iter().all(|r| r.len() * scalar::Q4K_SUBS == x.len()));
+            let blocks = w.map(|r| r.get_unchecked(t));
+            let mut s = [[0f32; 4]; scalar::Q4K_SUBS];
+            let mut o = [[0f32; 4]; scalar::Q4K_SUBS];
+            for (r, blk) in blocks.iter().enumerate() {
+                let (sr, or) = scalar::q4_k_scales(blk);
+                for j in 0..scalar::Q4K_SUBS {
+                    s[j][r] = sr[j];
+                    o[j][r] = or[j];
+                }
+            }
+            for g in 0..scalar::Q4K_SUBS / 2 {
+                let q = blocks.map(|blk| {
+                    let q = _mm256_loadu_si256(blk.qs.as_ptr().add(QK * g).cast());
+                    (
+                        _mm256_and_si256(q, mask),
+                        _mm256_and_si256(_mm256_srli_epi16::<4>(q), mask),
+                    )
+                });
+                for (h, xb) in xs[2 * g..2 * g + 2].iter().enumerate() {
+                    let xv = _mm256_loadu_si256(xb.qs.as_ptr().cast());
+                    let p = q.map(|(lo, hi)| D::udot(if h == 0 { lo } else { hi }, xv));
+                    let j = 2 * g + h;
+                    acc = affine(
+                        acc,
+                        _mm_loadu_ps(s[j].as_ptr()),
+                        _mm_loadu_ps(o[j].as_ptr()),
+                        xb,
+                        hsum4(p),
+                    );
+                }
+            }
+        }
+        acc
+    }
+}
+
+/// The three 4-bit panels with the integer dot product `D`, compiled with
+/// the features `$features`.
+macro_rules! nibble_panels {
+    ($features:literal, $dot:ty, $q41:ident, $q4k:ident, $q416:ident) => {
+        #[target_feature(enable = $features)]
+        unsafe fn $q41(w: &[BlockQ4_1], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+            // SAFETY: the features are enabled in this function.
+            unsafe { panel4(w, nb, x, nb, out, |g, xr| rows4_q4_1::<$dot>(g, xr)) }
+        }
+
+        #[target_feature(enable = $features)]
+        unsafe fn $q4k(w: &[BlockQ4K], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+            // SAFETY: the features are enabled in this function.
+            unsafe {
+                panel4(w, nb / scalar::Q4K_SUBS, x, nb, out, |g, xr| {
+                    rows4_q4_k::<$dot>(g, xr)
+                })
+            }
+        }
+
+        #[target_feature(enable = $features)]
+        unsafe fn $q416(w: &[BlockQ4_0x16], x: &[BlockQ8x16], nb: usize, out: &mut [f32]) {
+            // SAFETY: the features are enabled in this function.
+            unsafe {
+                panel4(w.as_chunks::<2>().0, nb, x, nb, out, |g, xr| {
+                    rows4_q4_16::<$dot>(g, xr)
+                })
+            }
+        }
+    };
+}
+
+nibble_panels!(
+    "avx2,fma",
+    Avx2Dot,
+    q4_1_panel_avx2,
+    q4_k_panel_avx2,
+    q4_0_16_panel_avx2
+);
+nibble_panels!(
+    "avx2,fma,avxvnni",
+    AvxVnniDot,
+    q4_1_panel_avxvnni,
+    q4_k_panel_avxvnni,
+    q4_0_16_panel_avxvnni
+);
+nibble_panels!(
+    "avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni",
+    Avx512VnniDot,
+    q4_1_panel_avx512vnni,
+    q4_k_panel_avx512vnni,
+    q4_0_16_panel_avx512vnni
+);
 
 // ---- Safe entry points ---------------------------------------------------
 //
@@ -629,4 +963,28 @@ fn q4_0_avxvnni(w: &[BlockQ4_0], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
 fn q4_0_avx512vnni(w: &[BlockQ4_0], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
     // SAFETY: see above.
     unsafe { q4_0_panel_avx512vnni(w, x, nb, out) }
+}
+
+/// Safe entry points of the 4-bit panels (see above).
+macro_rules! nibble_entries {
+    ($($name:ident => $inner:ident: $block:ty, $act:ty;)*) => {
+        $(
+            fn $name(w: &[$block], x: &[$act], nb: usize, out: &mut [f32]) {
+                // SAFETY: see above.
+                unsafe { $inner(w, x, nb, out) }
+            }
+        )*
+    };
+}
+
+nibble_entries! {
+    q4_1_avx2 => q4_1_panel_avx2: BlockQ4_1, BlockQ8x;
+    q4_k_avx2 => q4_k_panel_avx2: BlockQ4K, BlockQ8x;
+    q4_0_16_avx2 => q4_0_16_panel_avx2: BlockQ4_0x16, BlockQ8x16;
+    q4_1_avxvnni => q4_1_panel_avxvnni: BlockQ4_1, BlockQ8x;
+    q4_k_avxvnni => q4_k_panel_avxvnni: BlockQ4K, BlockQ8x;
+    q4_0_16_avxvnni => q4_0_16_panel_avxvnni: BlockQ4_0x16, BlockQ8x16;
+    q4_1_avx512vnni => q4_1_panel_avx512vnni: BlockQ4_1, BlockQ8x;
+    q4_k_avx512vnni => q4_k_panel_avx512vnni: BlockQ4K, BlockQ8x;
+    q4_0_16_avx512vnni => q4_0_16_panel_avx512vnni: BlockQ4_0x16, BlockQ8x16;
 }

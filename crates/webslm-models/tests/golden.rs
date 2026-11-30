@@ -20,8 +20,8 @@
 //! in other orders (tiled and split-K reductions), with differences of the
 //! same order as the CPU's. `cpu_gpu_agree` tests also compare the two
 //! backends directly, position by position, on the same F32 weights (on
-//! Q8_0 weights the CPU quantizes activations and the GPU does not, so only
-//! the golden bars apply there).
+//! block-quantized weights the CPU quantizes activations and the GPU does
+//! not, so only the golden bars apply there).
 //!
 //! LoRA goldens (`smollm2_lora`, `smollm2_lora_b`) hold the outputs of
 //! `peft`'s `PeftModel` with a random adapter the fixture script saves under

@@ -1,8 +1,8 @@
 //! Every kernel table against the scalar reference, on random shapes with
 //! odd sizes and tails.
 
-use webslm_core::quant::{BlockQ4_0, BlockQ8_0, QK};
-use webslm_core::{HostWeight, WeightFormat};
+use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK, QK_K};
+use webslm_core::{HostWeight, WeightData, WeightFormat};
 use webslm_ops::conformance::random;
 
 use super::*;
@@ -194,17 +194,69 @@ fn reference_quantization_rounds_half_to_even() {
     assert_eq!(block.sum, 127 + 2 - 4 - 126);
 }
 
-fn quantized_weights(rows: usize, nb: usize, seed: u64) -> (Vec<BlockQ8_0>, Vec<BlockQ4_0>) {
+/// `rows` random weight rows of `nb * QK` values in `format`.
+fn blocks<B>(
+    rows: usize,
+    nb: usize,
+    seed: u64,
+    format: WeightFormat,
+    unwrap: fn(WeightData) -> Option<Vec<B>>,
+) -> Vec<B> {
     let w = random(rows * nb * QK, seed, 0.5);
-    let q8 = match webslm_core::quant::quantize_from_f32(&w, WeightFormat::Q8_0).unwrap() {
-        webslm_core::WeightData::Q8_0(b) => b,
-        _ => unreachable!(),
-    };
-    let q4 = match webslm_core::quant::quantize_from_f32(&w, WeightFormat::Q4_0).unwrap() {
-        webslm_core::WeightData::Q4_0(b) => b,
-        _ => unreachable!(),
-    };
-    (q8, q4)
+    let data = webslm_core::quant::quantize_from_f32(&w, format).unwrap();
+    unwrap(data).unwrap()
+}
+
+fn q8_0_blocks(rows: usize, nb: usize, seed: u64) -> Vec<BlockQ8_0> {
+    blocks(rows, nb, seed, WeightFormat::Q8_0, |d| match d {
+        WeightData::Q8_0(b) => Some(b),
+        _ => None,
+    })
+}
+
+fn q4_0_blocks(rows: usize, nb: usize, seed: u64) -> Vec<BlockQ4_0> {
+    blocks(rows, nb, seed, WeightFormat::Q4_0, |d| match d {
+        WeightData::Q4_0(b) => Some(b),
+        _ => None,
+    })
+}
+
+fn q4_1_blocks(rows: usize, nb: usize, seed: u64) -> Vec<BlockQ4_1> {
+    blocks(rows, nb, seed, WeightFormat::Q4_1, |d| match d {
+        WeightData::Q4_1(b) => Some(b),
+        _ => None,
+    })
+}
+
+fn q4_k_blocks(rows: usize, nb: usize, seed: u64) -> Vec<BlockQ4K> {
+    blocks(rows, nb, seed, WeightFormat::Q4_K, |d| match d {
+        WeightData::Q4_K(b) => Some(b),
+        _ => None,
+    })
+}
+
+fn q4_0_16_blocks(rows: usize, nb: usize, seed: u64) -> Vec<BlockQ4_0x16> {
+    blocks(rows, nb, seed, WeightFormat::Q4_0_16, |d| match d {
+        WeightData::Q4_0_16(b) => Some(b),
+        _ => None,
+    })
+}
+
+/// Runs `panel` and the scalar `reference` on the same blocks and compares
+/// the bits.
+fn assert_panel<B, A>(
+    what: &str,
+    panel: QuantPanel<B, A>,
+    reference: QuantPanel<B, A>,
+    (w, x, nb): (&[B], &[A], usize),
+    outputs: usize,
+) {
+    let mut got = vec![f32::NAN; outputs];
+    let mut expected = vec![f32::NAN; outputs];
+    panel(w, x, nb, &mut got);
+    reference(w, x, nb, &mut expected);
+    assert!(expected.iter().all(|v| v.is_finite()), "{what}");
+    assert_eq!(bits(&got), bits(&expected), "{what}");
 }
 
 #[test]
@@ -213,26 +265,127 @@ fn quantized_panels_are_bit_identical_to_the_reference() {
         for nb in [1, 2, 3, 5, 18] {
             for rows in [1, 2, 3, 4, 5, 7, 9] {
                 for m in [1, 2, 3, 5, 8] {
-                    let (q8, q4) = quantized_weights(rows, nb, (nb * 100 + rows) as u64);
+                    let seed = (nb * 100 + rows) as u64;
                     let x = activations(m * nb * QK, (nb * 10 + m) as u64);
                     let mut x8 = vec![BlockQ8x::ZERO; m * nb];
                     let mut x14 = vec![BlockQ14x::ZERO; m * nb];
                     scalar::quantize8(&x, &mut x8);
                     scalar::quantize14(&x, &mut x14);
-                    let what = format!("{} nb={nb} rows={rows} m={m}", t.isa);
+                    let x16: Vec<BlockQ8x16> = x8.iter().map(BlockQ8x16::from_q8x).collect();
+                    let what = |f: &str| format!("{f} {} nb={nb} rows={rows} m={m}", t.isa);
+                    let n = rows * m;
 
-                    let mut got = vec![f32::NAN; rows * m];
-                    let mut expected = vec![f32::NAN; rows * m];
-                    (t.q8_0)(&q8, &x14, nb, &mut got);
-                    scalar::q8_0_panel(&q8, &x14, nb, &mut expected);
-                    assert_eq!(bits(&got), bits(&expected), "q8_0 {what}");
-
-                    got.fill(f32::NAN);
-                    (t.q4_0)(&q4, &x8, nb, &mut got);
-                    scalar::q4_0_panel(&q4, &x8, nb, &mut expected);
-                    assert_eq!(bits(&got), bits(&expected), "q4_0 {what}");
+                    let w = q8_0_blocks(rows, nb, seed);
+                    assert_panel(&what("q8_0"), t.q8_0, scalar::q8_0_panel, (&w, &x14, nb), n);
+                    let w = q4_0_blocks(rows, nb, seed);
+                    assert_panel(&what("q4_0"), t.q4_0, scalar::q4_0_panel, (&w, &x8, nb), n);
+                    let w = q4_1_blocks(rows, nb, seed);
+                    assert_panel(&what("q4_1"), t.q4_1, scalar::q4_1_panel, (&w, &x8, nb), n);
+                    let w = q4_0_16_blocks(rows, nb, seed);
+                    let (f, r) = (t.q4_0_16, scalar::q4_0_16_panel);
+                    assert_panel(&what("q4_0_16"), f, r, (&w, &x16, nb), n);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn q4_k_panels_are_bit_identical_to_the_reference() {
+    let subs = QK_K / QK;
+    for t in tables() {
+        for nt in [1, 2, 3] {
+            let nb = nt * subs;
+            for rows in [1, 3, 4, 5, 9] {
+                for m in [1, 2, 3, 5] {
+                    let w = q4_k_blocks(rows, nb, (nb * 100 + rows) as u64);
+                    let x = activations(m * nb * QK, (nb * 10 + m) as u64);
+                    let mut x8 = vec![BlockQ8x::ZERO; m * nb];
+                    scalar::quantize8(&x, &mut x8);
+                    let what = format!("q4_k {} nb={nb} rows={rows} m={m}", t.isa);
+                    assert_panel(&what, t.q4_k, scalar::q4_k_panel, (&w, &x8, nb), rows * m);
+                }
+            }
+        }
+    }
+}
+
+/// Weight blocks with every nibble at an extreme (0 or 15) against
+/// activations at ±127: the largest partial sums any kernel forms.
+#[test]
+fn four_bit_panels_are_exact_at_the_extremes() {
+    let nb = 3;
+    let mut x8 = vec![BlockQ8x::ZERO; nb];
+    for (b, block) in x8.iter_mut().enumerate() {
+        block.d = 0.5 + b as f32;
+        for (j, q) in block.qs.iter_mut().enumerate() {
+            *q = if (j + b) % 3 == 0 { -127 } else { 127 };
+        }
+        block.sum = block.qs.iter().map(|&q| i32::from(q)).sum();
+    }
+    let x16: Vec<BlockQ8x16> = x8.iter().map(BlockQ8x16::from_q8x).collect();
+    let nibble = |j: usize| if j.is_multiple_of(2) { 0x00 } else { 0xff };
+    let rows = 5;
+    let q4_1: Vec<BlockQ4_1> = (0..rows * nb)
+        .map(|i| BlockQ4_1 {
+            d: 0x3c00,
+            m: 0xbc00,
+            qs: std::array::from_fn(|j| nibble(i + j)),
+        })
+        .collect();
+    let q4_0_16: Vec<BlockQ4_0x16> = (0..rows * nb * 2)
+        .map(|i| BlockQ4_0x16 {
+            d: 0x3800,
+            qs: std::array::from_fn(|j| nibble(i + j / 3)),
+        })
+        .collect();
+    for t in tables() {
+        let what = |f: &str| format!("{f} {} extremes", t.isa);
+        let n = rows;
+        assert_panel(
+            &what("q4_1"),
+            t.q4_1,
+            scalar::q4_1_panel,
+            (&q4_1, &x8, nb),
+            n,
+        );
+        let (f, r) = (t.q4_0_16, scalar::q4_0_16_panel);
+        assert_panel(&what("q4_0_16"), f, r, (&q4_0_16, &x16, nb), n);
+    }
+}
+
+/// The reordered activations of `Q4_0_16` give the integer dot products of
+/// the weights and activations in their natural order.
+#[test]
+fn q4_0_16_activation_layout_matches_the_natural_order() {
+    let nb = 7;
+    let w = q4_0_16_blocks(1, nb, 5);
+    let x = activations(nb * QK, 6);
+    let mut x8 = vec![BlockQ8x::ZERO; nb];
+    scalar::quantize8(&x, &mut x8);
+    for (b, xb) in x8.iter().enumerate() {
+        let x16 = BlockQ8x16::from_q8x(xb);
+        assert_eq!(x16.d.to_bits(), xb.d.to_bits());
+        for h in 0..2 {
+            let wb = &w[2 * b + h];
+            let mut natural = 0i32;
+            let mut sum = 0i32;
+            for i in 0..16 {
+                let q = if i < 8 {
+                    i32::from(wb.qs[i] & 0x0f)
+                } else {
+                    i32::from(wb.qs[i - 8] >> 4)
+                } - 8;
+                let v = i32::from(xb.qs[16 * h + i]);
+                natural += q * v;
+                sum += v;
+            }
+            assert_eq!(
+                scalar::isum_q4_0_16(wb, &x16, h),
+                natural,
+                "block {b} half {h}"
+            );
+            assert_eq!(x16.off[h], -8 * sum);
         }
     }
 }
@@ -242,11 +395,16 @@ fn quantized_dot_stays_within_the_activation_rounding_bound() {
     // Exact weights (dequantized) against exact activations: the only error
     // left is the rounding of the activations, at most half a step per
     // value (8 bits for Q4_0, 14 bits for Q8_0).
-    let (nb, rows, m) = (6, 5, 3);
+    let (nb, rows, m) = (8, 5, 3);
     let k = nb * QK;
     let w = random(rows * k, 42, 0.5);
     let x = random(m * k, 43, 2.0);
-    for (format, steps) in [(WeightFormat::Q8_0, 8191.0), (WeightFormat::Q4_0, 127.0)] {
+    for (format, steps) in [
+        (WeightFormat::Q8_0, 8191.0),
+        (WeightFormat::Q4_0, 127.0),
+        (WeightFormat::Q4_1, 127.0),
+        (WeightFormat::Q4_0_16, 127.0),
+    ] {
         let host = HostWeight::from_f32(rows, k, &w, format).unwrap();
         let deq = host.dequantize();
         let y = matmul(&scalar::KERNELS, &x, m, &host);
@@ -269,9 +427,16 @@ fn quantized_dot_stays_within_the_activation_rounding_bound() {
                             * wb.iter().map(|v| f64::from(v.abs())).sum::<f64>()
                     })
                     .sum();
+                // Affine formats add two products per block, whose
+                // roundings can exceed the result's.
+                let slack = if format == WeightFormat::Q4_1 {
+                    1e-4
+                } else {
+                    1e-5
+                };
                 let err = (f64::from(y[i * rows + r]) - exact).abs();
                 assert!(
-                    err <= bound * 1.001 + 1e-5,
+                    err <= bound * 1.001 + slack,
                     "{format}: error {err} > bound {bound}"
                 );
             }
@@ -281,21 +446,28 @@ fn quantized_dot_stays_within_the_activation_rounding_bound() {
 
 /// The matmul driver with every table, every format, decode and prefill:
 /// bit-identical to the scalar table where the table is unfused or the
-/// format has an integer panel (Q8_0, Q4_0); the other 4-bit formats are
-/// expanded to f32 rows and follow the f32 panel.
+/// format is block-quantized (integer panels); rows of 96 values store
+/// Q4_K as Q4_1, rows of 512 as two super-blocks.
 #[test]
 fn matmul_matches_the_scalar_table() {
-    let (n, k) = (37, 96);
-    let w = random(n * k, 7, 0.5);
-    for format in WeightFormat::ALL {
-        let host = HostWeight::from_f32(n, k, &w, format).unwrap();
+    for (n, k) in [(37, 96), (13, 512)] {
+        let w = random(n * k, 7, 0.5);
+        for format in WeightFormat::ALL {
+            let host = HostWeight::from_f32(n, k, &w, format).unwrap();
+            matmul_cases(&host, format, k);
+        }
+    }
+}
+
+fn matmul_cases(host: &HostWeight, format: WeightFormat, k: usize) {
+    {
         for m in [1, 2, 5] {
             let x = random(m * k, 11 + m as u64, 1.0);
-            let expected = matmul(&scalar::KERNELS, &x, m, &host);
+            let expected = matmul(&scalar::KERNELS, &x, m, host);
             for t in tables() {
-                let got = matmul(t, &x, m, &host);
-                let what = format!("{format} m={m}");
-                if matches!(format, WeightFormat::Q8_0 | WeightFormat::Q4_0) {
+                let got = matmul(t, &x, m, host);
+                let what = format!("{format} k={k} m={m}");
+                if format.is_block_quantized() {
                     assert_eq!(bits(&got), bits(&expected), "{} {what}", t.isa);
                 } else {
                     check_f32(t, &what, &got, &expected);

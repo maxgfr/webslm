@@ -17,9 +17,9 @@
 use core::arch::aarch64::*;
 use core::arch::asm;
 
-use webslm_core::quant::{BlockQ4_0, BlockQ8_0};
+use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK};
 
-use super::act::{BlockQ8x, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET};
+use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, Q14_MAX, Q14_OFFSET};
 use super::{F32Tile, Kernels, f32_panel_tiled, scalar};
 use crate::isa::Isa;
 
@@ -35,7 +35,7 @@ pub(super) fn table(isa: Isa, deterministic: bool) -> &'static Kernels {
 }
 
 macro_rules! tables {
-    ($fast:ident, $det:ident, $isa:expr, $q8:path, $q4:path) => {
+    ($fast:ident, $det:ident, $isa:expr, $q8:path, $q4:path, $q41:path, $q4k:path, $q416:path) => {
         static $fast: Kernels = Kernels {
             isa: $isa,
             fused: true,
@@ -46,6 +46,9 @@ macro_rules! tables {
             f32_panel: f32_panel::<true>,
             q8_0: $q8,
             q4_0: $q4,
+            q4_1: $q41,
+            q4_k: $q4k,
+            q4_0_16: $q416,
         };
         static $det: Kernels = Kernels {
             isa: $isa,
@@ -57,19 +60,43 @@ macro_rules! tables {
             f32_panel: f32_panel::<false>,
             q8_0: $q8,
             q4_0: $q4,
+            q4_1: $q41,
+            q4_k: $q4k,
+            q4_0_16: $q416,
         };
     };
 }
 
-tables!(NEON_FAST, NEON_DET, Isa::Neon, q8_0_neon, q4_0_neon);
+tables!(
+    NEON_FAST,
+    NEON_DET,
+    Isa::Neon,
+    q8_0_neon,
+    q4_0_neon,
+    q4_1_neon,
+    q4_k_neon,
+    q4_0_16_neon
+);
 tables!(
     DOTPROD_FAST,
     DOTPROD_DET,
     Isa::NeonDotprod,
     q8_0_dotprod,
-    q4_0_dotprod
+    q4_0_dotprod,
+    q4_1_dotprod,
+    q4_k_dotprod,
+    q4_0_16_dotprod
 );
-tables!(I8MM_FAST, I8MM_DET, Isa::NeonI8mm, q8_0_i8mm, q4_0_i8mm);
+tables!(
+    I8MM_FAST,
+    I8MM_DET,
+    Isa::NeonI8mm,
+    q8_0_i8mm,
+    q4_0_i8mm,
+    q4_1_dotprod,
+    q4_k_dotprod,
+    q4_0_16_i8mm
+);
 
 // ---- f32 -------------------------------------------------------------
 
@@ -308,16 +335,26 @@ fn quantize14(x: &[f32], out: &mut [BlockQ14x]) {
 
 // ---- Quantized panels -------------------------------------------------
 
-/// f16 scales of four blocks to f32 (exact; see `act::f16_to_f32`).
+/// f16 scales of four blocks to f32 with `fcvtl` (base Advanced SIMD):
+/// a widening conversion, exact for every finite value like
+/// `act::f16_to_f32` (Rust never sets the flush-to-zero bits).
 #[inline(always)]
 unsafe fn scales4(h: [u16; 4]) -> float32x4_t {
     // SAFETY: reads the four values of a local array; NEON is baseline.
+    unsafe { vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(h.as_ptr()))) }
+}
+
+/// f16 scales of eight blocks to f32, as lanes `0..4` and `4..8` (see
+/// [`scales4`]).
+#[inline(always)]
+unsafe fn scales8(h: [u16; 8]) -> (float32x4_t, float32x4_t) {
+    // SAFETY: reads the eight values of a local array; NEON is baseline.
     unsafe {
-        let h = vmovl_u16(vld1_u16(h.as_ptr()));
-        let magnitude = vshlq_n_u32::<13>(vandq_u32(h, vdupq_n_u32(0x7fff)));
-        let scaled = vmulq_f32(vreinterpretq_f32_u32(magnitude), vdupq_n_f32(F16_RESCALE));
-        let sign = vshlq_n_u32::<16>(vandq_u32(h, vdupq_n_u32(0x8000)));
-        vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(scaled), sign))
+        let h = vld1q_u16(h.as_ptr());
+        (
+            vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h))),
+            vcvt_high_f32_f16(vreinterpretq_f16_u16(h)),
+        )
     }
 }
 
@@ -480,15 +517,15 @@ unsafe fn lanes(v: float32x4_t) -> [f32; 4] {
     out
 }
 
-/// Runs `rows4` over groups of four weight rows (the last group padded by
-/// repeating its last row) and every activation row, and stores the lanes
-/// of real rows.
+/// Runs `rows4` over groups of four weight rows of `wn` blocks (the last
+/// group padded by repeating its last row) and every activation row of
+/// `nb` blocks, and stores the lanes of real rows.
 macro_rules! panel_rows4 {
-    ($rows4:ident, $w:expr, $x:expr, $nb:expr, $out:expr) => {{
-        let (w, x, nb, out) = ($w, $x, $nb, $out);
+    ($rows4:ident, $w:expr, $wn:expr, $x:expr, $nb:expr, $out:expr) => {{
+        let (w, wn, x, nb, out) = ($w, $wn, $x, $nb, $out);
         let m = x.len() / nb;
-        let rows = w.len() / nb;
-        let row = |r: usize| &w[r * nb..(r + 1) * nb];
+        let rows = w.len() / wn;
+        let row = |r: usize| &w[r * wn..(r + 1) * wn];
         let mut r = 0;
         while r < rows {
             let last = rows - 1;
@@ -499,9 +536,9 @@ macro_rules! panel_rows4 {
                 row((r + 3).min(last)),
             ];
             for i in 0..m {
-                // SAFETY: every row holds `nb` blocks, like each activation
-                // row; the enclosing function has the features `$rows4`
-                // needs.
+                // SAFETY: every row holds the blocks covering `nb`
+                // activation blocks; the enclosing function has the
+                // features `$rows4` needs.
                 let y = unsafe { lanes($rows4(group, &x[i * nb..(i + 1) * nb])) };
                 for (j, &v) in y.iter().enumerate().take(rows - r) {
                     out[(r + j) * m + i] = v;
@@ -513,11 +550,11 @@ macro_rules! panel_rows4 {
 }
 
 fn q8_0_neon(w: &[BlockQ8_0], x: &[BlockQ14x], nb: usize, out: &mut [f32]) {
-    panel_rows4!(rows4_q8_neon, w, x, nb, out);
+    panel_rows4!(rows4_q8_neon, w, nb, x, nb, out);
 }
 
 fn q4_0_neon(w: &[BlockQ4_0], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
-    panel_rows4!(rows4_q4_neon, w, x, nb, out);
+    panel_rows4!(rows4_q4_neon, w, nb, x, nb, out);
 }
 
 /// # Safety
@@ -525,7 +562,7 @@ fn q4_0_neon(w: &[BlockQ4_0], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
 /// The CPU must support `dotprod`.
 #[target_feature(enable = "dotprod")]
 unsafe fn q8_0_panel_dotprod(w: &[BlockQ8_0], x: &[BlockQ14x], nb: usize, out: &mut [f32]) {
-    panel_rows4!(rows4_q8_dotprod, w, x, nb, out);
+    panel_rows4!(rows4_q8_dotprod, w, nb, x, nb, out);
 }
 
 /// # Safety
@@ -533,7 +570,7 @@ unsafe fn q8_0_panel_dotprod(w: &[BlockQ8_0], x: &[BlockQ14x], nb: usize, out: &
 /// The CPU must support `dotprod`.
 #[target_feature(enable = "dotprod")]
 unsafe fn q4_0_panel_dotprod(w: &[BlockQ4_0], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
-    panel_rows4!(rows4_q4_dotprod, w, x, nb, out);
+    panel_rows4!(rows4_q4_dotprod, w, nb, x, nb, out);
 }
 
 fn q8_0_dotprod(w: &[BlockQ8_0], x: &[BlockQ14x], nb: usize, out: &mut [f32]) {
@@ -756,7 +793,7 @@ unsafe fn q8_0_panel_i8mm(w: &[BlockQ8_0], x: &[BlockQ14x], nb: usize, out: &mut
     let m = x.len() / nb;
     if m == 1 {
         // Decode: one activation row, `sdot` is the better fit.
-        panel_rows4!(rows4_q8_dotprod, w, x, nb, out);
+        panel_rows4!(rows4_q8_dotprod, w, nb, x, nb, out);
         return;
     }
     let pairs = pairs(x, nb, |a, b| Pair14 {
@@ -774,7 +811,7 @@ unsafe fn q8_0_panel_i8mm(w: &[BlockQ8_0], x: &[BlockQ14x], nb: usize, out: &mut
 unsafe fn q4_0_panel_i8mm(w: &[BlockQ4_0], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
     let m = x.len() / nb;
     if m == 1 {
-        panel_rows4!(rows4_q4_dotprod, w, x, nb, out);
+        panel_rows4!(rows4_q4_dotprod, w, nb, x, nb, out);
         return;
     }
     let pairs = pairs(x, nb, |a, b| Pair8 {
@@ -794,4 +831,417 @@ fn q4_0_i8mm(w: &[BlockQ4_0], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
     // SAFETY: the i8mm tables are only handed out when the CPU has
     // `dotprod` and `i8mm`.
     unsafe { q4_0_panel_i8mm(w, x, nb, out) }
+}
+
+// ---- 4-bit formats with unsigned nibbles (Q4_0_16, Q4_1, Q4_K) --------
+
+/// The nibbles of 16 bytes as unsigned values: `(low, high)`.
+#[inline(always)]
+unsafe fn nibbles(q: uint8x16_t) -> (int8x16_t, int8x16_t) {
+    // SAFETY: NEON is baseline.
+    unsafe {
+        (
+            vreinterpretq_s8_u8(vandq_u8(q, vdupq_n_u8(0x0f))),
+            vreinterpretq_s8_u8(vshrq_n_u8::<4>(q)),
+        )
+    }
+}
+
+/// A pair of `Q4_0_16` blocks `2b`, `2b + 1` of a row (20 bytes: `d_2b`,
+/// `qs_2b`, `d_2b+1`, `qs_2b+1`): its first 16 bytes, which hold both
+/// scales (see [`pair_scales`]), and its nibbles loaded as one vector
+/// `[qs_2b, qs_2b+1]`, unsigned, in the order of [`BlockQ8x16::qs`] (low
+/// nibbles against its first 16 values, high nibbles against the last 16).
+#[inline(always)]
+unsafe fn q4_16_pair(pair: &[BlockQ4_0x16; 2]) -> (uint8x16_t, (int8x16_t, int8x16_t)) {
+    // SAFETY: the pair holds 20 bytes; byte loads have no alignment
+    // requirement. NEON is baseline.
+    unsafe {
+        let p = pair.as_ptr().cast::<u8>();
+        let qs = vcombine_u8(vld1_u8(p.add(2)), vld1_u8(p.add(12)));
+        (vld1q_u8(p), nibbles(qs))
+    }
+}
+
+/// The scales of two rows' pairs from their first 16 bytes (see
+/// [`q4_16_pair`]): `[d_2b, d_2b+1]` of row `a`, then of row `b` (exact,
+/// see [`scales4`]).
+#[inline(always)]
+unsafe fn pair_scales(a: uint8x16_t, b: uint8x16_t) -> float32x4_t {
+    // Bytes of `d_2b` (0, 1) and `d_2b+1` (10, 11) in `a`, then in `b`.
+    const SCALE_BYTES: [u8; 8] = [0, 1, 10, 11, 16, 17, 26, 27];
+    // SAFETY: reads a local array; NEON is baseline.
+    unsafe {
+        let h = vqtbl2_u8(uint8x16x2_t(a, b), vld1_u8(SCALE_BYTES.as_ptr()));
+        vcvt_f32_f16(vreinterpret_f16_u8(h))
+    }
+}
+
+/// `[off[0], 0, off[1], 0]`: the nibble offsets of the two weight blocks,
+/// in the lanes their partial sums land in.
+#[inline(always)]
+unsafe fn q4_16_offsets(x: &BlockQ8x16) -> int32x4_t {
+    // SAFETY: `off` holds two i32; zero-extending each to 64 bits puts it
+    // in lanes 0 and 2. NEON is baseline.
+    unsafe { vreinterpretq_s32_u64(vmovl_u32(vld1_u32(x.off.as_ptr().cast()))) }
+}
+
+/// `Σ q · x` of the two `Q4_0_16` blocks of an activation block, offsets
+/// included, as `[a, b, c, d]` with `a + b` for block `2b` and `c + d` for
+/// block `2b + 1`; without `dotprod`. Products of a nibble and an 8-bit
+/// activation are at most `15 · 127`, so 16-bit sums of four stay exact.
+#[inline(always)]
+unsafe fn isum16_neon(
+    w: (int8x16_t, int8x16_t),
+    x: (int8x16_t, int8x16_t),
+    off: int32x4_t,
+) -> int32x4_t {
+    // SAFETY: NEON is baseline.
+    unsafe {
+        let even = vaddq_s16(
+            vmull_s8(vget_low_s8(w.0), vget_low_s8(x.0)),
+            vmull_s8(vget_low_s8(w.1), vget_low_s8(x.1)),
+        );
+        let odd = vaddq_s16(vmull_high_s8(w.0, x.0), vmull_high_s8(w.1, x.1));
+        vpadalq_s16(off, vpaddq_s16(even, odd))
+    }
+}
+
+/// As [`isum16_neon`], with `sdot`: lanes 0 and 1 sum bytes `0..8` (block
+/// `2b`), lanes 2 and 3 bytes `8..16` (block `2b + 1`).
+///
+/// # Safety
+///
+/// The CPU must support `dotprod`.
+#[inline]
+#[target_feature(enable = "dotprod")]
+unsafe fn isum16_dotprod(
+    w: (int8x16_t, int8x16_t),
+    x: (int8x16_t, int8x16_t),
+    off: int32x4_t,
+) -> int32x4_t {
+    vdotq_s32(vdotq_s32(off, w.0, x.0), w.1, x.1)
+}
+
+/// Four `Q4_0_16` weight rows (as pairs of blocks) against one activation
+/// row, one output per lane, in the reference order (see `super`).
+macro_rules! rows4_q4_16 {
+    ($name:ident, [$($feature:literal)?], $isum:ident) => {
+        /// # Safety
+        ///
+        /// Every row must hold `x.len()` pairs, and the CPU must support
+        /// the features this function is compiled with.
+        $(#[target_feature(enable = $feature)])?
+        #[inline]
+        unsafe fn $name(w: [&[[BlockQ4_0x16; 2]]; 4], x: &[BlockQ8x16]) -> float32x4_t {
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                debug_assert!(w.iter().all(|r| r.len() == x.len()));
+                let mut acc = vdupq_n_f32(0.0);
+                // One pointer per row, advanced a pair per activation block.
+                let mut rows = w.map(|r| r.as_ptr());
+                for xb in x {
+                    let p = rows.map(|r| &*r);
+                    rows = rows.map(|r| r.add(1));
+                    let xv = load_i8x32(&xb.qs);
+                    let off = q4_16_offsets(xb);
+                    let loaded = p.map(|pair| q4_16_pair(pair));
+                    let s = loaded.map(|(_, w)| $isum(w, xv, off));
+                    // Rows 0 and 1, then 2 and 3, each as `[block 2b,
+                    // block 2b + 1]`: the two terms of a row are adjacent,
+                    // and `faddp` adds them before the running sum.
+                    let dx = vdupq_n_f32(xb.d);
+                    let t = [(0, 1), (2, 3)].map(|(a, b)| {
+                        let dw = pair_scales(loaded[a].0, loaded[b].0);
+                        vmulq_f32(vmulq_f32(dw, dx), vcvtq_f32_s32(vpaddq_s32(s[a], s[b])))
+                    });
+                    acc = vaddq_f32(acc, vpaddq_f32(t[0], t[1]));
+                }
+                acc
+            }
+        }
+    };
+}
+
+rows4_q4_16!(rows4_q4_16_neon, [], isum16_neon);
+rows4_q4_16!(rows4_q4_16_dotprod, ["dotprod"], isum16_dotprod);
+
+/// `acc + ((s · d_x) · isum + (o · d_x) · Σ q_x)`, the reference term of an
+/// affine 4-bit block (see `super`).
+#[inline(always)]
+unsafe fn affine(
+    acc: float32x4_t,
+    s: float32x4_t,
+    o: float32x4_t,
+    x: &BlockQ8x,
+    isum: int32x4_t,
+) -> float32x4_t {
+    // SAFETY: NEON is baseline.
+    unsafe {
+        let dx = vdupq_n_f32(x.d);
+        let t = vmulq_f32(vmulq_f32(s, dx), vcvtq_f32_s32(isum));
+        let u = vmulq_f32(vmulq_f32(o, dx), vdupq_n_f32(x.sum as f32));
+        vaddq_f32(acc, vaddq_f32(t, u))
+    }
+}
+
+/// Four Q4_1 weight rows against one activation row, one output per lane.
+macro_rules! rows4_q4_1 {
+    ($name:ident, [$($feature:literal)?], $idot:ident) => {
+        /// # Safety
+        ///
+        /// Every row must hold `x.len()` blocks, and the CPU must support
+        /// the features this function is compiled with.
+        $(#[target_feature(enable = $feature)])?
+        #[inline]
+        unsafe fn $name(w: [&[BlockQ4_1]; 4], x: &[BlockQ8x]) -> float32x4_t {
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                let mut acc = vdupq_n_f32(0.0);
+                for (b, xb) in x.iter().enumerate() {
+                    debug_assert!(w.iter().all(|r| r.len() == x.len()));
+                    let blocks = w.map(|r| r.get_unchecked(b));
+                    let xv = load_i8x32(&xb.qs);
+                    let p = blocks.map(|blk| $idot(nibbles(vld1q_u8(blk.qs.as_ptr())), xv));
+                    let (s, o) = scales8([
+                        blocks[0].d, blocks[1].d, blocks[2].d, blocks[3].d, blocks[0].m,
+                        blocks[1].m, blocks[2].m, blocks[3].m,
+                    ]);
+                    acc = affine(acc, s, o, xb, hsum4(p));
+                }
+                acc
+            }
+        }
+    };
+}
+
+rows4_q4_1!(rows4_q4_1_neon, [], idot_neon);
+rows4_q4_1!(rows4_q4_1_dotprod, ["dotprod"], idot_dotprod);
+
+/// Four Q4_K weight rows against one activation row, one output per lane.
+/// The sub-block scales and offsets are unpacked once per super-block with
+/// the scalar code (exact products, see `scalar::q4_k_scales`).
+macro_rules! rows4_q4_k {
+    ($name:ident, [$($feature:literal)?], $idot:ident) => {
+        /// # Safety
+        ///
+        /// Every row must hold `x.len() / 8` super-blocks, and the CPU must
+        /// support the features this function is compiled with.
+        $(#[target_feature(enable = $feature)])?
+        #[inline]
+        unsafe fn $name(w: [&[BlockQ4K]; 4], x: &[BlockQ8x]) -> float32x4_t {
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                let mut acc = vdupq_n_f32(0.0);
+                for (t, xs) in x.as_chunks::<{ scalar::Q4K_SUBS }>().0.iter().enumerate() {
+                    debug_assert!(w.iter().all(|r| r.len() * scalar::Q4K_SUBS == x.len()));
+                    let blocks = w.map(|r| r.get_unchecked(t));
+                    let mut s = [[0f32; 4]; scalar::Q4K_SUBS];
+                    let mut o = [[0f32; 4]; scalar::Q4K_SUBS];
+                    for (r, blk) in blocks.iter().enumerate() {
+                        let (sr, or) = scalar::q4_k_scales(blk);
+                        for j in 0..scalar::Q4K_SUBS {
+                            s[j][r] = sr[j];
+                            o[j][r] = or[j];
+                        }
+                    }
+                    for g in 0..scalar::Q4K_SUBS / 2 {
+                        let q = blocks.map(|blk| {
+                            let p = blk.qs.as_ptr().add(QK * g);
+                            let (a, b) = (nibbles(vld1q_u8(p)), nibbles(vld1q_u8(p.add(16))));
+                            ((a.0, b.0), (a.1, b.1))
+                        });
+                        for (h, xb) in xs[2 * g..2 * g + 2].iter().enumerate() {
+                            let xv = load_i8x32(&xb.qs);
+                            let p = q.map(|(lo, hi)| $idot(if h == 0 { lo } else { hi }, xv));
+                            let j = 2 * g + h;
+                            acc = affine(
+                                acc,
+                                vld1q_f32(s[j].as_ptr()),
+                                vld1q_f32(o[j].as_ptr()),
+                                xb,
+                                hsum4(p),
+                            );
+                        }
+                    }
+                }
+                acc
+            }
+        }
+    };
+}
+
+rows4_q4_k!(rows4_q4_k_neon, [], idot_neon);
+rows4_q4_k!(rows4_q4_k_dotprod, ["dotprod"], idot_dotprod);
+
+fn q4_0_16_neon(w: &[BlockQ4_0x16], x: &[BlockQ8x16], nb: usize, out: &mut [f32]) {
+    panel_rows4!(rows4_q4_16_neon, w.as_chunks::<2>().0, nb, x, nb, out);
+}
+
+fn q4_1_neon(w: &[BlockQ4_1], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+    panel_rows4!(rows4_q4_1_neon, w, nb, x, nb, out);
+}
+
+fn q4_k_neon(w: &[BlockQ4K], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+    panel_rows4!(rows4_q4_k_neon, w, nb / scalar::Q4K_SUBS, x, nb, out);
+}
+
+/// # Safety
+///
+/// The CPU must support `dotprod`.
+#[target_feature(enable = "dotprod")]
+unsafe fn q4_0_16_panel_dotprod(w: &[BlockQ4_0x16], x: &[BlockQ8x16], nb: usize, out: &mut [f32]) {
+    panel_rows4!(rows4_q4_16_dotprod, w.as_chunks::<2>().0, nb, x, nb, out);
+}
+
+/// # Safety
+///
+/// The CPU must support `dotprod`.
+#[target_feature(enable = "dotprod")]
+unsafe fn q4_1_panel_dotprod(w: &[BlockQ4_1], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+    panel_rows4!(rows4_q4_1_dotprod, w, nb, x, nb, out);
+}
+
+/// # Safety
+///
+/// The CPU must support `dotprod`.
+#[target_feature(enable = "dotprod")]
+unsafe fn q4_k_panel_dotprod(w: &[BlockQ4K], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+    panel_rows4!(rows4_q4_k_dotprod, w, nb / scalar::Q4K_SUBS, x, nb, out);
+}
+
+fn q4_0_16_dotprod(w: &[BlockQ4_0x16], x: &[BlockQ8x16], nb: usize, out: &mut [f32]) {
+    // SAFETY: the dotprod and i8mm tables are only handed out when the CPU
+    // has `dotprod`.
+    unsafe { q4_0_16_panel_dotprod(w, x, nb, out) }
+}
+
+fn q4_1_dotprod(w: &[BlockQ4_1], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+    // SAFETY: the dotprod and i8mm tables are only handed out when the CPU
+    // has `dotprod`.
+    unsafe { q4_1_panel_dotprod(w, x, nb, out) }
+}
+
+fn q4_k_dotprod(w: &[BlockQ4K], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
+    // SAFETY: the dotprod and i8mm tables are only handed out when the CPU
+    // has `dotprod`.
+    unsafe { q4_k_panel_dotprod(w, x, nb, out) }
+}
+
+/// Two 8-bit activation rows of one block for `Q4_0_16` weights,
+/// interleaved like [`Pair8`] (chunks `h` and `2 + h` hold the values of
+/// weight block `h`, see [`BlockQ8x16`]), with the nibble offsets of each
+/// weight block in the lanes of `smmla`'s result: `off[h] = [o0, o1, o0,
+/// o1]`.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Pair16 {
+    qs: [i8; 64],
+    d: [f32; 4],
+    off: [[i32; 4]; 2],
+}
+
+/// Two `Q4_0_16` weight rows (as pairs of blocks) against `P` activation
+/// pairs with `smmla`, like `tile_q4_i8mm`: per weight block, the two rows'
+/// 8 nibble bytes are one 16-byte vector whose low nibbles are the `smmla`
+/// operand for values `0..8` and high nibbles for values `8..16` (chunks
+/// `h` and `2 + h` of the interleaved pair), multiplied unsigned from the
+/// pair's offsets.
+///
+/// # Safety
+///
+/// The CPU must support `i8mm`; every row and pair list holds the same
+/// number of blocks.
+#[target_feature(enable = "i8mm")]
+#[inline]
+unsafe fn tile_q4_16_i8mm<const P: usize>(
+    w: [&[[BlockQ4_0x16; 2]]; 2],
+    x: [&[Pair16]; P],
+) -> [float32x4_t; P] {
+    // Scale bytes of block 0 (0, 1) and block 1 (10, 11) of the first row,
+    // then of the second (16 + ...), as `[d_r0, d_r0, d_r1, d_r1]` per
+    // block.
+    const SCALE_BYTES: [u8; 16] = [0, 1, 0, 1, 16, 17, 16, 17, 10, 11, 10, 11, 26, 27, 26, 27];
+    // SAFETY: guaranteed by the caller; each pair holds 20 bytes, read with
+    // byte loads (no alignment requirement).
+    unsafe {
+        let mut acc = [vdupq_n_f32(0.0); P];
+        let scale_bytes = vld1q_u8(SCALE_BYTES.as_ptr());
+        for (b, (r0, r1)) in w[0].iter().zip(w[1]).enumerate() {
+            let (p0, p1) = (
+                (r0 as *const [BlockQ4_0x16; 2]).cast::<u8>(),
+                (r1 as *const [BlockQ4_0x16; 2]).cast::<u8>(),
+            );
+            let heads = uint8x16x2_t(vld1q_u8(p0), vld1q_u8(p1));
+            let h = vreinterpretq_f16_u8(vqtbl2q_u8(heads, scale_bytes));
+            let dw = [vcvt_f32_f16(vget_low_f16(h)), vcvt_high_f32_f16(h)];
+            let xz: [[int8x16_t; 4]; P] = core::array::from_fn(|p| load_pair(&x[p][b].qs));
+            let dx: [float32x4_t; P] = core::array::from_fn(|p| vld1q_f32(x[p][b].d.as_ptr()));
+            let mut t = [[vdupq_n_f32(0.0); 2]; P];
+            for h in 0..2 {
+                let at = 2 + 10 * h;
+                let (lo, hi) = nibbles(vcombine_u8(vld1_u8(p0.add(at)), vld1_u8(p1.add(at))));
+                for p in 0..P {
+                    let off = vld1q_s32(x[p][b].off[h].as_ptr());
+                    let isum = smmla(smmla(off, lo, xz[p][h]), hi, xz[p][2 + h]);
+                    t[p][h] = vmulq_f32(vmulq_f32(dw[h], dx[p]), vcvtq_f32_s32(isum));
+                }
+            }
+            for p in 0..P {
+                acc[p] = vaddq_f32(acc[p], vaddq_f32(t[p][0], t[p][1]));
+            }
+        }
+        acc
+    }
+}
+
+/// # Safety
+///
+/// The CPU must support `dotprod` and `i8mm`.
+#[target_feature(enable = "dotprod,i8mm")]
+unsafe fn q4_0_16_panel_i8mm(w: &[BlockQ4_0x16], x: &[BlockQ8x16], nb: usize, out: &mut [f32]) {
+    let m = x.len() / nb;
+    let w = w.as_chunks::<2>().0;
+    if m == 1 {
+        panel_rows4!(rows4_q4_16_dotprod, w, nb, x, nb, out);
+        return;
+    }
+    let pairs = pairs(x, nb, |a, b| Pair16 {
+        qs: interleave(&a.qs, &b.qs),
+        d: [a.d, b.d, a.d, b.d],
+        off: [0, 1].map(|h| [a.off[h], b.off[h], a.off[h], b.off[h]]),
+    });
+    panel_i8mm!(tile_q4_16_i8mm, w, &pairs, m, nb, out);
+}
+
+fn q4_0_16_i8mm(w: &[BlockQ4_0x16], x: &[BlockQ8x16], nb: usize, out: &mut [f32]) {
+    // SAFETY: the i8mm tables are only handed out when the CPU has
+    // `dotprod` and `i8mm`.
+    unsafe { q4_0_16_panel_i8mm(w, x, nb, out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_conversion_is_exact_for_finite_values() {
+        for h in (0..=u16::MAX).step_by(8) {
+            let bits: [u16; 8] = core::array::from_fn(|i| h + i as u16);
+            // SAFETY: NEON is baseline; the arrays hold the lanes read.
+            let all = unsafe {
+                let (a, b) = scales8(bits);
+                let four = scales4([bits[0], bits[1], bits[2], bits[3]]);
+                [lanes(a), lanes(b), lanes(four)]
+            };
+            for (i, v) in all.iter().flatten().enumerate() {
+                let h = bits[i % 8];
+                if h & 0x7c00 == 0x7c00 {
+                    continue; // infinity or NaN
+                }
+                let expected = super::super::act::f16_to_f32(h);
+                assert_eq!(v.to_bits(), expected.to_bits(), "{h:#06x}");
+            }
+        }
+    }
 }
