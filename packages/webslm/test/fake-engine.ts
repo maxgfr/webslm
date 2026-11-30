@@ -64,6 +64,7 @@ export function summary(text: string, finishReason: WireGenerationResult["finish
     promptTokens: 3,
     reusedTokens: 0,
     generatedTokens: 2,
+    droppedTokens: 0,
     length: 5,
     timeToFirstTokenMs: 1,
     tokensPerSecond: 10,

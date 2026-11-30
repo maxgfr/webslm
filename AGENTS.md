@@ -11,9 +11,9 @@ Conventions for everyone working on this repository, human or automated.
 
 | Path                     | Role                                                                    |
 | ------------------------ | ----------------------------------------------------------------------- |
-| `crates/webslm-core`     | Backend-independent code: weight sources, checkpoints, `config.json`, tokenizer, chat templates, sampling, quantization, PEFT LoRA adapters |
+| `crates/webslm-core`     | Backend-independent code: weight sources, checkpoints, `config.json`, tokenizer, chat templates, sampling, constrained decoding (JSON grammar), quantization, PEFT LoRA adapters |
 | `crates/webslm-ops`      | `Backend` trait, scalar reference ops and the backend conformance suite |
-| `crates/webslm-models`   | Architectures and generation sessions, generic over `Backend`, dispatched on `model_type` |
+| `crates/webslm-models`   | Architectures and generation sessions (generation controls, forking, context shift), generic over `Backend`, dispatched on `model_type` |
 | `crates/webslm-gpu`      | WebGPU backend on `wgpu` (browser WebGPU on wasm32, Metal/Vulkan/DX12 natively) |
 | `crates/webslm-cpu`      | CPU backend: a scalar reference and NEON / AVX2 / WebAssembly SIMD kernels chosen per instruction set, split across a rayon pool (native, and the wasm `threads` build); deterministic mode bit-identical across targets |
 | `crates/webslm-wasm`     | wasm-bindgen bindings, the only crate that knows about JavaScript       |

@@ -1,5 +1,6 @@
 /** Public types of the webslm API. */
 
+import type { EngineHandle } from "./models.js";
 import type { WasmFlavour } from "./wasm-flavour.js";
 
 /**
@@ -124,6 +125,12 @@ export interface LoadModelOptions {
    */
   readonly worker?: boolean;
   /**
+   * Load into an engine shared with other models (from `createEngine()`)
+   * instead of starting one: several models in one worker. `worker` is then
+   * ignored, and `unload()` keeps the engine running.
+   */
+  readonly engine?: EngineHandle;
+  /**
    * Where the cache lives in Node (default `WEBSLM_CACHE_DIR` or
    * `~/.cache/webslm`). Ignored in browsers, which use OPFS.
    */
@@ -184,7 +191,68 @@ export interface GenerateOptions {
   readonly templateKwargs?: Readonly<Record<string, unknown>>;
   /** Keep generating past stop tokens (for comparisons with reference implementations). */
   readonly ignoreStopTokens?: boolean;
+  /** Penalty on tokens already generated, once each (OpenAI's presence penalty; 0 disables). */
+  readonly presencePenalty?: number;
+  /** Penalty on tokens already generated, per occurrence (OpenAI's frequency penalty; 0 disables). */
+  readonly frequencyPenalty?: number;
+  /** Token ids that end the generation, besides the checkpoint's own (left out of the text). */
+  readonly stopTokens?: readonly number[];
+  /**
+   * Per-token log-probabilities, passed to `onToken`: `true` for the chosen
+   * token's, a number `n` for those of the `n` most likely tokens too (at
+   * most 20). They are the model's own (before temperature, penalties and
+   * constraints).
+   */
+  readonly logprobs?: boolean | number;
+  /**
+   * Answer with a JSON object: the output is constrained token by token to
+   * valid JSON (a reasoning block before it stays free). Generation ends as
+   * soon as the object is closed; `maxTokens` can still cut it.
+   */
+  readonly json?: boolean;
+  /**
+   * Answer with JSON following this JSON schema. Supported: `type` (or a
+   * list of types), `properties`, `required`, `additionalProperties`,
+   * `items`, `minItems`, `maxItems`, `enum`, `const`. Keywords it cannot
+   * enforce (`pattern`, `format`, `minimum`, `anyOf`, `$ref`...) are
+   * rejected with `INVALID_ARGUMENT`.
+   */
+  readonly schema?: Readonly<Record<string, unknown>> | boolean;
+  /**
+   * Most tokens of a reasoning block (`<think>…</think>`, Qwen3): the engine
+   * then closes it and the model goes on with its answer.
+   */
+  readonly thinkingBudget?: number;
+  /** Stop (`finishReason: "loop"`) when the output starts repeating itself. */
+  readonly loopDetection?: boolean;
+  /**
+   * When the context is full, drop the oldest tokens (keeping the first
+   * `keep`, by default the system message) and go on, instead of stopping
+   * with `"context_full"`.
+   */
+  readonly contextShift?: boolean | { readonly keep?: number };
+  /**
+   * Called with every generated token. Returning `false` stops the
+   * generation right there (`finishReason: "aborted"`): the output ends
+   * with this token.
+   */
+  readonly onToken?: (token: GeneratedToken) => boolean | void;
+  /** Progress of the prompt, processed in pieces before the first token. */
+  readonly onPrefill?: (progress: { readonly done: number; readonly total: number }) => void;
   readonly signal?: AbortSignal;
+}
+
+/** A generated token, as {@link GenerateOptions.onToken} sees it. */
+export interface GeneratedToken {
+  readonly id: number;
+  /** Text this token completes (may be empty, or include held-back text). */
+  readonly text: string;
+  /** Natural log of its probability, when `logprobs` is set. */
+  readonly logprob?: number;
+  /** The most likely tokens at this position, when `logprobs` is a number. */
+  readonly topLogprobs?: readonly { readonly id: number; readonly logprob: number }[];
+  /** Whether the engine forced this token (thinking budget) instead of sampling it. */
+  readonly forced: boolean;
 }
 
 /** Options of {@link Model.generate}. */
@@ -200,7 +268,7 @@ export interface CompletionOptions extends GenerateOptions {
 }
 
 /** Why a generation ended. */
-export type FinishReason = "stop" | "stop_string" | "length" | "context_full" | "aborted";
+export type FinishReason = "stop" | "stop_string" | "length" | "context_full" | "loop" | "aborted";
 
 /** Summary of the last generation of a stream. */
 export interface GenerationResult {
@@ -213,6 +281,8 @@ export interface GenerationResult {
   /** Prompt tokens served from the session's cache. */
   readonly reusedTokens: number;
   readonly generatedTokens: number;
+  /** Tokens dropped from the context by `contextShift`. */
+  readonly droppedTokens: number;
   /** Milliseconds from the call to the first token. */
   readonly timeToFirstTokenMs: number;
   /** Decode speed after the first token. */

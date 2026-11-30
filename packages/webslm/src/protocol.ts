@@ -49,6 +49,16 @@ export interface WireGenerateOptions {
   readonly templateKwargs?: Readonly<Record<string, unknown>>;
   readonly ignoreStopTokens?: boolean;
   readonly addSpecialTokens?: boolean;
+  readonly presencePenalty?: number;
+  readonly frequencyPenalty?: number;
+  readonly stopTokenIds?: readonly number[];
+  /** Alternatives per token; present: log-probabilities are returned. */
+  readonly logprobs?: number;
+  readonly json?: boolean;
+  readonly schema?: Readonly<Record<string, unknown>> | boolean;
+  readonly thinkingBudget?: number;
+  readonly loopDetection?: boolean;
+  readonly contextShift?: boolean | { readonly keep?: number };
 }
 
 export interface WireMessage {
@@ -88,6 +98,21 @@ export type Request = WithId<
       readonly options: WireGenerateOptions;
     }
   | { readonly type: "createSession"; readonly model: number }
+  | { readonly type: "forkSession"; readonly model: number; readonly session: number }
+  | {
+      readonly type: "scoreContinuations";
+      readonly model: number;
+      readonly session: number;
+      readonly prefix: Uint32Array;
+      readonly continuations: readonly (readonly number[])[];
+    }
+  | {
+      readonly type: "shiftContext";
+      readonly model: number;
+      readonly session: number;
+      readonly keep: number;
+      readonly drop: number;
+    }
   | { readonly type: "disposeSession"; readonly model: number; readonly session: number }
   | {
       readonly type: "score";
@@ -139,7 +164,17 @@ export type Response =
   | { readonly type: "result"; readonly id: number; readonly value: unknown }
   | { readonly type: "error"; readonly id: number; readonly error: SerializedError }
   | { readonly type: "progress"; readonly id: number; readonly progress: LoadProgress }
-  | { readonly type: "delta"; readonly id: number; readonly text: string; readonly token: number }
+  | {
+      readonly type: "delta";
+      readonly id: number;
+      readonly text: string;
+      readonly token: number;
+      readonly logprob?: number;
+      /** `[token id, log-probability]` pairs, most likely first. */
+      readonly topLogprobs?: readonly (readonly [number, number])[];
+      readonly forced?: boolean;
+    }
+  | { readonly type: "prefill"; readonly id: number; readonly done: number; readonly total: number }
   | {
       readonly type: "read";
       readonly id: number;
@@ -164,10 +199,11 @@ export interface LoadResult {
 export interface WireGenerationResult {
   readonly text: string;
   readonly tokens: readonly number[];
-  readonly finishReason: "stop" | "stop_string" | "length" | "context_full" | "aborted";
+  readonly finishReason: "stop" | "stop_string" | "length" | "context_full" | "loop" | "aborted";
   readonly promptTokens: number;
   readonly reusedTokens: number;
   readonly generatedTokens: number;
+  readonly droppedTokens: number;
   readonly length: number;
   readonly timeToFirstTokenMs: number;
   readonly tokensPerSecond: number;

@@ -26,6 +26,7 @@ use webslm_cpu::CpuBackend;
 use webslm_gpu::GpuBackend;
 use webslm_models::{
     AdapterOptions, AdapterReport, FinishReason, ForwardOutput, LanguageModel, Logits, Session,
+    Step,
 };
 use webslm_ops::Backend;
 
@@ -237,16 +238,28 @@ impl WasmModel {
 
     /// Answers a conversation in the default session; see
     /// [`WasmSession::chat`].
-    pub fn chat(&self, messages_json: String, options_json: String, on_delta: Function) -> Promise {
+    pub fn chat(
+        &self,
+        messages_json: String,
+        options_json: String,
+        on_delta: Function,
+        on_prefill: Option<Function>,
+    ) -> Promise {
         self.default_session
-            .chat(messages_json, options_json, on_delta)
+            .chat(messages_json, options_json, on_delta, on_prefill)
     }
 
     /// Completes raw text in the default session; see
     /// [`WasmSession::generate`].
-    pub fn generate(&self, prompt: String, options_json: String, on_delta: Function) -> Promise {
+    pub fn generate(
+        &self,
+        prompt: String,
+        options_json: String,
+        on_delta: Function,
+        on_prefill: Option<Function>,
+    ) -> Promise {
         self.default_session
-            .generate(prompt, options_json, on_delta)
+            .generate(prompt, options_json, on_delta, on_prefill)
     }
 
     /// Clears the default session.
@@ -545,6 +558,7 @@ impl<B: Backend + 'static> Core<B> {
         input: GenerationInput,
         options_json: String,
         on_delta: Function,
+        on_prefill: Option<Function>,
     ) -> Promise {
         let lease = self.lease(length);
         let model = Rc::clone(&self.model);
@@ -572,17 +586,44 @@ impl<B: Backend + 'static> Core<B> {
             let mut text = String::new();
             let mut tokens = Vec::new();
             let mut stopped = false;
-            while let Some(step) = generation.next().await.map_err(BindingError::from)? {
+            // With a progress callback, the prompt runs in pieces and the
+            // callback may stop the generation between them.
+            if let Some(on_prefill) = &on_prefill {
+                loop {
+                    let (before, _) = generation.prefill(0).await.map_err(BindingError::from)?;
+                    let (done, total) = generation
+                        .prefill(PREFILL_CHUNK)
+                        .await
+                        .map_err(BindingError::from)?;
+                    let verdict = on_prefill.call2(
+                        &JsValue::NULL,
+                        &JsValue::from_f64(done as f64),
+                        &JsValue::from_f64(total as f64),
+                    )?;
+                    if await_value(verdict).await? == JsValue::FALSE {
+                        stopped = true;
+                        break;
+                    }
+                    if done == before || done + 1 >= total {
+                        break;
+                    }
+                }
+            }
+            while !stopped
+                && let Some(step) = generation.next().await.map_err(BindingError::from)?
+            {
                 tokens.push(step.token);
                 text.push_str(&step.text);
-                let verdict = on_delta.call2(
+                let verdict = on_delta.call3(
                     &JsValue::NULL,
                     &JsValue::from_str(&step.text),
                     &JsValue::from_f64(f64::from(step.token)),
+                    &step_info(&step)?,
                 )?;
                 let verdict = await_value(verdict).await?;
                 if verdict == JsValue::FALSE && step.finish.is_none() {
                     stopped = true;
+                    text.push_str(&generation.abort());
                     break;
                 }
             }
@@ -591,9 +632,11 @@ impl<B: Backend + 'static> Core<B> {
                 "aborted"
             } else {
                 match generation.finish_reason() {
-                    Some(FinishReason::StopToken) => "stop",
+                    Some(FinishReason::StopToken | FinishReason::Complete) => "stop",
                     Some(FinishReason::StopString) => "stop_string",
                     Some(FinishReason::ContextFull) => "context_full",
+                    Some(FinishReason::Loop) => "loop",
+                    Some(FinishReason::Aborted) => "aborted",
                     Some(FinishReason::MaxTokens) | None => "length",
                 }
             };
@@ -605,9 +648,58 @@ impl<B: Backend + 'static> Core<B> {
                 prompt_tokens: stats.prompt_tokens,
                 reused_tokens: stats.reused_tokens,
                 generated_tokens: stats.generated_tokens,
+                dropped_tokens: stats.dropped_tokens,
                 length: lease.get()?.len(),
             };
             Ok(summary.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
+        })
+    }
+
+    fn fork(&self, length: &Rc<Cell<usize>>) -> Result<Self, BindingError> {
+        let mut lease = self.lease(length)?;
+        let session = lease.get()?.fork()?;
+        Ok(Self {
+            model: Rc::clone(&self.model),
+            slot: Rc::new(RefCell::new(Some(session))),
+        })
+    }
+
+    fn score_continuations(
+        &self,
+        length: &Rc<Cell<usize>>,
+        prefix: Vec<u32>,
+        continuations_json: String,
+    ) -> Promise {
+        let lease = self.lease(length);
+        future_to_promise(async move {
+            let mut lease = lease?;
+            let continuations: Vec<Vec<u32>> =
+                serde_json::from_str(&continuations_json).map_err(|e| {
+                    BindingError::invalid_argument(format!("invalid continuations: {e}"))
+                })?;
+            let scores = lease
+                .get()?
+                .score_continuations(&prefix, &continuations)
+                .await
+                .map_err(BindingError::from)?;
+            let out = js_sys::Array::new();
+            for values in scores {
+                out.push(&Float32Array::from(values.as_slice()));
+            }
+            Ok(out.into())
+        })
+    }
+
+    fn shift_context(&self, length: &Rc<Cell<usize>>, keep: usize, drop: usize) -> Promise {
+        let lease = self.lease(length);
+        future_to_promise(async move {
+            let mut lease = lease?;
+            let session = lease.get()?;
+            session
+                .shift_context(keep, drop)
+                .await
+                .map_err(BindingError::from)?;
+            Ok(JsValue::from_f64(session.len() as f64))
         })
     }
 
@@ -669,7 +761,39 @@ struct GenerationSummary {
     prompt_tokens: usize,
     reused_tokens: usize,
     generated_tokens: usize,
+    dropped_tokens: usize,
     length: usize,
+}
+
+/// Prompt tokens run between two calls of the prefill callback.
+const PREFILL_CHUNK: usize = 128;
+
+/// The third argument of the token callback: `undefined`, or
+/// `{ logprob?, topLogprobs?: [id, logprob][], forced? }`.
+fn step_info(step: &Step) -> Result<JsValue, JsValue> {
+    if step.logprob.is_none() && !step.forced {
+        return Ok(JsValue::UNDEFINED);
+    }
+    let info = Object::new();
+    if let Some(logprob) = step.logprob {
+        Reflect::set(
+            &info,
+            &"logprob".into(),
+            &JsValue::from_f64(f64::from(logprob)),
+        )?;
+        let top = js_sys::Array::new();
+        for t in &step.top_logprobs {
+            let pair = js_sys::Array::new();
+            pair.push(&JsValue::from_f64(f64::from(t.token)));
+            pair.push(&JsValue::from_f64(f64::from(t.logprob)));
+            top.push(&pair);
+        }
+        Reflect::set(&info, &"topLogprobs".into(), &top)?;
+    }
+    if step.forced {
+        Reflect::set(&info, &"forced".into(), &JsValue::TRUE)?;
+    }
+    Ok(info.into())
 }
 
 #[wasm_bindgen]
@@ -680,22 +804,82 @@ impl WasmSession {
     /// `repetitionPenalty`, `seed`, `stop`, `templateKwargs`,
     /// `ignoreStopTokens`). Turns already in the cache are not recomputed.
     ///
-    /// `on_delta(text, tokenId)` runs after every token; returning `false`
-    /// (or a promise resolving to `false`) stops the generation. Resolves to
-    /// `{ text, tokens, finishReason, promptTokens, reusedTokens,
-    /// generatedTokens, length }`; `finishReason` is `"stop"`,
-    /// `"stop_string"`, `"length"`, `"context_full"` or `"aborted"`.
-    pub fn chat(&self, messages_json: String, options_json: String, on_delta: Function) -> Promise {
+    /// Generation controls: `presencePenalty`, `frequencyPenalty`,
+    /// `stopTokenIds`, `logprobs` (number of alternatives), `json`, `schema`,
+    /// `thinkingBudget`, `loopDetection`, `contextShift`.
+    ///
+    /// `on_delta(text, tokenId, info)` runs after every token; `info` is
+    /// `undefined` or `{ logprob, topLogprobs: [id, logprob][], forced }`.
+    /// Returning `false` (or a promise resolving to `false`) stops the
+    /// generation before the next token. `on_prefill(done, total)`, when
+    /// given, runs after every piece of the prompt (128 tokens) and may stop
+    /// it the same way. Resolves to `{ text, tokens, finishReason,
+    /// promptTokens, reusedTokens, generatedTokens, droppedTokens, length }`;
+    /// `finishReason` is `"stop"`, `"stop_string"`, `"length"`,
+    /// `"context_full"`, `"loop"` or `"aborted"`.
+    pub fn chat(
+        &self,
+        messages_json: String,
+        options_json: String,
+        on_delta: Function,
+        on_prefill: Option<Function>,
+    ) -> Promise {
         let input = GenerationInput::Chat(messages_json);
-        with_core!(&self.inner, core => core.run_generation(&self.length, input, options_json, on_delta))
+        with_core!(&self.inner, core => core.run_generation(&self.length, input, options_json, on_delta, on_prefill))
     }
 
     /// Completes raw text, without the chat template (`addSpecialTokens`
     /// in the options, default `true`, adds the tokenizer's BOS). Same
     /// callback and result as [`WasmSession::chat`].
-    pub fn generate(&self, prompt: String, options_json: String, on_delta: Function) -> Promise {
+    pub fn generate(
+        &self,
+        prompt: String,
+        options_json: String,
+        on_delta: Function,
+        on_prefill: Option<Function>,
+    ) -> Promise {
         let input = GenerationInput::Text(prompt);
-        with_core!(&self.inner, core => core.run_generation(&self.length, input, options_json, on_delta))
+        with_core!(&self.inner, core => core.run_generation(&self.length, input, options_json, on_delta, on_prefill))
+    }
+
+    /// A new session holding a copy of this one's cache, to continue it in
+    /// several directions without recomputing it. Fails on backends that
+    /// cannot copy caches.
+    pub fn fork(&self) -> Result<WasmSession, JsValue> {
+        let length = Rc::new(Cell::new(self.length.get()));
+        let inner = match &self.inner {
+            SessionInner::Cpu(core) => SessionInner::Cpu(core.fork(&self.length)?),
+            SessionInner::Gpu(core) => SessionInner::Gpu(core.fork(&self.length)?),
+        };
+        Ok(WasmSession { inner, length })
+    }
+
+    /// Log-probabilities of several continuations of one prefix, the prefix
+    /// computed once. `continuations_json` is a JSON array of token-id
+    /// arrays. Resolves to an array of `Float32Array`, one log-probability
+    /// per continuation token; the session then holds the prefix.
+    #[wasm_bindgen(js_name = scoreContinuations)]
+    pub fn score_continuations(&self, prefix: Vec<u32>, continuations_json: String) -> Promise {
+        with_core!(&self.inner, core => core.score_continuations(&self.length, prefix, continuations_json))
+    }
+
+    /// Context shift: drops `drop` cached positions after the first `keep`
+    /// and recomputes the rest. Resolves to the new length.
+    #[wasm_bindgen(js_name = shiftContext)]
+    pub fn shift_context(&self, keep: usize, drop: usize) -> Promise {
+        with_core!(&self.inner, core => core.shift_context(&self.length, keep, drop))
+    }
+
+    /// Positions run through the network since the session was created
+    /// (what prefix reuse and forking save).
+    #[wasm_bindgen(getter)]
+    pub fn computed(&self) -> Result<usize, JsValue> {
+        Ok(with_core!(&self.inner, core => core
+            .slot
+            .borrow()
+            .as_ref()
+            .map(|s| s.state().computed()))
+        .ok_or_else(BindingError::busy)?)
     }
 
     /// Teacher-forced pass: appends `ids` to the cache. `options_json`:

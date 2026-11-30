@@ -19,6 +19,69 @@ const REPLACEMENT: char = '\u{FFFD}';
 #[derive(Clone)]
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
+    /// How vocabulary strings map back to bytes (see
+    /// [`Tokenizer::token_bytes`]).
+    pieces: PieceEncoding,
+}
+
+/// How a vocabulary entry spells its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PieceEncoding {
+    /// GPT-2 byte-level BPE: every byte is one printable character.
+    ByteLevel,
+    /// SentencePiece style: `▁` for spaces, `<0xAB>` byte-fallback tokens.
+    Metaspace,
+    /// Anything else: tokens are decoded one by one.
+    Other,
+}
+
+impl PieceEncoding {
+    /// Reads the `decoder` section of `tokenizer.json`.
+    fn detect(json: &[u8]) -> Self {
+        let Ok(value) = serde_json::from_slice::<Value>(json) else {
+            return Self::Other;
+        };
+        fn types(decoder: &Value, out: &mut Vec<String>) {
+            if let Some(t) = decoder.get("type").and_then(Value::as_str) {
+                out.push(t.to_owned());
+            }
+            if let Some(list) = decoder.get("decoders").and_then(Value::as_array) {
+                for d in list {
+                    types(d, out);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        if let Some(decoder) = value.get("decoder") {
+            types(decoder, &mut found);
+        }
+        if found.iter().any(|t| t == "ByteLevel") {
+            Self::ByteLevel
+        } else if found
+            .iter()
+            .any(|t| t == "Metaspace" || t == "ByteFallback" || t == "Replace")
+        {
+            Self::Metaspace
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The inverse of GPT-2's byte-to-unicode table: printable bytes stand for
+/// themselves, the others for code points from U+0100 in byte order.
+fn byte_level_byte(c: char) -> Option<u8> {
+    let code = c as u32;
+    let printable =
+        (33..=126).contains(&code) || (161..=172).contains(&code) || (174..=255).contains(&code);
+    match code {
+        _ if printable => Some(code as u8),
+        // The 68 other bytes: 0..=32, 127..=160 and 173, in order.
+        256..=288 => Some((code - 256) as u8),
+        289..=322 => Some((code - 289 + 127) as u8),
+        323 => Some(173),
+        _ => None,
+    }
 }
 
 impl std::fmt::Debug for Tokenizer {
@@ -37,7 +100,10 @@ impl Tokenizer {
     /// Loads a tokenizer from the bytes of a `tokenizer.json` file.
     pub fn from_bytes(json: &[u8]) -> Result<Self> {
         let inner = tokenizers::Tokenizer::from_bytes(json).map_err(tokenizer_error)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            pieces: PieceEncoding::detect(json),
+        })
     }
 
     /// Encodes `text`. With `add_special_tokens`, the tokenizer's
@@ -72,6 +138,53 @@ impl Tokenizer {
     /// Number of ids, added tokens included.
     pub fn vocab_size(&self) -> usize {
         self.inner.get_vocab_size(true)
+    }
+
+    /// The bytes token `id` adds to the decoded text, or `None` for special
+    /// tokens (end of sequence, chat markers...), which decode to nothing.
+    /// Byte-level tokens may hold part of a multi-byte UTF-8 character.
+    /// Used by constrained decoding, which checks candidate tokens byte by
+    /// byte.
+    pub fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        let added = self.inner.get_added_tokens_decoder();
+        self.piece_bytes(id, added.get(&id))
+    }
+
+    fn piece_bytes(&self, id: u32, added: Option<&tokenizers::AddedToken>) -> Option<Vec<u8>> {
+        if let Some(added) = added {
+            return (!added.special).then(|| added.content.clone().into_bytes());
+        }
+        let piece = self.inner.id_to_token(id)?;
+        match self.pieces {
+            PieceEncoding::ByteLevel => {
+                if let Some(bytes) = piece
+                    .chars()
+                    .map(byte_level_byte)
+                    .collect::<Option<Vec<u8>>>()
+                {
+                    return Some(bytes);
+                }
+            }
+            PieceEncoding::Metaspace => {
+                if let Some(hex) = piece.strip_prefix("<0x").and_then(|p| p.strip_suffix('>'))
+                    && hex.len() == 2
+                    && let Ok(byte) = u8::from_str_radix(hex, 16)
+                {
+                    return Some(vec![byte]);
+                }
+                return Some(piece.replace('\u{2581}', " ").into_bytes());
+            }
+            PieceEncoding::Other => {}
+        }
+        self.inner.decode(&[id], false).ok().map(String::into_bytes)
+    }
+
+    /// [`Tokenizer::token_bytes`] of every id, `0..vocab_size()`.
+    pub fn vocabulary_bytes(&self) -> Vec<Option<Vec<u8>>> {
+        let added = self.inner.get_added_tokens_decoder();
+        (0..self.vocab_size() as u32)
+            .map(|id| self.piece_bytes(id, added.get(&id)))
+            .collect()
     }
 
     /// The wrapped `tokenizers` object.
@@ -285,6 +398,17 @@ mod tests {
         let mut decoder = IncrementalDecoder::new(false);
         assert_eq!(decoder.push(&tok, 0xf0).unwrap(), "");
         assert_eq!(decoder.flush(&tok).unwrap(), REPLACEMENT.to_string());
+    }
+
+    #[test]
+    fn token_bytes_undo_the_byte_level_table() {
+        let tok = byte_level_tokenizer();
+        for b in 0u32..256 {
+            assert_eq!(tok.token_bytes(b), Some(vec![b as u8]), "byte {b}");
+        }
+        // Special tokens add no text.
+        assert_eq!(tok.token_bytes(256), None);
+        assert_eq!(tok.vocabulary_bytes().len(), 257);
     }
 
     #[test]

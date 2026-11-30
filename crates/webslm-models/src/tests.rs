@@ -11,6 +11,8 @@ use webslm_ops::conformance::random;
 
 use super::*;
 
+mod controls;
+
 const HIDDEN: usize = 64;
 const HEADS: usize = 4;
 const KV_HEADS: usize = 2;

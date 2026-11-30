@@ -1190,6 +1190,30 @@ impl Backend for GpuBackend {
         cache.len = cache.len.min(len);
     }
 
+    fn kv_copy(&self, cache: &GpuKvCache) -> Option<Result<GpuKvCache, GpuError>> {
+        let mut copy = GpuKvCache {
+            width: cache.width,
+            capacity: cache.capacity,
+            allocated: 0,
+            len: 0,
+            keys: None,
+            values: None,
+        };
+        if cache.len > 0 {
+            if let Err(e) = self.kv_reserve(&mut copy, cache.len) {
+                return Some(Err(e));
+            }
+            let bytes = (cache.len * cache.width * 4) as u64;
+            for (src, dst) in [(&cache.keys, &copy.keys), (&cache.values, &copy.values)] {
+                if let (Some(src), Some(dst)) = (src, dst) {
+                    self.rt.copy_buffer(src.buffer(), dst.buffer(), bytes);
+                }
+            }
+            copy.len = cache.len;
+        }
+        Some(Ok(copy))
+    }
+
     fn kv_append(
         &self,
         cache: &mut GpuKvCache,
@@ -1360,6 +1384,18 @@ impl Backend for GpuBackend {
                 .rt
                 .upload_pooled(&vec![0u8; (kernel - 1) * channels * 4])?,
         })
+    }
+
+    fn conv_copy(&self, state: &GpuConvState) -> Option<Result<GpuConvState, GpuError>> {
+        let bytes = ((state.kernel - 1) * state.channels * 4) as u64;
+        let history = self.rt.alloc(bytes.max(4));
+        self.rt
+            .copy_buffer(state.history.buffer(), history.buffer(), bytes);
+        Some(Ok(GpuConvState {
+            channels: state.channels,
+            kernel: state.kernel,
+            history,
+        }))
     }
 
     fn conv_reset(&self, state: &mut GpuConvState) {

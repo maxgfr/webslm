@@ -47,6 +47,36 @@ export interface PromptOptions {
   readonly stop?: readonly string[];
   /** Seed of the sampler, for reproducible sampling at a temperature above 0. */
   readonly seed?: number;
+  /** Sampling: keep the k most likely tokens (0 disables). */
+  readonly topK?: number;
+  /** Sampling: nucleus threshold (1 disables). */
+  readonly topP?: number;
+  /** Sampling: drop tokens less likely than this fraction of the best one. */
+  readonly minP?: number;
+  /** Penalty on tokens already in the context (1 disables). */
+  readonly repetitionPenalty?: number;
+  /** Penalty on tokens already generated, once each (0 disables). */
+  readonly presencePenalty?: number;
+  /** Penalty on tokens already generated, per occurrence (0 disables). */
+  readonly frequencyPenalty?: number;
+  /**
+   * Answer with a JSON object (constrained decoding); parse it with
+   * `JSON.parse`. See also `schema`.
+   */
+  readonly json?: boolean;
+  /** Answer with JSON following this JSON schema (supported subset: see `GenerateOptions.schema`). */
+  readonly schema?: Readonly<Record<string, unknown>> | boolean;
+  /** Most tokens of reasoning before the model must answer (models that think, like Qwen3). */
+  readonly thinkingBudget?: number;
+  /** Stop when the answer starts repeating itself. */
+  readonly loopDetection?: boolean;
+  /**
+   * When the context is full, drop the oldest turns (keeping the system
+   * prompt) instead of stopping: long chats keep going.
+   */
+  readonly contextShift?: boolean;
+  /** Extra chat template variables, passed as is (`think` sets `enable_thinking`). */
+  readonly templateKwargs?: Readonly<Record<string, unknown>>;
   /** Aborts the generation: `ask` then rejects with a `WebslmError` whose code is `"ABORTED"`. */
   readonly signal?: AbortSignal;
   /** Called with each piece of the answer as it is generated (reasoning excluded). */
@@ -530,9 +560,8 @@ class LLMImpl implements LLM {
           options.temperature ?? this.model.info().generationConfig.temperature ?? DEFAULT_TEMPERATURE,
         ...(options.seed === undefined ? {} : { seed: options.seed }),
         ...(options.stop === undefined ? {} : { stop: options.stop }),
-        ...(options.think !== undefined && traits.thinkingSwitch
-          ? { templateKwargs: { enable_thinking: options.think } }
-          : {}),
+        ...passThrough(options),
+        ...templateKwargs(options, traits.thinkingSwitch),
         signal,
         onDelta: (piece) => splitter.push(piece),
       };
@@ -571,6 +600,35 @@ class LLMImpl implements LLM {
     })();
     return this.#traits;
   }
+}
+
+/** Generation options the simple API passes through unchanged. */
+function passThrough(options: PromptOptions): CompletionOptions {
+  const keys = [
+    "topK",
+    "topP",
+    "minP",
+    "repetitionPenalty",
+    "presencePenalty",
+    "frequencyPenalty",
+    "json",
+    "schema",
+    "thinkingBudget",
+    "loopDetection",
+    "contextShift",
+  ] as const;
+  const out: Record<string, unknown> = {};
+  for (const key of keys) if (options[key] !== undefined) out[key] = options[key];
+  return out as CompletionOptions;
+}
+
+/** `templateKwargs`, with `think` as `enable_thinking` when the template has that switch. */
+function templateKwargs(options: PromptOptions, thinkingSwitch: boolean): CompletionOptions {
+  const kwargs = {
+    ...options.templateKwargs,
+    ...(options.think !== undefined && thinkingSwitch ? { enable_thinking: options.think } : {}),
+  };
+  return Object.keys(kwargs).length === 0 ? {} : { templateKwargs: kwargs };
 }
 
 function checkText(value: unknown, name: string): void {

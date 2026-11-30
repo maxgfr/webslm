@@ -5,8 +5,13 @@
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use webslm_core::{ChatMessage, GenerationConfig, SamplingParams, WeightFormat};
-use webslm_models::{ForwardOptions, GenerateOptions, LoadOptions, Logits};
+use std::sync::Arc;
+
+use webslm_core::{ChatMessage, GenerationConfig, JsonGrammar, SamplingParams, WeightFormat};
+use webslm_models::{
+    ContextShift, ForwardOptions, GenerateOptions, LoadOptions, Logits, LoopDetection,
+    ThinkingBudget,
+};
 
 use crate::error::BindingError;
 
@@ -129,7 +134,31 @@ pub struct GenerateOptionsJs {
     /// Raw completions only: let the tokenizer add its special tokens
     /// (BOS...). Defaults to `true`.
     pub add_special_tokens: Option<bool>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    /// Token ids that end the generation, besides the checkpoint's.
+    #[serde(default)]
+    pub stop_token_ids: Vec<u32>,
+    /// Per-token log-probabilities, with this many alternatives (`0`: the
+    /// chosen token only).
+    pub logprobs: Option<usize>,
+    /// Answer with a JSON object.
+    #[serde(default)]
+    pub json: bool,
+    /// Answer with JSON following this JSON schema (supported subset).
+    pub schema: Option<Value>,
+    /// Most tokens of a reasoning block (`<think>`) before it is closed.
+    pub thinking_budget: Option<usize>,
+    /// Stop when the output repeats itself.
+    #[serde(default)]
+    pub loop_detection: bool,
+    /// `true`, or `{ keep: n }`: when the context is full, drop the oldest
+    /// tokens (keeping the first `keep`, by default the system prompt).
+    pub context_shift: Option<Value>,
 }
+
+/// Most alternatives per token `logprobs` may ask for.
+pub const MAX_TOP_LOGPROBS: usize = 20;
 
 /// Default number of new tokens.
 pub const DEFAULT_MAX_TOKENS: usize = 512;
@@ -168,6 +197,17 @@ impl GenerateOptionsJs {
         if let Some(r) = self.repetition_penalty {
             params.repetition_penalty = r;
         }
+        if let Some(p) = self.presence_penalty {
+            params.presence_penalty = p;
+        }
+        if let Some(p) = self.frequency_penalty {
+            params.frequency_penalty = p;
+        }
+        if !params.presence_penalty.is_finite() || !params.frequency_penalty.is_finite() {
+            return Err(BindingError::invalid_argument(
+                "presencePenalty and frequencyPenalty must be finite",
+            ));
+        }
         params.seed = self.seed;
         let finite = [
             params.temperature,
@@ -199,12 +239,49 @@ impl GenerateOptionsJs {
         &self,
         defaults: &GenerationConfig,
     ) -> Result<GenerateOptions, BindingError> {
+        if self.logprobs.is_some_and(|n| n > MAX_TOP_LOGPROBS) {
+            return Err(BindingError::invalid_argument(format!(
+                "logprobs asks for at most {MAX_TOP_LOGPROBS} alternatives"
+            )));
+        }
+        let json = match (&self.schema, self.json) {
+            (Some(schema), _) => {
+                Some(Arc::new(JsonGrammar::from_schema(schema).map_err(|e| {
+                    BindingError::invalid_argument(e.to_string())
+                })?))
+            }
+            (None, true) => Some(Arc::new(JsonGrammar::any_object())),
+            (None, false) => None,
+        };
+        let context_shift = match &self.context_shift {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+            Some(Value::Bool(true)) => Some(ContextShift::default()),
+            Some(Value::Object(o)) => match o.get("keep") {
+                None | Some(Value::Null) => Some(ContextShift::default()),
+                Some(keep) => Some(ContextShift {
+                    keep: Some(keep.as_u64().ok_or_else(|| {
+                        BindingError::invalid_argument("contextShift.keep must be a count")
+                    })? as usize),
+                }),
+            },
+            Some(other) => {
+                return Err(BindingError::invalid_argument(format!(
+                    "contextShift must be a boolean or {{ keep }}, got {other}"
+                )));
+            }
+        };
         Ok(GenerateOptions {
             max_new_tokens: self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             sampling: self.sampling(defaults)?,
             stop: self.stop.clone(),
+            stop_tokens: self.stop_token_ids.clone(),
             template_kwargs: self.template_kwargs.clone(),
             ignore_stop_tokens: self.ignore_stop_tokens,
+            logprobs: self.logprobs,
+            json,
+            thinking_budget: self.thinking_budget.map(ThinkingBudget::new),
+            loop_detection: self.loop_detection.then(LoopDetection::default),
+            context_shift,
         })
     }
 }
@@ -350,6 +427,49 @@ mod tests {
         assert!(g.sampling.is_greedy());
         assert_eq!(g.sampling.seed, Some(7));
         assert_eq!(g.max_new_tokens, 3);
+    }
+
+    #[test]
+    fn generation_controls() {
+        let defaults = GenerationConfig::default();
+        let o = GenerateOptionsJs::parse(
+            r#"{"presencePenalty":0.5,"frequencyPenalty":0.25,"stopTokenIds":[3],"logprobs":2,
+                "json":true,"thinkingBudget":64,"loopDetection":true,"contextShift":{"keep":10}}"#,
+        )
+        .unwrap()
+        .to_generate_options(&defaults)
+        .unwrap();
+        assert_eq!(o.sampling.presence_penalty, 0.5);
+        assert_eq!(o.sampling.frequency_penalty, 0.25);
+        assert_eq!(o.stop_tokens, [3]);
+        assert_eq!(o.logprobs, Some(2));
+        assert_eq!(*o.json.unwrap(), JsonGrammar::any_object());
+        assert_eq!(o.thinking_budget.unwrap().max_tokens, 64);
+        assert!(o.loop_detection.is_some());
+        assert_eq!(o.context_shift, Some(ContextShift { keep: Some(10) }));
+
+        let o = GenerateOptionsJs::parse(
+            r#"{"schema":{"type":"object","properties":{"a":{"type":"string"}}},"contextShift":true}"#,
+        )
+        .unwrap()
+        .to_generate_options(&defaults)
+        .unwrap();
+        assert!(o.json.is_some());
+        assert_eq!(o.context_shift, Some(ContextShift { keep: None }));
+        let plain = GenerateOptionsJs::parse("{}")
+            .unwrap()
+            .to_generate_options(&defaults)
+            .unwrap();
+        assert!(plain.json.is_none() && plain.logprobs.is_none() && plain.context_shift.is_none());
+
+        for bad in [
+            r#"{"schema":{"type":"string","format":"email"}}"#,
+            r#"{"logprobs":21}"#,
+            r#"{"contextShift":"yes"}"#,
+        ] {
+            let o = GenerateOptionsJs::parse(bad).unwrap();
+            assert!(o.to_generate_options(&defaults).is_err(), "{bad}");
+        }
     }
 
     #[test]

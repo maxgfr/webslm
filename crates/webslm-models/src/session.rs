@@ -11,25 +11,43 @@
 //! text it completes. Timing is left to the caller (`std::time::Instant`
 //! does not exist on `wasm32-unknown-unknown`).
 //!
+//! [`GenerateOptions`] carries the generation controls: stop strings
+//! (matched on the decoded text across token boundaries, never emitted even
+//! in part) and stop token ids, sampling with penalties and a seed,
+//! per-token log-probabilities, JSON output ([`JsonGrammar`]), a thinking
+//! budget, loop detection and context shifting. [`Generation`] adds forced
+//! tokens and custom [`LogitsProcessor`]s, and runs long prompts in pieces
+//! ([`Generation::prefill`]).
+//!
 //! For callers that pick tokens themselves (scoring, constrained or
 //! speculative decoding, external memories), [`Session::score`] and
 //! [`Session::step`] run teacher-forced passes and return per-position
 //! logits and hidden states, and [`Session::truncate`] /
-//! [`Session::reset`] manage the cache.
+//! [`Session::reset`] manage the cache. [`Session::fork`],
+//! [`Session::snapshot`] and [`Session::score_continuations`] reuse one
+//! computed prefix for several continuations.
 
+use std::cell::OnceCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use webslm_core::checkpoint::Checkpoint;
+use webslm_core::sampling::{logsumexp, top_logprobs};
 use webslm_core::source::read_optional;
 use webslm_core::{
-    ChatMessage, ChatTemplate, FileRecord, GenerationConfig, IncrementalDecoder, ModelConfig,
-    RecordingSource, RenderOptions, Sampler, SamplingParams, Tokenizer, WeightSource,
+    ChatMessage, ChatTemplate, FileRecord, GenerationConfig, IncrementalDecoder, JsonGrammar,
+    JsonMatcher, ModelConfig, RecordingSource, RenderOptions, Sampler, SamplingParams,
+    TokenLogprob, TokenTable, Tokenizer, WeightSource,
 };
 use webslm_ops::Backend;
 
+use crate::controls::{
+    ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget, ThinkingTracker,
+};
 use crate::error::{ModelError, Result, backend};
-use crate::text::{ForwardOptions, ForwardOutput, LoadOptions, State, TextModel};
+use crate::text::{ForwardOptions, ForwardOutput, LoadOptions, Logits, State, TextModel};
 
 /// A checkpoint ready to generate: weights, tokenizer, chat template and stop
 /// tokens.
@@ -50,6 +68,8 @@ pub struct LanguageModel<B: Backend> {
     /// (configs, tokenizer, template). Safetensors files are read by ranges;
     /// their hash is not computed yet.
     pub files: Vec<FileRecord>,
+    /// The bytes of every token, built on first use by constrained decoding.
+    token_table: OnceCell<TokenTable>,
 }
 
 fn json_file(bytes: &[u8], file: &str) -> Result<Value> {
@@ -126,6 +146,7 @@ impl<B: Backend> LanguageModel<B> {
             generation_config,
             config,
             files: source.records(),
+            token_table: OnceCell::new(),
         })
     }
 
@@ -152,22 +173,80 @@ impl<B: Backend> LanguageModel<B> {
     pub fn is_stop_token(&self, id: u32) -> bool {
         self.stop_tokens.binary_search(&id).is_ok()
     }
+
+    /// The bytes of every token, for constrained decoding (built once, on
+    /// first use).
+    pub fn token_table(&self) -> &TokenTable {
+        self.token_table
+            .get_or_init(|| TokenTable::new(self.tokenizer.vocabulary_bytes()))
+    }
+
+    /// Number of leading prompt tokens taken by the system message of
+    /// `messages` (`0` without one, or when the template cannot render it
+    /// alone).
+    fn system_prompt_tokens(
+        &self,
+        messages: &[ChatMessage],
+        kwargs: &Map<String, Value>,
+        prompt: &[u32],
+    ) -> usize {
+        let (Some(template), Some(first)) = (&self.chat_template, messages.first()) else {
+            return 0;
+        };
+        if first.role != "system" {
+            return 0;
+        }
+        let options = RenderOptions {
+            add_generation_prompt: false,
+            kwargs: kwargs.clone(),
+            now_unix_secs: None,
+        };
+        let Ok(text) = template.render(std::slice::from_ref(first), &options) else {
+            return 0;
+        };
+        let Ok(ids) = self.tokenizer.encode(&text, false) else {
+            return 0;
+        };
+        ids.iter().zip(prompt).take_while(|(a, b)| a == b).count()
+    }
 }
 
 /// Options of a generation.
 #[derive(Debug, Clone)]
 pub struct GenerateOptions {
-    /// Largest number of tokens to generate.
+    /// Largest number of tokens to generate (forced tokens included).
     pub max_new_tokens: usize,
     /// How tokens are picked.
     pub sampling: SamplingParams,
-    /// Strings that end generation; they are not included in the output.
+    /// Strings that end generation; they are not included in the output,
+    /// and text that could be the start of one is held back until it no
+    /// longer can.
     pub stop: Vec<String>,
+    /// Token ids that end generation, on top of the checkpoint's own stop
+    /// tokens (left out of the text like them). They apply even with
+    /// `ignore_stop_tokens`.
+    pub stop_tokens: Vec<u32>,
     /// Extra chat template variables (e.g. `enable_thinking`).
     pub template_kwargs: Map<String, Value>,
-    /// Keep going past stop tokens (used to compare with reference
-    /// implementations).
+    /// Keep going past the checkpoint's stop tokens (used to compare with
+    /// reference implementations).
     pub ignore_stop_tokens: bool,
+    /// Per-token log-probabilities: `None` for none, `Some(n)` for the
+    /// chosen token's and those of the `n` most likely tokens
+    /// ([`Step::logprob`], [`Step::top_logprobs`]).
+    pub logprobs: Option<usize>,
+    /// Constrain the output to JSON documents of this grammar (see
+    /// [`JsonGrammar`]). A reasoning block (`<think>…</think>`) before the
+    /// document, opened by the prompt or by the first token, is left
+    /// unconstrained. Generation ends as soon as the
+    /// document is closed ([`FinishReason::Complete`]).
+    pub json: Option<Arc<JsonGrammar>>,
+    /// Cap on the tokens of a reasoning block.
+    pub thinking_budget: Option<ThinkingBudget>,
+    /// Stop when the output repeats itself ([`FinishReason::Loop`]).
+    pub loop_detection: Option<LoopDetection>,
+    /// Drop the oldest tokens when the context is full instead of stopping.
+    pub context_shift: Option<ContextShift>,
 }
 
 impl Default for GenerateOptions {
@@ -176,8 +255,14 @@ impl Default for GenerateOptions {
             max_new_tokens: 256,
             sampling: SamplingParams::greedy(),
             stop: Vec::new(),
+            stop_tokens: Vec::new(),
             template_kwargs: Map::new(),
             ignore_stop_tokens: false,
+            logprobs: None,
+            json: None,
+            thinking_budget: None,
+            loop_detection: None,
+            context_shift: None,
         }
     }
 }
@@ -193,12 +278,19 @@ pub enum FinishReason {
     MaxTokens,
     /// The state is full.
     ContextFull,
+    /// The JSON document of [`GenerateOptions::json`] is complete.
+    Complete,
+    /// The output repeated itself ([`GenerateOptions::loop_detection`]).
+    Loop,
+    /// The caller stopped the generation ([`Generation::abort`], or a
+    /// callback of [`Session::generate_with`]).
+    Aborted,
 }
 
 /// One generated token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step {
-    /// The sampled id.
+    /// The id, sampled or forced.
     pub token: u32,
     /// Text completed by this token (may be empty while a multi-byte
     /// character is incomplete, or held back while it may start a stop
@@ -206,6 +298,15 @@ pub struct Step {
     pub text: String,
     /// Set on the last step.
     pub finish: Option<FinishReason>,
+    /// Log-probability of `token` under the model's distribution (before
+    /// penalties, temperature and constraints), when
+    /// [`GenerateOptions::logprobs`] asks for it.
+    pub logprob: Option<f32>,
+    /// The most likely tokens at this position, most likely first.
+    pub top_logprobs: Vec<TokenLogprob>,
+    /// Whether the token was forced (thinking budget,
+    /// [`Generation::force_tokens`]) rather than sampled.
+    pub forced: bool,
 }
 
 /// Token counts of a generation.
@@ -217,6 +318,20 @@ pub struct GenerationStats {
     pub reused_tokens: usize,
     /// Tokens generated.
     pub generated_tokens: usize,
+    /// Tokens dropped by context shifting ([`GenerateOptions::context_shift`]).
+    pub dropped_tokens: usize,
+}
+
+/// A copy of a session's state, taken by [`Session::snapshot`].
+pub struct Snapshot<B: Backend> {
+    state: State<B>,
+}
+
+impl<B: Backend> Snapshot<B> {
+    /// The tokens the snapshot holds.
+    pub fn tokens(&self) -> &[u32] {
+        self.state.tokens()
+    }
 }
 
 /// A conversation with a model.
@@ -271,6 +386,61 @@ impl<B: Backend> Session<B> {
         }
     }
 
+    /// A new session holding a copy of this one's cache: both continue
+    /// independently from the same computed prefix. Fails on backends that
+    /// cannot copy caches.
+    pub fn fork(&self) -> Result<Self> {
+        Ok(Self {
+            model: Rc::clone(&self.model),
+            state: self.model.model.copy_state(&self.state)?,
+        })
+    }
+
+    /// A copy of the cache, to [`restore`](Session::restore) later.
+    pub fn snapshot(&self) -> Result<Snapshot<B>> {
+        Ok(Snapshot {
+            state: self.model.model.copy_state(&self.state)?,
+        })
+    }
+
+    /// Puts back the cache of a [`Snapshot`] (which stays usable).
+    pub fn restore(&mut self, snapshot: &Snapshot<B>) -> Result<()> {
+        let computed = self.state.computed();
+        self.state = self.model.model.copy_state(&snapshot.state)?;
+        self.state.set_computed(computed);
+        Ok(())
+    }
+
+    /// Context shift: drops `drop` cached positions after the first `keep`
+    /// and recomputes the ones after them, so the cache holds
+    /// `len - drop` positions (the kept start, then the most recent tokens).
+    /// Attention models rewind to `keep` and recompute the rest; models
+    /// with recurrent layers recompute everything.
+    pub async fn shift_context(&mut self, keep: usize, drop: usize) -> Result<()> {
+        let tokens = self.state.tokens().to_vec();
+        let keep = keep.min(tokens.len());
+        let drop = drop.min(tokens.len() - keep);
+        if drop == 0 {
+            return Ok(());
+        }
+        let mut kept = tokens[..keep].to_vec();
+        kept.extend_from_slice(&tokens[keep + drop..]);
+        let start = if self.model.model.truncate_state(&mut self.state, keep) {
+            keep
+        } else {
+            self.reset();
+            0
+        };
+        if kept.len() > start {
+            let options = ForwardOptions {
+                logits: Logits::None,
+                hidden_states: Vec::new(),
+            };
+            self.score(&kept[start..], &options).await?;
+        }
+        Ok(())
+    }
+
     /// Teacher-forced pass: appends `ids` to the cache and returns what
     /// `options` asks for (logits of every position or the last one, hidden
     /// states after chosen layers).
@@ -288,6 +458,96 @@ impl<B: Backend> Session<B> {
         self.score(&[id], options).await
     }
 
+    /// Log-probabilities of several continuations of one prefix: entry `i`
+    /// holds, for each token of `continuations[i]`, its log-probability
+    /// given the prefix and the tokens before it.
+    ///
+    /// The prefix runs through the model once (not at all, but for its last
+    /// token, when the cache already holds it); each continuation then runs
+    /// from the cached prefix, which is restored after it (rewinding
+    /// attention caches, or from a copy for models with recurrent layers).
+    /// The session ends up holding the prefix.
+    pub async fn score_continuations(
+        &mut self,
+        prefix: &[u32],
+        continuations: &[Vec<u32>],
+    ) -> Result<Vec<Vec<f32>>> {
+        if prefix.is_empty() {
+            return Err(ModelError::State("the prefix is empty".to_owned()));
+        }
+        let longest = continuations.iter().map(Vec::len).max().unwrap_or(0);
+        let capacity = self.state.capacity();
+        if prefix.len() + longest.saturating_sub(1) > capacity {
+            return Err(ModelError::State(format!(
+                "the prefix and the longest continuation need {} positions; the context holds {capacity}",
+                prefix.len() + longest.saturating_sub(1)
+            )));
+        }
+        let model = Rc::clone(&self.model);
+        let start = reuse_prefix(&model.model, &mut self.state, prefix);
+        let last = model
+            .model
+            .forward_with(
+                &mut self.state,
+                &prefix[start..],
+                start,
+                &ForwardOptions::default(),
+            )
+            .await?
+            .logits
+            .unwrap_or_default();
+        let first_lse = logsumexp(&last);
+        let snapshot = if model.model.has_recurrent_state() {
+            Some(model.model.copy_state(&self.state)?)
+        } else {
+            None
+        };
+        let vocab = model.model.vocab_size();
+        let logprob = |row: &[f32], lse: f32, id: u32| {
+            row.get(id as usize).map_or(f32::NEG_INFINITY, |&v| v - lse)
+        };
+        let mut scores = Vec::with_capacity(continuations.len());
+        for continuation in continuations {
+            let Some(&first) = continuation.first() else {
+                scores.push(Vec::new());
+                continue;
+            };
+            let mut values = vec![logprob(&last, first_lse, first)];
+            if continuation.len() > 1 {
+                let all = ForwardOptions {
+                    logits: Logits::All,
+                    hidden_states: Vec::new(),
+                };
+                let out = model
+                    .model
+                    .forward_with(
+                        &mut self.state,
+                        &continuation[..continuation.len() - 1],
+                        prefix.len(),
+                        &all,
+                    )
+                    .await?
+                    .logits
+                    .unwrap_or_default();
+                for (row, &id) in out.chunks_exact(vocab).zip(&continuation[1..]) {
+                    values.push(logprob(row, logsumexp(row), id));
+                }
+                match &snapshot {
+                    Some(snapshot) => {
+                        let computed = self.state.computed();
+                        self.state = model.model.copy_state(snapshot)?;
+                        self.state.set_computed(computed);
+                    }
+                    None => {
+                        model.model.truncate_state(&mut self.state, prefix.len());
+                    }
+                }
+            }
+            scores.push(values);
+        }
+        Ok(scores)
+    }
+
     /// Starts answering a conversation (the last message is usually from the
     /// user). Earlier turns already in the cache are not recomputed.
     pub fn chat(
@@ -297,7 +557,15 @@ impl<B: Backend> Session<B> {
     ) -> Result<Generation<'_, B>> {
         let prompt = self.model.render_chat(messages, &options.template_kwargs)?;
         let ids = self.model.tokenizer.encode(&prompt, false)?;
-        self.tokens(ids, options)
+        let keep = match options.context_shift {
+            Some(ContextShift { keep: Some(keep) }) => keep,
+            Some(ContextShift { keep: None }) => {
+                self.model
+                    .system_prompt_tokens(messages, &options.template_kwargs, &ids)
+            }
+            None => 0,
+        };
+        self.start(ids, options, keep)
     }
 
     /// Starts a plain completion of `text`.
@@ -313,17 +581,63 @@ impl<B: Backend> Session<B> {
 
     /// Starts generating after the prompt `ids`.
     pub fn tokens(&mut self, ids: Vec<u32>, options: GenerateOptions) -> Result<Generation<'_, B>> {
+        let keep = options.context_shift.and_then(|s| s.keep).unwrap_or(0);
+        self.start(ids, options, keep)
+    }
+
+    fn start(
+        &mut self,
+        ids: Vec<u32>,
+        options: GenerateOptions,
+        shift_keep: usize,
+    ) -> Result<Generation<'_, B>> {
         if ids.is_empty() {
             return Err(ModelError::State("empty prompt".to_owned()));
         }
+        let model = Rc::clone(&self.model);
         let sampler = Sampler::new(options.sampling.clone());
         let stats = GenerationStats {
             prompt_tokens: ids.len(),
             ..GenerationStats::default()
         };
+        // Reasoning blocks are tracked for the budget, and to leave them out
+        // of a JSON constraint (for models that know `<think>`).
+        let thinking = match &options.thinking_budget {
+            Some(budget) => Some((
+                budget.open.clone(),
+                budget.close.clone(),
+                Some(budget.max_tokens),
+            )),
+            None if options.json.is_some() && model.tokenizer.token_to_id("<think>").is_some() => {
+                Some(("<think>".to_owned(), "</think>".to_owned(), None))
+            }
+            None => None,
+        };
+        let (thinking, think_open) = match thinking {
+            Some((open, close, budget)) => {
+                let tail = &ids[ids.len().saturating_sub(16)..];
+                let tail = model.tokenizer.decode(tail, false)?;
+                // A single-token open tag may start a JSON-constrained output.
+                let open_ids = model.tokenizer.encode(&open, false)?;
+                let open_id = match open_ids[..] {
+                    [id] => Some(id),
+                    _ => None,
+                };
+                (
+                    Some(ThinkingTracker::new(&open, &close, budget, &tail)),
+                    open_id,
+                )
+            }
+            None => (None, None),
+        };
+        let json = options
+            .json
+            .as_ref()
+            .map(|grammar| JsonMatcher::new(Arc::clone(grammar)));
         Ok(Generation {
             session: self,
             prompt: Some(ids),
+            prefilled: None,
             last: None,
             sampler,
             decoder: IncrementalDecoder::new(true),
@@ -332,6 +646,14 @@ impl<B: Backend> Session<B> {
             options,
             stats,
             finish: None,
+            generated: Vec::new(),
+            forced: VecDeque::new(),
+            processors: Vec::new(),
+            json,
+            allowed: Vec::new(),
+            thinking,
+            think_open,
+            shift_keep,
         })
     }
 
@@ -343,14 +665,34 @@ impl<B: Backend> Session<B> {
         options: GenerateOptions,
         mut on_text: impl FnMut(&str),
     ) -> Result<GenerationOutput> {
+        self.generate_with(messages, options, |step| {
+            if !step.text.is_empty() {
+                on_text(&step.text);
+            }
+            true
+        })
+        .await
+    }
+
+    /// Answers a conversation, calling `on_step` with every token (its id,
+    /// text, log-probabilities...). `on_step` returning `false` stops the
+    /// generation there ([`FinishReason::Aborted`]): no further token is
+    /// computed.
+    pub async fn generate_with(
+        &mut self,
+        messages: &[ChatMessage],
+        options: GenerateOptions,
+        mut on_step: impl FnMut(&Step) -> bool,
+    ) -> Result<GenerationOutput> {
         let mut generation = self.chat(messages, options)?;
         let mut tokens = Vec::new();
         let mut text = String::new();
         while let Some(step) = generation.next().await? {
             tokens.push(step.token);
-            if !step.text.is_empty() {
-                on_text(&step.text);
-                text.push_str(&step.text);
+            text.push_str(&step.text);
+            if !on_step(&step) && step.finish.is_none() {
+                text.push_str(&generation.abort());
+                break;
             }
         }
         Ok(GenerationOutput {
@@ -375,11 +717,21 @@ pub struct GenerationOutput {
     pub stats: GenerationStats,
 }
 
+/// The token picked at one step.
+struct Picked {
+    token: u32,
+    logprob: Option<f32>,
+    top_logprobs: Vec<TokenLogprob>,
+    forced: bool,
+}
+
 /// An in-progress generation; see [`Generation::next`].
 pub struct Generation<'s, B: Backend> {
     session: &'s mut Session<B>,
-    /// Prompt not yet fed (until the first step).
+    /// Prompt not yet fully fed (until the first step).
     prompt: Option<Vec<u32>>,
+    /// Prompt positions in the state, once the cached prefix was reused.
+    prefilled: Option<usize>,
     /// Last sampled token, fed at the next step.
     last: Option<u32>,
     sampler: Sampler,
@@ -391,6 +743,19 @@ pub struct Generation<'s, B: Backend> {
     options: GenerateOptions,
     stats: GenerationStats,
     finish: Option<FinishReason>,
+    /// The tokens of this generation.
+    generated: Vec<u32>,
+    /// Tokens to emit next instead of sampling.
+    forced: VecDeque<u32>,
+    processors: Vec<Box<dyn LogitsProcessor>>,
+    json: Option<JsonMatcher>,
+    /// Scratch mask of the JSON constraint.
+    allowed: Vec<bool>,
+    thinking: Option<ThinkingTracker>,
+    /// The token opening a reasoning block, when it is a single token.
+    think_open: Option<u32>,
+    /// Leading positions context shifting keeps.
+    shift_keep: usize,
 }
 
 impl<B: Backend> Generation<'_, B> {
@@ -404,7 +769,101 @@ impl<B: Backend> Generation<'_, B> {
         self.stats
     }
 
-    /// Runs the model once and samples the next token. Returns `None` after
+    /// The tokens generated so far.
+    pub fn generated(&self) -> &[u32] {
+        &self.generated
+    }
+
+    /// Adds a processor run on the logits of every sampled token.
+    pub fn add_logits_processor(&mut self, processor: impl LogitsProcessor + 'static) {
+        self.processors.push(Box::new(processor));
+    }
+
+    /// Makes the next steps emit `ids`, in order, instead of sampling (they
+    /// count towards [`GenerateOptions::max_new_tokens`]).
+    pub fn force_tokens(&mut self, ids: &[u32]) {
+        self.forced.extend(ids);
+    }
+
+    /// [`Generation::force_tokens`] of the tokens of `text`.
+    pub fn force_text(&mut self, text: &str) -> Result<()> {
+        let ids = self.session.model.tokenizer.encode(text, false)?;
+        self.force_tokens(&ids);
+        Ok(())
+    }
+
+    /// Stops the generation ([`FinishReason::Aborted`]) and returns the
+    /// text still held back (incomplete characters, a possible start of a
+    /// stop string that will now never complete).
+    pub fn abort(&mut self) -> String {
+        if self.finish.is_some() {
+            return String::new();
+        }
+        self.finish = Some(FinishReason::Aborted);
+        self.flush().unwrap_or_default()
+    }
+
+    /// Checks the prompt against the context and reuses the cached prefix,
+    /// once. Returns the prompt positions already in the state, or `None`
+    /// when the prompt cannot fit.
+    fn prepare(&mut self) -> Result<Option<usize>> {
+        if let Some(done) = self.prefilled {
+            return Ok(Some(done));
+        }
+        let Some(prompt) = self.prompt.as_mut() else {
+            return Ok(None);
+        };
+        let state = &mut self.session.state;
+        let capacity = state.capacity();
+        if prompt.len() > capacity {
+            let keep = self.shift_keep;
+            // Keep the start, and the end of the prompt up to half of the
+            // room left, so that there is space to answer.
+            let target = keep + capacity.saturating_sub(keep) / 2;
+            if self.options.context_shift.is_none() || keep + 1 >= target {
+                return Ok(None);
+            }
+            let dropped = prompt.len() - target;
+            prompt.drain(keep..keep + dropped);
+            self.stats.dropped_tokens += dropped;
+        }
+        let start = reuse_prefix(&self.session.model.model, state, prompt);
+        self.stats.reused_tokens = start;
+        self.prefilled = Some(start);
+        Ok(Some(start))
+    }
+
+    /// Runs up to `max_tokens` more prompt tokens through the model, so that
+    /// a long prompt can be processed in pieces (to report progress, or to
+    /// check for cancellation in between). Returns the prompt positions
+    /// done and the prompt length. The last prompt position is left to
+    /// [`Generation::next`], which needs its logits; calling `next` directly
+    /// runs the whole prompt at once.
+    pub async fn prefill(&mut self, max_tokens: usize) -> Result<(usize, usize)> {
+        let Some(done) = self.prepare()? else {
+            let total = self.prompt.as_ref().map_or(0, Vec::len);
+            return Ok((total, total));
+        };
+        let Some(prompt) = &self.prompt else {
+            return Ok((done, done));
+        };
+        let end = (done + max_tokens).min(prompt.len() - 1);
+        if end > done {
+            let options = ForwardOptions {
+                logits: Logits::None,
+                hidden_states: Vec::new(),
+            };
+            let model = Rc::clone(&self.session.model);
+            model
+                .model
+                .forward_with(&mut self.session.state, &prompt[done..end], done, &options)
+                .await?;
+            self.prefilled = Some(end);
+        }
+        Ok((end.max(done), prompt.len()))
+    }
+
+    /// Runs the model once and picks the next token. Returns `None` after
     /// the step that carried a [`Step::finish`] reason.
     pub async fn next(&mut self) -> Result<Option<Step>> {
         if self.finish.is_some() || self.options.max_new_tokens == 0 {
@@ -412,88 +871,241 @@ impl<B: Backend> Generation<'_, B> {
             return Ok(None);
         }
         let model = Rc::clone(&self.session.model);
-        let state = &mut self.session.state;
-        let logits = if let Some(prompt) = self.prompt.take() {
-            if prompt.len() > state.capacity() {
+        let logits = if self.prompt.is_some() {
+            let Some(done) = self.prepare()? else {
                 self.finish = Some(FinishReason::ContextFull);
                 return Ok(None);
-            }
-            let start = reuse_prefix(&model.model, state, &prompt);
-            self.stats.reused_tokens = start;
-            model.model.forward_tensor(state, &prompt[start..], start)?
+            };
+            let prompt = self.prompt.take().unwrap_or_default();
+            model
+                .model
+                .forward_tensor(&mut self.session.state, &prompt[done..], done)?
         } else {
             let token = self
                 .last
                 .ok_or_else(|| ModelError::State("generation has no pending token".to_owned()))?;
-            if state.len() >= state.capacity() {
-                // `token` was already returned; there is nothing left to run.
-                self.finish = Some(FinishReason::ContextFull);
-                return Ok(None);
+            let len = self.session.state.len();
+            if len >= self.session.state.capacity() {
+                // `token` was already returned; make room for it, or stop.
+                let keep = self.shift_keep.min(len);
+                if self.options.context_shift.is_none() || keep + 1 >= len {
+                    self.finish = Some(FinishReason::ContextFull);
+                    return Ok(None);
+                }
+                let drop = ((len - keep) / 2).max(1);
+                self.session.shift_context(keep, drop).await?;
+                self.stats.dropped_tokens += drop;
             }
-            let start = state.len();
-            model.model.forward_tensor(state, &[token], start)?
+            let start = self.session.state.len();
+            model
+                .model
+                .forward_tensor(&mut self.session.state, &[token], start)?
         };
 
-        // Greedy and top-k sampling only need the best few logits, which
-        // the backend selects itself (a GPU then returns a few ids instead
-        // of the whole vocabulary).
-        let b = model.model.backend();
-        let token = match self.sampler.candidates_needed() {
-            Some(k) => {
-                let top = b.top_k(&logits, k).await.map_err(backend)?;
-                self.sampler
-                    .sample_candidates(top.first().map_or(&[], Vec::as_slice))
-            }
-            None => {
-                let mut logits = b.read(&logits).await.map_err(backend)?;
-                self.sampler.sample(&mut logits, state.tokens())
-            }
-        };
+        let picked = self.pick(&model, &logits).await?;
+        let token = picked.token;
         self.last = Some(token);
+        self.generated.push(token);
         self.stats.generated_tokens += 1;
+        for processor in &mut self.processors {
+            processor.accept(token)?;
+        }
 
-        if !self.options.ignore_stop_tokens && model.is_stop_token(token) {
+        let is_stop = (!self.options.ignore_stop_tokens && model.is_stop_token(token))
+            || self.options.stop_tokens.contains(&token);
+        if !is_stop && self.json_active() && Some(token) != self.think_open {
+            let table = model.token_table();
+            let accepted = self
+                .json
+                .as_mut()
+                .is_some_and(|m| m.accept_token(table, token));
+            if !accepted {
+                return Err(ModelError::State(format!(
+                    "token {token} breaks the JSON constraint"
+                )));
+            }
+        }
+        let mut step = Step {
+            token,
+            text: String::new(),
+            finish: None,
+            logprob: picked.logprob,
+            top_logprobs: picked.top_logprobs,
+            forced: picked.forced,
+        };
+        if is_stop {
             self.finish = Some(FinishReason::StopToken);
-            let text = self.flush()?;
-            return Ok(Some(Step {
-                token,
-                text,
-                finish: self.finish,
-            }));
+            step.text = self.flush()?;
+            step.finish = self.finish;
+            return Ok(Some(step));
         }
 
         let delta = self.decoder.push(&model.tokenizer, token)?;
         self.text.push_str(&delta);
-        let mut text = self.take_text();
-        if self.finish.is_none() && self.stats.generated_tokens >= self.options.max_new_tokens {
-            self.finish = Some(FinishReason::MaxTokens);
-            text.push_str(&self.flush()?);
+        if let Some(thinking) = &mut self.thinking
+            && thinking.update(&self.text)
+        {
+            let close = model.tokenizer.encode(&thinking.close_text, false)?;
+            self.forced.extend(close);
         }
-        Ok(Some(Step {
+        step.text = self.take_text();
+        if self.finish.is_none() {
+            if self.json.as_ref().is_some_and(JsonMatcher::is_finished) {
+                self.finish = Some(FinishReason::Complete);
+            } else if self
+                .options
+                .loop_detection
+                .is_some_and(|d| d.detect(&self.generated))
+            {
+                self.finish = Some(FinishReason::Loop);
+            } else if self.stats.generated_tokens >= self.options.max_new_tokens {
+                self.finish = Some(FinishReason::MaxTokens);
+            }
+            if self.finish.is_some() {
+                step.text.push_str(&self.flush()?);
+            }
+        }
+        step.finish = self.finish;
+        Ok(Some(step))
+    }
+
+    /// Whether the JSON constraint applies to the next token (not inside a
+    /// reasoning block).
+    fn json_active(&self) -> bool {
+        self.json.is_some() && !self.thinking.as_ref().is_some_and(ThinkingTracker::inside)
+    }
+
+    /// Picks the next token from the logits of the last position: a forced
+    /// token, or a sample after the logits processors, the JSON constraint
+    /// and the sampler.
+    async fn pick(&mut self, model: &LanguageModel<B>, logits: &B::Tensor) -> Result<Picked> {
+        let forced = self.forced.pop_front();
+        if let Some(token) = forced
+            && self.options.logprobs.is_none()
+        {
+            return Ok(Picked {
+                token,
+                logprob: None,
+                top_logprobs: Vec::new(),
+                forced: true,
+            });
+        }
+        let b = model.model.backend();
+        // Without controls that need every logit, greedy and top-k sampling
+        // only need the best few, which the backend selects itself (a GPU
+        // then returns a few ids instead of the whole vocabulary).
+        let full =
+            self.options.logprobs.is_some() || !self.processors.is_empty() || self.json_active();
+        if forced.is_none()
+            && !full
+            && let Some(k) = self.sampler.candidates_needed()
+        {
+            let top = b.top_k(logits, k).await.map_err(backend)?;
+            let token = self
+                .sampler
+                .sample_candidates(top.first().map_or(&[], Vec::as_slice));
+            return Ok(Picked {
+                token,
+                logprob: None,
+                top_logprobs: Vec::new(),
+                forced: false,
+            });
+        }
+        let mut logits = b.read(logits).await.map_err(backend)?;
+        // Log-probabilities of the model's own distribution.
+        let raw = self.options.logprobs.map(|n| {
+            let top = top_logprobs(&logits, n);
+            (logsumexp(&logits), top, logits.clone())
+        });
+        let token = match forced {
+            Some(token) => token,
+            None => {
+                for processor in &mut self.processors {
+                    processor.process(&mut logits, &self.generated)?;
+                }
+                if self.json_active() {
+                    self.mask_json(model, &mut logits);
+                }
+                self.sampler.sample_with_history(
+                    &mut logits,
+                    self.session.state.tokens(),
+                    &self.generated,
+                )
+            }
+        };
+        let (logprob, top_logprobs) = match raw {
+            Some((lse, top, raw)) => (
+                Some(
+                    raw.get(token as usize)
+                        .map_or(f32::NEG_INFINITY, |&v| v - lse),
+                ),
+                top,
+            ),
+            None => (None, Vec::new()),
+        };
+        Ok(Picked {
             token,
-            text,
-            finish: self.finish,
-        }))
+            logprob,
+            top_logprobs,
+            forced: forced.is_some(),
+        })
+    }
+
+    /// Forbids the tokens that cannot continue the JSON document; stop
+    /// tokens are allowed once the document is complete.
+    fn mask_json(&mut self, model: &LanguageModel<B>, logits: &mut [f32]) {
+        let Some(matcher) = &self.json else {
+            return;
+        };
+        let table = model.token_table();
+        self.allowed.resize(table.len(), false);
+        matcher.allowed_tokens(table, &mut self.allowed);
+        let accepting = matcher.is_accepting();
+        // The output may open with a reasoning block, left unconstrained.
+        let open = self
+            .think_open
+            .filter(|_| self.generated.is_empty())
+            .map(|id| id as usize);
+        for (id, logit) in logits.iter_mut().enumerate() {
+            if Some(id) == open {
+                continue;
+            }
+            let id_u32 = id as u32;
+            let stop = (!self.options.ignore_stop_tokens && model.is_stop_token(id_u32))
+                || self.options.stop_tokens.contains(&id_u32);
+            let ok = if stop {
+                accepting
+            } else {
+                self.allowed.get(id).copied().unwrap_or(false)
+            };
+            if !ok {
+                *logit = f32::NEG_INFINITY;
+            }
+        }
+    }
+
+    /// Where the first stop string starts in the text not yet returned.
+    fn find_stop(&self) -> Option<usize> {
+        let pending = &self.text[self.emitted..];
+        self.options
+            .stop
+            .iter()
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| pending.find(s.as_str()))
+            .min()
     }
 
     /// Returns the text that is safe to emit: up to a stop string (which
     /// ends generation) or up to a suffix that could still become one.
     fn take_text(&mut self) -> String {
-        let pending = &self.text[self.emitted..];
         // Text before `emitted` cannot start a stop string: possible starts
         // are always held back.
-        let found = self
-            .options
-            .stop
-            .iter()
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| pending.find(s.as_str()))
-            .min();
-        let end = if let Some(at) = found {
+        let end = if let Some(at) = self.find_stop() {
             self.finish = Some(FinishReason::StopString);
             self.emitted + at
         } else {
             // Hold back the longest suffix that is a prefix of a stop string.
+            let pending = &self.text[self.emitted..];
             let held = self
                 .options
                 .stop
@@ -514,14 +1126,22 @@ impl<B: Backend> Generation<'_, B> {
         out
     }
 
-    /// Drains the decoder and everything held back.
+    /// Drains the decoder and everything held back (still cut at a stop
+    /// string the decoder's tail completes).
     fn flush(&mut self) -> Result<String> {
         let tail = self.decoder.flush(&self.session.model.tokenizer)?;
         self.text.push_str(&tail);
         if self.finish == Some(FinishReason::StopString) {
             return Ok(String::new());
         }
-        let out = self.text[self.emitted..].to_owned();
+        let end = match self.find_stop() {
+            Some(at) => {
+                self.finish = Some(FinishReason::StopString);
+                self.emitted + at
+            }
+            None => self.text.len(),
+        };
+        let out = self.text[self.emitted..end].to_owned();
         self.emitted = self.text.len();
         Ok(out)
     }

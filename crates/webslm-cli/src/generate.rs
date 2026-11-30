@@ -2,11 +2,15 @@
 
 use std::io::{BufRead, Write};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
-use webslm_core::ChatMessage;
+use webslm_core::{ChatMessage, JsonGrammar};
 use webslm_cpu::CpuBackend;
-use webslm_models::{GenerateOptions, Generation, LanguageModel, Session};
+use webslm_models::{
+    ContextShift, GenerateOptions, Generation, LanguageModel, LoopDetection, Session,
+    ThinkingBudget,
+};
 
 use crate::CliResult;
 use crate::args::{AdapterArgs, ChatArgs, GenerationArgs, RunArgs};
@@ -56,7 +60,10 @@ pub fn report_adapter(spec: &AdapterSpec, lm: &LanguageModel<CpuBackend>) {
 }
 
 /// Generation options from the flags, on top of the checkpoint's defaults.
-pub fn generate_options(lm: &LanguageModel<CpuBackend>, args: &GenerationArgs) -> GenerateOptions {
+pub fn generate_options(
+    lm: &LanguageModel<CpuBackend>,
+    args: &GenerationArgs,
+) -> CliResult<GenerateOptions> {
     let mut sampling = default_sampling(&lm.generation_config);
     if let Some(t) = args.temperature {
         sampling.temperature = t;
@@ -73,13 +80,38 @@ pub fn generate_options(lm: &LanguageModel<CpuBackend>, args: &GenerationArgs) -
     if let Some(r) = args.repetition_penalty {
         sampling.repetition_penalty = r;
     }
+    if let Some(p) = args.presence_penalty {
+        sampling.presence_penalty = p;
+    }
+    if let Some(p) = args.frequency_penalty {
+        sampling.frequency_penalty = p;
+    }
     sampling.seed = args.seed;
-    GenerateOptions {
+    let json = if let Some(path) = &args.json_schema {
+        let schema: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Some(Arc::new(JsonGrammar::from_schema(&schema)?))
+    } else if args.json {
+        Some(Arc::new(JsonGrammar::any_object()))
+    } else {
+        None
+    };
+    Ok(GenerateOptions {
         max_new_tokens: args.max_tokens,
         sampling,
+        stop: args
+            .stop
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect(),
         template_kwargs: args.template_kwargs(),
+        json,
+        thinking_budget: args.thinking_budget.map(ThinkingBudget::new),
+        loop_detection: args.loop_detection.then(LoopDetection::default),
+        context_shift: args.context_shift.then(ContextShift::default),
         ..GenerateOptions::default()
-    }
+    })
 }
 
 /// Timing of one answer.
@@ -143,7 +175,7 @@ fn report(generation: &Generation<'_, CpuBackend>, timing: &Timing) {
 /// `webslm run`.
 pub fn run(args: RunArgs) -> CliResult {
     let lm = load_for(&args.repo, &args.generation, &args.adapter)?;
-    let options = generate_options(&lm, &args.generation);
+    let options = generate_options(&lm, &args.generation)?;
     let mut session = Session::new(Rc::clone(&lm))?;
     let mut generation = if args.raw {
         session.complete(&args.prompt, true, options)?
@@ -184,7 +216,7 @@ fn parse_input(line: &str) -> Input {
 /// the KV cache, so each turn only prefills the new message.
 pub fn chat(args: ChatArgs) -> CliResult {
     let lm = load_for(&args.repo, &args.generation, &args.adapter)?;
-    let options = generate_options(&lm, &args.generation);
+    let options = generate_options(&lm, &args.generation)?;
     let mut session = Session::new(Rc::clone(&lm))?;
     let mut history = Vec::new();
     let system = args.generation.system.as_ref().map(ChatMessage::system);

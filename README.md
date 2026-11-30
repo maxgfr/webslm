@@ -74,7 +74,7 @@ webslm serve HuggingFaceTB/SmolLM2-360M-Instruct Qwen/Qwen3-0.6B \
   [--max-concurrent 4] [--ctx 4096] [--cors] [--adapter <repo|dir> [--adapter-scale 1]]
 ```
 
-Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` (both with `stream: true` server-sent events ending with `data: [DONE]`, and `usage`), `GET /health`. Requests accept `model`, `messages`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`, `n` (1 only), `stream_options.include_usage`, and the extras `top_k`, `min_p`, `repetition_penalty` and `chat_template_kwargs` (e.g. `{"enable_thinking": false}`). Errors use the OpenAI error shape. With `--api-key` (or `WEBSLM_API_KEY`), `/v1` routes require `Authorization: Bearer <key>`; `--cors` allows browser clients from any origin. SIGINT or SIGTERM stops accepting connections and lets running requests finish. `--adapter` (or `WEBSLM_ADAPTER`, with `WEBSLM_ADAPTER_SCALE`) merges a LoRA adapter into every served model; `/v1/models` lists it under each model's `adapter` (`id`, `scale`, `rank`, `modules`).
+Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` (both with `stream: true` server-sent events ending with `data: [DONE]`, and `usage`), `GET /health`. Requests accept `model`, `messages`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `logprobs` / `top_logprobs` (chat: `logprobs: true` and up to 20 alternatives; completions: `logprobs: n`), `response_format` (`json_object`, or `json_schema` with the schema subset below), `n` (1 only), `stream_options.include_usage`, and the extras `top_k`, `min_p`, `repetition_penalty`, `stop_token_ids`, `thinking_budget` (close `<think>` after N tokens), `loop_detection` and `chat_template_kwargs` (e.g. `{"enable_thinking": false}`). Errors use the OpenAI error shape. With `--api-key` (or `WEBSLM_API_KEY`), `/v1` routes require `Authorization: Bearer <key>`; `--cors` allows browser clients from any origin. SIGINT or SIGTERM stops accepting connections and lets running requests finish. `--adapter` (or `WEBSLM_ADAPTER`, with `WEBSLM_ADAPTER_SCALE`) merges a LoRA adapter into every served model; `/v1/models` lists it under each model's `adapter` (`id`, `scale`, `rank`, `modules`).
 
 Each model runs on its own thread. Requests to a model are taken in FIFO order and up to `--max-concurrent` generations run at once, interleaved token by token; later requests wait. A client that disconnects cancels its generation. Each generation reuses the KV cache of an earlier request when it shares a prompt prefix, so a multi-turn conversation only prefills its new turn.
 
@@ -99,6 +99,17 @@ const stream = await client.chat.completions.create({
 });
 for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta?.content ?? "");
 ```
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "messages": [{"role": "user", "content": "Describe Paris."}],
+  "logprobs": true, "top_logprobs": 3,
+  "response_format": {"type": "json_schema", "json_schema": {"name": "city", "schema": {
+    "type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}}
+}'
+```
+
+`run` and `chat` take the same controls as flags: `--stop TEXT`, `--presence-penalty`, `--frequency-penalty`, `--json`, `--json-schema FILE`, `--thinking-budget N`, `--loop-detection` and `--context-shift`.
 
 ### Cache and Hugging Face tokens
 
@@ -134,6 +145,29 @@ await llm.unload();
 ```
 
 Generation options are few and optional: `maxTokens`, `temperature` (`0` is greedy), `system`, `think` (Qwen3's reasoning switch), `stop`, `seed`, `signal`, `onToken`. Reasoning models' `<think>` blocks are kept out of the answer; `{ withReasoning: true }` returns them. See [packages/webslm](packages/webslm/README.md).
+
+## Generation controls
+
+Stop strings (matched across token boundaries, never emitted in part) and stop token ids, seeded sampling with top-k / top-p / min-p and repetition, presence and frequency penalties, per-token log-probabilities, a thinking budget, loop detection, context shifting, JSON output (a JSON Schema subset, enforced token by token), prefix forking and cancellation, in Rust, TypeScript and the server:
+
+```ts
+const answer = await ask("Describe Paris.", {
+  schema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+});
+console.log(JSON.parse(answer).name);
+```
+
+```rust
+let options = GenerateOptions {
+    json: Some(Arc::new(JsonGrammar::from_schema(&schema)?)),
+    logprobs: Some(5),
+    thinking_budget: Some(ThinkingBudget::new(256)),
+    ..GenerateOptions::default()
+};
+let scores = session.score_continuations(&prefix, &[paris, lyon]).await?; // the prefix runs once
+```
+
+See [packages/webslm](packages/webslm/README.md#generation-controls) for the details and the limits of the schema subset.
 
 ## React
 

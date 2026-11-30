@@ -595,6 +595,19 @@ impl Runtime {
         )
     }
 
+    /// Records a copy of the first `bytes` bytes (a multiple of 4) of `src`
+    /// into `dst`, in the command encoder, after the work recorded so far.
+    pub fn copy_buffer(&self, src: &wgpu::Buffer, dst: &wgpu::Buffer, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut rec = self.recorder.borrow_mut();
+        // Copies cannot be recorded inside a compute pass.
+        rec.pass = None;
+        rec.encoder
+            .copy_buffer_to_buffer(src, 0, dst, 0, Some(bytes));
+    }
+
     /// Submits everything recorded so far.
     pub fn flush(&self) {
         let mut rec = self.recorder.borrow_mut();

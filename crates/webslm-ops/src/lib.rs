@@ -199,6 +199,14 @@ pub trait Backend {
     /// Forgets every position from `len` on (no-op if already shorter).
     fn kv_truncate(&self, cache: &mut Self::KvCache, len: usize);
 
+    /// An independent copy of `cache` (same positions and capacity), used
+    /// to fork a sequence or snapshot it. `None` when the backend cannot
+    /// copy caches, which is the default.
+    fn kv_copy(&self, cache: &Self::KvCache) -> Option<Result<Self::KvCache, Self::Error>> {
+        let _ = cache;
+        None
+    }
+
     /// Appends the keys and values (`[m, num_kv_heads * head_dim]`) of `m`
     /// new positions.
     fn kv_append(
@@ -224,6 +232,13 @@ pub trait Backend {
 
     /// Zeroes a convolution history.
     fn conv_reset(&self, state: &mut Self::ConvState);
+
+    /// An independent copy of a convolution history (see
+    /// [`Backend::kv_copy`]). `None` by default.
+    fn conv_copy(&self, state: &Self::ConvState) -> Option<Result<Self::ConvState, Self::Error>> {
+        let _ = state;
+        None
+    }
 
     /// Depthwise causal conv1d over time. `x` is `[m, channels]`, `weight`
     /// is `[channels, kernel]` and `bias` `[1, channels]`:
