@@ -2,7 +2,10 @@
 
 import type { WasmFlavour } from "./wasm-flavour.js";
 
-/** Where the model runs. `"auto"` picks the best available backend (the CPU today). */
+/**
+ * Where the model runs. `"auto"` (the default) picks WebGPU for models above
+ * ~100M parameters when an adapter is available, the CPU otherwise.
+ */
 export type Device = "auto" | "cpu" | "webgpu";
 
 /** How weight matrices are stored once loaded. */
@@ -53,9 +56,16 @@ export interface LoadProgress {
 }
 
 export interface LoadModelOptions {
-  /** Defaults to `"auto"`, which runs on the CPU (WebGPU comes in a later release). */
+  /**
+   * Defaults to `"auto"`: WebGPU for models above ~100M parameters when an
+   * adapter is available, the CPU otherwise. `"webgpu"` falls back to the CPU
+   * when no GPU device can be created; {@link ModelInfo.deviceNote} says why.
+   */
   readonly device?: Device;
-  /** Weight format. Defaults to `"q8"`; `"q4"` is experimental (smaller, less accurate). */
+  /**
+   * Weight format. Defaults to `"q8"`; `"q4"` (4-bit, 16-value blocks) is
+   * smaller and less accurate.
+   */
   readonly quant?: Quant;
   /** Revision of a hub source given as a string (branch, tag or commit sha). */
   readonly revision?: string;
@@ -242,10 +252,15 @@ export interface ModelInfo {
   readonly architecture: string;
   /** Backend actually used, e.g. `"cpu"`. */
   readonly device: Exclude<Device, "auto">;
-  /** Human-readable backend, e.g. `"CPU (wasm, relaxed SIMD, 8 threads)"`. */
+  /**
+   * Human-readable backend, e.g. `"CPU (wasm, relaxed SIMD, 8 threads)"` or
+   * `"WebGPU (Apple M3)"`.
+   */
   readonly backend: string;
   /** How the CPU backend runs, when the model runs on it. */
   readonly cpu?: CpuInfo;
+  /** Why the requested device was not used, when it was not (no WebGPU, small model under `"auto"`). */
+  readonly deviceNote?: string;
   readonly quant: string;
   readonly hiddenSize: number;
   readonly numLayers: number;

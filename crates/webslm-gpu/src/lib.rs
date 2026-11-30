@@ -1,14 +1,50 @@
 //! WebGPU backend, built on [`wgpu`].
 //!
 //! In the browser this talks to `navigator.gpu` directly; natively it uses
-//! Metal, Vulkan or DX12 so kernels can be developed and tested outside the
-//! browser. Only device discovery exists for now: the
-//! [`webslm_ops::Backend`] implementation arrives with the WGSL kernels, and
-//! will be validated with `webslm_ops::conformance`.
+//! Metal, Vulkan or DX12, so the same kernels are developed and tested
+//! outside the browser. [`GpuBackend`] implements [`webslm_ops::Backend`]
+//! and passes `webslm_ops::conformance`.
+//!
+//! # Design
+//!
+//! - **Lazy execution.** Ops record dispatches into one command encoder;
+//!   only [`Backend::read`] and [`Backend::top_k`] submit and wait (see
+//!   [`runtime`] for the memory rules that make this safe). Bind groups are
+//!   cached, so a decode step creates none once warm.
+//! - **Weights** are repacked into 32-bit words per format and split by
+//!   rows into chunks that each fit a storage binding ([`weights`]).
+//!   Quantized formats are decoded in registers inside the kernels; every
+//!   accumulation is f32 (f16 accumulation breaks Qwen models on Apple
+//!   GPUs, as llama.cpp's WebGPU work found).
+//! - **Views.** A tensor is a range of a pooled buffer: slicing a single
+//!   row (the decode case) or whole rows costs nothing when the range is
+//!   aligned for binding, so the outputs of a fused QKV or gate/up
+//!   projection are split for free.
+//! - **Kernels** (WGSL, `src/shaders/`): matrix-vector product for decode
+//!   (optionally fused with the preceding RMSNorm and the following
+//!   residual add) and register-tiled matrix product for prefill, for every
+//!   weight format; embedding gather; add, mul, SwiGLU; RMSNorm (rows or
+//!   heads, optional `1 + w`); softmax; RoPE from a host-computed cos/sin
+//!   table; split-K flash attention with a reduction pass (GQA, causal,
+//!   sliding window); depthwise causal conv1d with its rolling history;
+//!   strided copies (slices, KV appends); two-pass top-k, so greedy decoding
+//!   reads back one token id instead of the vocabulary's logits.
 
-use webslm_core::WeightFormat;
+use std::future::Future;
+use std::rc::Rc;
 
+use webslm_core::{HostWeight, WeightFormat};
+use webslm_ops::{AttentionParams, Backend, Rope, Shape};
+
+pub mod runtime;
+pub mod weights;
+
+use runtime::{ArenaSlice, Bind, Kind, PooledBuffer, Runtime};
+pub use weights::GpuWeight;
 pub use wgpu;
+
+/// Formats the kernels decode directly.
+pub const SUPPORTED_FORMATS: [WeightFormat; 8] = WeightFormat::ALL;
 
 /// Errors raised by the GPU backend.
 #[derive(Debug, thiserror::Error)]
@@ -16,6 +52,28 @@ pub enum GpuError {
     /// No adapter matched the request (no WebGPU, blocklisted GPU...).
     #[error("no compatible GPU adapter: {0}")]
     NoAdapter(#[from] wgpu::RequestAdapterError),
+    /// The adapter refused to create a device.
+    #[error("could not create a GPU device: {0}")]
+    RequestDevice(#[from] wgpu::RequestDeviceError),
+    /// Operands have incompatible shapes, or an index is out of range.
+    #[error("{op}: {detail}")]
+    Shape { op: &'static str, detail: String },
+    /// A size or format the kernels do not handle.
+    #[error("unsupported on the GPU: {0}")]
+    Unsupported(String),
+    /// Writing to a buffer failed.
+    #[error("GPU upload failed: {0}")]
+    Upload(String),
+    /// Reading a buffer back failed (device lost, mapping error).
+    #[error("GPU readback failed: {0}")]
+    Readback(String),
+}
+
+fn shape_error(op: &'static str, detail: impl Into<String>) -> GpuError {
+    GpuError::Shape {
+        op,
+        detail: detail.into(),
+    }
 }
 
 /// Graphics backends enabled for this target.
@@ -47,43 +105,1329 @@ pub async fn request_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter,
     Ok(instance.request_adapter(&options).await?)
 }
 
-/// The GPU backend. Placeholder until the kernels land.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GpuBackend;
+/// Settings of [`GpuBackend::with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct GpuOptions {
+    /// Largest weight chunk in bytes. Defaults to (and is capped by) the
+    /// device's storage binding and buffer limits; tests lower it to
+    /// exercise chunked weights.
+    pub max_weight_chunk_bytes: Option<u64>,
+}
+
+/// An activation tensor: row-major f32, a range of a pooled storage buffer.
+#[derive(Debug, Clone)]
+pub struct GpuTensor {
+    shape: Shape,
+    buf: Rc<PooledBuffer>,
+    /// Byte offset of the first value.
+    offset: u64,
+}
+
+impl GpuTensor {
+    fn rows(&self) -> usize {
+        self.shape[0]
+    }
+
+    fn cols(&self) -> usize {
+        self.shape[1]
+    }
+
+    fn len(&self) -> usize {
+        self.shape[0] * self.shape[1]
+    }
+
+    fn buffer(&self) -> &wgpu::Buffer {
+        self.buf.buffer()
+    }
+
+    /// The tensor's range as a binding.
+    fn bind(&self) -> Bind<'_> {
+        Bind::Slice(self.buffer(), self.offset, (self.len() as u64 * 4).max(4))
+    }
+}
+
+/// Keys and values of one attention layer, `[len, kv_heads * head_dim]`,
+/// in buffers that grow (by doubling, up to `capacity`) as positions are
+/// appended.
+#[derive(Debug)]
+pub struct GpuKvCache {
+    width: usize,
+    capacity: usize,
+    allocated: usize,
+    len: usize,
+    keys: Option<PooledBuffer>,
+    values: Option<PooledBuffer>,
+}
+
+/// The last `kernel - 1` inputs of a causal convolution, oldest first.
+#[derive(Debug)]
+pub struct GpuConvState {
+    channels: usize,
+    kernel: usize,
+    history: PooledBuffer,
+}
+
+/// The WebGPU backend. Cloning shares the device.
+#[derive(Clone)]
+pub struct GpuBackend {
+    rt: Rc<Runtime>,
+}
+
+impl std::fmt::Debug for GpuBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuBackend").field("rt", &self.rt).finish()
+    }
+}
+
+const FORMATS_WGSL: &str = include_str!("shaders/formats.wgsl");
+
+fn format_source(format: WeightFormat) -> String {
+    format!(
+        "{FORMATS_WGSL}\nfn deq8(row: u32, v0: u32) -> array<vec4<f32>, 2> {{\n    return deq8_{}(row, v0);\n}}\n",
+        format.as_str()
+    )
+}
+
+/// Rows per workgroup of the matrix-vector kernel.
+const MATVEC_ROWS: u32 = 8;
+
+use Kind::{ArenaRead, Read, Uniform, Write};
+
+fn u32s(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn to_u32(op: &'static str, v: usize) -> Result<u32, GpuError> {
+    u32::try_from(v).map_err(|_| shape_error(op, format!("{v} exceeds the 32-bit range")))
+}
+
+/// Optional parts of a matrix-vector product.
+#[derive(Default)]
+struct Fused<'a> {
+    /// RMSNorm of x first: weight, epsilon, `1 + w`.
+    norm: Option<(&'a GpuTensor, f32, bool)>,
+    /// SwiGLU input: x is the gate, this the up projection.
+    up: Option<&'a GpuTensor>,
+    /// Residual added to the output.
+    residual: Option<&'a GpuTensor>,
+}
 
 impl GpuBackend {
-    /// Short, stable identifier for logs and diagnostics.
-    pub fn name(&self) -> &'static str {
+    /// Opens the default high-performance adapter.
+    pub async fn new() -> Result<Self, GpuError> {
+        Self::with_options(&GpuOptions::default()).await
+    }
+
+    /// Opens the default high-performance adapter with `options`.
+    pub async fn with_options(options: &GpuOptions) -> Result<Self, GpuError> {
+        // Without `navigator.gpu` (Node, older browsers) wgpu's browser
+        // backend aborts instead of failing: check first.
+        if cfg!(target_arch = "wasm32") && !wgpu::util::is_browser_webgpu_supported().await {
+            return Err(GpuError::Unsupported(
+                "this JavaScript environment has no WebGPU adapter".to_owned(),
+            ));
+        }
+        let instance = create_instance();
+        let adapter = request_adapter(&instance).await?;
+        Self::from_adapter(&adapter, options).await
+    }
+
+    /// Opens a device on `adapter`.
+    pub async fn from_adapter(
+        adapter: &wgpu::Adapter,
+        options: &GpuOptions,
+    ) -> Result<Self, GpuError> {
+        let rt = Runtime::new(adapter, options.max_weight_chunk_bytes).await?;
+        Ok(Self { rt: Rc::new(rt) })
+    }
+
+    /// The adapter in use.
+    pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
+        &self.rt.info
+    }
+
+    /// The device limits (the adapter's own, requested in full).
+    pub fn limits(&self) -> &wgpu::Limits {
+        &self.rt.limits
+    }
+
+    /// Whether `SHADER_F16` was enabled (kernels accumulate in f32 either
+    /// way).
+    pub fn has_shader_f16(&self) -> bool {
+        self.rt.features.contains(wgpu::Features::SHADER_F16)
+    }
+
+    /// Kernel dispatches recorded and bind groups created so far (for
+    /// diagnostics: once warm, a decode step creates no bind group).
+    pub fn counters(&self) -> (usize, usize) {
+        self.rt.counters()
+    }
+
+    /// Submits pending work without reading anything back.
+    pub fn flush(&self) {
+        self.rt.flush();
+    }
+
+    fn output(&self, shape: Shape) -> GpuTensor {
+        GpuTensor {
+            shape,
+            buf: Rc::new(self.rt.alloc((shape[0] * shape[1] * 4) as u64)),
+            offset: 0,
+        }
+    }
+
+    fn params(&self, words: &[u32]) -> ArenaSlice {
+        self.rt.stage(&u32s(words))
+    }
+
+    fn kernel(
+        &self,
+        name: &str,
+        source: &'static str,
+        kinds: &[Kind],
+        subs: &[(&str, String)],
+    ) -> Rc<runtime::Kernel> {
+        self.rt.kernel(name, kinds, || {
+            let mut s = source.to_owned();
+            for (key, value) in subs {
+                s = s.replace(&format!("{{{{{key}}}}}"), value);
+            }
+            s
+        })
+    }
+
+    /// A view of `len` values of `x` from value `start`, if the offset can
+    /// be bound directly.
+    fn view(&self, x: &GpuTensor, start: usize, shape: Shape) -> Option<GpuTensor> {
+        let offset = x.offset + start as u64 * 4;
+        let align = u64::from(self.rt.limits.min_storage_buffer_offset_alignment);
+        offset.is_multiple_of(align).then(|| GpuTensor {
+            shape,
+            buf: Rc::clone(&x.buf),
+            offset,
+        })
+    }
+
+    /// Element-wise `y = op(a, b)` with optional row broadcasting of `b`.
+    fn binary(
+        &self,
+        name: &'static str,
+        a: &GpuTensor,
+        b: &GpuTensor,
+    ) -> Result<GpuTensor, GpuError> {
+        let b_cols = if b.shape == a.shape {
+            0
+        } else if b.shape == [1, a.cols()] && a.cols() > 0 {
+            a.cols()
+        } else {
+            return Err(shape_error(
+                name,
+                format!("{:?} and {:?} do not broadcast", a.shape, b.shape),
+            ));
+        };
+        let y = self.output(a.shape);
+        let n = a.len();
+        if n == 0 {
+            return Ok(y);
+        }
+        let op = match name {
+            "add" => "return x + z;",
+            "mul" => "return x * z;",
+            _ => "return x / (1.0 + exp(-x)) * z;",
+        };
+        let kernel = self.kernel(
+            &format!("elementwise_{name}"),
+            include_str!("shaders/elementwise.wgsl"),
+            &[Read, Read, Write, Uniform],
+            &[("OP", op.to_owned())],
+        );
+        let p = self.params(&[to_u32(name, n)?, to_u32(name, b_cols)?, 0, 0]);
+        self.rt.dispatch(
+            &kernel,
+            &[a.bind(), b.bind(), y.bind(), Bind::Arena(p)],
+            self.rt.grid(n.div_ceil(256) as u64),
+        );
+        Ok(y)
+    }
+
+    /// Strided copy of `rows x cols` floats between two bindings.
+    fn copy(
+        &self,
+        src: Bind<'_>,
+        dst: Bind<'_>,
+        rows: usize,
+        cols: usize,
+        (src_stride, src_off): (usize, usize),
+        (dst_stride, dst_off): (usize, usize),
+    ) -> Result<(), GpuError> {
+        if rows * cols == 0 {
+            return Ok(());
+        }
+        let kernel = self.kernel(
+            "copy",
+            include_str!("shaders/copy.wgsl"),
+            &[Read, Write, Uniform],
+            &[],
+        );
+        let p = self.params(&[
+            to_u32("copy", rows)?,
+            to_u32("copy", cols)?,
+            to_u32("copy", src_stride)?,
+            to_u32("copy", src_off)?,
+            to_u32("copy", dst_stride)?,
+            to_u32("copy", dst_off)?,
+            0,
+            0,
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[src, dst, Bind::Arena(p)],
+            self.rt.grid((rows * cols).div_ceil(256) as u64),
+        );
+        Ok(())
+    }
+
+    /// The cos/sin table of `rope` at `positions`, staged for this batch.
+    fn rope_table(&self, positions: &[u32], rope: &Rope) -> ArenaSlice {
+        let half = rope.rotary_dim / 2;
+        let mut table = Vec::with_capacity(positions.len() * 2 * half);
+        let mut sin = vec![0f32; half];
+        for &pos in positions {
+            for (&f, sin) in rope.inv_freq.iter().zip(sin.iter_mut()) {
+                // Same values as the CPU backend: the angle rounded to f32
+                // like `transformers`, sin and cos from libm in f64.
+                let (s, c) = libm::sincos(f64::from(pos as f32 * f));
+                table.push(c as f32 * rope.attention_scaling);
+                *sin = s as f32 * rope.attention_scaling;
+            }
+            table.extend_from_slice(&sin);
+        }
+        self.rt.stage(&f32_bytes(&table))
+    }
+
+    /// Makes room for `needed` positions in `cache`.
+    fn kv_reserve(&self, cache: &mut GpuKvCache, needed: usize) -> Result<(), GpuError> {
+        if needed <= cache.allocated && cache.keys.is_some() {
+            return Ok(());
+        }
+        let rows = (cache.allocated * 2)
+            .max(needed)
+            .max(64)
+            .min(cache.capacity.max(needed));
+        let bytes = (rows * cache.width * 4) as u64;
+        let keys = self.rt.alloc(bytes);
+        let values = self.rt.alloc(bytes);
+        if cache.len > 0
+            && let (Some(old_k), Some(old_v)) = (&cache.keys, &cache.values)
+        {
+            let n = cache.len * cache.width;
+            for (old, new) in [(old_k, &keys), (old_v, &values)] {
+                self.copy(
+                    Bind::Buffer(old.buffer()),
+                    Bind::Buffer(new.buffer()),
+                    1,
+                    n,
+                    (n, 0),
+                    (n, 0),
+                )?;
+            }
+        }
+        cache.keys = Some(keys);
+        cache.values = Some(values);
+        cache.allocated = rows;
+        Ok(())
+    }
+
+    /// Single-row top-k on the GPU: one candidate list per workgroup, then
+    /// one workgroup over all candidates.
+    fn top_k_row(&self, x: &GpuTensor, k: usize) -> Option<runtime::ReadFuture> {
+        const PER_WG: usize = 256 * 16;
+        let n = x.cols();
+        if k == 0 || k > 64 || n == 0 {
+            return None;
+        }
+        // Pass 2 reads every candidate in one workgroup of 4096 slots.
+        let groups = n.div_ceil(PER_WG).max(1);
+        if groups * k > PER_WG {
+            return None;
+        }
+        let chunk = n.div_ceil(groups);
+        let source = include_str!("shaders/topk.wgsl");
+        let kinds = [Read, Write, Uniform];
+        let first = self.kernel("topk_values", source, &kinds, &[("PAIRS", "false".into())]);
+        let second = self.kernel("topk_pairs", source, &kinds, &[("PAIRS", "true".into())]);
+        let candidates = self.rt.alloc((groups * k * 8) as u64);
+        let p = self.params(&[n as u32, chunk as u32, k as u32, 0]);
+        self.rt.dispatch(
+            &first,
+            &[x.bind(), Bind::Buffer(candidates.buffer()), Bind::Arena(p)],
+            [groups as u32, 1, 1],
+        );
+        let out = self.rt.alloc((k * 8) as u64);
+        let total = groups * k;
+        let p = self.params(&[total as u32, total as u32, k as u32, 0]);
+        self.rt.dispatch(
+            &second,
+            &[
+                Bind::Buffer(candidates.buffer()),
+                Bind::Buffer(out.buffer()),
+                Bind::Arena(p),
+            ],
+            [1, 1, 1],
+        );
+        Some(self.rt.read_bytes(out.buffer(), 0, (k * 8) as u64))
+    }
+
+    /// Decode matrix-vector product, optionally fused with an RMSNorm of
+    /// `x` and a residual add.
+    fn matvec(
+        &self,
+        x: &GpuTensor,
+        w: &GpuWeight,
+        fused: Fused<'_>,
+    ) -> Result<GpuTensor, GpuError> {
+        let n = w.rows;
+        let y = self.output([1, n]);
+        let kernel = self.kernel(
+            &format!(
+                "matvec_{}{}{}{}",
+                w.format,
+                if fused.norm.is_some() { "_norm" } else { "" },
+                if fused.up.is_some() { "_glu" } else { "" },
+                if fused.residual.is_some() {
+                    "_residual"
+                } else {
+                    ""
+                }
+            ),
+            include_str!("shaders/matvec.wgsl"),
+            &[Read, Read, Write, Read, Read, Uniform],
+            &[
+                ("NORM", fused.norm.is_some().to_string()),
+                ("GLU", fused.up.is_some().to_string()),
+                ("RESIDUAL", fused.residual.is_some().to_string()),
+                ("FORMAT", format_source(w.format)),
+            ],
+        );
+        let (eps, offset) = fused.norm.map_or((0.0, 0.0), |(_, eps, unit)| {
+            (eps, if unit { 1f32 } else { 0f32 })
+        });
+        let units = w.padded_cols / 8;
+        for chunk in &w.chunks {
+            let p = self.params(&[
+                chunk.rows as u32,
+                w.cols as u32,
+                units as u32,
+                w.row_words,
+                w.blocks,
+                chunk.scale_off,
+                chunk.row0 as u32,
+                0,
+                eps.to_bits(),
+                offset.to_bits(),
+                0,
+                0,
+            ]);
+            self.rt.dispatch(
+                &kernel,
+                &[
+                    Bind::Buffer(&chunk.buffer),
+                    x.bind(),
+                    y.bind(),
+                    match (fused.norm, fused.up) {
+                        (Some((t, _, _)), _) | (None, Some(t)) => t.bind(),
+                        (None, None) => x.bind(),
+                    },
+                    fused.residual.map_or(x.bind(), GpuTensor::bind),
+                    Bind::Arena(p),
+                ],
+                self.rt
+                    .grid(chunk.rows.div_ceil(MATVEC_ROWS as usize) as u64),
+            );
+        }
+        Ok(y)
+    }
+
+    /// Depthwise causal conv1d, optionally gated (`c ⊙ conv(b ⊙ x)`), and
+    /// the update of its history.
+    fn conv(
+        &self,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        bias: Option<&GpuTensor>,
+        gates: Option<(&GpuTensor, &GpuTensor)>,
+        state: &mut GpuConvState,
+    ) -> Result<GpuTensor, GpuError> {
+        let (c, k) = (state.channels, state.kernel);
+        if x.cols() != c || weight.shape != [c, k] || bias.is_some_and(|b| b.shape != [1, c]) {
+            return Err(shape_error(
+                "causal_conv1d",
+                format!(
+                    "x {:?}, weight {:?}, state of {c} channels x {k} taps",
+                    x.shape, weight.shape
+                ),
+            ));
+        }
+        let m = x.rows();
+        let y = self.output(x.shape);
+        if m == 0 || c == 0 {
+            return Ok(y);
+        }
+        let conv = self.kernel(
+            "conv1d",
+            include_str!("shaders/conv1d.wgsl"),
+            &[Read, Read, Read, Read, Write, Read, Read, Uniform],
+            &[],
+        );
+        let gated = u32::from(gates.is_some());
+        let p = self.params(&[
+            m as u32,
+            c as u32,
+            k as u32,
+            u32::from(bias.is_some()),
+            gated,
+            0,
+            0,
+            0,
+        ]);
+        let (gate_b, gate_c) = gates.map_or((x.bind(), x.bind()), |(b, c)| (b.bind(), c.bind()));
+        self.rt.dispatch(
+            &conv,
+            &[
+                x.bind(),
+                Bind::Buffer(state.history.buffer()),
+                weight.bind(),
+                bias.map_or(weight.bind(), GpuTensor::bind),
+                y.bind(),
+                gate_b,
+                gate_c,
+                Bind::Arena(p),
+            ],
+            self.rt.grid((m * c).div_ceil(256) as u64),
+        );
+        if k > 1 {
+            let shift = self.kernel(
+                "conv_shift",
+                include_str!("shaders/conv_shift.wgsl"),
+                &[Read, Read, Write, Read, Uniform],
+                &[],
+            );
+            let history = self.rt.alloc(((k - 1) * c * 4) as u64);
+            let p = self.params(&[m as u32, c as u32, k as u32, gated]);
+            self.rt.dispatch(
+                &shift,
+                &[
+                    x.bind(),
+                    Bind::Buffer(state.history.buffer()),
+                    Bind::Buffer(history.buffer()),
+                    gates.map_or(x.bind(), |(b, _)| b.bind()),
+                    Bind::Arena(p),
+                ],
+                self.rt.grid(((k - 1) * c).div_ceil(256) as u64),
+            );
+            state.history = history;
+        }
+        Ok(y)
+    }
+
+    fn check_matmul(x: &GpuTensor, w: &GpuWeight) -> Result<(), GpuError> {
+        if x.cols() != w.cols {
+            return Err(shape_error(
+                "matmul",
+                format!(
+                    "activations {:?} against weight [{}, {}]",
+                    x.shape, w.rows, w.cols
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Backend for GpuBackend {
+    type Tensor = GpuTensor;
+    type Weight = GpuWeight;
+    type KvCache = GpuKvCache;
+    type ConvState = GpuConvState;
+    type Error = GpuError;
+
+    fn name(&self) -> &'static str {
         "webgpu"
     }
 
-    /// Weight formats the kernels will consume directly.
-    pub fn supports_format(&self, format: WeightFormat) -> bool {
-        matches!(
-            format,
-            WeightFormat::F32 | WeightFormat::F16 | WeightFormat::Q8_0 | WeightFormat::Q4_0
-        )
+    fn supports_format(&self, format: WeightFormat) -> bool {
+        SUPPORTED_FORMATS.contains(&format)
+    }
+
+    fn upload_weight(&self, weight: HostWeight) -> Result<GpuWeight, GpuError> {
+        weights::upload(&self.rt, &weight)
+    }
+
+    fn weight_shape(&self, weight: &GpuWeight) -> Shape {
+        [weight.rows, weight.cols]
+    }
+
+    fn tensor(&self, data: &[f32], shape: Shape) -> Result<GpuTensor, GpuError> {
+        if data.len() != shape[0] * shape[1] {
+            return Err(shape_error(
+                "tensor",
+                format!("{} values for shape {shape:?}", data.len()),
+            ));
+        }
+        Ok(GpuTensor {
+            shape,
+            buf: Rc::new(self.rt.upload_pooled(&f32_bytes(data))?),
+            offset: 0,
+        })
+    }
+
+    fn shape(&self, tensor: &GpuTensor) -> Shape {
+        tensor.shape
+    }
+
+    fn read(&self, tensor: &GpuTensor) -> impl Future<Output = Result<Vec<f32>, GpuError>> {
+        let len = tensor.len();
+        let pending = (len > 0).then(|| {
+            self.rt
+                .read_bytes(tensor.buffer(), tensor.offset, (len * 4) as u64)
+        });
+        async move {
+            let Some(pending) = pending else {
+                return Ok(Vec::new());
+            };
+            let bytes = pending.await?;
+            Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect())
+        }
+    }
+
+    fn top_k(
+        &self,
+        x: &GpuTensor,
+        k: usize,
+    ) -> impl Future<Output = Result<Vec<Vec<(u32, f32)>>, GpuError>> {
+        let gpu = if x.rows() == 1 {
+            self.top_k_row(x, k)
+        } else {
+            None
+        };
+        // Several rows, k > 64 or huge rows: read everything back.
+        let host = gpu.is_none().then(|| (self.read(x), x.cols()));
+        async move {
+            if let Some(pending) = gpu {
+                let bytes = pending.await?;
+                let row: Vec<(u32, f32)> = bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|b| {
+                        let [i0, i1, i2, i3, v0, v1, v2, v3] = *b;
+                        (
+                            u32::from_le_bytes([i0, i1, i2, i3]),
+                            f32::from_le_bytes([v0, v1, v2, v3]),
+                        )
+                    })
+                    .filter(|&(i, _)| i != u32::MAX)
+                    .collect();
+                return Ok(vec![row]);
+            }
+            match host {
+                Some((values, cols)) => Ok(webslm_ops::reference::top_k(&values.await?, cols, k)),
+                None => Ok(Vec::new()),
+            }
+        }
+    }
+
+    fn embedding(&self, table: &GpuWeight, ids: &[u32]) -> Result<GpuTensor, GpuError> {
+        if let Some(&id) = ids.iter().find(|&&id| id as usize >= table.rows) {
+            return Err(shape_error(
+                "embedding",
+                format!("id {id} >= vocabulary size {}", table.rows),
+            ));
+        }
+        if ids.len() > self.rt.limits.max_compute_workgroups_per_dimension as usize {
+            return Err(GpuError::Unsupported(format!(
+                "{} ids in one gather",
+                ids.len()
+            )));
+        }
+        let y = self.output([ids.len(), table.cols]);
+        if ids.is_empty() || table.cols == 0 {
+            return Ok(y);
+        }
+        let kernel = self.kernel(
+            &format!("embedding_{}", table.format),
+            include_str!("shaders/embedding.wgsl"),
+            &[Read, Write, ArenaRead, Uniform],
+            &[("FORMAT", format_source(table.format))],
+        );
+        let ids_slice = self.rt.stage(&u32s(ids));
+        let units = table.padded_cols / 8;
+        for chunk in &table.chunks {
+            let p = self.params(&[
+                chunk.rows as u32,
+                table.cols as u32,
+                units as u32,
+                table.row_words,
+                table.blocks,
+                chunk.scale_off,
+                chunk.row0 as u32,
+                ids.len() as u32,
+            ]);
+            self.rt.dispatch(
+                &kernel,
+                &[
+                    Bind::Buffer(&chunk.buffer),
+                    y.bind(),
+                    Bind::Arena(ids_slice),
+                    Bind::Arena(p),
+                ],
+                [units.div_ceil(64) as u32, ids.len() as u32, 1],
+            );
+        }
+        Ok(y)
+    }
+
+    fn matmul(&self, x: &GpuTensor, w: &GpuWeight) -> Result<GpuTensor, GpuError> {
+        Self::check_matmul(x, w)?;
+        let (m, n, k) = (x.rows(), w.rows, w.cols);
+        if m == 1 && n > 0 {
+            return self.matvec(x, w, Fused::default());
+        }
+        let y = self.output([m, n]);
+        if m == 0 || n == 0 {
+            return Ok(y);
+        }
+        // 64 x 64 tiles, 4 x 4 outputs per thread. (8 x 8 per thread was
+        // measured 4x slower on Apple GPUs: its accumulators spill.)
+        let (tm, tk) = (4, 32);
+        let tile = 16 * tm;
+        let kernel = self.kernel(
+            &format!("matmul_{}_{tile}", w.format),
+            include_str!("shaders/matmul.wgsl"),
+            &[Read, Read, Write, Uniform],
+            &[
+                ("TM", tm.to_string()),
+                ("TK", tk.to_string()),
+                ("FORMAT", format_source(w.format)),
+            ],
+        );
+        let m_tiles = m.div_ceil(tile);
+        if m_tiles > self.rt.limits.max_compute_workgroups_per_dimension as usize {
+            return Err(GpuError::Unsupported(format!("{m} rows in one matmul")));
+        }
+        for chunk in &w.chunks {
+            let p = self.params(&[
+                m as u32,
+                chunk.rows as u32,
+                k as u32,
+                w.padded_cols as u32,
+                w.row_words,
+                w.blocks,
+                chunk.scale_off,
+                chunk.row0 as u32,
+                n as u32,
+                0,
+                0,
+                0,
+            ]);
+            self.rt.dispatch(
+                &kernel,
+                &[
+                    Bind::Buffer(&chunk.buffer),
+                    x.bind(),
+                    y.bind(),
+                    Bind::Arena(p),
+                ],
+                [chunk.rows.div_ceil(tile) as u32, m_tiles as u32, 1],
+            );
+        }
+        Ok(y)
+    }
+
+    fn rms_norm_matmul(
+        &self,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        eps: f32,
+        unit_offset: bool,
+        w: &GpuWeight,
+    ) -> Result<GpuTensor, GpuError> {
+        Self::check_matmul(x, w)?;
+        if x.rows() == 1 && weight.len() == x.cols() && w.rows > 0 {
+            return self.matvec(
+                x,
+                w,
+                Fused {
+                    norm: Some((weight, eps, unit_offset)),
+                    ..Fused::default()
+                },
+            );
+        }
+        let normed = self.rms_norm(x, weight, eps, unit_offset)?;
+        self.matmul(&normed, w)
+    }
+
+    fn matmul_add(
+        &self,
+        x: &GpuTensor,
+        w: &GpuWeight,
+        residual: &GpuTensor,
+    ) -> Result<GpuTensor, GpuError> {
+        Self::check_matmul(x, w)?;
+        if x.rows() == 1 && residual.shape == [1, w.rows] && w.rows > 0 {
+            return self.matvec(
+                x,
+                w,
+                Fused {
+                    residual: Some(residual),
+                    ..Fused::default()
+                },
+            );
+        }
+        let y = self.matmul(x, w)?;
+        self.add(residual, &y)
+    }
+
+    fn swiglu_matmul_add(
+        &self,
+        gate: &GpuTensor,
+        up: &GpuTensor,
+        w: &GpuWeight,
+        residual: &GpuTensor,
+    ) -> Result<GpuTensor, GpuError> {
+        Self::check_matmul(gate, w)?;
+        if gate.rows() == 1 && up.shape == gate.shape && residual.shape == [1, w.rows] && w.rows > 0
+        {
+            return self.matvec(
+                gate,
+                w,
+                Fused {
+                    up: Some(up),
+                    residual: Some(residual),
+                    ..Fused::default()
+                },
+            );
+        }
+        let h = self.swiglu(gate, up)?;
+        self.matmul_add(&h, w, residual)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_inputs(
+        &self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        head_norms: Option<(&GpuTensor, &GpuTensor, f32)>,
+        positions: &[u32],
+        rope: &Rope,
+        cache: &mut GpuKvCache,
+    ) -> Result<GpuTensor, GpuError> {
+        let d = rope.head_dim;
+        // One decode position whose q, k and v are consecutive ranges of
+        // one buffer (the fused projection): a single dispatch.
+        let fused = q.rows() == 1
+            && k.shape == v.shape
+            && k.cols() == cache.width
+            && positions.len() == 1
+            && d > 0
+            && d <= 256
+            && q.cols().is_multiple_of(d)
+            && k.cols().is_multiple_of(d)
+            && rope.rotary_dim <= d
+            && rope.inv_freq.len() == rope.rotary_dim / 2
+            && head_norms.is_none_or(|(qn, kn, _)| qn.len() == d && kn.len() == d)
+            && Rc::ptr_eq(&q.buf, &k.buf)
+            && Rc::ptr_eq(&q.buf, &v.buf)
+            && k.offset == q.offset + q.len() as u64 * 4
+            && v.offset == k.offset + k.len() as u64 * 4
+            && cache.len < cache.capacity;
+        if !fused {
+            let (q, k) = match head_norms {
+                Some((qn, kn, eps)) => (
+                    self.rms_norm(q, qn, eps, false)?,
+                    self.rms_norm(k, kn, eps, false)?,
+                ),
+                None => (q.clone(), k.clone()),
+            };
+            let q = self.rope(&q, positions, rope)?;
+            let k = self.rope(&k, positions, rope)?;
+            self.kv_append(cache, &k, v)?;
+            return Ok(q);
+        }
+        let row = cache.len;
+        self.kv_reserve(cache, row + 1)?;
+        let (Some(keys), Some(values)) = (&cache.keys, &cache.values) else {
+            return Err(GpuError::Unsupported("unallocated KV cache".to_owned()));
+        };
+        let (heads, kv_heads) = (q.cols() / d, k.cols() / d);
+        let q_out = self.output(q.shape);
+        let half = rope.rotary_dim / 2;
+        let table = if half > 0 {
+            self.rope_table(positions, rope)
+        } else {
+            self.rt.stage(&[0; 4])
+        };
+        let kernel = self.kernel(
+            "attention_inputs",
+            include_str!("shaders/attention_inputs.wgsl"),
+            &[Read, Read, Read, ArenaRead, Write, Write, Write, Uniform],
+            &[],
+        );
+        let (eps, norms) = match head_norms {
+            Some((qn, kn, eps)) => (eps, (qn.bind(), kn.bind())),
+            None => (0.0, (q.bind(), q.bind())),
+        };
+        let total = (q.len() + 2 * k.len()) as u64 * 4;
+        let p = self.params(&[
+            heads as u32,
+            kv_heads as u32,
+            d as u32,
+            half as u32,
+            row as u32,
+            u32::from(head_norms.is_some()),
+            eps.to_bits(),
+            0,
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[
+                Bind::Slice(q.buffer(), q.offset, total),
+                norms.0,
+                norms.1,
+                Bind::Arena(table),
+                q_out.bind(),
+                Bind::Buffer(keys.buffer()),
+                Bind::Buffer(values.buffer()),
+                Bind::Arena(p),
+            ],
+            [(heads + kv_heads) as u32, 1, 1],
+        );
+        cache.len = row + 1;
+        Ok(q_out)
+    }
+
+    fn gated_conv1d(
+        &self,
+        b: &GpuTensor,
+        c: &GpuTensor,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        bias: Option<&GpuTensor>,
+        state: &mut GpuConvState,
+    ) -> Result<GpuTensor, GpuError> {
+        if b.shape != x.shape || c.shape != x.shape {
+            return Err(shape_error(
+                "gated_conv1d",
+                format!("gates {:?} and {:?} for x {:?}", b.shape, c.shape, x.shape),
+            ));
+        }
+        self.conv(x, weight, bias, Some((b, c)), state)
+    }
+
+    fn add(&self, a: &GpuTensor, b: &GpuTensor) -> Result<GpuTensor, GpuError> {
+        self.binary("add", a, b)
+    }
+
+    fn mul(&self, a: &GpuTensor, b: &GpuTensor) -> Result<GpuTensor, GpuError> {
+        self.binary("mul", a, b)
+    }
+
+    fn rms_norm(
+        &self,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        eps: f32,
+        unit_offset: bool,
+    ) -> Result<GpuTensor, GpuError> {
+        let d = weight.len();
+        if d == 0 || !x.cols().is_multiple_of(d) {
+            return Err(shape_error(
+                "rms_norm",
+                format!("{} columns in groups of {d}", x.cols()),
+            ));
+        }
+        let y = self.output(x.shape);
+        let groups = x.len() / d;
+        if groups == 0 {
+            return Ok(y);
+        }
+        let wg = if d >= 1024 { 256 } else { 64 };
+        let kernel = self.kernel(
+            &format!("rms_norm_{wg}"),
+            include_str!("shaders/rms_norm.wgsl"),
+            &[Read, Read, Write, Uniform],
+            &[("WG", wg.to_string())],
+        );
+        let offset = if unit_offset { 1f32 } else { 0f32 };
+        let p = self.params(&[
+            d as u32,
+            to_u32("rms_norm", groups)?,
+            eps.to_bits(),
+            offset.to_bits(),
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[x.bind(), weight.bind(), y.bind(), Bind::Arena(p)],
+            self.rt.grid(groups as u64),
+        );
+        Ok(y)
+    }
+
+    fn swiglu(&self, gate: &GpuTensor, up: &GpuTensor) -> Result<GpuTensor, GpuError> {
+        if gate.shape != up.shape {
+            return Err(shape_error(
+                "swiglu",
+                format!("{:?} and {:?}", gate.shape, up.shape),
+            ));
+        }
+        self.binary("swiglu", gate, up)
+    }
+
+    fn softmax(&self, x: &GpuTensor) -> Result<GpuTensor, GpuError> {
+        let y = self.output(x.shape);
+        if x.len() == 0 {
+            return Ok(y);
+        }
+        let kernel = self.kernel(
+            "softmax",
+            include_str!("shaders/softmax.wgsl"),
+            &[Read, Write, Uniform],
+            &[],
+        );
+        let p = self.params(&[x.cols() as u32, x.rows() as u32, 0, 0]);
+        self.rt.dispatch(
+            &kernel,
+            &[x.bind(), y.bind(), Bind::Arena(p)],
+            self.rt.grid(x.rows() as u64),
+        );
+        Ok(y)
+    }
+
+    fn rope(&self, x: &GpuTensor, positions: &[u32], rope: &Rope) -> Result<GpuTensor, GpuError> {
+        let half = rope.rotary_dim / 2;
+        if positions.len() != x.rows()
+            || rope.head_dim == 0
+            || !x.cols().is_multiple_of(rope.head_dim)
+            || rope.rotary_dim > rope.head_dim
+            || rope.inv_freq.len() != half
+        {
+            return Err(shape_error(
+                "rope",
+                format!(
+                    "{:?} with {} positions, head_dim {}, rotary_dim {}",
+                    x.shape,
+                    positions.len(),
+                    rope.head_dim,
+                    rope.rotary_dim
+                ),
+            ));
+        }
+        let y = self.output(x.shape);
+        if x.len() == 0 {
+            return Ok(y);
+        }
+        if half == 0 {
+            let n = x.len();
+            self.copy(x.bind(), y.bind(), 1, n, (n, 0), (n, 0))?;
+            return Ok(y);
+        }
+        let table = self.rope_table(positions, rope);
+        let kernel = self.kernel(
+            "rope",
+            include_str!("shaders/rope.wgsl"),
+            &[Read, Write, ArenaRead, Uniform],
+            &[],
+        );
+        let p = self.params(&[
+            x.rows() as u32,
+            x.cols() as u32,
+            rope.head_dim as u32,
+            half as u32,
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[x.bind(), y.bind(), Bind::Arena(table), Bind::Arena(p)],
+            self.rt.grid(x.len().div_ceil(256) as u64),
+        );
+        Ok(y)
+    }
+
+    fn kv_cache(
+        &self,
+        num_kv_heads: usize,
+        head_dim: usize,
+        capacity: usize,
+    ) -> Result<GpuKvCache, GpuError> {
+        let width = num_kv_heads * head_dim;
+        if width == 0 {
+            return Err(shape_error("kv_cache", "zero-sized heads"));
+        }
+        Ok(GpuKvCache {
+            width,
+            capacity,
+            allocated: 0,
+            len: 0,
+            keys: None,
+            values: None,
+        })
+    }
+
+    fn kv_len(&self, cache: &GpuKvCache) -> usize {
+        cache.len
+    }
+
+    fn kv_truncate(&self, cache: &mut GpuKvCache, len: usize) {
+        cache.len = cache.len.min(len);
+    }
+
+    fn kv_append(
+        &self,
+        cache: &mut GpuKvCache,
+        k: &GpuTensor,
+        v: &GpuTensor,
+    ) -> Result<(), GpuError> {
+        if k.shape != v.shape || k.cols() != cache.width {
+            return Err(shape_error(
+                "kv_append",
+                format!(
+                    "keys {:?}, values {:?}, cache width {}",
+                    k.shape, v.shape, cache.width
+                ),
+            ));
+        }
+        let end = cache.len + k.rows();
+        if end > cache.capacity {
+            return Err(shape_error(
+                "kv_append",
+                format!("{end} positions exceed the capacity of {}", cache.capacity),
+            ));
+        }
+        if k.rows() == 0 {
+            return Ok(());
+        }
+        self.kv_reserve(cache, end)?;
+        let n = k.len();
+        let off = cache.len * cache.width;
+        if let (Some(keys), Some(values)) = (&cache.keys, &cache.values) {
+            self.copy(
+                k.bind(),
+                Bind::Buffer(keys.buffer()),
+                1,
+                n,
+                (n, 0),
+                (n, off),
+            )?;
+            self.copy(
+                v.bind(),
+                Bind::Buffer(values.buffer()),
+                1,
+                n,
+                (n, 0),
+                (n, off),
+            )?;
+        }
+        cache.len = end;
+        Ok(())
+    }
+
+    fn attention(
+        &self,
+        q: &GpuTensor,
+        cache: &GpuKvCache,
+        p: &AttentionParams,
+    ) -> Result<GpuTensor, GpuError> {
+        let (h, kvh, d) = (p.num_heads, p.num_kv_heads, p.head_dim);
+        let m = q.rows();
+        if q.cols() != h * d || cache.width != kvh * d || kvh == 0 || !h.is_multiple_of(kvh) {
+            return Err(shape_error(
+                "attention",
+                format!(
+                    "q {:?}, cache width {}, {h} heads / {kvh} kv heads of {d}",
+                    q.shape, cache.width
+                ),
+            ));
+        }
+        if p.start_pos + m != cache.len {
+            return Err(shape_error(
+                "attention",
+                format!(
+                    "{m} queries from position {} but the cache holds {}",
+                    p.start_pos, cache.len
+                ),
+            ));
+        }
+        if d > 256 {
+            return Err(GpuError::Unsupported(format!("head_dim {d} > 256")));
+        }
+        let y = self.output(q.shape);
+        let (Some(keys), Some(values)) = (&cache.keys, &cache.values) else {
+            return Ok(y);
+        };
+        let total = cache.len;
+        // Decode: split the keys so that about 256 workgroups share the
+        // work, past 256 keys (below, one pass is cheaper than a second
+        // dispatch); prefill already has one workgroup per query and head.
+        let keys_per_split = if m == 1 && total > 256 {
+            let target = 256usize.div_ceil(h).max(1);
+            total.div_ceil(target).next_multiple_of(64).max(64)
+        } else {
+            total.max(1)
+        };
+        let splits = total.div_ceil(keys_per_split).max(1);
+        let max_dim = self.rt.limits.max_compute_workgroups_per_dimension as usize;
+        if m > max_dim {
+            return Err(GpuError::Unsupported(format!(
+                "{m} queries in one attention"
+            )));
+        }
+        let direct = splits == 1;
+        let partial = if direct {
+            y.buf.clone()
+        } else {
+            Rc::new(self.rt.alloc((m * h * splits * (d + 2) * 4) as u64))
+        };
+        let kernel = self.kernel(
+            "attention",
+            include_str!("shaders/attention.wgsl"),
+            &[Read, Read, Read, Write, Uniform],
+            &[],
+        );
+        let params = self.params(&[
+            h as u32,
+            kvh as u32,
+            d as u32,
+            p.start_pos as u32,
+            p.sliding_window.unwrap_or(0) as u32,
+            splits as u32,
+            keys_per_split as u32,
+            p.scale.to_bits(),
+            u32::from(direct),
+            0,
+            0,
+            0,
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[
+                q.bind(),
+                Bind::Buffer(keys.buffer()),
+                Bind::Buffer(values.buffer()),
+                Bind::Buffer(partial.buffer()),
+                Bind::Arena(params),
+            ],
+            [splits as u32, h as u32, m as u32],
+        );
+        if direct {
+            return Ok(y);
+        }
+        let reduce = self.kernel(
+            "attention_reduce",
+            include_str!("shaders/attention_reduce.wgsl"),
+            &[Read, Write, Uniform],
+            &[],
+        );
+        let params = self.params(&[h as u32, d as u32, splits as u32, 0]);
+        self.rt.dispatch(
+            &reduce,
+            &[
+                Bind::Buffer(partial.buffer()),
+                y.bind(),
+                Bind::Arena(params),
+            ],
+            [h as u32, m as u32, 1],
+        );
+        Ok(y)
+    }
+
+    fn conv_state(&self, channels: usize, kernel: usize) -> Result<GpuConvState, GpuError> {
+        if kernel == 0 {
+            return Err(shape_error("conv_state", "kernel size 0"));
+        }
+        Ok(GpuConvState {
+            channels,
+            kernel,
+            history: self
+                .rt
+                .upload_pooled(&vec![0u8; (kernel - 1) * channels * 4])?,
+        })
+    }
+
+    fn conv_reset(&self, state: &mut GpuConvState) {
+        // A fresh zeroed buffer: never touched by pending commands. On
+        // failure (out of memory) keep the old history; the next upload
+        // will report the error.
+        if let Ok(history) = self
+            .rt
+            .upload_pooled(&vec![0u8; (state.kernel - 1) * state.channels * 4])
+        {
+            state.history = history;
+        }
+    }
+
+    fn causal_conv1d(
+        &self,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        bias: Option<&GpuTensor>,
+        state: &mut GpuConvState,
+    ) -> Result<GpuTensor, GpuError> {
+        self.conv(x, weight, bias, None, state)
+    }
+
+    fn slice_cols(&self, x: &GpuTensor, start: usize, len: usize) -> Result<GpuTensor, GpuError> {
+        if start + len > x.cols() {
+            return Err(shape_error(
+                "slice_cols",
+                format!("{start}..{} of {:?}", start + len, x.shape),
+            ));
+        }
+        // A slice of one row is contiguous: a view when aligned.
+        if x.rows() == 1
+            && len > 0
+            && let Some(view) = self.view(x, start, [1, len])
+        {
+            return Ok(view);
+        }
+        let y = self.output([x.rows(), len]);
+        self.copy(
+            x.bind(),
+            y.bind(),
+            x.rows(),
+            len,
+            (x.cols(), start),
+            (len, 0),
+        )?;
+        Ok(y)
+    }
+
+    fn slice_rows(&self, x: &GpuTensor, start: usize, len: usize) -> Result<GpuTensor, GpuError> {
+        if start + len > x.rows() {
+            return Err(shape_error(
+                "slice_rows",
+                format!("{start}..{} of {:?}", start + len, x.shape),
+            ));
+        }
+        let n = len * x.cols();
+        if n > 0
+            && let Some(view) = self.view(x, start * x.cols(), [len, x.cols()])
+        {
+            return Ok(view);
+        }
+        let y = self.output([len, x.cols()]);
+        self.copy(x.bind(), y.bind(), 1, n, (n, start * x.cols()), (n, 0))?;
+        Ok(y)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selects_backends_for_target() {
-        let backends = backends();
-        assert!(!backends.is_empty());
-        assert_eq!(
-            backends.contains(wgpu::Backends::BROWSER_WEBGPU),
-            cfg!(target_arch = "wasm32")
-        );
-    }
-
-    #[test]
-    fn reports_name() {
-        assert_eq!(GpuBackend.name(), "webgpu");
-        assert!(GpuBackend.supports_format(WeightFormat::Q8_0));
-        assert!(!GpuBackend.supports_format(WeightFormat::BF16));
-    }
-}
+mod tests;

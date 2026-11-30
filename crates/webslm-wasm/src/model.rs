@@ -4,6 +4,10 @@
 //! any number of [`WasmSession`]s (independent KV caches over shared
 //! weights). Calls that run the network return promises; a session runs one
 //! call at a time and rejects concurrent calls with code `"BUSY"`.
+//!
+//! A model runs on the CPU backend or on WebGPU (`device` load option); the
+//! rest of the bindings are the same code for both, generic over the
+//! backend.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -12,54 +16,161 @@ use js_sys::{Float32Array, Function, Object, Promise, Reflect};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
+use webslm_core::checkpoint::Checkpoint;
 use webslm_cpu::CpuBackend;
+use webslm_gpu::GpuBackend;
 use webslm_models::{FinishReason, ForwardOutput, LanguageModel, Logits, Session};
 use webslm_ops::Backend;
 
 use crate::error::BindingError;
 use crate::options::{
-    ForwardOptionsJs, GenerateOptionsJs, LoadOptionsJs, parse_kwargs, parse_messages,
+    Device, ForwardOptionsJs, GenerateOptionsJs, LoadOptionsJs, parse_kwargs, parse_messages,
 };
 use crate::source::{JsSource, await_value};
 
-type Lm = LanguageModel<CpuBackend>;
+/// Models with more parameters than this run on WebGPU under
+/// `device: "auto"` (when an adapter exists); smaller ones decode about as
+/// fast on the CPU, without the GPU's per-step latency.
+pub const AUTO_GPU_MIN_PARAMETERS: u64 = 100_000_000;
+
+/// A loaded network on one of the backends.
+#[derive(Clone)]
+enum Engine {
+    Cpu(Rc<LanguageModel<CpuBackend>>),
+    Gpu(Rc<LanguageModel<GpuBackend>>),
+}
+
+/// Runs `$body` with `$lm` bound to the model, whatever its backend.
+macro_rules! with_lm {
+    ($engine:expr, $lm:ident => $body:expr) => {
+        match $engine {
+            Engine::Cpu($lm) => $body,
+            Engine::Gpu($lm) => $body,
+        }
+    };
+}
 
 /// A loaded checkpoint, with a default session used by `chat` and
 /// `generate`.
 #[wasm_bindgen]
 pub struct WasmModel {
-    model: Rc<Lm>,
+    model: Engine,
+    /// Why the requested device was not used, when it was not.
+    device_note: Option<String>,
+    /// The GPU adapter, when running on WebGPU.
+    adapter: Option<String>,
     default_session: WasmSession,
+}
+
+/// Total number of values in the checkpoint's tensors.
+async fn count_parameters(source: &JsSource) -> Result<u64, BindingError> {
+    let checkpoint = Checkpoint::open(source).await?;
+    let names: Vec<&str> = checkpoint.tensor_names().collect();
+    Ok(names
+        .iter()
+        .filter_map(|n| checkpoint.tensor(n))
+        .map(|t| t.num_elements() as u64)
+        .sum())
 }
 
 #[wasm_bindgen]
 impl WasmModel {
     /// Loads a checkpoint from `source`. `options_json` is a JSON object:
-    /// `{ format?: "q8" | "q4" | "f32" | "f16" | "bf16", contextLength?: number,
-    /// deterministic?: boolean }`.
+    /// `{ format?: "q8" | "q4" | "q4_0" | "f32" | "f16" | "bf16",
+    /// contextLength?: number, deterministic?: boolean,
+    /// device?: "cpu" | "webgpu" | "auto" }`.
+    ///
+    /// `device` defaults to `"cpu"`. `"auto"` picks WebGPU when an adapter
+    /// is available and the model has more than
+    /// [`AUTO_GPU_MIN_PARAMETERS`] parameters. When WebGPU is wanted but
+    /// the device cannot be created, the model loads on the CPU and
+    /// `info().deviceNote` says why. `deterministic` runs on the CPU: GPU
+    /// results depend on the adapter.
     pub async fn load(source: JsSource, options_json: String) -> Result<WasmModel, JsValue> {
-        let options = LoadOptionsJs::parse(&options_json)?.to_load_options()?;
-        let model = LanguageModel::load(source, CpuBackend, &options)
-            .await
-            .map_err(BindingError::from)?;
-        let model = Rc::new(model);
-        let default_session = WasmSession::new(Rc::clone(&model))?;
+        let parsed = LoadOptionsJs::parse(&options_json)?;
+        let options = parsed.to_load_options()?;
+        let device = parsed.device()?;
+        let mut device_note = None;
+        let use_gpu = match device {
+            Device::Cpu => false,
+            _ if options.deterministic => {
+                device_note = Some("deterministic mode runs on the CPU".to_owned());
+                false
+            }
+            Device::WebGpu => true,
+            Device::Auto => {
+                let parameters = count_parameters(&source).await?;
+                if parameters > AUTO_GPU_MIN_PARAMETERS {
+                    true
+                } else {
+                    device_note = Some(format!(
+                        "auto: {parameters} parameters, at most {AUTO_GPU_MIN_PARAMETERS} run on the CPU"
+                    ));
+                    false
+                }
+            }
+        };
+        let mut adapter = None;
+        let model = if use_gpu {
+            match GpuBackend::new().await {
+                Ok(gpu) => {
+                    let info = gpu.adapter_info();
+                    // Browsers often hide the adapter's name.
+                    adapter = (!info.name.is_empty()).then(|| info.name.clone());
+                    Engine::Gpu(Rc::new(
+                        LanguageModel::load(source, gpu, &options)
+                            .await
+                            .map_err(BindingError::from)?,
+                    ))
+                }
+                Err(e) => {
+                    device_note = Some(format!("WebGPU unavailable ({e}); running on the CPU"));
+                    Engine::Cpu(Rc::new(
+                        LanguageModel::load(source, CpuBackend, &options)
+                            .await
+                            .map_err(BindingError::from)?,
+                    ))
+                }
+            }
+        } else {
+            Engine::Cpu(Rc::new(
+                LanguageModel::load(source, CpuBackend, &options)
+                    .await
+                    .map_err(BindingError::from)?,
+            ))
+        };
+        let default_session = WasmSession::new(model.clone())?;
         Ok(WasmModel {
             model,
+            device_note,
+            adapter,
             default_session,
         })
     }
 
     /// Describes the model; see [`ModelInfo`].
     pub fn info(&self) -> Result<JsValue, JsValue> {
-        let info = ModelInfo::new(&self.model);
+        let mut info = match &self.model {
+            Engine::Cpu(lm) => {
+                let cpu = lm.model.backend();
+                let run = (
+                    cpu.isa().name(),
+                    cpu.is_deterministic(),
+                    webslm_cpu::num_threads(),
+                );
+                ModelInfo::new(lm, run)
+            }
+            Engine::Gpu(lm) => ModelInfo::new(lm, ("webgpu", false, 1)),
+        };
+        info.device_note = self.device_note.clone();
+        info.adapter = self.adapter.clone();
         Ok(info.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
     }
 
     /// Starts a new, empty session over the same weights.
     #[wasm_bindgen(js_name = createSession)]
     pub fn create_session(&self) -> Result<WasmSession, JsValue> {
-        Ok(WasmSession::new(Rc::clone(&self.model))?)
+        Ok(WasmSession::new(self.model.clone())?)
     }
 
     /// Answers a conversation in the default session; see
@@ -83,20 +194,18 @@ impl WasmModel {
 
     /// Encodes text into token ids.
     pub fn tokenize(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, JsValue> {
-        Ok(self
-            .model
-            .tokenizer
-            .encode(text, add_special_tokens)
-            .map_err(BindingError::from)?)
+        Ok(
+            with_lm!(&self.model, lm => lm.tokenizer.encode(text, add_special_tokens))
+                .map_err(BindingError::from)?,
+        )
     }
 
     /// Decodes token ids into text.
     pub fn detokenize(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String, JsValue> {
-        Ok(self
-            .model
-            .tokenizer
-            .decode(ids, skip_special_tokens)
-            .map_err(BindingError::from)?)
+        Ok(
+            with_lm!(&self.model, lm => lm.tokenizer.decode(ids, skip_special_tokens))
+                .map_err(BindingError::from)?,
+        )
     }
 
     /// Renders a conversation (JSON array of `{ role, content }`) with the
@@ -107,10 +216,10 @@ impl WasmModel {
     pub fn render_chat(&self, messages_json: &str, kwargs_json: &str) -> Result<String, JsValue> {
         let messages = parse_messages(messages_json)?;
         let kwargs = parse_kwargs(kwargs_json)?;
-        Ok(self
-            .model
-            .render_chat(&messages, &kwargs)
-            .map_err(BindingError::from)?)
+        Ok(
+            with_lm!(&self.model, lm => lm.render_chat(&messages, &kwargs))
+                .map_err(BindingError::from)?,
+        )
     }
 }
 
@@ -121,7 +230,7 @@ pub struct ModelInfo {
     pub model_type: String,
     pub architecture: String,
     pub backend: &'static str,
-    /// CPU kernel set, e.g. `"relaxed-simd"`.
+    /// CPU kernel set, e.g. `"relaxed-simd"`, or `"webgpu"`.
     pub kernels: &'static str,
     /// Whether the deterministic kernels run.
     pub deterministic: bool,
@@ -139,6 +248,12 @@ pub struct ModelInfo {
     pub tokenizer: TokenizerInfo,
     pub generation_config: GenerationConfigInfo,
     pub files: Vec<FileInfo>,
+    /// Why the requested device was not used, when it was not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_note: Option<String>,
+    /// The GPU adapter (vendor, architecture, name), on WebGPU.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
 }
 
 /// Sampling defaults of `generation_config.json` (fields it does not set are
@@ -180,15 +295,20 @@ pub struct FileInfo {
 }
 
 impl ModelInfo {
-    pub fn new(model: &Lm) -> Self {
+    /// The summary of `model`; `(kernels, deterministic, threads)` describe
+    /// how its backend runs.
+    pub fn new<B: Backend>(
+        model: &LanguageModel<B>,
+        (kernels, deterministic, threads): (&'static str, bool, usize),
+    ) -> Self {
         let net = &model.model;
         Self {
             model_type: model.config.model_type.clone(),
             architecture: format!("{:?}", net.architecture()).to_lowercase(),
             backend: net.backend().name(),
-            kernels: net.backend().isa().name(),
-            deterministic: net.backend().is_deterministic(),
-            threads: webslm_cpu::num_threads(),
+            kernels,
+            deterministic,
+            threads,
             weight_format: net.weight_format().as_str(),
             hidden_size: net.hidden_size(),
             num_layers: net.layers().len(),
@@ -224,6 +344,8 @@ impl ModelInfo {
                     reads: f.reads,
                 })
                 .collect(),
+            device_note: None,
+            adapter: None,
         }
     }
 }
@@ -231,23 +353,43 @@ impl ModelInfo {
 /// An independent conversation (KV cache) over a model.
 #[wasm_bindgen]
 pub struct WasmSession {
-    model: Rc<Lm>,
-    /// `None` while a call runs: the session is moved into the future.
-    session: Rc<RefCell<Option<Session<CpuBackend>>>>,
+    inner: SessionInner,
     /// Positions in the cache, kept readable while a call runs.
     length: Rc<Cell<usize>>,
 }
 
-/// Puts a session back into its slot when a call ends, even on error.
-struct Lease {
-    slot: Rc<RefCell<Option<Session<CpuBackend>>>>,
-    length: Rc<Cell<usize>>,
-    session: Option<Session<CpuBackend>>,
+enum SessionInner {
+    Cpu(Core<CpuBackend>),
+    Gpu(Core<GpuBackend>),
 }
 
-impl Lease {
+/// Runs `$body` with `$core` bound to the session's backend-specific core.
+macro_rules! with_core {
+    ($inner:expr, $core:ident => $body:expr) => {
+        match $inner {
+            SessionInner::Cpu($core) => $body,
+            SessionInner::Gpu($core) => $body,
+        }
+    };
+}
+
+/// A session and its model on one backend.
+struct Core<B: Backend> {
+    model: Rc<LanguageModel<B>>,
+    /// `None` while a call runs: the session is moved into the future.
+    slot: Rc<RefCell<Option<Session<B>>>>,
+}
+
+/// Puts a session back into its slot when a call ends, even on error.
+struct Lease<B: Backend> {
+    slot: Rc<RefCell<Option<Session<B>>>>,
+    length: Rc<Cell<usize>>,
+    session: Option<Session<B>>,
+}
+
+impl<B: Backend> Lease<B> {
     fn take(
-        slot: &Rc<RefCell<Option<Session<CpuBackend>>>>,
+        slot: &Rc<RefCell<Option<Session<B>>>>,
         length: &Rc<Cell<usize>>,
     ) -> Result<Self, BindingError> {
         let session = slot.borrow_mut().take().ok_or_else(BindingError::busy)?;
@@ -259,12 +401,12 @@ impl Lease {
     }
 
     /// The leased session (always present until the lease is dropped).
-    fn get(&mut self) -> Result<&mut Session<CpuBackend>, BindingError> {
+    fn get(&mut self) -> Result<&mut Session<B>, BindingError> {
         self.session.as_mut().ok_or_else(BindingError::busy)
     }
 }
 
-impl Drop for Lease {
+impl<B: Backend> Drop for Lease<B> {
     fn drop(&mut self) {
         if let Some(session) = self.session.take() {
             self.length.set(session.len());
@@ -274,26 +416,39 @@ impl Drop for Lease {
 }
 
 impl WasmSession {
-    fn new(model: Rc<Lm>) -> Result<Self, BindingError> {
-        let session = Session::new(Rc::clone(&model))?;
+    fn new(model: Engine) -> Result<Self, BindingError> {
+        let inner = match model {
+            Engine::Cpu(model) => SessionInner::Cpu(Core::new(model)?),
+            Engine::Gpu(model) => SessionInner::Gpu(Core::new(model)?),
+        };
         Ok(Self {
-            model,
-            session: Rc::new(RefCell::new(Some(session))),
+            inner,
             length: Rc::new(Cell::new(0)),
         })
     }
+}
 
-    fn lease(&self) -> Result<Lease, BindingError> {
-        Lease::take(&self.session, &self.length)
+impl<B: Backend + 'static> Core<B> {
+    fn new(model: Rc<LanguageModel<B>>) -> Result<Self, BindingError> {
+        let session = Session::new(Rc::clone(&model))?;
+        Ok(Self {
+            model,
+            slot: Rc::new(RefCell::new(Some(session))),
+        })
+    }
+
+    fn lease(&self, length: &Rc<Cell<usize>>) -> Result<Lease<B>, BindingError> {
+        Lease::take(&self.slot, length)
     }
 
     fn run_generation(
         &self,
+        length: &Rc<Cell<usize>>,
         input: GenerationInput,
         options_json: String,
         on_delta: Function,
     ) -> Promise {
-        let lease = self.lease();
+        let lease = self.lease(length);
         let model = Rc::clone(&self.model);
         future_to_promise(async move {
             let mut lease = lease?;
@@ -358,8 +513,14 @@ impl WasmSession {
         })
     }
 
-    fn run_forward(&self, ids: Vec<u32>, options_json: String, default: Logits) -> Promise {
-        let lease = self.lease();
+    fn run_forward(
+        &self,
+        length: &Rc<Cell<usize>>,
+        ids: Vec<u32>,
+        options_json: String,
+        default: Logits,
+    ) -> Promise {
+        let lease = self.lease(length);
         let model = Rc::clone(&self.model);
         future_to_promise(async move {
             let mut lease = lease?;
@@ -427,14 +588,16 @@ impl WasmSession {
     /// generatedTokens, length }`; `finishReason` is `"stop"`,
     /// `"stop_string"`, `"length"`, `"context_full"` or `"aborted"`.
     pub fn chat(&self, messages_json: String, options_json: String, on_delta: Function) -> Promise {
-        self.run_generation(GenerationInput::Chat(messages_json), options_json, on_delta)
+        let input = GenerationInput::Chat(messages_json);
+        with_core!(&self.inner, core => core.run_generation(&self.length, input, options_json, on_delta))
     }
 
     /// Completes raw text, without the chat template (`addSpecialTokens`
     /// in the options, default `true`, adds the tokenizer's BOS). Same
     /// callback and result as [`WasmSession::chat`].
     pub fn generate(&self, prompt: String, options_json: String, on_delta: Function) -> Promise {
-        self.run_generation(GenerationInput::Text(prompt), options_json, on_delta)
+        let input = GenerationInput::Text(prompt);
+        with_core!(&self.inner, core => core.run_generation(&self.length, input, options_json, on_delta))
     }
 
     /// Teacher-forced pass: appends `ids` to the cache. `options_json`:
@@ -447,13 +610,13 @@ impl WasmSession {
     /// positions, vocabSize, hiddenSize, length }`; arrays are row-major,
     /// one row per position.
     pub fn score(&self, ids: Vec<u32>, options_json: String) -> Promise {
-        self.run_forward(ids, options_json, Logits::Last)
+        with_core!(&self.inner, core => core.run_forward(&self.length, ids, options_json, Logits::Last))
     }
 
     /// One decode step with a token chosen by the caller. `options_json`:
     /// `{ logits?: boolean, hiddenStates?: number[] }` (logits by default).
     pub fn step(&self, id: u32, options_json: String) -> Promise {
-        self.run_forward(vec![id], options_json, Logits::Last)
+        with_core!(&self.inner, core => core.run_forward(&self.length, vec![id], options_json, Logits::Last))
     }
 
     /// Number of positions in the cache.
@@ -465,30 +628,40 @@ impl WasmSession {
     /// Largest number of positions the cache holds.
     #[wasm_bindgen(getter)]
     pub fn capacity(&self) -> Result<usize, JsValue> {
-        let slot = self.session.borrow();
-        let session = slot.as_ref().ok_or_else(BindingError::busy)?;
-        Ok(session.state().capacity())
+        Ok(with_core!(&self.inner, core => core
+            .slot
+            .borrow()
+            .as_ref()
+            .map(|s| s.state().capacity()))
+        .ok_or_else(BindingError::busy)?)
     }
 
     /// The token ids in the cache.
     pub fn tokens(&self) -> Result<Vec<u32>, JsValue> {
-        let slot = self.session.borrow();
-        let session = slot.as_ref().ok_or_else(BindingError::busy)?;
-        Ok(session.state().tokens().to_vec())
+        Ok(with_core!(&self.inner, core => core
+            .slot
+            .borrow()
+            .as_ref()
+            .map(|s| s.state().tokens().to_vec()))
+        .ok_or_else(BindingError::busy)?)
     }
 
     /// Keeps the first `len` positions. Models with recurrent layers (LFM2)
     /// can only be reset.
     pub fn truncate(&self, len: usize) -> Result<(), JsValue> {
-        let mut lease = self.lease()?;
-        lease.get()?.truncate(len).map_err(BindingError::from)?;
+        with_core!(&self.inner, core => {
+            let mut lease = core.lease(&self.length)?;
+            lease.get()?.truncate(len).map_err(BindingError::from)?;
+        });
         Ok(())
     }
 
     /// Empties the cache.
     pub fn reset(&self) -> Result<(), JsValue> {
-        let mut lease = self.lease()?;
-        lease.get()?.reset();
+        with_core!(&self.inner, core => {
+            let mut lease = core.lease(&self.length)?;
+            lease.get()?.reset();
+        });
         Ok(())
     }
 }

@@ -2483,8 +2483,11 @@ dependencies = [
 name = "webslm-gpu"
 version = "0.1.0"
 dependencies = [
+ "libm",
+ "pollster",
  "thiserror",
  "webslm-core",
+ "webslm-cpu",
  "webslm-ops",
  "wgpu",
 ]
@@ -2506,6 +2509,7 @@ dependencies = [
 name = "webslm-models"
 version = "0.1.0"
 dependencies = [
+ "half",
  "pollster",
  "rayon",
  "serde",
@@ -2513,6 +2517,7 @@ dependencies = [
  "thiserror",
  "webslm-core",
  "webslm-cpu",
+ "webslm-gpu",
  "webslm-ops",
 ]
 
@@ -2537,6 +2542,7 @@ dependencies = [
  "wasm-bindgen-rayon",
  "webslm-core",
  "webslm-cpu",
+ "webslm-gpu",
  "webslm-models",
  "webslm-ops",
 ]

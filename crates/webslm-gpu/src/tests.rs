@@ -1,0 +1,458 @@
+//! Native tests. They need a GPU adapter; without one (CI runners without
+//! a GPU) each test prints a message and passes.
+
+use pollster::block_on;
+use webslm_cpu::CpuBackend;
+use webslm_ops::conformance::{assert_close, random};
+
+use super::*;
+
+fn gpu(options: &GpuOptions) -> Option<GpuBackend> {
+    match block_on(GpuBackend::with_options(options)) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            eprintln!("SKIPPED: no GPU ({e})");
+            None
+        }
+    }
+}
+
+#[test]
+fn selects_backends_for_target() {
+    let backends = backends();
+    assert!(!backends.is_empty());
+    assert_eq!(
+        backends.contains(wgpu::Backends::BROWSER_WEBGPU),
+        cfg!(target_arch = "wasm32")
+    );
+}
+
+#[test]
+fn size_classes_bound_the_waste() {
+    for bytes in [
+        1u64,
+        255,
+        256,
+        257,
+        1000,
+        4096,
+        5000,
+        1 << 20,
+        3 << 20,
+        123_456_789,
+    ] {
+        let class = runtime::size_class(bytes);
+        assert!(class >= bytes && class >= 256);
+        assert!(
+            class <= (bytes.max(256) * 5).div_ceil(4) + 1,
+            "{bytes} -> {class}"
+        );
+        assert_eq!(runtime::size_class(class), class);
+    }
+}
+
+#[test]
+fn passes_the_conformance_suite() {
+    let Some(b) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    eprintln!(
+        "adapter: {} ({:?}), max binding {} MiB, shader-f16 {}",
+        b.adapter_info().name,
+        b.adapter_info().backend,
+        b.limits().max_storage_buffer_binding_size >> 20,
+        b.has_shader_f16()
+    );
+    assert_eq!(b.name(), "webgpu");
+    block_on(webslm_ops::conformance::run(&b)).unwrap();
+}
+
+#[test]
+fn chunked_weights_match_whole_weights() {
+    // 4 KiB chunks: a 100 x 512 f32 matrix becomes 100 chunks, Q8_0 and
+    // Q4_K several each, so matmul and embedding cross chunk boundaries.
+    let Some(small) = gpu(&GpuOptions {
+        max_weight_chunk_bytes: Some(4096),
+    }) else {
+        return;
+    };
+    let (n, k) = (100, 512);
+    let w = random(n * k, 21, 0.5);
+    let cpu = CpuBackend;
+    for format in WeightFormat::ALL {
+        let host = HostWeight::from_f32(n, k, &w, format).unwrap();
+        let gw = small.upload_weight(host.clone()).unwrap();
+        assert!(
+            gw.chunks.len() > 1,
+            "{format}: {} chunk(s)",
+            gw.chunks.len()
+        );
+        for m in [1, 3] {
+            let x = random(m * k, 22 + m as u64, 1.0);
+            // The f32 reference on the dequantized weight: the CPU backend
+            // quantizes activations for Q8_0 and Q4_0, the GPU does not.
+            let expected = webslm_ops::reference::matmul(&x, &host.dequantize(), m, k, n);
+            let got = small
+                .matmul(&small.tensor(&x, [m, k]).unwrap(), &gw)
+                .unwrap();
+            assert_close(
+                &format!("chunked matmul {format} m={m}"),
+                &block_on(small.read(&got)).unwrap(),
+                &expected,
+                1e-4,
+                1e-4,
+            )
+            .unwrap();
+        }
+        let ids = [0u32, 99, 37, 64, 1];
+        let expected = cpu.embedding(&host, &ids).unwrap();
+        let got = small.embedding(&gw, &ids).unwrap();
+        assert_close(
+            &format!("chunked embedding {format}"),
+            &block_on(small.read(&got)).unwrap(),
+            expected.data(),
+            1e-6,
+            1e-6,
+        )
+        .unwrap();
+    }
+}
+
+/// Runs the same small layer (norm, projections, RoPE, attention over a
+/// growing cache, SwiGLU MLP, conv) on both backends and compares every
+/// intermediate result. Weight formats are those both backends multiply
+/// against f32 activations (the CPU quantizes activations for Q8_0 and
+/// Q4_0; `webslm_ops::conformance` covers those against the reference).
+#[test]
+fn matches_the_cpu_backend_op_by_op() {
+    let Some(g) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    let c = CpuBackend;
+    let (dim, heads, kv_heads, head_dim, ff) = (256, 4, 2, 64, 512);
+    let check = |what: &str, a: &GpuTensor, b: &webslm_cpu::CpuTensor, tol: f32| {
+        assert_eq!(g.shape(a), c.shape(b), "{what}: shape");
+        assert_close(what, &block_on(g.read(a)).unwrap(), b.data(), tol, tol).unwrap();
+    };
+    let weight = |rows: usize, cols: usize, seed: u64, format: WeightFormat| {
+        let host =
+            HostWeight::from_f32(rows, cols, &random(rows * cols, seed, 0.2), format).unwrap();
+        (g.upload_weight(host.clone()).unwrap(), host)
+    };
+    for format in [WeightFormat::F32, WeightFormat::Q4_K, WeightFormat::Q4_0_16] {
+        let (wq, cq) = weight(heads * head_dim, dim, 30, format);
+        let (wk, ck) = weight(kv_heads * head_dim, dim, 31, format);
+        let (wg, cg) = weight(ff, dim, 32, format);
+        let (wd, cd) = weight(dim, ff, 33, format);
+        let norm = random(dim, 34, 1.0);
+        let (gn, cn) = (
+            g.tensor(&norm, [1, dim]).unwrap(),
+            c.tensor(&norm, [1, dim]).unwrap(),
+        );
+        let rope = Rope {
+            head_dim,
+            rotary_dim: head_dim,
+            inv_freq: (0..head_dim / 2)
+                .map(|i| 1.0 / 10_000f32.powf(2.0 * i as f32 / head_dim as f32))
+                .collect(),
+            attention_scaling: 1.0,
+        };
+        let mut gcache = g.kv_cache(kv_heads, head_dim, 400).unwrap();
+        let mut ccache = c.kv_cache(kv_heads, head_dim, 400).unwrap();
+        // Prefill 70 tokens (crosses the 64-key blocks), then 230 more
+        // after them, then decode 2 over 300+ keys (split attention).
+        let mut start = 0;
+        for len in [70, 230, 1, 1] {
+            let x = random(len * dim, 40 + start as u64, 1.0);
+            let (gx, cx) = (
+                g.tensor(&x, [len, dim]).unwrap(),
+                c.tensor(&x, [len, dim]).unwrap(),
+            );
+            let tag = format!("{format} start={start}");
+            let gh = g.rms_norm(&gx, &gn, 1e-6, false).unwrap();
+            let ch = c.rms_norm(&cx, &cn, 1e-6, false).unwrap();
+            check(&format!("norm {tag}"), &gh, &ch, 1e-5);
+            let gq = g.matmul(&gh, &wq).unwrap();
+            let cqv = c.matmul(&ch, &cq).unwrap();
+            check(&format!("q {tag}"), &gq, &cqv, 1e-4);
+            let gk = g.matmul(&gh, &wk).unwrap();
+            let ckv = c.matmul(&ch, &ck).unwrap();
+            let positions: Vec<u32> = (start..start + len).map(|p| p as u32).collect();
+            let gq = g.rope(&gq, &positions, &rope).unwrap();
+            let cqv = c.rope(&cqv, &positions, &rope).unwrap();
+            check(&format!("rope {tag}"), &gq, &cqv, 1e-4);
+            let gk = g.rope(&gk, &positions, &rope).unwrap();
+            let ckv = c.rope(&ckv, &positions, &rope).unwrap();
+            g.kv_append(&mut gcache, &gk, &gk).unwrap();
+            c.kv_append(&mut ccache, &ckv, &ckv).unwrap();
+            for window in [None, Some(16)] {
+                let params = AttentionParams {
+                    num_heads: heads,
+                    num_kv_heads: kv_heads,
+                    head_dim,
+                    scale: 1.0 / (head_dim as f32).sqrt(),
+                    start_pos: start,
+                    sliding_window: window,
+                };
+                let ga = g.attention(&gq, &gcache, &params).unwrap();
+                let ca = c.attention(&cqv, &ccache, &params).unwrap();
+                check(
+                    &format!("attention {tag} window={window:?}"),
+                    &ga,
+                    &ca,
+                    1e-4,
+                );
+            }
+            let gu = g.matmul(&gh, &wg).unwrap();
+            let cu = c.matmul(&ch, &cg).unwrap();
+            let gs = g.swiglu(&gu, &gu).unwrap();
+            let cs = c.swiglu(&cu, &cu).unwrap();
+            check(&format!("swiglu {tag}"), &gs, &cs, 1e-4);
+            let go = g.matmul(&gs, &wd).unwrap();
+            let co = c.matmul(&cs, &cd).unwrap();
+            check(&format!("down {tag}"), &go, &co, 1e-3);
+            let go = g.add(&gx, &go).unwrap();
+            let co = c.add(&cx, &co).unwrap();
+            check(&format!("residual {tag}"), &go, &co, 1e-3);
+            start += len;
+        }
+    }
+}
+
+#[test]
+fn reports_name_and_formats() {
+    let Some(b) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    assert!(WeightFormat::ALL.iter().all(|&f| b.supports_format(f)));
+    // Top-k of k > 64 falls back to the host and still agrees.
+    let x = random(1000, 50, 1.0);
+    let t = b.tensor(&x, [1, 1000]).unwrap();
+    assert_eq!(
+        block_on(b.top_k(&t, 100)).unwrap(),
+        webslm_ops::reference::top_k(&x, 1000, 100)
+    );
+}
+
+/// A decode-like step (fused norm and projection, a split into views,
+/// attention over a growing cache, fused residual projection, top-1) run
+/// repeatedly: once warm, steps record dispatches but create no bind
+/// group, and the views share the projection's buffer.
+#[test]
+fn warm_steps_reuse_bind_groups() {
+    let Some(g) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    let (dim, head_dim) = (256, 64);
+    let host = HostWeight::from_f32(
+        3 * dim,
+        dim,
+        &random(3 * dim * dim, 60, 0.1),
+        WeightFormat::Q8_0,
+    )
+    .unwrap();
+    let qkv = g.upload_weight(host).unwrap();
+    let out = g
+        .upload_weight(
+            HostWeight::from_f32(dim, dim, &random(dim * dim, 61, 0.1), WeightFormat::Q8_0)
+                .unwrap(),
+        )
+        .unwrap();
+    let norm = g.tensor(&random(dim, 62, 1.0), [1, dim]).unwrap();
+    let mut cache = g.kv_cache(4, head_dim, 64).unwrap();
+    let mut x = g.tensor(&random(dim, 63, 1.0), [1, dim]).unwrap();
+    let mut created = Vec::new();
+    for step in 0..8 {
+        let y = g.rms_norm_matmul(&x, &norm, 1e-6, false, &qkv).unwrap();
+        let parts = g.split_cols(&y, &[dim, dim, dim]).unwrap();
+        assert!(parts.iter().all(|p| Rc::ptr_eq(&p.buf, &y.buf)), "views");
+        g.kv_append(&mut cache, &parts[1], &parts[2]).unwrap();
+        let params = AttentionParams {
+            num_heads: 4,
+            num_kv_heads: 4,
+            head_dim,
+            scale: 0.125,
+            start_pos: step,
+            sliding_window: None,
+        };
+        let a = g.attention(&parts[0], &cache, &params).unwrap();
+        x = g.matmul_add(&a, &out, &x).unwrap();
+        block_on(g.top_k(&x, 1)).unwrap();
+        created.push(g.counters().1);
+    }
+    // The cache grows at 64 positions: no reallocation here, so the last
+    // steps bind exactly what earlier steps bound.
+    assert_eq!(
+        created[6], created[7],
+        "bind groups created per step: {created:?}"
+    );
+}
+
+/// Throughput of the main kernels (`cargo test --release -p webslm-gpu
+/// kernel_throughput -- --ignored --nocapture`).
+#[test]
+#[ignore = "benchmark"]
+fn kernel_throughput() {
+    use std::time::Instant;
+    let Some(g) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    let time = |what: &str, work: f64, unit: &str, f: &dyn Fn() -> GpuTensor| {
+        block_on(g.read(&f())).unwrap();
+        let reps = 200;
+        let start = Instant::now();
+        let mut last = None;
+        for _ in 0..reps {
+            last = Some(f());
+        }
+        block_on(g.read(&last.unwrap())).unwrap();
+        let s = start.elapsed().as_secs_f64() / reps as f64;
+        eprintln!(
+            "{what:<40} {:>8.3} ms  {:>8.1} {unit}",
+            s * 1e3,
+            work / s / 1e9
+        );
+    };
+    let small = g.tensor(&random(1024, 74, 1.0), [1, 1024]).unwrap();
+    time("add 1024 (dispatch floor)", 1.0, "G/s", &|| {
+        g.add(&small, &small).unwrap()
+    });
+    let (k, n) = (1024, 3072);
+    for format in [WeightFormat::F32, WeightFormat::Q8_0, WeightFormat::Q4_K] {
+        let host = HostWeight::from_f32(n, k, &random(n * k, 70, 0.1), format).unwrap();
+        let bytes = host.data.byte_len() as f64;
+        let w = g.upload_weight(host).unwrap();
+        for m in [1usize, 64, 512] {
+            let x = g.tensor(&random(m * k, 71, 1.0), [m, k]).unwrap();
+            if m == 1 {
+                time(&format!("matvec {format} {n}x{k}"), bytes, "GB/s", &|| {
+                    g.matmul(&x, &w).unwrap()
+                });
+            } else {
+                let flops = 2.0 * (m * n * k) as f64;
+                time(
+                    &format!("matmul {format} m={m} {n}x{k}"),
+                    flops,
+                    "GFLOP/s",
+                    &|| g.matmul(&x, &w).unwrap(),
+                );
+            }
+        }
+    }
+    let (h, kvh, d) = (16, 8, 128);
+    for (m, len) in [(1usize, 512usize), (1, 4096), (512, 512)] {
+        let mut cache = g.kv_cache(kvh, d, len).unwrap();
+        let kv = g
+            .tensor(&random(len * kvh * d, 72, 1.0), [len, kvh * d])
+            .unwrap();
+        g.kv_append(&mut cache, &kv, &kv).unwrap();
+        let q = g.tensor(&random(m * h * d, 73, 1.0), [m, h * d]).unwrap();
+        let params = AttentionParams {
+            num_heads: h,
+            num_kv_heads: kvh,
+            head_dim: d,
+            scale: 0.088,
+            start_pos: len - m,
+            sliding_window: None,
+        };
+        let flops = 4.0 * (m * h * d * len) as f64 / if m > 1 { 2.0 } else { 1.0 };
+        time(
+            &format!("attention m={m} len={len}"),
+            flops,
+            "GFLOP/s",
+            &|| g.attention(&q, &cache, &params).unwrap(),
+        );
+    }
+}
+
+/// The single-dispatch decode path of `attention_inputs` (q, k and v views
+/// of one fused projection) against the CPU backend, with and without
+/// head norms and with partial rotary.
+#[test]
+fn fused_attention_inputs_match_the_cpu() {
+    let Some(g) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    let c = CpuBackend;
+    let (h, kvh, d) = (4, 2, 64);
+    let width = (h + 2 * kvh) * d;
+    let rope = Rope {
+        head_dim: d,
+        rotary_dim: 32,
+        inv_freq: (0..16)
+            .map(|i| 1.0 / 10_000f32.powf(i as f32 / 16.0))
+            .collect(),
+        attention_scaling: 1.0,
+    };
+    let (qn, kn) = (random(d, 80, 1.0), random(d, 81, 1.0));
+    for with_norms in [false, true] {
+        let mut gcache = g.kv_cache(kvh, d, 8).unwrap();
+        let mut ccache = c.kv_cache(kvh, d, 8).unwrap();
+        let gn = (
+            g.tensor(&qn, [1, d]).unwrap(),
+            g.tensor(&kn, [1, d]).unwrap(),
+        );
+        let cn = (
+            c.tensor(&qn, [1, d]).unwrap(),
+            c.tensor(&kn, [1, d]).unwrap(),
+        );
+        for pos in 0..3u32 {
+            let qkv = random(width, 82 + u64::from(pos), 1.0);
+            let gt = g.tensor(&qkv, [1, width]).unwrap();
+            let ct = c.tensor(&qkv, [1, width]).unwrap();
+            let gp = g.split_cols(&gt, &[h * d, kvh * d, kvh * d]).unwrap();
+            assert!(gp.iter().all(|p| Rc::ptr_eq(&p.buf, &gt.buf)));
+            let cp = c.split_cols(&ct, &[h * d, kvh * d, kvh * d]).unwrap();
+            let gq = g
+                .attention_inputs(
+                    &gp[0],
+                    &gp[1],
+                    &gp[2],
+                    with_norms.then_some((&gn.0, &gn.1, 1e-6)),
+                    &[pos],
+                    &rope,
+                    &mut gcache,
+                )
+                .unwrap();
+            let cq = c
+                .attention_inputs(
+                    &cp[0],
+                    &cp[1],
+                    &cp[2],
+                    with_norms.then_some((&cn.0, &cn.1, 1e-6)),
+                    &[pos],
+                    &rope,
+                    &mut ccache,
+                )
+                .unwrap();
+            let what = format!("queries norms={with_norms} pos={pos}");
+            assert_close(
+                &what,
+                &block_on(g.read(&gq)).unwrap(),
+                cq.data(),
+                1e-5,
+                1e-5,
+            )
+            .unwrap();
+            let params = AttentionParams {
+                num_heads: h,
+                num_kv_heads: kvh,
+                head_dim: d,
+                scale: 0.125,
+                start_pos: pos as usize,
+                sliding_window: None,
+            };
+            let ga = g.attention(&gq, &gcache, &params).unwrap();
+            let ca = c.attention(&cq, &ccache, &params).unwrap();
+            let what = format!("attention norms={with_norms} pos={pos}");
+            assert_close(
+                &what,
+                &block_on(g.read(&ga)).unwrap(),
+                ca.data(),
+                1e-5,
+                1e-4,
+            )
+            .unwrap();
+        }
+    }
+}

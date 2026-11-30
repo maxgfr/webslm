@@ -182,14 +182,64 @@ impl Sampler {
         if candidates.is_empty() {
             return 0;
         }
-        let by_logit =
-            |a: &(u32, f32), b: &(u32, f32)| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal);
+        // Ties go to the smaller id, so the order (and thus every draw) is
+        // the same as from a backend's `top_k`.
+        let by_logit = |a: &(u32, f32), b: &(u32, f32)| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        };
         if p.top_k > 0 && p.top_k < candidates.len() {
             candidates.select_nth_unstable_by(p.top_k - 1, by_logit);
             candidates.truncate(p.top_k);
         }
         candidates.sort_by(by_logit);
+        self.draw(&candidates)
+    }
 
+    /// How many of the largest logits [`Sampler::sample_candidates`] needs
+    /// to pick exactly what [`Sampler::sample`] would, or `None` when every
+    /// logit matters (a repetition penalty, or temperature sampling
+    /// without top-k). Lets a backend select the candidates on its side
+    /// (`webslm_ops::Backend::top_k`) instead of returning all logits.
+    pub fn candidates_needed(&self) -> Option<usize> {
+        let p = &self.params;
+        if p.repetition_penalty != 1.0 {
+            None
+        } else if p.is_greedy() {
+            Some(1)
+        } else {
+            (p.top_k > 0).then_some(p.top_k)
+        }
+    }
+
+    /// Picks a token from the top logits of a step, given as `(id, logit)`
+    /// sorted by decreasing logit (ties by increasing id), at least
+    /// [`Sampler::candidates_needed`] of them when available.
+    pub fn sample_candidates(&mut self, top: &[(u32, f32)]) -> u32 {
+        let p = &self.params;
+        if top.is_empty() {
+            return 0;
+        }
+        if p.is_greedy() {
+            return top[0].0;
+        }
+        let keep = if p.top_k > 0 {
+            p.top_k.min(top.len())
+        } else {
+            top.len()
+        };
+        let candidates: Vec<(u32, f32)> = top[..keep]
+            .iter()
+            .map(|&(id, v)| (id, v / p.temperature))
+            .collect();
+        self.draw(&candidates)
+    }
+
+    /// Softmax, top-p and min-p over candidates sorted by decreasing
+    /// logit (already divided by the temperature), then one draw.
+    fn draw(&mut self, candidates: &[(u32, f32)]) -> u32 {
+        let p = &self.params;
         // Softmax over the candidates.
         let max = candidates[0].1;
         let mut probs: Vec<f64> = candidates
@@ -295,6 +345,53 @@ mod tests {
             // The first token alone holds about 51% of the mass.
             assert_eq!(top_p.sample(&mut logits.clone(), &[]), 0);
         }
+    }
+
+    #[test]
+    fn candidates_give_the_same_draws_as_full_logits() {
+        let logits: Vec<f32> = (0..50).map(|i| ((i * 37) % 11) as f32 * 0.3).collect();
+        let sorted = |k: usize| {
+            let mut c: Vec<(u32, f32)> = logits
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as u32, v))
+                .collect();
+            c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            c.truncate(k);
+            c
+        };
+        for params in [
+            SamplingParams::greedy(),
+            SamplingParams {
+                temperature: 0.8,
+                top_k: 7,
+                top_p: 0.9,
+                min_p: 0.05,
+                seed: Some(5),
+                ..SamplingParams::greedy()
+            },
+        ] {
+            let mut full = Sampler::new(params.clone());
+            let mut top = Sampler::new(params.clone());
+            let k = top.candidates_needed().unwrap();
+            for _ in 0..100 {
+                assert_eq!(
+                    full.sample(&mut logits.clone(), &[]),
+                    top.sample_candidates(&sorted(k))
+                );
+            }
+        }
+        // Penalties and unrestricted temperature sampling need every logit.
+        let penalized = SamplingParams {
+            repetition_penalty: 1.1,
+            ..SamplingParams::greedy()
+        };
+        assert_eq!(Sampler::new(penalized).candidates_needed(), None);
+        let unrestricted = SamplingParams {
+            temperature: 1.0,
+            ..SamplingParams::greedy()
+        };
+        assert_eq!(Sampler::new(unrestricted).candidates_needed(), None);
     }
 
     #[test]

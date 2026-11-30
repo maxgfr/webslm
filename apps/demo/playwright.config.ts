@@ -7,7 +7,8 @@ import { defineConfig, devices } from "@playwright/test";
  */
 export default defineConfig({
   testDir: "e2e",
-  // Model loads are CPU-heavy: one at a time.
+  // Model loads are CPU-heavy: one at a time. `pnpm test:e2e --project
+  // chromium-webgpu` runs the WebGPU tests alone.
   workers: 1,
   fullyParallel: false,
   timeout: 240_000,
@@ -20,7 +21,23 @@ export default defineConfig({
     serviceWorkers: "block",
     trace: "retain-on-failure",
   },
-  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
+  projects: [
+    { name: "chromium", testIgnore: /webgpu/, use: { ...devices["Desktop Chrome"] } },
+    {
+      // WebGPU in automated Chromium: the new headless mode (`chromium`
+      // channel) with WebGPU forced on. Tests skip when no adapter shows up
+      // (e.g. Linux runners without a GPU).
+      name: "chromium-webgpu",
+      testMatch: /webgpu/,
+      use: {
+        ...devices["Desktop Chrome"],
+        channel: "chromium",
+        launchOptions: {
+          args: ["--enable-unsafe-webgpu", "--enable-features=Vulkan,WebGPU", "--ignore-gpu-blocklist"],
+        },
+      },
+    },
+  ],
   webServer: [
     {
       command: "pnpm exec vite preview --host 127.0.0.1 --port 4173 --strictPort",

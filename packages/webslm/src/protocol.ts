@@ -25,6 +25,8 @@ export type WireSource =
 
 export interface WireLoadOptions {
   readonly quant: string;
+  /** `"auto"`, `"cpu"` or `"webgpu"`; the engine reports what it used. */
+  readonly device?: string;
   readonly contextLength?: number;
   readonly cacheDir?: string;
   readonly deterministic?: boolean;

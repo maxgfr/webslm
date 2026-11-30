@@ -1,0 +1,702 @@
+//! Device, lazy command recording, buffer pool, upload arena, pipeline and
+//! bind group caches.
+//!
+//! # Execution model
+//!
+//! Ops never submit. Each one records a dispatch into one long-lived
+//! compute pass of the current command encoder; [`Runtime::flush`] (called
+//! by reads) ends the pass, writes the upload arena, submits everything at
+//! once and starts a new encoder.
+//!
+//! # Memory
+//!
+//! - Activations live in pooled storage buffers keyed by a size class
+//!   ([`size_class`]). A buffer returns to the pool when the last tensor
+//!   handle using it is dropped, possibly while commands that use it are
+//!   still being recorded: that is safe because every later user is also
+//!   a recorded GPU command, ordered after them in the same encoder. Host
+//!   data never goes into a pooled buffer directly (a `write_buffer` would
+//!   land before the earlier commands of the batch).
+//! - Small host data needed by one op (uniform parameters, token ids, RoPE
+//!   tables) goes into the upload arena: host-side chunks copied to their
+//!   GPU buffers with `write_buffer` right before the batch is submitted,
+//!   so it is in place before any command of the batch runs. Ops bind an
+//!   arena chunk with a dynamic offset (256-byte aligned).
+//! - Host tensors and weights get fresh buffers, written while mapped at
+//!   creation: never seen by pending work, never staged twice.
+//!
+//! # Bind groups
+//!
+//! Arena data is bound through dynamic offsets, so a bind group only
+//! depends on the buffers (and static offsets) it binds. A decode step
+//! allocates the same pooled buffers in the same order every token, so
+//! bind groups are cached by their bindings and created once instead of
+//! per op and token. Cached bind groups keep their buffers alive: buffers
+//! leaving the pool and dropped weights are purged from the cache.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::task::{Poll, Waker};
+
+use crate::GpuError;
+
+/// Granularity of arena allocations: the largest `min_*_buffer_offset_
+/// alignment` WebGPU allows.
+const ARENA_ALIGN: u64 = 256;
+/// Size of one arena chunk.
+const ARENA_CHUNK: u64 = 1 << 20;
+/// Pooled buffers kept beyond this many bytes are released.
+const POOL_LIMIT: u64 = 512 << 20;
+/// Cached bind groups beyond this count are all dropped.
+const BIND_GROUP_CACHE: usize = 8192;
+
+/// Rounds a byte size up to its pool size class: at least 256 bytes, then
+/// steps of a quarter of the power of two below (at most 25% waste).
+pub fn size_class(bytes: u64) -> u64 {
+    let bytes = bytes.max(256);
+    let step = (1u64 << (63 - bytes.leading_zeros())) / 4;
+    bytes.div_ceil(step) * step
+}
+
+/// A storage buffer from the pool, returned to it on drop.
+#[derive(Debug)]
+pub struct PooledBuffer {
+    buffer: Option<wgpu::Buffer>,
+    pool: Rc<RefCell<Pool>>,
+}
+
+impl PooledBuffer {
+    pub fn buffer(&self) -> &wgpu::Buffer {
+        // Only `Drop` takes the buffer out.
+        self.buffer
+            .as_ref()
+            .expect("pooled buffer used after release")
+    }
+}
+
+impl Drop for PooledBuffer {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            self.pool.borrow_mut().release(buffer);
+        }
+    }
+}
+
+/// Free storage buffers by size class.
+#[derive(Debug, Default)]
+pub struct Pool {
+    free: HashMap<u64, Vec<wgpu::Buffer>>,
+    bytes: u64,
+    /// Buffers released beyond the limit, to purge from the bind group
+    /// cache before they can be freed.
+    evicted: Vec<wgpu::Buffer>,
+}
+
+impl Pool {
+    fn release(&mut self, buffer: wgpu::Buffer) {
+        let size = buffer.size();
+        if self.bytes + size > POOL_LIMIT || size != size_class(size) {
+            self.evicted.push(buffer);
+            return;
+        }
+        self.bytes += size;
+        self.free.entry(size).or_default().push(buffer);
+    }
+
+    fn take(&mut self, class: u64) -> Option<wgpu::Buffer> {
+        let buffer = self.free.get_mut(&class)?.pop()?;
+        self.bytes -= buffer.size();
+        Some(buffer)
+    }
+}
+
+/// A region of the upload arena.
+#[derive(Debug, Clone, Copy)]
+pub struct ArenaSlice {
+    chunk: usize,
+    offset: u64,
+    size: u64,
+}
+
+#[derive(Debug)]
+struct ArenaChunk {
+    buffer: wgpu::Buffer,
+    data: Vec<u8>,
+    /// Dedicated to one oversized upload: dropped after the next flush.
+    oversized: bool,
+}
+
+/// Host-side staging for small per-op data.
+#[derive(Debug, Default)]
+struct Arena {
+    chunks: Vec<ArenaChunk>,
+    current: usize,
+}
+
+impl Arena {
+    fn push(&mut self, device: &wgpu::Device, bytes: &[u8]) -> ArenaSlice {
+        let size = (bytes.len() as u64).max(4).next_multiple_of(16);
+        if size > ARENA_CHUNK {
+            let buffer = arena_buffer(device, size);
+            let mut data = bytes.to_vec();
+            data.resize(size as usize, 0);
+            self.chunks.push(ArenaChunk {
+                buffer,
+                data,
+                oversized: true,
+            });
+            return ArenaSlice {
+                chunk: self.chunks.len() - 1,
+                offset: 0,
+                size,
+            };
+        }
+        loop {
+            if self.current == self.chunks.len() {
+                self.chunks.push(ArenaChunk {
+                    buffer: arena_buffer(device, ARENA_CHUNK),
+                    data: Vec::with_capacity(ARENA_CHUNK as usize),
+                    oversized: false,
+                });
+            }
+            let chunk = &mut self.chunks[self.current];
+            let offset = (chunk.data.len() as u64).next_multiple_of(ARENA_ALIGN);
+            if !chunk.oversized && offset + size <= ARENA_CHUNK {
+                chunk.data.resize(offset as usize, 0);
+                chunk.data.extend_from_slice(bytes);
+                chunk.data.resize((offset + size) as usize, 0);
+                return ArenaSlice {
+                    chunk: self.current,
+                    offset,
+                    size,
+                };
+            }
+            self.current += 1;
+        }
+    }
+
+    /// Copies every used chunk to the GPU and resets the arena. Returns
+    /// the buffers of the oversized chunks, now dropped.
+    fn upload(&mut self, queue: &wgpu::Queue) -> Vec<wgpu::Buffer> {
+        for chunk in &mut self.chunks {
+            if !chunk.data.is_empty() {
+                queue.write_buffer(&chunk.buffer, 0, &chunk.data);
+                chunk.data.clear();
+            }
+        }
+        let dropped = self
+            .chunks
+            .iter()
+            .filter(|c| c.oversized)
+            .map(|c| c.buffer.clone())
+            .collect();
+        self.chunks.retain(|c| !c.oversized);
+        self.current = 0;
+        dropped
+    }
+}
+
+fn arena_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("webslm arena"),
+        size,
+        usage: wgpu::BufferUsages::UNIFORM
+            | wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// Commands recorded since the last submission.
+struct Recorder {
+    // Declared before `encoder`: a pass must end before its encoder.
+    pass: Option<wgpu::ComputePass<'static>>,
+    encoder: wgpu::CommandEncoder,
+    arena: Arena,
+    dispatches: usize,
+}
+
+/// How a kernel uses one binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Read-only storage buffer.
+    Read,
+    /// Read-write storage buffer.
+    Write,
+    /// Read-only storage in the upload arena (dynamic offset).
+    ArenaRead,
+    /// Uniform parameters in the upload arena (dynamic offset).
+    Uniform,
+}
+
+/// A compiled kernel and its bind group layout.
+#[derive(Debug)]
+pub struct Kernel {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    kinds: Vec<Kind>,
+    id: usize,
+}
+
+/// One binding of a dispatch, in binding order.
+pub enum Bind<'a> {
+    /// A whole storage buffer.
+    Buffer(&'a wgpu::Buffer),
+    /// `size` bytes of a storage buffer from `offset` (a multiple of the
+    /// storage offset alignment).
+    Slice(&'a wgpu::Buffer, u64, u64),
+    /// A region of the upload arena.
+    Arena(ArenaSlice),
+}
+
+/// What a cached bind group binds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum BindKey {
+    Buffer(wgpu::Buffer, u64, u64),
+    Arena(wgpu::Buffer, u64),
+}
+
+/// Everything shared by the tensors of one device.
+pub struct Runtime {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub limits: wgpu::Limits,
+    pub features: wgpu::Features,
+    pub info: wgpu::AdapterInfo,
+    /// Largest weight chunk, in bytes (the binding and buffer limits).
+    pub max_chunk_bytes: u64,
+    pool: Rc<RefCell<Pool>>,
+    recorder: RefCell<Recorder>,
+    kernels: RefCell<HashMap<String, Rc<Kernel>>>,
+    bind_groups: RefCell<HashMap<(usize, Vec<BindKey>), wgpu::BindGroup>>,
+    bind_group_misses: RefCell<usize>,
+}
+
+impl std::fmt::Debug for Runtime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Runtime")
+            .field("adapter", &self.info.name)
+            .field("backend", &self.info.backend)
+            .field("max_chunk_bytes", &self.max_chunk_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+fn new_encoder(device: &wgpu::Device) -> wgpu::CommandEncoder {
+    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("webslm batch"),
+    })
+}
+
+impl Runtime {
+    /// Opens a device on `adapter` with the adapter's own limits (WebGPU's
+    /// defaults are far below what a model needs, e.g. 128 MiB bindings)
+    /// and `SHADER_F16` when available.
+    pub async fn new(
+        adapter: &wgpu::Adapter,
+        max_chunk_bytes: Option<u64>,
+    ) -> Result<Self, GpuError> {
+        let limits = adapter.limits();
+        let features = adapter.features() & wgpu::Features::SHADER_F16;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("webslm"),
+                required_features: features,
+                required_limits: limits.clone(),
+                experimental_features: wgpu::ExperimentalFeatures::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
+            })
+            .await?;
+        let binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        // Multiple of 256 so chunk offsets stay aligned.
+        let max_chunk_bytes = max_chunk_bytes.unwrap_or(binding).min(binding) / 256 * 256;
+        let encoder = new_encoder(&device);
+        Ok(Self {
+            info: adapter.get_info(),
+            limits,
+            features,
+            max_chunk_bytes,
+            pool: Rc::default(),
+            recorder: RefCell::new(Recorder {
+                pass: None,
+                encoder,
+                arena: Arena::default(),
+                dispatches: 0,
+            }),
+            kernels: RefCell::default(),
+            bind_groups: RefCell::default(),
+            bind_group_misses: RefCell::new(0),
+            device,
+            queue,
+        })
+    }
+
+    /// A storage buffer of at least `bytes` bytes for GPU-written data.
+    pub fn alloc(&self, bytes: u64) -> PooledBuffer {
+        let class = size_class(bytes);
+        let buffer = self.pool.borrow_mut().take(class).unwrap_or_else(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("webslm activation"),
+                size: class,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        PooledBuffer {
+            buffer: Some(buffer),
+            pool: Rc::clone(&self.pool),
+        }
+    }
+
+    /// A fresh storage buffer of `size` bytes (at least `bytes.len()`)
+    /// holding `bytes`.
+    fn upload_sized(&self, label: &str, bytes: &[u8], size: u64) -> Result<wgpu::Buffer, GpuError> {
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        {
+            let mut view = buffer
+                .slice(..)
+                .get_mapped_range_mut()
+                .map_err(|e| GpuError::Upload(e.to_string()))?;
+            view.slice(..bytes.len()).copy_from_slice(bytes);
+        }
+        buffer.unmap();
+        Ok(buffer)
+    }
+
+    /// A fresh storage buffer holding `bytes` (padded to 4 bytes).
+    pub fn upload(&self, label: &str, bytes: &[u8]) -> Result<wgpu::Buffer, GpuError> {
+        let size = (bytes.len() as u64).max(4).next_multiple_of(4);
+        self.upload_sized(label, bytes, size)
+    }
+
+    /// Like [`Runtime::upload`], in a buffer of a pool size class, which
+    /// joins the pool once the tensor is dropped.
+    pub fn upload_pooled(&self, bytes: &[u8]) -> Result<PooledBuffer, GpuError> {
+        let buffer = self.upload_sized("webslm tensor", bytes, size_class(bytes.len() as u64))?;
+        Ok(PooledBuffer {
+            buffer: Some(buffer),
+            pool: Rc::clone(&self.pool),
+        })
+    }
+
+    /// Stages host data for the current batch.
+    pub fn stage(&self, bytes: &[u8]) -> ArenaSlice {
+        self.recorder.borrow_mut().arena.push(&self.device, bytes)
+    }
+
+    /// The kernel called `name`, compiled from `source` on first use, with
+    /// one binding of each kind of `kinds` at bindings 0, 1, ...
+    pub fn kernel(
+        &self,
+        name: &str,
+        kinds: &[Kind],
+        source: impl FnOnce() -> String,
+    ) -> Rc<Kernel> {
+        if let Some(k) = self.kernels.borrow().get(name) {
+            return Rc::clone(k);
+        }
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| wgpu::BindGroupLayoutEntry {
+                binding: i as u32,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: match kind {
+                        Kind::Uniform => wgpu::BufferBindingType::Uniform,
+                        Kind::Write => wgpu::BufferBindingType::Storage { read_only: false },
+                        Kind::Read | Kind::ArenaRead => {
+                            wgpu::BufferBindingType::Storage { read_only: true }
+                        }
+                    },
+                    has_dynamic_offset: matches!(kind, Kind::Uniform | Kind::ArenaRead),
+                    min_binding_size: None,
+                },
+                count: None,
+            })
+            .collect();
+        let layout = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(name),
+                entries: &entries,
+            });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(name),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        // Buffer bounds checks stay on. Loop bounding and integer-division
+        // guards are dropped: naga's versions of both cost up to 5x in the
+        // matmul inner loops on Metal (see `kernel_throughput`).
+        let mut checks = wgpu::ShaderRuntimeChecks::checked();
+        checks.force_loop_bounding = false;
+        checks.int_div_checks = false;
+        // SAFETY: the two dropped checks cover undefined behavior our WGSL
+        // never triggers. Every loop of the kernels in `shaders/` runs over
+        // a range bounded by a constant or a uniform parameter, with a
+        // positive step, so it terminates. Every integer division or
+        // modulo is unsigned (no `INT_MIN / -1`) and divides by a constant
+        // or by a parameter the host checks is non-zero before dispatching
+        // (columns, head size, channels, rotary half width, heads per KV
+        // head, broadcast width). On the web this is a plain
+        // `create_shader_module`: the browser applies its own checks.
+        let module = unsafe {
+            self.device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(name),
+                    source: wgpu::ShaderSource::Wgsl(source().into()),
+                },
+                checks,
+            )
+        };
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("main"),
+                // Every kernel writes its workgroup arrays before reading
+                // them: no need for the zeroing pass at each workgroup's
+                // start (browsers zero them regardless).
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[],
+                    zero_initialize_workgroup_memory: false,
+                },
+                cache: None,
+            });
+        let mut kernels = self.kernels.borrow_mut();
+        let kernel = Rc::new(Kernel {
+            pipeline,
+            layout,
+            kinds: kinds.to_vec(),
+            id: kernels.len(),
+        });
+        kernels.insert(name.to_owned(), Rc::clone(&kernel));
+        kernel
+    }
+
+    /// Drops cached bind groups that bind any of `buffers`.
+    pub fn forget(&self, buffers: &[wgpu::Buffer]) {
+        if buffers.is_empty() {
+            return;
+        }
+        self.bind_groups.borrow_mut().retain(|(_, keys), _| {
+            !keys.iter().any(|k| match k {
+                BindKey::Buffer(b, _, _) | BindKey::Arena(b, _) => buffers.contains(b),
+            })
+        });
+    }
+
+    /// Records one dispatch of `kernel` with `binds` at bindings 0, 1, ...
+    pub fn dispatch(&self, kernel: &Kernel, binds: &[Bind<'_>], groups: [u32; 3]) {
+        if groups.contains(&0) {
+            return;
+        }
+        debug_assert_eq!(binds.len(), kernel.kinds.len());
+        let evicted = std::mem::take(&mut self.pool.borrow_mut().evicted);
+        self.forget(&evicted);
+        drop(evicted);
+
+        let mut rec = self.recorder.borrow_mut();
+        let mut offsets = Vec::new();
+        let keys: Vec<BindKey> = binds
+            .iter()
+            .map(|b| match b {
+                Bind::Buffer(buffer) => BindKey::Buffer((*buffer).clone(), 0, buffer.size()),
+                Bind::Slice(buffer, offset, size) => {
+                    BindKey::Buffer((*buffer).clone(), *offset, *size)
+                }
+                Bind::Arena(slice) => {
+                    offsets.push(slice.offset as u32);
+                    BindKey::Arena(rec.arena.chunks[slice.chunk].buffer.clone(), slice.size)
+                }
+            })
+            .collect();
+        let key = (kernel.id, keys);
+        let mut cache = self.bind_groups.borrow_mut();
+        if !cache.contains_key(&key) {
+            *self.bind_group_misses.borrow_mut() += 1;
+            let entries: Vec<wgpu::BindGroupEntry<'_>> = key
+                .1
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let (buffer, offset, size) = match k {
+                        BindKey::Buffer(b, offset, size) => (b, *offset, *size),
+                        BindKey::Arena(b, size) => (b, 0, *size),
+                    };
+                    wgpu::BindGroupEntry {
+                        binding: i as u32,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer,
+                            offset,
+                            size: wgpu::BufferSize::new(size),
+                        }),
+                    }
+                })
+                .collect();
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &kernel.layout,
+                entries: &entries,
+            });
+            if cache.len() >= BIND_GROUP_CACHE {
+                cache.clear();
+            }
+            cache.insert(key.clone(), group);
+        }
+        let group = &cache[&key];
+        let rec = &mut *rec;
+        let pass = rec.pass.get_or_insert_with(|| {
+            rec.encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("webslm ops"),
+                    timestamp_writes: None,
+                })
+                .forget_lifetime()
+        });
+        pass.set_pipeline(&kernel.pipeline);
+        pass.set_bind_group(0, group, &offsets);
+        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+        rec.dispatches += 1;
+    }
+
+    /// Splits `count` workgroups into a grid within the per-dimension limit.
+    pub fn grid(&self, count: u64) -> [u32; 3] {
+        let max = u64::from(self.limits.max_compute_workgroups_per_dimension);
+        let x = count.min(max);
+        let y = if x == 0 { 0 } else { count.div_ceil(x) };
+        [x as u32, y as u32, 1]
+    }
+
+    /// Number of dispatches recorded and of bind groups created so far.
+    pub fn counters(&self) -> (usize, usize) {
+        (
+            self.recorder.borrow().dispatches,
+            *self.bind_group_misses.borrow(),
+        )
+    }
+
+    /// Submits everything recorded so far.
+    pub fn flush(&self) {
+        let mut rec = self.recorder.borrow_mut();
+        rec.pass = None;
+        let encoder = std::mem::replace(&mut rec.encoder, new_encoder(&self.device));
+        let dropped = rec.arena.upload(&self.queue);
+        drop(rec);
+        self.queue.submit([encoder.finish()]);
+        self.forget(&dropped);
+    }
+
+    /// Copies the first `bytes` bytes of `src` to a mappable buffer,
+    /// submits, and resolves with the bytes once the GPU is done.
+    pub fn read_bytes(&self, src: &wgpu::Buffer, offset: u64, bytes: u64) -> ReadFuture {
+        let size = bytes.max(4).next_multiple_of(4);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("webslm readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        {
+            let mut rec = self.recorder.borrow_mut();
+            rec.pass = None;
+            rec.encoder
+                .copy_buffer_to_buffer(src, offset, &staging, 0, Some(size));
+        }
+        self.flush();
+        let state = Arc::new(Mutex::new(MapState::default()));
+        let callback_state = Arc::clone(&state);
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let mut s = callback_state.lock().unwrap_or_else(|e| e.into_inner());
+                s.result = Some(result.map_err(|e| e.to_string()));
+                if let Some(waker) = s.waker.take() {
+                    waker.wake();
+                }
+            });
+        // Natively, mapping callbacks only run inside `poll`; on the web the
+        // browser resolves them from its event loop and this is a no-op.
+        let poll = self
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        ReadFuture {
+            state,
+            staging: Some(staging),
+            bytes: bytes as usize,
+            poll,
+        }
+    }
+}
+
+#[derive(Default)]
+struct MapState {
+    result: Option<Result<(), String>>,
+    waker: Option<Waker>,
+}
+
+/// Resolves with the bytes of a buffer mapped by [`Runtime::read_bytes`].
+pub struct ReadFuture {
+    state: Arc<Mutex<MapState>>,
+    staging: Option<wgpu::Buffer>,
+    bytes: usize,
+    poll: Result<(), String>,
+}
+
+impl Future for ReadFuture {
+    type Output = Result<Vec<u8>, GpuError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Self::Output> {
+        if let Err(e) = &self.poll {
+            return Poll::Ready(Err(GpuError::Readback(e.clone())));
+        }
+        let result = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match s.result.take() {
+                Some(r) => r,
+                None => {
+                    s.waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+            }
+        };
+        if let Err(e) = result {
+            return Poll::Ready(Err(GpuError::Readback(e)));
+        }
+        let Some(staging) = self.staging.take() else {
+            return Poll::Ready(Err(GpuError::Readback(
+                "polled after completion".to_owned(),
+            )));
+        };
+        let bytes = match staging.slice(..).get_mapped_range() {
+            Ok(view) => view[..self.bytes].to_vec(),
+            Err(e) => return Poll::Ready(Err(GpuError::Readback(e.to_string()))),
+        };
+        staging.unmap();
+        Poll::Ready(Ok(bytes))
+    }
+}

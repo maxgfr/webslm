@@ -19,9 +19,12 @@ thiserror.workspace = true
 webslm-cpu.workspace = true
 pollster.workspace = true
 serde.workspace = true
+half.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rayon.workspace = true
+# Native GPU runs of the golden tests and examples (Metal, Vulkan, DX12).
+webslm-gpu.workspace = true
 
 [lints]
 workspace = true

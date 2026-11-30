@@ -28,7 +28,7 @@ use webslm_core::{
 };
 use webslm_ops::Backend;
 
-use crate::error::{ModelError, Result};
+use crate::error::{ModelError, Result, backend};
 use crate::text::{ForwardOptions, ForwardOutput, LoadOptions, State, TextModel};
 
 /// A checkpoint ready to generate: weights, tokenizer, chat template and stop
@@ -413,14 +413,14 @@ impl<B: Backend> Generation<'_, B> {
         }
         let model = Rc::clone(&self.session.model);
         let state = &mut self.session.state;
-        let mut logits = if let Some(prompt) = self.prompt.take() {
+        let logits = if let Some(prompt) = self.prompt.take() {
             if prompt.len() > state.capacity() {
                 self.finish = Some(FinishReason::ContextFull);
                 return Ok(None);
             }
             let start = reuse_prefix(&model.model, state, &prompt);
             self.stats.reused_tokens = start;
-            model.model.forward(state, &prompt[start..], start).await?
+            model.model.forward_tensor(state, &prompt[start..], start)?
         } else {
             let token = self
                 .last
@@ -431,10 +431,24 @@ impl<B: Backend> Generation<'_, B> {
                 return Ok(None);
             }
             let start = state.len();
-            model.model.forward(state, &[token], start).await?
+            model.model.forward_tensor(state, &[token], start)?
         };
 
-        let token = self.sampler.sample(&mut logits, state.tokens());
+        // Greedy and top-k sampling only need the best few logits, which
+        // the backend selects itself (a GPU then returns a few ids instead
+        // of the whole vocabulary).
+        let b = model.model.backend();
+        let token = match self.sampler.candidates_needed() {
+            Some(k) => {
+                let top = b.top_k(&logits, k).await.map_err(backend)?;
+                self.sampler
+                    .sample_candidates(top.first().map_or(&[], Vec::as_slice))
+            }
+            None => {
+                let mut logits = b.read(&logits).await.map_err(backend)?;
+                self.sampler.sample(&mut logits, state.tokens())
+            }
+        };
         self.last = Some(token);
         self.stats.generated_tokens += 1;
 

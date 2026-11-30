@@ -398,6 +398,7 @@ export class Engine {
       jsSource,
       JSON.stringify({
         format: options.quant,
+        device: options.device ?? "auto",
         ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
         ...(options.deterministic === true ? { deterministic: true } : {}),
       }),
@@ -419,10 +420,13 @@ export class Engine {
       | "files"
       | "cpu"
     > & {
+      backend: string;
       weightFormat: string;
       kernels: string;
       deterministic: boolean;
       threads: number;
+      deviceNote?: string;
+      adapter?: string;
       files: { file: string; sha256?: string | null; bytesRead: number; reads: number }[];
     };
     const files: LoadedFile[] = raw.files.map((f) => {
@@ -435,16 +439,19 @@ export class Engine {
         ...(size === undefined ? {} : { sizeBytes: size }),
       };
     });
-    const { weightFormat, kernels, deterministic, threads, files: _files, ...rest } = raw;
+    const { weightFormat, kernels, deterministic, threads, backend, deviceNote, adapter, files: _files, ...rest } =
+      raw;
     void _files;
     const cpu: CpuInfo = { flavour: engine.flavour, kernels, threads, deterministic };
+    const gpu = backend === "webgpu";
     const info: ModelInfo = {
       ...rest,
       ...(repo === undefined ? {} : { repo }),
       ...(revision === undefined ? {} : { revision }),
-      device: "cpu",
-      backend: describeCpu(cpu),
-      cpu,
+      device: gpu ? "webgpu" : "cpu",
+      backend: gpu ? `WebGPU${adapter === undefined ? "" : ` (${adapter})`}` : describeCpu(cpu),
+      ...(gpu ? {} : { cpu }),
+      ...(deviceNote === undefined ? {} : { deviceNote }),
       quant: weightFormat,
       files,
       fromCache,

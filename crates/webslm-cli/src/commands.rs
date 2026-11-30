@@ -241,7 +241,7 @@ fn print_memory(parameters: u64) {
     println!(
         "  memory (est.)  q8 {}, q4 {}, f32 {}",
         format_bytes(estimate_memory(parameters, WeightFormat::Q8_0)),
-        format_bytes(estimate_memory(parameters, WeightFormat::Q4_0)),
+        format_bytes(estimate_memory(parameters, WeightFormat::Q4)),
         format_bytes(estimate_memory(parameters, WeightFormat::F32)),
     )
 }

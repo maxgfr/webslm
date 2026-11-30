@@ -13,6 +13,7 @@ publish.workspace = true
 webslm-core.workspace = true
 webslm-ops.workspace = true
 thiserror.workspace = true
+libm.workspace = true
 # On wasm32 only the browser WebGPU backend is compiled in (`webgpu` feature).
 wgpu.workspace = true
 
@@ -25,6 +26,10 @@ wgpu = { workspace = true, features = ["vulkan"] }
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { workspace = true, features = ["dx12", "vulkan"] }
+
+[dev-dependencies]
+webslm-cpu.workspace = true
+pollster.workspace = true
 
 [lints]
 workspace = true

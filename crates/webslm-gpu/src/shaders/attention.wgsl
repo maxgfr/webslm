@@ -1,0 +1,154 @@
+// Causal grouped-query attention over a KV cache, split along the keys
+// ("flash decoding"): workgroup (split, head, query) computes, for the keys
+// of its split that the query may see, the running maximum `m`, the sum
+// `l` of `exp(score - m)` and the unnormalized output `Σ exp(score - m) v`,
+// walking the keys in blocks of 64 with an online softmax. A second pass
+// (`attention_reduce.wgsl`) merges the splits. Decode uses many splits to
+// spread one query over the GPU; prefill and short decode contexts use a
+// single split, which writes the normalized output directly (no second
+// pass).
+// After ggml's WebGPU `flash_attn_vec_split.wgsl` / `_reduce.wgsl`, MIT.
+
+struct Params {
+    heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    start_pos: u32,
+    window: u32,      // 0: no sliding window
+    splits: u32,
+    keys_per_split: u32,
+    scale: f32,
+    direct: u32,      // 1: a single split, write the normalized output
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> keys: array<f32>;
+@group(0) @binding(2) var<storage, read> values: array<f32>;
+@group(0) @binding(3) var<storage, read_write> partial: array<f32>;
+@group(0) @binding(4) var<uniform> P: Params;
+
+const WG: u32 = 64u;
+const MAX_DIM: u32 = 256u;
+const NEG: f32 = -1.0e30;
+
+var<workgroup> qs: array<f32, MAX_DIM>;
+var<workgroup> p: array<f32, WG>;
+var<workgroup> red: array<f32, WG>;
+
+fn reduce_max(tid: u32, v: f32) -> f32 {
+    red[tid] = v;
+    workgroupBarrier();
+    for (var stride = WG / 2u; stride > 0u; stride /= 2u) {
+        if (tid < stride) {
+            red[tid] = max(red[tid], red[tid + stride]);
+        }
+        workgroupBarrier();
+    }
+    let r = red[0];
+    workgroupBarrier();
+    return r;
+}
+
+fn reduce_sum(tid: u32, v: f32) -> f32 {
+    red[tid] = v;
+    workgroupBarrier();
+    for (var stride = WG / 2u; stride > 0u; stride /= 2u) {
+        if (tid < stride) {
+            red[tid] += red[tid + stride];
+        }
+        workgroupBarrier();
+    }
+    let r = red[0];
+    workgroupBarrier();
+    return r;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+    let split = wg.x;
+    let head = wg.y;
+    let i = wg.z;
+    let d = P.head_dim;
+    let kv = head / (P.heads / P.kv_heads);
+    let width = P.kv_heads * d;
+    let pos = P.start_pos + i;
+    var lo = 0u;
+    if (P.window > 0u && pos + 1u > P.window) {
+        lo = pos + 1u - P.window;
+    }
+    let s0 = max(split * P.keys_per_split, lo);
+    let s1 = min((split + 1u) * P.keys_per_split, pos + 1u);
+
+    let qbase = (i * P.heads + head) * d;
+    for (var t = tid; t < d; t += WG) {
+        qs[t] = q[qbase + t];
+    }
+    workgroupBarrier();
+
+    var m = NEG;
+    var l = 0.0;
+    var acc = vec4<f32>(0.0);
+    for (var base = s0; base < s1; base += WG) {
+        let j = base + tid;
+        var score = NEG;
+        if (j < s1) {
+            let kb = j * width + kv * d;
+            var s = 0.0;
+            for (var t = 0u; t < d; t++) {
+                s += qs[t] * keys[kb + t];
+            }
+            score = s * P.scale;
+        }
+        let new_m = max(m, reduce_max(tid, score));
+        var e = 0.0;
+        if (j < s1) {
+            e = exp(score - new_m);
+        }
+        p[tid] = e;
+        let block_sum = reduce_sum(tid, e);
+        let corr = exp(m - new_m);
+        l = l * corr + block_sum;
+        let n = min(WG, s1 - base);
+        var add = vec4<f32>(0.0);
+        for (var jj = 0u; jj < n; jj++) {
+            let vb = (base + jj) * width + kv * d;
+            let pj = p[jj];
+            for (var c = 0u; c < 4u; c++) {
+                let t = tid + c * WG;
+                if (t < d) {
+                    add[c] += pj * values[vb + t];
+                }
+            }
+        }
+        acc = acc * corr + add;
+        m = new_m;
+        workgroupBarrier();
+    }
+
+    if (P.direct == 1u) {
+        // One split: `partial` is the output, `[queries, heads * d]`.
+        let inv = 1.0 / l;
+        for (var c = 0u; c < 4u; c++) {
+            let t = tid + c * WG;
+            if (t < d) {
+                partial[(i * P.heads + head) * d + t] = acc[c] * inv;
+            }
+        }
+        return;
+    }
+    // Partial result of this split: m, l, then d accumulated values.
+    let out = ((i * P.heads + head) * P.splits + split) * (d + 2u);
+    if (tid == 0u) {
+        partial[out] = m;
+        partial[out + 1u] = l;
+    }
+    for (var c = 0u; c < 4u; c++) {
+        let t = tid + c * WG;
+        if (t < d) {
+            partial[out + 2u + t] = acc[c];
+        }
+    }
+}

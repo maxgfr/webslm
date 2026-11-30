@@ -12,9 +12,25 @@
 //!   stored as unsigned nibbles `q + 8`, two per byte. Byte `j` holds value
 //!   `j` in its low nibble and value `j + 16` in its high nibble, exactly as
 //!   ggml's `Q4_0`.
+//! - [`WeightFormat::Q4_1`]: asymmetric 4-bit blocks of 32 values: an f16
+//!   scale `d` and an f16 minimum `m`, `x ≈ q·d + m` with `q ∈ [0, 15]`,
+//!   nibbles laid out like `Q4_0` (ggml's `Q4_1`, 20 bytes per 32 values).
+//! - [`WeightFormat::Q4_K`]: ggml's `Q4_K` super-blocks of [`QK_K`] = 256
+//!   values: eight 32-value sub-blocks with 6-bit scales and 6-bit minimums,
+//!   themselves scaled by two f16 super-block factors (144 bytes per 256
+//!   values, 4.5 bits per weight). Rows whose length is not a multiple of
+//!   256 are stored as `Q4_1` instead (see [`WeightFormat::for_cols`]).
 //!
-//! The quantization rules follow ggml's reference (`quantize_row_q8_0_ref`
-//! and `quantize_row_q4_0_ref`) so results are comparable with llama.cpp.
+//! - [`WeightFormat::Q4_0_16`]: `Q4_0` with blocks of [`QK16`] = 16
+//!   values (one f16 scale per 16 values, 10 bytes, 5 bits per weight); byte
+//!   `j` holds value `j` in its low nibble and value `j + 8` in its high
+//!   nibble. Not a ggml format: it measured the lowest divergence from f32
+//!   of the 4-bit formats per bit on the models tested, and is what `q4`
+//!   selects (see `crates/webslm-models/examples/quant_study.rs`).
+//!
+//! The quantization rules follow ggml's reference (`quantize_row_q8_0_ref`,
+//! `quantize_row_q4_0_ref`, `quantize_row_q4_1_ref` and
+//! `quantize_row_q4_K_ref`) so results are comparable with llama.cpp.
 
 // Block layouts and quantization rules follow ggml (ggml/src/ggml-quants.c),
 // licensed under MIT. See THIRD_PARTY.md.
@@ -29,6 +45,15 @@ use crate::safetensors::Dtype;
 
 /// Number of values per quantization block.
 pub const QK: usize = 32;
+
+/// Number of values per `Q4_0_16` block.
+pub const QK16: usize = 16;
+
+/// Number of values per `Q4_K` super-block.
+pub const QK_K: usize = 256;
+
+/// Bytes of packed 6-bit scales and minimums in a `Q4_K` super-block.
+pub const K_SCALE_SIZE: usize = 12;
 
 /// How a weight matrix is stored once loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -45,15 +70,68 @@ pub enum WeightFormat {
     Q8_0,
     /// 4-bit blocks, 18 bytes per 32 values.
     Q4_0,
+    /// Asymmetric 4-bit blocks (scale and minimum), 20 bytes per 32 values.
+    Q4_1,
+    /// 4-bit super-blocks of 256 values with 6-bit sub-block scales and
+    /// minimums, 144 bytes per 256 values.
+    #[allow(non_camel_case_types)] // ggml's name.
+    Q4_K,
+    /// 4-bit blocks of 16 values with an f16 scale, 10 bytes per 16 values.
+    Q4_0_16,
 }
 
 impl WeightFormat {
     /// Every format, in declaration order.
-    pub const ALL: [Self; 5] = [Self::F32, Self::F16, Self::BF16, Self::Q8_0, Self::Q4_0];
+    pub const ALL: [Self; 8] = [
+        Self::F32,
+        Self::F16,
+        Self::BF16,
+        Self::Q8_0,
+        Self::Q4_0,
+        Self::Q4_1,
+        Self::Q4_K,
+        Self::Q4_0_16,
+    ];
 
-    /// Whether values are grouped in blocks of [`QK`] along each row.
+    /// The recommended 4-bit format, what `"q4"` selects: [`Self::Q4_0_16`].
+    pub const Q4: Self = Self::Q4_0_16;
+
+    /// Whether values are grouped in blocks along each row.
     pub const fn is_block_quantized(self) -> bool {
-        matches!(self, Self::Q8_0 | Self::Q4_0)
+        matches!(
+            self,
+            Self::Q8_0 | Self::Q4_0 | Self::Q4_1 | Self::Q4_K | Self::Q4_0_16
+        )
+    }
+
+    /// Whether this is one of the 4-bit formats.
+    pub const fn is_4bit(self) -> bool {
+        matches!(self, Self::Q4_0 | Self::Q4_1 | Self::Q4_K | Self::Q4_0_16)
+    }
+
+    /// Number of values per block along a row (1 for float formats).
+    pub const fn block_size(self) -> usize {
+        match self {
+            Self::Q8_0 | Self::Q4_0 | Self::Q4_1 => QK,
+            Self::Q4_K => QK_K,
+            Self::Q4_0_16 => QK16,
+            Self::F32 | Self::F16 | Self::BF16 => 1,
+        }
+    }
+
+    /// The format a row of `cols` values is actually stored in when `self`
+    /// is requested: block formats need whole blocks per row. `Q4_K` falls
+    /// back to `Q4_1` (same family, 32-value blocks) when `cols` is not a
+    /// multiple of 256, and every block format falls back to `F32` when
+    /// `cols` is not a whole number of its blocks.
+    pub const fn for_cols(self, cols: usize) -> Self {
+        if cols.is_multiple_of(self.block_size()) {
+            self
+        } else if matches!(self, Self::Q4_K) && cols.is_multiple_of(QK) {
+            Self::Q4_1
+        } else {
+            Self::F32
+        }
     }
 
     /// Short lowercase name, as accepted by [`FromStr`].
@@ -64,6 +142,9 @@ impl WeightFormat {
             Self::BF16 => "bf16",
             Self::Q8_0 => "q8_0",
             Self::Q4_0 => "q4_0",
+            Self::Q4_1 => "q4_1",
+            Self::Q4_K => "q4_k",
+            Self::Q4_0_16 => "q4_0_16",
         }
     }
 }
@@ -83,9 +164,13 @@ impl FromStr for WeightFormat {
             "f16" => Ok(Self::F16),
             "bf16" => Ok(Self::BF16),
             "q8" | "q8_0" => Ok(Self::Q8_0),
-            "q4" | "q4_0" => Ok(Self::Q4_0),
+            "q4" => Ok(Self::Q4),
+            "q4_0" => Ok(Self::Q4_0),
+            "q4_1" => Ok(Self::Q4_1),
+            "q4_k" | "q4k" => Ok(Self::Q4_K),
+            "q4_0_16" => Ok(Self::Q4_0_16),
             other => Err(Error::Unsupported(format!(
-                "weight format `{other}` (expected f32, f16, bf16, q8 or q4)"
+                "weight format `{other}` (expected f32, f16, bf16, q8, q4, q4_0, q4_1, q4_k or q4_0_16)"
             ))),
         }
     }
@@ -109,6 +194,84 @@ pub struct BlockQ4_0 {
     pub d: u16,
     /// Nibbles: low nibble of byte `j` is value `j`, high nibble is `j + 16`.
     pub qs: [u8; QK / 2],
+}
+
+/// One block of 32 values quantized to 4 bits with a scale and a minimum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct BlockQ4_1 {
+    /// Scale, as f16 bits.
+    pub d: u16,
+    /// Minimum (value of `q = 0`), as f16 bits.
+    pub m: u16,
+    /// Nibbles: low nibble of byte `j` is value `j`, high nibble is `j + 16`.
+    pub qs: [u8; QK / 2],
+}
+
+/// One super-block of 256 values in ggml's `Q4_K` layout.
+///
+/// Sub-block `j` (32 values) has a 6-bit scale `sc[j]` and a 6-bit minimum
+/// `mn[j]`, packed in `scales` as read by [`q4k_scale_min`]; its values are
+/// `x ≈ d·sc[j]·q − dmin·mn[j]` with `q ∈ [0, 15]`. In `qs`, the 32 bytes
+/// `32i..32i + 32` hold sub-block `2i` in their low nibbles and sub-block
+/// `2i + 1` in their high nibbles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct BlockQ4K {
+    /// Super-block scale of the sub-block scales, as f16 bits.
+    pub d: u16,
+    /// Super-block scale of the sub-block minimums, as f16 bits.
+    pub dmin: u16,
+    /// Packed 6-bit scales and minimums.
+    pub scales: [u8; K_SCALE_SIZE],
+    /// Nibbles.
+    pub qs: [u8; QK_K / 2],
+}
+
+/// One block of 16 values quantized to 4 bits (`Q4_0` rule, 16 values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct BlockQ4_0x16 {
+    /// Scale, as f16 bits.
+    pub d: u16,
+    /// Nibbles: low nibble of byte `j` is value `j`, high nibble is `j + 8`.
+    pub qs: [u8; QK16 / 2],
+}
+
+impl BlockQ4_0x16 {
+    /// Quantizes 16 values with the `Q4_0` rule: the value of largest
+    /// magnitude maps to -8.
+    pub fn quantize(x: &[f32; QK16]) -> Self {
+        let mut amax = 0f32;
+        let mut max = 0f32;
+        for &v in x {
+            if amax < v.abs() {
+                amax = v.abs();
+                max = v;
+            }
+        }
+        let d = max / -8.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let mut qs = [0u8; QK16 / 2];
+        for (j, q) in qs.iter_mut().enumerate() {
+            let lo = (x[j] * id + 8.5).clamp(0.0, 15.0) as u8;
+            let hi = (x[j + QK16 / 2] * id + 8.5).clamp(0.0, 15.0) as u8;
+            *q = lo | (hi << 4);
+        }
+        Self {
+            d: f16::from_f32(d).to_bits(),
+            qs,
+        }
+    }
+
+    /// Dequantizes the block into `out`.
+    pub fn dequantize(&self, out: &mut [f32; QK16]) {
+        let d = f16::from_bits(self.d).to_f32();
+        for (j, &q) in self.qs.iter().enumerate() {
+            out[j] = f32::from(i16::from(q & 0x0f) - 8) * d;
+            out[j + QK16 / 2] = f32::from(i16::from(q >> 4) - 8) * d;
+        }
+    }
 }
 
 impl BlockQ8_0 {
@@ -173,6 +336,228 @@ impl BlockQ4_0 {
     }
 }
 
+impl BlockQ4_1 {
+    /// Quantizes 32 values.
+    pub fn quantize(x: &[f32; QK]) -> Self {
+        let mut min = f32::MAX;
+        let mut max = -f32::MAX;
+        for &v in x {
+            min = min.min(v);
+            max = max.max(v);
+        }
+        let d = (max - min) / 15.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let mut qs = [0u8; QK / 2];
+        for (j, q) in qs.iter_mut().enumerate() {
+            // ggml truncates `x + 0.5` (never negative here) and caps at 15.
+            let lo = (((x[j] - min) * id + 0.5) as u8).min(15);
+            let hi = (((x[j + QK / 2] - min) * id + 0.5) as u8).min(15);
+            *q = lo | (hi << 4);
+        }
+        Self {
+            d: f16::from_f32(d).to_bits(),
+            m: f16::from_f32(min).to_bits(),
+            qs,
+        }
+    }
+
+    /// Dequantizes the block into `out`.
+    pub fn dequantize(&self, out: &mut [f32; QK]) {
+        let d = f16::from_bits(self.d).to_f32();
+        let m = f16::from_bits(self.m).to_f32();
+        for (j, &q) in self.qs.iter().enumerate() {
+            out[j] = f32::from(q & 0x0f) * d + m;
+            out[j + QK / 2] = f32::from(q >> 4) * d + m;
+        }
+    }
+}
+
+/// Rounds to the nearest integer, ties to even, exactly like ggml's
+/// `nearest_int` (valid for `|x| <= 4194303`).
+#[inline]
+fn nearest_int(x: f32) -> i32 {
+    let bits = (x + 12_582_912.0).to_bits() as i32;
+    (bits & 0x007f_ffff) - 0x0040_0000
+}
+
+/// ggml's `make_qkx2_quants` with squared errors: fits
+/// `x ≈ scale·L − the_min` with `L ∈ [0, nmax]` by a weighted least-squares
+/// search over `nstep + 1` candidate scales. Returns `(scale, the_min)` and
+/// writes the levels to `l`.
+fn make_qkx2_quants(
+    x: &[f32; QK],
+    weights: &[f32; QK],
+    nmax: i32,
+    l: &mut [u8; QK],
+    (rmin, rdelta, nstep): (f32, f32, i32),
+) -> (f32, f32) {
+    let mut min = x[0];
+    let mut max = x[0];
+    let mut sum_w = weights[0];
+    let mut sum_x = sum_w * x[0];
+    for i in 1..QK {
+        min = min.min(x[i]);
+        max = max.max(x[i]);
+        let w = weights[i];
+        sum_w += w;
+        sum_x += w * x[i];
+    }
+    if min > 0.0 {
+        min = 0.0;
+    }
+    if max == min {
+        l.fill(0);
+        return (0.0, -min);
+    }
+    let mut iscale = nmax as f32 / (max - min);
+    let mut scale = 1.0 / iscale;
+    let mut best_error = 0f32;
+    for i in 0..QK {
+        let q = nearest_int(iscale * (x[i] - min)).clamp(0, nmax);
+        l[i] = q as u8;
+        let diff = scale * q as f32 + min - x[i];
+        best_error += weights[i] * (diff * diff);
+    }
+    let mut laux = [0u8; QK];
+    for is in 0..=nstep {
+        iscale = (rmin + rdelta * is as f32 + nmax as f32) / (max - min);
+        let (mut sum_l, mut sum_l2, mut sum_xl) = (0f32, 0f32, 0f32);
+        for i in 0..QK {
+            let q = nearest_int(iscale * (x[i] - min)).clamp(0, nmax);
+            laux[i] = q as u8;
+            let w = weights[i];
+            let q = q as f32;
+            sum_l += w * q;
+            sum_l2 += w * q * q;
+            sum_xl += w * q * x[i];
+        }
+        let det = sum_w * sum_l2 - sum_l * sum_l;
+        if det > 0.0 {
+            let mut this_scale = (sum_w * sum_xl - sum_x * sum_l) / det;
+            let mut this_min = (sum_l2 * sum_x - sum_l * sum_xl) / det;
+            if this_min > 0.0 {
+                this_min = 0.0;
+                this_scale = sum_xl / sum_l2;
+            }
+            let mut cur_error = 0f32;
+            for i in 0..QK {
+                let diff = this_scale * f32::from(laux[i]) + this_min - x[i];
+                cur_error += weights[i] * (diff * diff);
+            }
+            if cur_error < best_error {
+                *l = laux;
+                best_error = cur_error;
+                scale = this_scale;
+                min = this_min;
+            }
+        }
+    }
+    (scale, -min)
+}
+
+/// Unpacks the 6-bit scale and minimum of sub-block `j` of a `Q4_K`
+/// super-block (ggml's `get_scale_min_k4`).
+#[inline]
+pub fn q4k_scale_min(j: usize, q: &[u8; K_SCALE_SIZE]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+impl BlockQ4K {
+    /// Quantizes 256 values (ggml's `quantize_row_q4_K_ref`).
+    pub fn quantize(x: &[f32; QK_K]) -> Self {
+        let mut levels = [[0u8; QK]; QK_K / QK];
+        let mut scales = [0f32; QK_K / QK];
+        let mut mins = [0f32; QK_K / QK];
+        let mut max_scale = 0f32;
+        let mut max_min = 0f32;
+        for (j, sub) in x.as_chunks::<QK>().0.iter().enumerate() {
+            let sum_x2: f32 = sub.iter().map(|v| v * v).sum();
+            let av_x = (sum_x2 / QK as f32).sqrt();
+            let weights = sub.map(|v| av_x + v.abs());
+            let (scale, min) = make_qkx2_quants(sub, &weights, 15, &mut levels[j], (-1.0, 0.1, 20));
+            scales[j] = scale;
+            mins[j] = min;
+            max_scale = max_scale.max(scale);
+            max_min = max_min.max(min);
+        }
+        let inv_scale = if max_scale > 0.0 {
+            63.0 / max_scale
+        } else {
+            0.0
+        };
+        let inv_min = if max_min > 0.0 { 63.0 / max_min } else { 0.0 };
+        let mut packed = [0u8; K_SCALE_SIZE];
+        for j in 0..QK_K / QK {
+            let ls = nearest_int(inv_scale * scales[j]).clamp(0, 63) as u8;
+            let lm = nearest_int(inv_min * mins[j]).clamp(0, 63) as u8;
+            if j < 4 {
+                packed[j] = ls;
+                packed[j + 4] = lm;
+            } else {
+                packed[j + 4] = (ls & 0x0f) | ((lm & 0x0f) << 4);
+                packed[j - 4] |= (ls >> 4) << 6;
+                packed[j] |= (lm >> 4) << 6;
+            }
+        }
+        let d = f16::from_f32(max_scale / 63.0);
+        let dmin = f16::from_f32(max_min / 63.0);
+        for (j, sub) in x.as_chunks::<QK>().0.iter().enumerate() {
+            let (sc, m) = q4k_scale_min(j, &packed);
+            let dj = d.to_f32() * f32::from(sc);
+            if dj == 0.0 {
+                continue;
+            }
+            let dm = dmin.to_f32() * f32::from(m);
+            for (level, &v) in levels[j].iter_mut().zip(sub) {
+                *level = nearest_int((v + dm) / dj).clamp(0, 15) as u8;
+            }
+        }
+        let mut qs = [0u8; QK_K / 2];
+        for (group, out) in qs.as_chunks_mut::<QK>().0.iter_mut().enumerate() {
+            let (lo, hi) = (&levels[2 * group], &levels[2 * group + 1]);
+            for l in 0..QK {
+                out[l] = lo[l] | (hi[l] << 4);
+            }
+        }
+        Self {
+            d: d.to_bits(),
+            dmin: dmin.to_bits(),
+            scales: packed,
+            qs,
+        }
+    }
+
+    /// Dequantizes the super-block into `out` (ggml's `dequantize_row_q4_K`).
+    pub fn dequantize(&self, out: &mut [f32; QK_K]) {
+        let d = f16::from_bits(self.d).to_f32();
+        let dmin = f16::from_bits(self.dmin).to_f32();
+        for (group, (q, y)) in self
+            .qs
+            .as_chunks::<QK>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<64>().0)
+            .enumerate()
+        {
+            let (sc1, m1) = q4k_scale_min(2 * group, &self.scales);
+            let (sc2, m2) = q4k_scale_min(2 * group + 1, &self.scales);
+            let (d1, m1) = (d * f32::from(sc1), dmin * f32::from(m1));
+            let (d2, m2) = (d * f32::from(sc2), dmin * f32::from(m2));
+            for l in 0..QK {
+                y[l] = d1 * f32::from(q[l] & 0x0f) - m1;
+                y[l + QK] = d2 * f32::from(q[l] >> 4) - m2;
+            }
+        }
+    }
+}
+
 /// Converts bfloat16 bits to f32 (exact).
 #[inline]
 pub fn bf16_to_f32(bits: u16) -> f32 {
@@ -195,6 +580,10 @@ pub enum WeightData {
     BF16(Vec<u16>),
     Q8_0(Vec<BlockQ8_0>),
     Q4_0(Vec<BlockQ4_0>),
+    Q4_1(Vec<BlockQ4_1>),
+    #[allow(non_camel_case_types)]
+    Q4_K(Vec<BlockQ4K>),
+    Q4_0_16(Vec<BlockQ4_0x16>),
 }
 
 impl WeightData {
@@ -206,6 +595,9 @@ impl WeightData {
             Self::BF16(_) => WeightFormat::BF16,
             Self::Q8_0(_) => WeightFormat::Q8_0,
             Self::Q4_0(_) => WeightFormat::Q4_0,
+            Self::Q4_1(_) => WeightFormat::Q4_1,
+            Self::Q4_K(_) => WeightFormat::Q4_K,
+            Self::Q4_0_16(_) => WeightFormat::Q4_0_16,
         }
     }
 
@@ -216,20 +608,23 @@ impl WeightData {
             Self::F16(v) | Self::BF16(v) => v.len() * 2,
             Self::Q8_0(v) => v.len() * (2 + QK),
             Self::Q4_0(v) => v.len() * (2 + QK / 2),
+            Self::Q4_1(v) => v.len() * (4 + QK / 2),
+            Self::Q4_K(v) => v.len() * (4 + K_SCALE_SIZE + QK_K / 2),
+            Self::Q4_0_16(v) => v.len() * (2 + QK16 / 2),
         }
     }
 }
 
 /// Feeds `values` to `quantize` block by block, converting each block to f32
-/// with `to_f32`. Only one 32-value block is ever expanded at a time.
-fn quantize_blocks<T: Copy, B>(
+/// with `to_f32`. Only one block of `N` values is ever expanded at a time.
+fn quantize_blocks<T: Copy, B, const N: usize>(
     values: &[T],
     to_f32: impl Fn(T) -> f32,
-    quantize: impl Fn(&[f32; QK]) -> B,
+    quantize: impl Fn(&[f32; N]) -> B,
 ) -> Vec<B> {
-    let mut buf = [0f32; QK];
+    let mut buf = [0f32; N];
     values
-        .as_chunks::<QK>()
+        .as_chunks::<N>()
         .0
         .iter()
         .map(|chunk| {
@@ -270,11 +665,18 @@ fn convert<T: Copy>(
         WeightFormat::Q4_0 => {
             WeightData::Q4_0(quantize_blocks(values, to_f32, BlockQ4_0::quantize))
         }
+        WeightFormat::Q4_1 => {
+            WeightData::Q4_1(quantize_blocks(values, to_f32, BlockQ4_1::quantize))
+        }
+        WeightFormat::Q4_K => WeightData::Q4_K(quantize_blocks(values, to_f32, BlockQ4K::quantize)),
+        WeightFormat::Q4_0_16 => {
+            WeightData::Q4_0_16(quantize_blocks(values, to_f32, BlockQ4_0x16::quantize))
+        }
     }
 }
 
 /// Converts f32 values to `format`. Block formats need `values.len()` to be a
-/// multiple of [`QK`].
+/// multiple of their [`WeightFormat::block_size`].
 pub fn quantize_from_f32(values: &[f32], format: WeightFormat) -> Result<WeightData> {
     check_blocks(values.len(), format)?;
     Ok(convert(values, |v| v, format))
@@ -299,10 +701,11 @@ pub fn quantize_from_f16(bits: &[u16], format: WeightFormat) -> Result<WeightDat
 }
 
 fn check_blocks(len: usize, format: WeightFormat) -> Result<()> {
-    if format.is_block_quantized() && !len.is_multiple_of(QK) {
+    let block = format.block_size();
+    if !len.is_multiple_of(block) {
         return Err(Error::Quantization {
             name: String::new(),
-            reason: format!("{len} values is not a multiple of the {QK}-value block size"),
+            reason: format!("{len} values is not a multiple of the {block}-value block size"),
         });
     }
     Ok(())
@@ -316,12 +719,15 @@ pub fn dequantize(data: &WeightData) -> Vec<f32> {
         WeightData::BF16(v) => v.iter().map(|&b| bf16_to_f32(b)).collect(),
         WeightData::Q8_0(blocks) => dequantize_blocks(blocks, BlockQ8_0::dequantize),
         WeightData::Q4_0(blocks) => dequantize_blocks(blocks, BlockQ4_0::dequantize),
+        WeightData::Q4_1(blocks) => dequantize_blocks(blocks, BlockQ4_1::dequantize),
+        WeightData::Q4_K(blocks) => dequantize_blocks(blocks, BlockQ4K::dequantize),
+        WeightData::Q4_0_16(blocks) => dequantize_blocks(blocks, BlockQ4_0x16::dequantize),
     }
 }
 
-fn dequantize_blocks<B>(blocks: &[B], f: impl Fn(&B, &mut [f32; QK])) -> Vec<f32> {
-    let mut out = vec![0f32; blocks.len() * QK];
-    for (block, chunk) in blocks.iter().zip(out.as_chunks_mut::<QK>().0) {
+fn dequantize_blocks<B, const N: usize>(blocks: &[B], f: impl Fn(&B, &mut [f32; N])) -> Vec<f32> {
+    let mut out = vec![0f32; blocks.len() * N];
+    for (block, chunk) in blocks.iter().zip(out.as_chunks_mut::<N>().0) {
         f(block, chunk);
     }
     out
@@ -376,7 +782,8 @@ fn bytes_to_u16(bytes: &[u8]) -> Vec<u16> {
 /// Matrices are row-major `[rows, cols]`; for a linear layer `y = x·Wᵀ`,
 /// `rows` is the output size and `cols` the input size, as stored by
 /// PyTorch. Quantization blocks run along rows, so block formats need
-/// `cols % 32 == 0`.
+/// `cols` to be a whole number of blocks (see [`WeightFormat::for_cols`]
+/// for the fallbacks).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostWeight {
     /// Output dimension.
@@ -392,8 +799,9 @@ impl HostWeight {
     ///
     /// `shape` is collapsed to `[shape[0], product(rest)]` (a 1-D tensor
     /// becomes a single row). When `format` is block-quantized but `cols` is
-    /// not a multiple of [`QK`], the weight falls back to F32 rather than
-    /// failing; see [`HostWeight::format`] for what was actually stored.
+    /// not a whole number of blocks, the weight falls back to another format
+    /// ([`WeightFormat::for_cols`]) rather than failing; see
+    /// [`HostWeight::format`] for what was actually stored.
     pub fn from_raw(
         name: &str,
         dtype: Dtype,
@@ -406,11 +814,7 @@ impl HostWeight {
             [n] => (1, *n),
             [r, rest @ ..] => (*r, rest.iter().product()),
         };
-        let format = if format.is_block_quantized() && !cols.is_multiple_of(QK) {
-            WeightFormat::F32
-        } else {
-            format
-        };
+        let format = format.for_cols(cols);
         let expected = rows * cols * dtype.size_in_bytes();
         if bytes.len() != expected {
             return Err(Error::Quantization {
@@ -446,16 +850,56 @@ impl HostWeight {
                 reason: format!("{} values do not fill a {rows}x{cols} matrix", values.len()),
             });
         }
-        let format = if format.is_block_quantized() && !cols.is_multiple_of(QK) {
-            WeightFormat::F32
-        } else {
-            format
-        };
+        let format = format.for_cols(cols);
         Ok(Self {
             rows,
             cols,
             data: quantize_from_f32(values, format)?,
         })
+    }
+
+    /// Stacks matrices with the same columns and format into one, rows of
+    /// `parts[0]` first (e.g. query, key and value projections fused into a
+    /// single matrix). Values are moved, not converted.
+    pub fn concat_rows(parts: Vec<HostWeight>) -> Result<Self> {
+        let mismatch = |reason: String| Error::Quantization {
+            name: String::new(),
+            reason,
+        };
+        let Some(first) = parts.first() else {
+            return Err(mismatch("no matrix to concatenate".to_owned()));
+        };
+        let (cols, format) = (first.cols, first.format());
+        if let Some(p) = parts
+            .iter()
+            .find(|p| p.cols != cols || p.format() != format)
+        {
+            return Err(mismatch(format!(
+                "cannot stack a {}x{} {} matrix under {cols}-column {format} rows",
+                p.rows,
+                p.cols,
+                p.format()
+            )));
+        }
+        let rows = parts.iter().map(|p| p.rows).sum();
+        let mut parts = parts.into_iter().map(|p| p.data);
+        let Some(mut data) = parts.next() else {
+            return Err(mismatch("no matrix to concatenate".to_owned()));
+        };
+        for part in parts {
+            match (&mut data, part) {
+                (WeightData::F32(a), WeightData::F32(b)) => a.extend(b),
+                (WeightData::F16(a), WeightData::F16(b))
+                | (WeightData::BF16(a), WeightData::BF16(b)) => a.extend(b),
+                (WeightData::Q8_0(a), WeightData::Q8_0(b)) => a.extend(b),
+                (WeightData::Q4_0(a), WeightData::Q4_0(b)) => a.extend(b),
+                (WeightData::Q4_1(a), WeightData::Q4_1(b)) => a.extend(b),
+                (WeightData::Q4_K(a), WeightData::Q4_K(b)) => a.extend(b),
+                (WeightData::Q4_0_16(a), WeightData::Q4_0_16(b)) => a.extend(b),
+                _ => unreachable!("formats checked above"),
+            }
+        }
+        Ok(Self { rows, cols, data })
     }
 
     /// The storage format.
@@ -499,23 +943,36 @@ pub fn dequantize_row(data: &WeightData, cols: usize, row: usize, out: &mut [f32
             }
         }
         WeightData::Q8_0(blocks) => {
-            let per_row = cols / QK;
-            for (block, chunk) in blocks[row * per_row..(row + 1) * per_row]
-                .iter()
-                .zip(out.as_chunks_mut::<QK>().0)
-            {
-                block.dequantize(chunk);
-            }
+            dequantize_row_blocks(blocks, cols, row, out, BlockQ8_0::dequantize);
         }
         WeightData::Q4_0(blocks) => {
-            let per_row = cols / QK;
-            for (block, chunk) in blocks[row * per_row..(row + 1) * per_row]
-                .iter()
-                .zip(out.as_chunks_mut::<QK>().0)
-            {
-                block.dequantize(chunk);
-            }
+            dequantize_row_blocks(blocks, cols, row, out, BlockQ4_0::dequantize);
         }
+        WeightData::Q4_1(blocks) => {
+            dequantize_row_blocks(blocks, cols, row, out, BlockQ4_1::dequantize);
+        }
+        WeightData::Q4_K(blocks) => {
+            dequantize_row_blocks(blocks, cols, row, out, BlockQ4K::dequantize);
+        }
+        WeightData::Q4_0_16(blocks) => {
+            dequantize_row_blocks(blocks, cols, row, out, BlockQ4_0x16::dequantize);
+        }
+    }
+}
+
+fn dequantize_row_blocks<B, const N: usize>(
+    blocks: &[B],
+    cols: usize,
+    row: usize,
+    out: &mut [f32],
+    f: impl Fn(&B, &mut [f32; N]),
+) {
+    let per_row = cols / N;
+    for (block, chunk) in blocks[row * per_row..(row + 1) * per_row]
+        .iter()
+        .zip(out.as_chunks_mut::<N>().0)
+    {
+        f(block, chunk);
     }
 }
 
@@ -587,10 +1044,115 @@ mod tests {
 
     #[test]
     fn zero_blocks_stay_zero() {
-        for format in [WeightFormat::Q8_0, WeightFormat::Q4_0] {
-            let data = quantize_from_f32(&[0.0; QK], format).unwrap();
-            assert!(dequantize(&data).iter().all(|&v| v == 0.0));
+        for format in [
+            WeightFormat::Q8_0,
+            WeightFormat::Q4_0,
+            WeightFormat::Q4_1,
+            WeightFormat::Q4_K,
+            WeightFormat::Q4_0_16,
+        ] {
+            let data = quantize_from_f32(&[0.0; QK_K], format).unwrap();
+            assert!(dequantize(&data).iter().all(|&v| v == 0.0), "{format}");
         }
+    }
+
+    #[test]
+    fn q4_1_round_trip_error_is_bounded() {
+        // Offset values: the asymmetric range matters.
+        let x: Vec<f32> = values(QK * 64, 7, 0.5).iter().map(|v| v + 0.3).collect();
+        let y = dequantize(&quantize_from_f32(&x, WeightFormat::Q4_1).unwrap());
+        for (bx, by) in x.chunks(QK).zip(y.chunks(QK)) {
+            let (lo, hi) = bx
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+            // Half a step, plus the f16 rounding of the scale and minimum.
+            let step = (hi - lo) / 15.0;
+            let bound = step * (0.5 + 15.0 * 2f32.powi(-11)) + lo.abs() * 2f32.powi(-11);
+            for (a, b) in bx.iter().zip(by) {
+                assert!((a - b).abs() <= bound * 1.01, "{a} vs {b} (bound {bound})");
+            }
+        }
+    }
+
+    #[test]
+    fn q4_k_round_trip_beats_q4_0() {
+        // Sub-blocks of very different magnitudes: per-sub-block scales and
+        // minimums must adapt to each.
+        let mut x = values(QK_K * 16, 8, 1.0);
+        for (i, v) in x.iter_mut().enumerate() {
+            *v *= 1.0 + (i / QK % 8) as f32 + 0.25 * ((i / QK_K) as f32);
+            *v += 0.1;
+        }
+        let rms = |format| {
+            let y = dequantize(&quantize_from_f32(&x, format).unwrap());
+            let se: f32 = x.iter().zip(&y).map(|(a, b)| (a - b) * (a - b)).sum();
+            (se / x.len() as f32).sqrt()
+        };
+        let (q4_0, q4_1, q4_k, q4_0_16) = (
+            rms(WeightFormat::Q4_0),
+            rms(WeightFormat::Q4_1),
+            rms(WeightFormat::Q4_K),
+            rms(WeightFormat::Q4_0_16),
+        );
+        assert!(
+            q4_k < q4_0 && q4_1 < q4_0 && q4_0_16 < q4_0,
+            "q4_0 {q4_0}, q4_1 {q4_1}, q4_k {q4_k}, q4_0_16 {q4_0_16}"
+        );
+        // Every value is within a fraction of its sub-block's range.
+        let y = dequantize(&quantize_from_f32(&x, WeightFormat::Q4_K).unwrap());
+        for (bx, by) in x.chunks(QK).zip(y.chunks(QK)) {
+            let range = bx.iter().fold(0f32, |m, v| m.max(v.abs())) * 2.0;
+            for (a, b) in bx.iter().zip(by) {
+                assert!((a - b).abs() <= range / 15.0, "{a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn q4_k_layout_matches_ggml() {
+        // Sub-block j holds the constant j - 3.5 (scales and minimums both
+        // non-trivial): after dequantization every value is exact up to the
+        // 6-bit scale grid, and the nibble layout puts sub-block 1 in the
+        // high nibbles of bytes 0..32.
+        let x: [f32; QK_K] = std::array::from_fn(|i| (i / QK) as f32 - 3.5 + (i % 2) as f32);
+        let block = BlockQ4K::quantize(&x);
+        let mut y = [0f32; QK_K];
+        block.dequantize(&mut y);
+        for (a, b) in x.iter().zip(&y) {
+            assert!((a - b).abs() < 0.2, "{a} vs {b}");
+        }
+        let lo = |i: usize| block.qs[i] & 0x0f;
+        let hi = |i: usize| block.qs[i] >> 4;
+        // Within sub-block 0 (low nibbles of bytes 0..32), odd positions are
+        // larger; same for sub-block 1 (high nibbles).
+        assert!(lo(1) > lo(0) && hi(1) > hi(0));
+        // ggml's rounding helper rounds ties to even.
+        assert_eq!(
+            [
+                nearest_int(0.5),
+                nearest_int(1.5),
+                nearest_int(-0.5),
+                nearest_int(2.4)
+            ],
+            [0, 2, 0, 2]
+        );
+    }
+
+    #[test]
+    fn q4_k_falls_back_by_row_width() {
+        assert_eq!(WeightFormat::Q4_K.for_cols(512), WeightFormat::Q4_K);
+        assert_eq!(WeightFormat::Q4_K.for_cols(576), WeightFormat::Q4_1);
+        assert_eq!(WeightFormat::Q4_K.for_cols(40), WeightFormat::F32);
+        assert_eq!(WeightFormat::Q8_0.for_cols(576), WeightFormat::Q8_0);
+        let x = values(2 * 576, 9, 1.0);
+        let w = HostWeight::from_f32(2, 576, &x, WeightFormat::Q4_K).unwrap();
+        assert_eq!(w.format(), WeightFormat::Q4_1);
+        let x = values(3 * 512, 10, 1.0);
+        let w = HostWeight::from_f32(3, 512, &x, WeightFormat::Q4_K).unwrap();
+        assert_eq!(w.format(), WeightFormat::Q4_K);
+        let mut row = vec![0f32; 512];
+        w.dequantize_row(2, &mut row);
+        assert_eq!(row, w.dequantize()[1024..]);
     }
 
     #[test]
@@ -667,6 +1229,20 @@ mod tests {
     }
 
     #[test]
+    fn concatenated_rows_dequantize_like_the_parts() {
+        let a = HostWeight::from_f32(2, 64, &values(128, 11, 1.0), WeightFormat::Q8_0).unwrap();
+        let b = HostWeight::from_f32(3, 64, &values(192, 12, 1.0), WeightFormat::Q8_0).unwrap();
+        let mut expected = a.dequantize();
+        expected.extend(b.dequantize());
+        let ab = HostWeight::concat_rows(vec![a.clone(), b]).unwrap();
+        assert_eq!((ab.rows, ab.cols), (5, 64));
+        assert_eq!(ab.dequantize(), expected);
+        let other = HostWeight::from_f32(1, 64, &values(64, 13, 1.0), WeightFormat::F32).unwrap();
+        assert!(HostWeight::concat_rows(vec![a, other]).is_err());
+        assert!(HostWeight::concat_rows(Vec::new()).is_err());
+    }
+
+    #[test]
     fn host_weight_from_raw_bf16() {
         let x = [1.0f32, -2.0, 0.5, 4.0];
         let bytes: Vec<u8> = x
@@ -684,7 +1260,16 @@ mod tests {
     fn parses_format_names() {
         assert_eq!("q8".parse::<WeightFormat>().unwrap(), WeightFormat::Q8_0);
         assert_eq!("Q4_0".parse::<WeightFormat>().unwrap(), WeightFormat::Q4_0);
+        assert_eq!(WeightFormat::Q4_0_16.for_cols(48), WeightFormat::Q4_0_16);
+        assert_eq!(WeightFormat::Q4_0_16.for_cols(40), WeightFormat::F32);
         assert_eq!("bf16".parse::<WeightFormat>().unwrap(), WeightFormat::BF16);
+        assert_eq!("q4_k".parse::<WeightFormat>().unwrap(), WeightFormat::Q4_K);
+        assert_eq!("q4_1".parse::<WeightFormat>().unwrap(), WeightFormat::Q4_1);
+        assert_eq!("q4".parse::<WeightFormat>().unwrap(), WeightFormat::Q4_0_16);
+        assert_eq!("q4_0".parse::<WeightFormat>().unwrap(), WeightFormat::Q4_0);
+        for format in WeightFormat::ALL {
+            assert_eq!(format.as_str().parse::<WeightFormat>().unwrap(), format);
+        }
         assert!("int3".parse::<WeightFormat>().is_err());
         assert_eq!(WeightFormat::Q8_0.to_string(), "q8_0");
     }

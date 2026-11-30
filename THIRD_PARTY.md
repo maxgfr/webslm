@@ -34,9 +34,24 @@ When adding adapted code, keep that header and list the upstream files below.
 - License: MIT
 - Copyright: the ggml authors
 
-`crates/webslm-core/src/quant.rs` follows ggml's `Q8_0` and `Q4_0` block
-layouts and reference quantization rules (`quantize_row_q8_0_ref`,
-`quantize_row_q4_0_ref`) so weights quantized by webslm match llama.cpp's.
+`crates/webslm-core/src/quant.rs` follows ggml's `Q8_0`, `Q4_0`, `Q4_1` and
+`Q4_K` block layouts and reference quantization rules
+(`quantize_row_q8_0_ref`, `quantize_row_q4_0_ref`, `quantize_row_q4_1_ref`,
+`quantize_row_q4_K_ref` with `make_qkx2_quants`, `get_scale_min_k4`,
+`nearest_int`) so weights quantized by webslm match llama.cpp's.
+
+The WGSL kernels of `crates/webslm-gpu/src/shaders/` follow the structure
+of ggml's WebGPU backend (`ggml/src/ggml-webgpu/wgsl-shaders/`): no code is
+copied verbatim, but the kernels named below adapt its designs and carry a
+header saying so.
+
+| webslm file | Upstream file |
+| ----------- | ------------- |
+| `crates/webslm-gpu/src/shaders/matvec.wgsl` | `mul_mat_vec.wgsl` (rows per workgroup, workgroup reduction) |
+| `crates/webslm-gpu/src/shaders/matmul.wgsl` | `mul_mat_reg_tile.wgsl` (register-tiled matmul) |
+| `crates/webslm-gpu/src/shaders/attention.wgsl`, `attention_reduce.wgsl` | `flash_attn_vec_split.wgsl`, `flash_attn_vec_reduce.wgsl` (split-K flash decoding) |
+| `crates/webslm-gpu/src/shaders/rms_norm.wgsl` | `rms_norm_mul.wgsl` |
+| `crates/webslm-gpu/src/shaders/formats.wgsl` | `mul_mat_vec_acc.tmpl` (in-register `Q4_K` decoding) |
 
 The CPU kernels adapt ggml's quantized dot products (`ggml/src/ggml-cpu/
 arch/*/quants.c`): activations quantized once per matmul (`vec_dot_type`,
@@ -58,6 +73,13 @@ form of `vpmaddubsw`, and NEON `sdot` / `smmla` usage.
 `coi-serviceworker.min.js` is copied unmodified from the npm package into the
 demo build (`apps/demo/public/`) so the GitHub Pages site can be
 cross-origin isolated.
+
+## Perplexity text
+
+`fixtures/perplexity/pride-and-prejudice.txt` holds chapters I to III of
+Jane Austen's *Pride and Prejudice* (1813, public domain), from the Project
+Gutenberg transcription (eBook #1342) with the illustration captions and
+italics markers removed and each paragraph on one line.
 
 ## Rust and npm dependencies
 
