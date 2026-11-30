@@ -1,6 +1,6 @@
 {
   "name": "webslm",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Run small language models in the browser and in Node, straight from their original Hugging Face checkpoints: a Rust engine compiled to WebAssembly, in a worker, with an offline cache.",
   "license": "MIT",
   "author": "Maxime Golfier",
@@ -20,7 +20,12 @@
     "huggingface",
     "browser",
     "worker",
-    "opfs"
+    "opfs",
+    "language-model",
+    "chat",
+    "inference",
+    "node",
+    "bun"
   ],
   "type": "module",
   "sideEffects": [

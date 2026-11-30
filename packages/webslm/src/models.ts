@@ -1,5 +1,6 @@
 /** Public model API: {@link loadModel}, {@link Model} and {@link Session}. */
 
+import { AsyncQueue } from "./async-queue.js";
 import { EngineClient } from "./client.js";
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
 import type {
@@ -216,10 +217,7 @@ function checkMessages(messages: readonly ChatMessage[]): ChatMessage[] {
 /** Shared implementation of a streamed generation. */
 class GenerationStream implements ChatStream {
   readonly result: Promise<GenerationResult>;
-  readonly #queue: string[] = [];
-  #wake: (() => void) | undefined;
-  #done = false;
-  #error: unknown;
+  readonly #queue = new AsyncQueue<string>();
   readonly #stop: () => void;
 
   constructor(
@@ -232,9 +230,7 @@ class GenerationStream implements ChatStream {
     if (isAborted(signal)) queueMicrotask(onAbort);
     signal?.addEventListener("abort", onAbort, { once: true });
     this.result = run((text) => {
-      if (text === "") return;
-      this.#queue.push(text);
-      this.#notify();
+      if (text !== "") this.#queue.push(text);
     })
       .then((r) => {
         const { length: _length, ...rest } = r;
@@ -242,53 +238,26 @@ class GenerationStream implements ChatStream {
         return rest;
       })
       .catch((error: unknown) => {
-        this.#error = toWebslmError(error);
-        throw this.#error;
+        const typed = toWebslmError(error);
+        this.#queue.fail(typed);
+        throw typed;
       })
       .finally(() => {
         signal?.removeEventListener("abort", onAbort);
-        this.#done = true;
-        this.#notify();
+        this.#queue.end();
       });
     // Iterating is enough: a caller that never awaits `result` must not see
     // an unhandled rejection.
     this.result.catch(() => {});
   }
 
-  #notify(): void {
-    const wake = this.#wake;
-    this.#wake = undefined;
-    wake?.();
-  }
-
   stop(): void {
-    if (!this.#done) this.#stop();
-  }
-
-  async *#iterate(): AsyncGenerator<string> {
-    try {
-      for (;;) {
-        const next = this.#queue.shift();
-        if (next !== undefined) {
-          yield next;
-          continue;
-        }
-        if (this.#done) {
-          if (this.#error !== undefined) throw this.#error;
-          return;
-        }
-        await new Promise<void>((resolve) => {
-          this.#wake = resolve;
-        });
-      }
-    } finally {
-      // `break` out of a for-await loop stops the generation.
-      this.stop();
-    }
+    if (!this.#queue.done) this.#stop();
   }
 
   [Symbol.asyncIterator](): AsyncIterator<string> {
-    return this.#iterate();
+    // `break` out of a for-await loop stops the generation.
+    return this.#queue.iterate(() => this.stop());
   }
 }
 

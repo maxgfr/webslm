@@ -184,6 +184,21 @@ export interface LoadedFile {
   readonly sizeBytes?: number;
 }
 
+/**
+ * Sampling defaults of a checkpoint, read from its `generation_config.json`.
+ * Fields the file does not set are absent. The engine applies them when
+ * `doSample` is `true` (greedy decoding otherwise), unless a generation
+ * overrides them.
+ */
+export interface GenerationConfig {
+  readonly doSample?: boolean;
+  readonly temperature?: number;
+  readonly topK?: number;
+  readonly topP?: number;
+  readonly minP?: number;
+  readonly repetitionPenalty?: number;
+}
+
 /** Description of a loaded model. */
 export interface ModelInfo {
   /** Hub repository id, when loaded from the hub. */
@@ -206,6 +221,8 @@ export interface ModelInfo {
   readonly hasChatTemplate: boolean;
   readonly stopTokens: readonly number[];
   readonly tokenizer: { readonly vocabSize: number; readonly stopTokenStrings: readonly string[] };
+  /** Sampling defaults from the checkpoint's `generation_config.json` (empty when it has none). */
+  readonly generationConfig: GenerationConfig;
   readonly files: readonly LoadedFile[];
   /** Whether every file came from the local cache (no download). */
   readonly fromCache: boolean;

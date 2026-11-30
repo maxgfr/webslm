@@ -1,14 +1,51 @@
 # webslm-react
 
-React hooks for [webslm](https://www.npmjs.com/package/webslm): load a small language model in the browser, chat with it and search the Hugging Face Hub, from components.
+React hooks for [webslm](https://www.npmjs.com/package/webslm): run a small language model in the browser, ask it, chat with it and search the Hugging Face Hub, from components.
 
 ```sh
 npm install webslm webslm-react
 ```
 
+```tsx
+import { useLLM } from "webslm-react";
+
+const { ask } = useLLM(); // loads webslm's DEFAULT_MODEL
+<button onClick={async () => alert(await ask("Write a haiku about the sea"))}>Ask</button>;
+```
+
 Peer dependencies: `react` 18 or later and `webslm`. See the webslm README for the bundler settings (Vite: `optimizeDeps.exclude: ["webslm"]` and `worker.format: "es"`).
 
-## Example
+## useLLM
+
+```tsx
+import { useState } from "react";
+import { useLLM } from "webslm-react";
+
+export function Story() {
+  const { stream, status, progress, error } = useLLM("HuggingFaceTB/SmolLM2-360M-Instruct");
+  const [text, setText] = useState("");
+
+  async function tell() {
+    setText("");
+    for await (const piece of stream("Tell me a short story")) setText((t) => t + piece);
+  }
+
+  if (status === "error") return <p>{error?.message}</p>;
+  return (
+    <div>
+      {status === "loading" && <progress value={progress?.overallLoadedBytes} max={progress?.overallTotalBytes} />}
+      <button onClick={tell}>Tell a story</button>
+      <p>{text}</p>
+    </div>
+  );
+}
+```
+
+`useLLM(model?, options?)` loads with webslm's `load` and returns `{ llm, ask, stream, chat, status, progress, error }`. `ask`, `stream` and `chat` are webslm's simple API (same options: `maxTokens`, `temperature`, `system`, `think`, `withReasoning`...); they can be called while the model loads and wait for it. `chat(options)` returns a conversation that remembers its turns; a new `chat` function comes with each new model, so `useMemo(() => chat({ system: "Be brief." }), [chat])` keeps one conversation per model. The model is unloaded when the source or a load option changes and on unmount; pass `null` to load nothing.
+
+## useModel and useChat
+
+For a chat UI with React state (messages, streaming text, timing), use `useModel` and `useChat`:
 
 ```tsx
 import { useState } from "react";
@@ -54,6 +91,7 @@ export function Chat() {
 
 ## Hooks
 
+- `useLLM(model, options)` returns `{ llm, ask, stream, chat, status, progress, error }` (see above).
 - `useModel(source, options)` returns `{ model, status, progress, error }` with `status` one of `"idle" | "loading" | "ready" | "error"`. It loads when the source (a hub repo id or a `ModelSource`) or a load option changes, and unloads the previous model and on unmount. Pass `null` to load nothing.
 - `useChat(model, options)` returns `{ messages, send, stop, clear, setMessages, isGenerating, streamingText, lastResult, error }`. Options are webslm's generation options plus `system`, `initialMessages`, `onFinish` and `onError`.
 - `useModelSearch(query, options)` returns `{ results, status, error }`, searching the Hub as the query changes (debounced, stale requests cancelled). Each result says whether webslm can run it, whether it is gated, and its size.

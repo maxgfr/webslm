@@ -15,6 +15,12 @@ export interface Channel {
   post(message: Request, transfer?: Transferable[]): void;
   /** Stops the engine. */
   terminate(): Promise<void>;
+  /**
+   * Called when the first request starts and when the last one ends. A Node
+   * worker only keeps the process alive while requests are pending, so a
+   * script that never unloads its model still exits.
+   */
+  setBusy?(busy: boolean): void;
 }
 
 export interface ChannelHandlers {
@@ -89,6 +95,7 @@ export class EngineClient {
         },
         hooks,
       });
+      if (this.#pending.size === 1) this.#channel.setBusy?.(true);
       this.#channel.post({ ...body, id } as Request, hooks.transfer);
     });
   }
@@ -108,11 +115,11 @@ export class EngineClient {
     if (pending === undefined) return;
     switch (message.type) {
       case "result":
-        this.#pending.delete(message.id);
+        this.#settled(message.id);
         pending.resolve(message.value);
         break;
       case "error":
-        this.#pending.delete(message.id);
+        this.#settled(message.id);
         pending.reject(deserializeError(message.error));
         break;
       case "progress":
@@ -156,10 +163,17 @@ export class EngineClient {
     }
   }
 
+  #settled(id: number): void {
+    this.#pending.delete(id);
+    if (this.#pending.size === 0) this.#channel.setBusy?.(false);
+  }
+
   #fail(error: WebslmError): void {
     this.#dead ??= error;
-    for (const pending of this.#pending.values()) pending.reject(error);
+    const pending = [...this.#pending.values()];
     this.#pending.clear();
+    if (pending.length > 0) this.#channel.setBusy?.(false);
+    for (const p of pending) p.reject(error);
   }
 }
 
@@ -201,6 +215,7 @@ interface NodeWorker {
   on(event: "error", listener: (error: Error) => void): void;
   on(event: "exit", listener: (code: number) => void): void;
   terminate(): Promise<number>;
+  ref(): void;
   unref(): void;
 }
 
@@ -211,6 +226,8 @@ async function nodeWorkerChannel(): Promise<(handlers: ChannelHandlers) => Chann
     // emit the Node worker as an asset.
     const base = import.meta.url;
     const worker = new Worker(new URL("./node-worker.js", base));
+    // Idle until the first request (see `Channel.setBusy`).
+    worker.unref();
     let terminated = false;
     worker.on("message", (message) => handlers.message(message));
     worker.on("error", (error) => {
@@ -224,6 +241,11 @@ async function nodeWorkerChannel(): Promise<(handlers: ChannelHandlers) => Chann
       terminate: async () => {
         terminated = true;
         await worker.terminate();
+      },
+      setBusy: (busy) => {
+        if (terminated) return;
+        if (busy) worker.ref();
+        else worker.unref();
       },
     };
   };

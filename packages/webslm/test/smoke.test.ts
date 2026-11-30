@@ -95,6 +95,8 @@ describe.skipIf(!ready)("SmolLM2-135M in wasm (Node)", () => {
       hasChatTemplate: true,
       stopTokens: [2],
     });
+    // Its generation_config.json sets no sampling defaults.
+    expect(info.generationConfig).toEqual({});
     const weights = info.files.find((f) => f.file === "model.safetensors");
     expect(weights?.sha256).toBe("5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c");
     expect(info.files.every((f) => /^[0-9a-f]{64}$/.test(f.sha256 ?? ""))).toBe(true);

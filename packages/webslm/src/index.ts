@@ -2,12 +2,42 @@
  * webslm: small language models in the browser and in Node, straight from
  * their original Hugging Face checkpoints.
  *
+ * ```ts
+ * import { ask } from "webslm";
+ *
+ * console.log(await ask("Write a haiku about the sea"));
+ * ```
+ *
+ * The simple API is {@link load}, {@link ask}, {@link stream} and
+ * {@link LLM.chat}; {@link loadModel}, {@link Model} and {@link Session} are
+ * the advanced layer it is built on.
+ *
  * @packageDocumentation
  */
 
 import type { SafetensorsHeader } from "./safetensors.js";
 import { loadWasm } from "./wasm.js";
 
+export {
+  ask,
+  DEFAULT_MAX_TOKENS,
+  DEFAULT_MODEL,
+  DEFAULT_TEMPERATURE,
+  load,
+  splitReasoning,
+  stream,
+  unloadAll,
+  type Answer,
+  type AskOptions,
+  type Chat,
+  type ChatOptions,
+  type ChatTurnOptions,
+  type LLM,
+  type PromptOptions,
+  type SharedAskOptions,
+  type SharedStreamOptions,
+  type TextStream,
+} from "./simple.js";
 export {
   detectCapabilities,
   getWebGpuAdapterSummary,
@@ -33,6 +63,7 @@ export type {
   FileData,
   FinishReason,
   GenerateOptions,
+  GenerationConfig,
   GenerationResult,
   LoadedFile,
   LoadModelOptions,

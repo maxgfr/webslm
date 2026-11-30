@@ -1,6 +1,6 @@
 {
   "name": "webslm-react",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "React hooks for webslm: load small language models in the browser, chat with them and search the Hugging Face Hub.",
   "license": "MIT",
   "author": "Maxime Golfier",
@@ -17,7 +17,10 @@
     "llm",
     "slm",
     "wasm",
-    "huggingface"
+    "huggingface",
+    "language-model",
+    "chat",
+    "webassembly"
   ],
   "type": "module",
   "sideEffects": false,
@@ -40,7 +43,7 @@
   },
   "peerDependencies": {
     "react": ">=18",
-    "webslm": "^0.0.1"
+    "webslm": "^0.1.0"
   },
   "devDependencies": {
     "@testing-library/dom": "^10.4.2",

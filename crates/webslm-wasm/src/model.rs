@@ -130,7 +130,27 @@ pub struct ModelInfo {
     pub has_chat_template: bool,
     pub stop_tokens: Vec<u32>,
     pub tokenizer: TokenizerInfo,
+    pub generation_config: GenerationConfigInfo,
     pub files: Vec<FileInfo>,
+}
+
+/// Sampling defaults of `generation_config.json` (fields it does not set are
+/// left out).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerationConfigInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub do_sample: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repetition_penalty: Option<f64>,
 }
 
 /// Tokenizer part of [`ModelInfo`].
@@ -175,6 +195,14 @@ impl ModelInfo {
                     .iter()
                     .filter_map(|&id| model.tokenizer.id_to_token(id))
                     .collect(),
+            },
+            generation_config: GenerationConfigInfo {
+                do_sample: model.generation_config.do_sample,
+                temperature: model.generation_config.temperature,
+                top_k: model.generation_config.top_k,
+                top_p: model.generation_config.top_p,
+                min_p: model.generation_config.min_p,
+                repetition_penalty: model.generation_config.repetition_penalty,
             },
             files: model
                 .files

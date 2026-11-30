@@ -2,22 +2,112 @@
 
 Run small language models in the browser and in Node, straight from their original Hugging Face checkpoints. A Rust engine compiled to WebAssembly reads `config.json`, `tokenizer.json`, the chat template and the `*.safetensors` weights as published, with no conversion step.
 
-- Runs in a dedicated module Worker in browsers (`worker_threads` in Node), so the page stays responsive.
-- Downloads a checkpoint once into the Origin Private File System (a directory in Node), resumes interrupted downloads, checks the Hub's SHA-256 and loads offline afterwards.
-- Streams chat answers, and exposes a low-level session API (teacher-forced scoring, step-wise decoding, logits and hidden states as `Float32Array`s).
-- Searches the Hub for models it can run.
-
-Supported architectures: Llama-style (SmolLM2, Mistral), Qwen2, Qwen3 and LFM2 / LFM2.5. The backend is the CPU through WebAssembly (single thread, SIMD128); a WebGPU backend comes in a later release. Demo: <https://maxgfr.github.io/webslm/>.
-
-## Install
-
 ```sh
 npm install webslm
 ```
 
-ESM only. Browsers with WebAssembly SIMD (every current browser) and Node 20 or later.
+```ts
+import { ask } from "webslm";
 
-## Chat
+console.log(await ask("Write a haiku about the sea"));
+```
+
+The first call downloads the default model ([SmolLM2 360M Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct), about 720 MB) into a local cache; later runs load it offline. The same code runs in browsers, Node 20+ and Bun, with no bundler or setup in Node.
+
+- Runs in a dedicated module Worker in browsers (`worker_threads` in Node), so the page stays responsive.
+- Downloads a checkpoint once into the Origin Private File System (a directory in Node), resumes interrupted downloads, checks the Hub's SHA-256 and loads offline afterwards.
+- Streams answers, keeps conversations, and exposes a low-level session API (teacher-forced scoring, step-wise decoding, logits and hidden states as `Float32Array`s).
+- Searches the Hub for models it can run.
+
+Supported architectures: Llama-style (SmolLM2, Mistral), Qwen2, Qwen3 and LFM2 / LFM2.5. The backend is the CPU through WebAssembly (single thread, SIMD128); a WebGPU backend comes in a later release. ESM only; browsers with WebAssembly SIMD (every current browser). Demo: <https://maxgfr.github.io/webslm/>.
+
+## Ask
+
+```ts
+import { ask } from "webslm";
+
+const text = await ask("What is the capital of France?"); // DEFAULT_MODEL
+const fact = await ask("What is 2 + 2?", { model: "Qwen/Qwen3-0.6B", think: false });
+```
+
+`ask` and `stream` load their model on first use and share it between calls (concurrent calls wait for the same load). `unloadAll()` frees them. A Node script exits on its own when it is done; no cleanup is needed.
+
+Options, all optional:
+
+| Option | Default | |
+| --- | --- | --- |
+| `model` | `DEFAULT_MODEL` | Hub repository id or a [source](#sources) (module-level calls only) |
+| `maxTokens` | `512` | Largest number of new tokens (reasoning included) |
+| `temperature` | the checkpoint's `generation_config.json`, else `0.7` | `0` is greedy, deterministic decoding |
+| `system` | | System prompt |
+| `think` | the template's default | `enable_thinking` for models that reason first (Qwen3); ignored by the others |
+| `stop` | | Strings that end the answer |
+| `seed` | | Seed of the sampler |
+| `signal` | | `AbortSignal`; `ask` then rejects with code `"ABORTED"` |
+| `onToken` | | Called with each piece of the answer |
+| `onReasoning` | | Called with each piece of the reasoning |
+| `withReasoning` | `false` | `ask` resolves to `{ text, reasoning }` |
+
+### Reasoning
+
+Models such as Qwen3 write their reasoning in a `<think>…</think>` block before the answer. `ask`, `stream` and chats return the answer without it; ask for it explicitly:
+
+```ts
+const { text, reasoning } = await ask("Is 97 prime?", { model: "Qwen/Qwen3-0.6B", withReasoning: true });
+```
+
+The split is generic: a `<think>` block at the start of the output (or one the chat template opens in the prompt) is reasoning, whatever the model. `splitReasoning(output)` applies it to text you already have. A reasoning model can spend its `maxTokens` thinking, leaving an empty answer: raise `maxTokens` or pass `think: false`.
+
+## Stream
+
+```ts
+import { stream } from "webslm";
+
+const answer = stream("Tell me a story");
+for await (const text of answer) process.stdout.write(text);
+await answer.text; // the whole answer
+```
+
+`answer.stop()`, or leaving the loop early, stops the generation; the stream then ends normally and `answer.text` holds what was generated. `answer.reasoning` resolves to the reasoning, if any.
+
+## Load a model and chat
+
+```ts
+import { load } from "webslm";
+
+const llm = await load("HuggingFaceTB/SmolLM2-360M-Instruct", {
+  onProgress: (p) => console.log(p.phase, p.overallLoadedBytes, p.overallTotalBytes),
+});
+
+await llm.ask("Hi!"); // single turn, nothing remembered
+for await (const text of llm.stream("Hi!")) process.stdout.write(text);
+
+const chat = llm.chat({ system: "You are concise." });
+await chat.send("My name is Ana.");
+for await (const text of chat.stream("What is my name?")) process.stdout.write(text);
+chat.history; // [{ role: "user", content: "My name is Ana." }, { role: "assistant", ... }, ...]
+chat.reset();
+
+await llm.unload();
+```
+
+`load(model?, options?)` takes what `loadModel` takes: a repository id (default `DEFAULT_MODEL`) or a [source](#sources), and options that are all optional: `device` (default `"auto"`), `quant` (default `"q8"`; `"q4"` is smaller and experimental, `"f32"` unquantized), `revision`, `token` (gated or private repositories), `contextLength`, `onProgress`, `signal`, `worker` (default `true`) and `cacheDir` (Node).
+
+Each chat keeps its own cache in the engine, so a turn only processes the new message; `chat.dispose()` frees it. Calls on one model, and turns of one chat, run one after the other. `llm.model` is the underlying `Model`, for the advanced API.
+
+## React
+
+```tsx
+import { useLLM } from "webslm-react";
+
+const { ask, stream, chat, status, progress, error } = useLLM(); // or useLLM("Qwen/Qwen3-0.6B")
+```
+
+See [webslm-react](https://www.npmjs.com/package/webslm-react).
+
+## Advanced API
+
+The simple API above is built on `loadModel`, `Model` and `Session`, which expose every option.
 
 ```ts
 import { loadModel } from "webslm";
@@ -30,6 +120,7 @@ const model = await loadModel("HuggingFaceTB/SmolLM2-135M-Instruct", {
 const stream = model.chat([{ role: "user", content: "Write a haiku about the sea." }], {
   maxTokens: 256,
   temperature: 0.7,
+  topP: 0.9,
 });
 for await (const delta of stream) document.body.append(delta);
 const { tokensPerSecond, timeToFirstTokenMs, finishReason } = await stream.result;
@@ -38,7 +129,7 @@ const text = await model.generate("What is the capital of France?"); // whole an
 await model.unload();
 ```
 
-`chat` reuses the session's cache across turns, so a follow-up only processes the new message. Stop a stream with `stream.stop()`, by breaking out of the loop, or with `signal`. Sampling options left unset come from the checkpoint's `generation_config.json`; `temperature: 0` is greedy. Chat template variables go through `templateKwargs`, e.g. `{ enable_thinking: false }` for Qwen3.
+`chat` reuses the session's cache across turns, so a follow-up only processes the new message. Stop a stream with `stream.stop()`, by breaking out of the loop, or with `signal`. Sampling options left unset come from the checkpoint's `generation_config.json` (`model.info().generationConfig`) when it enables sampling, else decoding is greedy; `temperature: 0` is greedy. Chat template variables go through `templateKwargs`, e.g. `{ enable_thinking: false }` for Qwen3. Output is returned as generated, `<think>` blocks included.
 
 ## Sources
 
@@ -83,13 +174,13 @@ await deleteCachedModel("Qwen/Qwen3-0.6B");
 await cacheUsage(); // { usedBytes, originUsageBytes, quotaBytes, persisted }
 ```
 
-## Node
+## Node, Bun and Deno
 
-The same API works in Node 20+. The cache lives in `WEBSLM_CACHE_DIR` or `~/.cache/webslm` (`cacheDir` in the options overrides it). The engine runs in a `worker_threads` worker; pass `worker: false` to run it on the calling thread.
+The same API works in Node 20+ and Bun, as a plain ESM script with no bundler. The cache lives in `WEBSLM_CACHE_DIR` or `~/.cache/webslm` (`cacheDir` in the options overrides it). The engine runs in a `worker_threads` worker, which does not keep the process alive between calls; pass `worker: false` to run it on the calling thread. Deno 2 runs Hub models as is; for a `files` source of a few hundred megabytes, pass `worker: false` (Deno's `worker_threads` cannot copy buffers that large).
 
 ```ts
 import { readFile } from "node:fs/promises";
-import { loadModel } from "webslm";
+import { load } from "webslm";
 
 const dir = "./SmolLM2-135M-Instruct";
 const files = Object.fromEntries(
@@ -99,8 +190,8 @@ const files = Object.fromEntries(
     ),
   ),
 );
-const model = await loadModel({ files });
-console.log(await model.generate("Hello!"));
+const llm = await load({ files });
+console.log(await llm.ask("Hello!"));
 ```
 
 ## Bundlers

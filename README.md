@@ -2,6 +2,18 @@
 
 Run small language and vision-language models in the browser, straight from their original Hugging Face checkpoints, on WebGPU or the CPU (Rust compiled to WebAssembly).
 
+```sh
+npm install webslm
+```
+
+```ts
+import { ask } from "webslm";
+
+console.log(await ask("Write a haiku about the sea"));
+```
+
+This runs as is in a browser bundle, a plain Node 20+ script or Bun. The first call downloads the default model (SmolLM2 360M Instruct, about 720 MB) into a local cache (OPFS in browsers, `~/.cache/webslm` in Node); later runs load it offline. Pick another model with `ask(prompt, { model: "Qwen/Qwen3-0.6B" })`.
+
 No conversion step, no custom format: webslm reads `config.json`, `tokenizer.json` and `*.safetensors` from the Hub, streaming weights with HTTP Range requests.
 
 **Status: early development.** The engine runs SmolLM2, Qwen2/Qwen3 and LFM2.5 on the CPU, natively (multithreaded) and in the browser through WebAssembly, matching the `transformers` reference (golden tests). The `webslm` and `webslm-react` npm packages wrap it in a worker with an offline cache; the `webslm` command-line tool searches, downloads and runs models and serves them over an OpenAI-compatible API. WebGPU and SIMD kernels come next. Demo: <https://maxgfr.github.io/webslm/>.
@@ -96,43 +108,53 @@ Only the files a model needs are downloaded (configs, tokenizer, chat template, 
 
 Gated or private repositories need a Hugging Face token: `HF_TOKEN`, or the file `hf auth login` writes (`~/.cache/huggingface/token`, or `$HF_HOME/token`). The token is only sent to `huggingface.co`, never to the CDN downloads are redirected to.
 
-## Use it
-
-### Browser
+## Stream
 
 ```ts
-import { loadModel } from "webslm";
+import { stream } from "webslm";
 
-const model = await loadModel("HuggingFaceTB/SmolLM2-135M-Instruct", {
-  onProgress: (p) => console.log(p.phase, p.overallLoadedBytes, p.overallTotalBytes),
-});
-for await (const delta of model.chat([{ role: "user", content: "Write a haiku about the sea." }])) {
-  document.body.append(delta);
-}
+for await (const text of stream("Tell me a story")) process.stdout.write(text);
 ```
 
-The engine runs in a module Worker. The first load downloads the checkpoint into the Origin Private File System (resumable, SHA-256 checked); later loads read it from there without network. Models can also come from files the page holds (`{ files }`) or a custom store (`{ fetch }`), and `model.session()` gives low-level access: teacher-forced `score`, `step`, logits and hidden states. `searchModels`, `checkModel`, `listCachedModels`, `deleteCachedModel` and `cacheUsage` cover the Hub and the cache. See [packages/webslm](packages/webslm/README.md).
+## Chat
 
-### React
+```ts
+import { load } from "webslm";
+
+const llm = await load("HuggingFaceTB/SmolLM2-360M-Instruct", { onProgress: (p) => console.log(p.phase) });
+const chat = llm.chat({ system: "You are concise." });
+await chat.send("My name is Ana.");
+console.log(await chat.send("What is my name?"));
+await llm.unload();
+```
+
+Generation options are few and optional: `maxTokens`, `temperature` (`0` is greedy), `system`, `think` (Qwen3's reasoning switch), `stop`, `seed`, `signal`, `onToken`. Reasoning models' `<think>` blocks are kept out of the answer; `{ withReasoning: true }` returns them. See [packages/webslm](packages/webslm/README.md).
+
+## React
 
 ```tsx
-import { useChat, useModel } from "webslm-react";
+import { useLLM } from "webslm-react";
 
-const { model, status, progress } = useModel("HuggingFaceTB/SmolLM2-135M-Instruct");
-const { messages, send, stop, isGenerating, streamingText } = useChat(model);
+const { ask, stream, chat, status, progress } = useLLM();
 ```
 
-See [packages/webslm-react](packages/webslm-react/README.md).
+`useModel` and `useChat` cover chat UIs with React state. See [packages/webslm-react](packages/webslm-react/README.md).
 
-### Node
+## Advanced API
+
+`load`, `ask`, `stream` and `chat` are built on `loadModel`, `Model` and `Session`, which expose every sampling option, raw completions, `model.session()` for teacher-forced `score`, `step`, logits and hidden states, and sources other than the Hub (`{ files }` held by the page, a custom `{ fetch }` store). `searchModels`, `checkModel`, `listCachedModels`, `deleteCachedModel` and `cacheUsage` cover the Hub and the cache.
 
 ```ts
 import { loadModel } from "webslm";
 
-const model = await loadModel("Qwen/Qwen3-0.6B"); // cached in ~/.cache/webslm (or WEBSLM_CACHE_DIR)
-console.log(await model.generate("What is 2 + 2?", { templateKwargs: { enable_thinking: false } }));
+const model = await loadModel("HuggingFaceTB/SmolLM2-135M-Instruct", { quant: "q8" });
+const answer = model.chat([{ role: "user", content: "Hi!" }], { temperature: 0.7, topP: 0.9 });
+for await (const delta of answer) document.body.append(delta);
+console.log((await answer.result).tokensPerSecond);
 await model.unload();
 ```
+
+The engine runs in a module Worker in browsers and a `worker_threads` worker in Node. Hub downloads are resumable and SHA-256 checked.
 
 ## Models
 
@@ -170,7 +192,7 @@ Other commands:
 
 ```sh
 pnpm build        # wasm + all packages + demo
-pnpm test         # vitest in every package (with the wasm smoke test when fixtures are present)
+pnpm test         # vitest in every package (wasm smoke and Node script tests run after a build, with fixtures)
 pnpm --filter demo test:e2e   # Playwright: the built demo loads SmolLM2 from fixtures/cache
 pnpm typecheck    # tsc --noEmit in every package (run after a build)
 cargo test --workspace

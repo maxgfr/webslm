@@ -53,16 +53,3 @@ export function formatBytes(bytes: number): string {
 export function formatMs(ms: number): string {
   return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`;
 }
-
-/** Splits Qwen3 output into its reasoning (`<think>…</think>`) and its answer. */
-export function splitThinking(text: string): { thinking?: string; answer: string; open: boolean } {
-  const start = text.indexOf("<think>");
-  if (start === -1) return { answer: text, open: false };
-  const end = text.indexOf("</think>", start);
-  if (end === -1) return { thinking: text.slice(start + 7).trim(), answer: "", open: true };
-  return {
-    thinking: text.slice(start + 7, end).trim(),
-    answer: (text.slice(0, start) + text.slice(end + 8)).trim(),
-    open: false,
-  };
-}

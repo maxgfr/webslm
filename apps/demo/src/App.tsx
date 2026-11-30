@@ -1,10 +1,17 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import type { GenerationResult, HubModel, LoadProgress, Model, ModelInfo } from "webslm";
+import {
+  splitReasoning,
+  type GenerationResult,
+  type HubModel,
+  type LoadProgress,
+  type Model,
+  type ModelInfo,
+} from "webslm";
 import { useChat, useModel } from "webslm-react";
 
 import { BrowseDialog } from "./BrowseDialog";
 import { CachePanel } from "./CachePanel";
-import { CATALOG, formatBytes, formatMs, splitThinking, type CatalogModel } from "./catalog";
+import { CATALOG, formatBytes, formatMs, type CatalogModel } from "./catalog";
 import { ChipIcon, DownloadIcon, PlusIcon, SearchIcon, SendIcon, StopIcon } from "./icons";
 
 type Quant = "q8" | "q4";
@@ -585,17 +592,17 @@ function Message({
       </li>
     );
   }
-  const { thinking, answer, open } = splitThinking(content);
+  const { text, reasoning, open } = splitReasoning(content);
   return (
     <li className="turn turn-assistant">
-      {thinking !== undefined && (
+      {(reasoning !== "" || open) && (
         <details className="reasoning" open={open}>
           <summary>{open ? "Thinking…" : "Reasoning"}</summary>
-          <p>{thinking}</p>
+          <p>{reasoning}</p>
         </details>
       )}
       <p className={streaming ? "answer streaming" : "answer"}>
-        {answer}
+        {text}
         {streaming && <span className="caret" aria-hidden="true" />}
       </p>
       {result !== undefined && (
