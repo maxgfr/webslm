@@ -928,8 +928,10 @@ impl WasmSession {
         .ok_or_else(BindingError::busy)?)
     }
 
-    /// Keeps the first `len` positions. Models with recurrent layers (LFM2)
-    /// can only be reset.
+    /// Keeps the first `len` positions. Models with recurrent layers (LFM2
+    /// and LFM3 convolutions, Qwen3.5 Gated DeltaNet, sliding-window ring
+    /// buffers) recompute their state for those positions (a prefill of
+    /// `len` tokens).
     pub fn truncate(&self, len: usize) -> Result<(), JsValue> {
         with_core!(&self.inner, core => {
             let mut lease = core.lease(&self.length)?;

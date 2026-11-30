@@ -1,14 +1,25 @@
 //! Decoder-only text models assembled from [`blocks`](crate::blocks).
 //!
-//! Two weight layouts are supported:
+//! Four weight layouts are supported:
 //!
 //! - **llama-like** (`llama`, `mistral`, `qwen2`, `qwen3`): attention in every
 //!   layer, optional q/k norms (Qwen3) and projection biases (Qwen2);
 //! - **lfm2** (`lfm2`): `layer_types` mixes gated short convolutions and
-//!   attention with q/k norms; the final norm is `model.embedding_norm`.
+//!   attention with q/k norms; the final norm is `model.embedding_norm`;
+//! - **lfm3** (`lfm3`): LFM2 plus sliding-window attention layers (kept in
+//!   a ring buffer), a sigmoid output gate per attention head, "sandwich"
+//!   norms after each block, and one RoPE per attention layer type (partial
+//!   rotary on full-attention layers, with LFM3's zero-tail layout);
+//! - **qwen3.5** (`qwen3_5`, `qwen3_5_text`): Gated DeltaNet linear-attention
+//!   layers mixed with full-attention layers whose queries carry an output
+//!   gate, zero-centered norms (`1 + w`), and partial multimodal RoPE
+//!   (M-RoPE; text tokens use the same position on its three axes). Only
+//!   the language model of the vision-language checkpoints is loaded.
 //!
-//! [`State`] holds the per-layer KV caches and convolution histories, so one
-//! model can serve several independent sessions.
+//! [`State`] holds the per-layer KV caches, convolution histories and
+//! recurrent states, so one model can serve several independent sessions.
+//! Full-attention caches grow with the sequence; sliding-window caches,
+//! convolution histories and DeltaNet states have a fixed size.
 //!
 //! A LoRA adapter can be merged at load ([`LoadOptions::adapter`]) or later
 //! ([`TextModel::apply_adapter`], see [`crate::adapter`]). Changing the
@@ -33,8 +44,8 @@ use webslm_ops::Backend;
 use crate::Architecture;
 use crate::adapter::{AdapterOptions, AdapterReport, ChainTransform};
 use crate::blocks::{
-    Attention, AttentionConfig, AttentionNames, DecoderLayer, LayerState, Linear, Loader, Mixer,
-    Mlp, RmsNorm, ShortConv,
+    Attention, AttentionConfig, AttentionNames, DecoderLayer, DeltaNet, LayerState, Linear, Loader,
+    Mixer, Mlp, RmsNorm, ShortConv,
 };
 use crate::error::{ModelError, Result, backend};
 
@@ -143,33 +154,51 @@ pub struct ForwardOutput {
 
 const DEFAULT_CONTEXT: usize = 4096;
 
-/// Weight-name layout of a family.
+/// Weight-name layout and conventions of a family. Names are relative to
+/// the model prefix (`model`, or `model.language_model` in Qwen3.5's
+/// vision-language checkpoints) and, for layers, to the layer.
 struct Family {
     mixer_norm: &'static str,
     mlp_norm: &'static str,
+    /// Norms of the mixer and MLP outputs (LFM3), used when present.
+    post_norms: Option<(&'static str, &'static str)>,
     attention: AttentionNames,
     mlp: [&'static str; 3],
     final_norm: &'static str,
+    /// Norms are stored as `w` and applied as `1 + w` (Qwen3.5).
+    unit_offset_norms: bool,
+    /// LFM3's partial rotary layout.
+    zero_tail_rope: bool,
+    /// Query projections may carry an output gate per value (Qwen3.5).
+    gated_query: bool,
 }
+
+const LLAMA_NAMES: AttentionNames = AttentionNames {
+    q: "self_attn.q_proj",
+    k: "self_attn.k_proj",
+    v: "self_attn.v_proj",
+    o: "self_attn.o_proj",
+    q_norm: "self_attn.q_norm",
+    k_norm: "self_attn.k_norm",
+    gate: None,
+};
 
 const LLAMA_LIKE: Family = Family {
     mixer_norm: "input_layernorm",
     mlp_norm: "post_attention_layernorm",
-    attention: AttentionNames {
-        q: "self_attn.q_proj",
-        k: "self_attn.k_proj",
-        v: "self_attn.v_proj",
-        o: "self_attn.o_proj",
-        q_norm: "self_attn.q_norm",
-        k_norm: "self_attn.k_norm",
-    },
+    post_norms: None,
+    attention: LLAMA_NAMES,
     mlp: ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"],
-    final_norm: "model.norm.weight",
+    final_norm: "norm.weight",
+    unit_offset_norms: false,
+    zero_tail_rope: false,
+    gated_query: false,
 };
 
 const LFM2: Family = Family {
     mixer_norm: "operator_norm",
     mlp_norm: "ffn_norm",
+    post_norms: None,
     attention: AttentionNames {
         q: "self_attn.q_proj",
         k: "self_attn.k_proj",
@@ -177,9 +206,40 @@ const LFM2: Family = Family {
         o: "self_attn.out_proj",
         q_norm: "self_attn.q_layernorm",
         k_norm: "self_attn.k_layernorm",
+        gate: None,
     },
     mlp: ["feed_forward.w1", "feed_forward.w3", "feed_forward.w2"],
-    final_norm: "model.embedding_norm.weight",
+    final_norm: "embedding_norm.weight",
+    unit_offset_norms: false,
+    zero_tail_rope: false,
+    gated_query: false,
+};
+
+const LFM3: Family = Family {
+    mixer_norm: "operator_norm",
+    mlp_norm: "ffn_norm",
+    post_norms: Some(("post_operator_norm", "post_ffn_norm")),
+    attention: AttentionNames {
+        gate: Some("self_attn.gate_proj"),
+        ..LLAMA_NAMES
+    },
+    mlp: ["feed_forward.w1", "feed_forward.w3", "feed_forward.w2"],
+    final_norm: "embedding_norm.weight",
+    unit_offset_norms: false,
+    zero_tail_rope: true,
+    gated_query: false,
+};
+
+const QWEN3_5: Family = Family {
+    mixer_norm: "input_layernorm",
+    mlp_norm: "post_attention_layernorm",
+    post_norms: None,
+    attention: LLAMA_NAMES,
+    mlp: ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"],
+    final_norm: "norm.weight",
+    unit_offset_norms: true,
+    zero_tail_rope: false,
+    gated_query: true,
 };
 
 /// Inference state of one sequence: per-layer caches and the tokens fed so
@@ -272,6 +332,8 @@ impl<B: Backend> TextModel<B> {
         let family = match architecture {
             Architecture::Llama | Architecture::Qwen2 | Architecture::Qwen3 => &LLAMA_LIKE,
             Architecture::Lfm2 => &LFM2,
+            Architecture::Lfm3 => &LFM3,
+            Architecture::Qwen3_5 => &QWEN3_5,
             Architecture::SmolVlm => {
                 return Err(ModelError::UnsupportedArchitecture(
                     config.model_type.clone(),
@@ -297,7 +359,14 @@ impl<B: Backend> TextModel<B> {
             transform,
         };
 
-        let embed_name = "model.embed_tokens.weight";
+        // Vision-language checkpoints keep the language model under
+        // `model.language_model`.
+        let prefix = if loader.has("model.language_model.embed_tokens.weight") {
+            "model.language_model"
+        } else {
+            "model"
+        };
+        let embed_name = &format!("{prefix}.embed_tokens.weight");
         let embed_shape = loader.shape(embed_name)?;
         let [vocab_size, hidden_size] = embed_shape[..] else {
             return Err(ModelError::Weights(format!(
@@ -308,12 +377,24 @@ impl<B: Backend> TextModel<B> {
         let attention_config = AttentionConfig {
             head_dim: text.head_dim(),
             norm_eps: text.norm_eps,
-            rope: text.rope.clone(),
+            zero_tail_rope: family.zero_tail_rope,
+            gated_query: family.gated_query,
+            unit_offset_norms: family.unit_offset_norms,
         };
         let mut layers = Vec::with_capacity(text.num_hidden_layers);
         for (i, layer_type) in text.layer_types.iter().enumerate() {
-            layers
-                .push(load_layer(&loader, family, &text, &attention_config, i, layer_type).await?);
+            let prefix = format!("{prefix}.layers.{i}");
+            layers.push(
+                load_layer(
+                    &loader,
+                    family,
+                    &text,
+                    &attention_config,
+                    &prefix,
+                    layer_type,
+                )
+                .await?,
+            );
         }
 
         let embedding_format = options
@@ -340,7 +421,13 @@ impl<B: Backend> TextModel<B> {
             }
             Some(head)
         };
-        let final_norm = RmsNorm::load(&loader, family.final_norm, text.norm_eps).await?;
+        let final_norm = RmsNorm::load_with(
+            &loader,
+            &format!("{prefix}.{}", family.final_norm),
+            text.norm_eps,
+            family.unit_offset_norms,
+        )
+        .await?;
         if let Some(transform) = &options.transform {
             transform.finish()?;
         }
@@ -430,12 +517,12 @@ impl<B: Backend> TextModel<B> {
         self.lm_head.is_none()
     }
 
-    /// Whether some layers carry recurrent state (convolution histories)
-    /// that cannot be rewound to an earlier position.
+    /// Whether some layers carry state that cannot be rewound to an earlier
+    /// position: convolution histories (LFM2, LFM3), Gated DeltaNet states
+    /// (Qwen3.5) or sliding-window ring buffers (LFM3). Such states are
+    /// rewound by recomputing them ([`TextModel::truncate_state`]).
     pub fn has_recurrent_state(&self) -> bool {
-        self.layers
-            .iter()
-            .any(|l| !matches!(l.mixer, Mixer::Attention(_)))
+        self.layers.iter().any(|l| l.mixer.is_recurrent())
     }
 
     /// A fresh state holding up to [`TextModel::context_length`] positions.
@@ -494,6 +581,17 @@ impl<B: Backend> TextModel<B> {
                     .ok_or_else(unsupported)?
                     .map(LayerState::Conv)
                     .map_err(backend),
+                // The recurrent state is never modified in place (see
+                // `Backend::gated_delta_net`): the copy shares it.
+                LayerState::DeltaNet { conv, state } => self
+                    .backend
+                    .conv_copy(conv)
+                    .ok_or_else(unsupported)?
+                    .map(|conv| LayerState::DeltaNet {
+                        conv,
+                        state: state.clone(),
+                    })
+                    .map_err(backend),
             })
             .collect::<Result<_>>()?;
         Ok(State {
@@ -512,15 +610,25 @@ impl<B: Backend> TextModel<B> {
             match layer {
                 LayerState::Attention(cache) => self.backend.kv_truncate(cache, 0),
                 LayerState::Conv(conv) => self.backend.conv_reset(conv),
+                LayerState::DeltaNet { conv, state } => {
+                    self.backend.conv_reset(conv);
+                    *state = None;
+                }
             }
         }
         state.tokens.clear();
         state.version = self.weights_version.load(Ordering::Acquire);
     }
 
-    /// Rewinds a state to its first `len` positions. Returns `false`, leaving
-    /// the state untouched, when that is impossible (recurrent layers can
-    /// only be reset, see [`TextModel::has_recurrent_state`]).
+    /// Rewinds a state to its first `len` positions.
+    ///
+    /// Attention caches simply forget the later positions. States that
+    /// cannot be rewound (see [`TextModel::has_recurrent_state`]: a
+    /// convolution history or a DeltaNet state only reflects the latest
+    /// position, a ring buffer has dropped old ones) are recomputed: the
+    /// state is reset and the first `len` tokens run again, a prefill of
+    /// `len` tokens without logits. Returns `false` when that recomputation
+    /// fails (the state is then empty).
     pub fn truncate_state(&self, state: &mut State<B>, len: usize) -> bool {
         if state.is_stale() {
             self.reset_state(state);
@@ -530,7 +638,16 @@ impl<B: Backend> TextModel<B> {
             return true;
         }
         if self.has_recurrent_state() {
-            return false;
+            let tokens = state.tokens[..len].to_vec();
+            self.reset_state(state);
+            if tokens.is_empty() {
+                return true;
+            }
+            let options = ForwardOptions {
+                logits: Logits::None,
+                hidden_states: Vec::new(),
+            };
+            return self.forward_tensors(state, &tokens, 0, &options).is_ok();
         }
         for layer in &mut state.layers {
             if let LayerState::Attention(cache) = layer {
@@ -700,20 +817,21 @@ async fn load_layer<S: WeightSource, B: Backend>(
     family: &Family,
     text: &TextConfig,
     attention_config: &AttentionConfig,
-    index: usize,
+    prefix: &str,
     layer_type: &LayerType,
 ) -> Result<DecoderLayer<B>> {
-    let prefix = format!("model.layers.{index}");
+    let names = &family.attention;
     let mixer = match layer_type {
         LayerType::FullAttention => Mixer::Attention(
-            Attention::load(loader, &prefix, &family.attention, attention_config, None).await?,
+            Attention::load(loader, prefix, names, attention_config, &text.rope, None).await?,
         ),
         LayerType::SlidingAttention => Mixer::Attention(
             Attention::load(
                 loader,
-                &prefix,
-                &family.attention,
+                prefix,
+                names,
                 attention_config,
+                text.sliding_rope.as_ref().unwrap_or(&text.rope),
                 text.sliding_window,
             )
             .await?,
@@ -721,26 +839,37 @@ async fn load_layer<S: WeightSource, B: Backend>(
         LayerType::Conv => {
             Mixer::ShortConv(ShortConv::load(loader, &format!("{prefix}.conv")).await?)
         }
+        LayerType::LinearAttention => Mixer::DeltaNet(
+            DeltaNet::load(
+                loader,
+                &format!("{prefix}.linear_attn"),
+                text.linear_key_head_dim,
+                text.norm_eps,
+            )
+            .await?,
+        ),
         other => {
             return Err(ModelError::UnsupportedArchitecture(format!(
-                "layer type {other:?} (layer {index})"
+                "layer type {other:?} ({prefix})"
             )));
         }
     };
+    let norm = |name: &str| {
+        let name = format!("{prefix}.{name}.weight");
+        async move { RmsNorm::load_with(loader, &name, text.norm_eps, family.unit_offset_norms).await }
+    };
+    let (post_mixer_norm, post_mlp_norm) = match family.post_norms {
+        Some((mixer, mlp)) if loader.has(&format!("{prefix}.{mixer}.weight")) => {
+            (Some(norm(mixer).await?), Some(norm(mlp).await?))
+        }
+        _ => (None, None),
+    };
     Ok(DecoderLayer {
-        mixer_norm: RmsNorm::load(
-            loader,
-            &format!("{prefix}.{}.weight", family.mixer_norm),
-            text.norm_eps,
-        )
-        .await?,
+        mixer_norm: norm(family.mixer_norm).await?,
         mixer,
-        mlp_norm: RmsNorm::load(
-            loader,
-            &format!("{prefix}.{}.weight", family.mlp_norm),
-            text.norm_eps,
-        )
-        .await?,
-        mlp: Mlp::load(loader, &prefix, family.mlp).await?,
+        post_mixer_norm,
+        mlp_norm: norm(family.mlp_norm).await?,
+        mlp: Mlp::load(loader, prefix, family.mlp).await?,
+        post_mlp_norm,
     })
 }

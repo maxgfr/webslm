@@ -31,7 +31,7 @@ use std::future::{Future, ready};
 use std::sync::Arc;
 
 use webslm_core::{HostWeight, WeightFormat};
-use webslm_ops::{AttentionParams, Backend, Rope, Shape};
+use webslm_ops::{AttentionParams, Backend, DeltaNetParams, Rope, Shape};
 
 pub mod isa;
 pub mod kernels;
@@ -116,18 +116,46 @@ impl CpuTensor {
     }
 }
 
-/// Keys and values of every cached position, `[len, kv_heads * head_dim]`.
+/// Keys and values of every cached position, `[len, kv_heads * head_dim]`,
+/// or of the last `slots` positions in a ring buffer (position `p` in row
+/// `p % slots`, see [`Backend::kv_cache_ring`]).
 #[derive(Debug, Clone)]
 pub struct CpuKvCache {
     width: usize,
     capacity: usize,
     keys: Vec<f32>,
     values: Vec<f32>,
+    /// Ring size, 0 for a cache that keeps every position.
+    slots: usize,
+    /// Positions appended to a ring (unused otherwise).
+    ring_len: usize,
 }
 
 impl CpuKvCache {
     fn len(&self) -> usize {
-        self.keys.len() / self.width
+        if self.slots > 0 {
+            self.ring_len
+        } else {
+            self.keys.len() / self.width
+        }
+    }
+
+    /// The row holding position `pos`.
+    fn row(&self, pos: usize) -> usize {
+        if self.slots > 0 {
+            pos % self.slots
+        } else {
+            pos
+        }
+    }
+
+    /// The oldest position still held.
+    fn first_held(&self) -> usize {
+        if self.slots > 0 {
+            self.ring_len.saturating_sub(self.slots)
+        } else {
+            0
+        }
     }
 }
 
@@ -319,6 +347,30 @@ impl Backend for CpuBackend {
         binary("mul", a, b, |x, y| x * y)
     }
 
+    fn sigmoid_mul(&self, x: &CpuTensor, gate: &CpuTensor) -> Result<CpuTensor, CpuError> {
+        let groups = gate.cols();
+        if gate.rows() != x.rows() || groups == 0 || !x.cols().is_multiple_of(groups) {
+            return Err(shape_error(
+                "sigmoid_mul",
+                format!("{:?} gated by {:?}", x.shape, gate.shape),
+            ));
+        }
+        let mut out = x.data.to_vec();
+        if x.cols() > 0 {
+            let group = x.cols() / groups;
+            for (row, gates) in out
+                .chunks_exact_mut(x.cols())
+                .zip(gate.data.chunks_exact(groups))
+            {
+                for (values, &g) in row.chunks_exact_mut(group).zip(gates) {
+                    let s = 1.0 / (1.0 + libm::expf(-g));
+                    values.iter_mut().for_each(|v| *v *= s);
+                }
+            }
+        }
+        Ok(CpuTensor::new(out, x.shape))
+    }
+
     fn rms_norm(
         &self,
         x: &CpuTensor,
@@ -377,12 +429,7 @@ impl Backend for CpuBackend {
 
     fn rope(&self, x: &CpuTensor, positions: &[u32], rope: &Rope) -> Result<CpuTensor, CpuError> {
         let half = rope.rotary_dim / 2;
-        if positions.len() != x.rows()
-            || rope.head_dim == 0
-            || !x.cols().is_multiple_of(rope.head_dim)
-            || rope.rotary_dim > rope.head_dim
-            || rope.inv_freq.len() != half
-        {
+        if !rope.check(positions, x.rows()) || !x.cols().is_multiple_of(rope.head_dim) {
             return Err(shape_error(
                 "rope",
                 format!(
@@ -397,9 +444,11 @@ impl Backend for CpuBackend {
         let mut out = x.data.to_vec();
         let mut cos = vec![0f32; half];
         let mut sin = vec![0f32; half];
-        for (row, &pos) in out.chunks_exact_mut(x.cols()).zip(positions) {
+        let rows = x.rows();
+        for (r, row) in out.chunks_exact_mut(x.cols()).enumerate() {
             for i in 0..half {
                 // The angle is rounded to f32 like `transformers` computes it.
+                let pos = rope.position(positions, rows, r, i);
                 let angle = f64::from(pos as f32 * rope.inv_freq[i]);
                 let (s, c) = libm::sincos(angle);
                 cos[i] = c as f32 * rope.attention_scaling;
@@ -432,7 +481,29 @@ impl Backend for CpuBackend {
             capacity,
             keys: Vec::new(),
             values: Vec::new(),
+            slots: 0,
+            ring_len: 0,
         })
+    }
+
+    fn kv_cache_ring(
+        &self,
+        num_kv_heads: usize,
+        head_dim: usize,
+        slots: usize,
+        capacity: usize,
+    ) -> Result<CpuKvCache, CpuError> {
+        let mut cache = self.kv_cache(num_kv_heads, head_dim, capacity)?;
+        if slots == 0 {
+            return Err(shape_error("kv_cache_ring", "a ring of 0 slots"));
+        }
+        // A ring as large as the capacity is a plain cache.
+        if slots < capacity {
+            cache.slots = slots;
+            cache.keys = vec![0.0; slots * cache.width];
+            cache.values = vec![0.0; slots * cache.width];
+        }
+        Ok(cache)
     }
 
     fn kv_len(&self, cache: &CpuKvCache) -> usize {
@@ -448,6 +519,10 @@ impl Backend for CpuBackend {
     }
 
     fn kv_truncate(&self, cache: &mut CpuKvCache, len: usize) {
+        if cache.slots > 0 {
+            cache.ring_len = cache.ring_len.min(len);
+            return;
+        }
         let keep = len.min(cache.len()) * cache.width;
         cache.keys.truncate(keep);
         cache.values.truncate(keep);
@@ -477,6 +552,18 @@ impl Backend for CpuBackend {
                     cache.capacity
                 ),
             ));
+        }
+        if cache.slots > 0 {
+            let w = cache.width;
+            // Only the last `slots` rows can survive the append.
+            let skip = k.rows().saturating_sub(cache.slots);
+            for i in skip..k.rows() {
+                let row = cache.row(cache.ring_len + i);
+                cache.keys[row * w..][..w].copy_from_slice(&k.data[i * w..][..w]);
+                cache.values[row * w..][..w].copy_from_slice(&v.data[i * w..][..w]);
+            }
+            cache.ring_len += k.rows();
+            return Ok(());
         }
         cache.keys.extend_from_slice(&k.data);
         cache.values.extend_from_slice(&v.data);
@@ -510,6 +597,21 @@ impl Backend for CpuBackend {
                 ),
             ));
         }
+        if cache.slots > 0 {
+            // The first query must not see positions the ring dropped.
+            let lo = p
+                .sliding_window
+                .map_or(0, |w| (p.start_pos + 1).saturating_sub(w));
+            if lo < cache.first_held() {
+                return Err(shape_error(
+                    "attention",
+                    format!(
+                        "position {lo} is no longer in the ring of {} slots ({m} queries from {}, window {:?})",
+                        cache.slots, p.start_pos, p.sliding_window
+                    ),
+                ));
+            }
+        }
         let group = h / kvh;
         let width = cache.width;
         let kern = self.kernels();
@@ -527,11 +629,13 @@ impl Backend for CpuBackend {
                     let qrow = &q.data[i * h * d + head * d..][..d];
                     scores.clear();
                     scores.extend((lo..=pos).map(|j| {
-                        (kern.dot)(qrow, &cache.keys[j * width + kv * d..][..d]) * p.scale
+                        let r = cache.row(j);
+                        (kern.dot)(qrow, &cache.keys[r * width + kv * d..][..d]) * p.scale
                     }));
                     kernels::softmax_in_place(&mut scores);
                     for (j, &weight) in (lo..=pos).zip(&scores) {
-                        (kern.axpy)(weight, &cache.values[j * width + kv * d..][..d], orow);
+                        let r = cache.row(j);
+                        (kern.axpy)(weight, &cache.values[r * width + kv * d..][..d], orow);
                     }
                 }
             }
@@ -631,6 +735,163 @@ impl Backend for CpuBackend {
         }
         let data = x.data[start * x.cols()..(start + len) * x.cols()].to_vec();
         Ok(CpuTensor::new(data, [len, x.cols()]))
+    }
+
+    fn concat_rows(&self, parts: &[CpuTensor]) -> Result<CpuTensor, CpuError> {
+        let Some(first) = parts.first() else {
+            return Err(shape_error("concat_rows", "nothing to concatenate"));
+        };
+        let cols = first.cols();
+        if let Some(p) = parts.iter().find(|p| p.cols() != cols) {
+            return Err(shape_error(
+                "concat_rows",
+                format!("{:?} under {cols}-column rows", p.shape),
+            ));
+        }
+        if let [only] = parts {
+            return Ok(only.clone());
+        }
+        let rows = parts.iter().map(CpuTensor::rows).sum();
+        let mut data = Vec::with_capacity(rows * cols);
+        for p in parts {
+            data.extend_from_slice(&p.data);
+        }
+        Ok(CpuTensor::new(data, [rows, cols]))
+    }
+
+    fn gated_delta_net(
+        &self,
+        qkv: &CpuTensor,
+        a: &CpuTensor,
+        b: &CpuTensor,
+        a_log: &CpuTensor,
+        dt_bias: &CpuTensor,
+        state: CpuTensor,
+        p: &DeltaNetParams,
+    ) -> Result<(CpuTensor, CpuTensor), CpuError> {
+        let (nv, dk, dv) = (p.num_v_heads, p.k_head_dim, p.v_head_dim);
+        let m = qkv.rows();
+        if !p.is_valid()
+            || qkv.cols() != p.qkv_width()
+            || a.shape != [m, nv]
+            || b.shape != [m, nv]
+            || a_log.shape != [1, nv]
+            || dt_bias.shape != [1, nv]
+            || state.shape != p.state_shape()
+        {
+            return Err(shape_error(
+                "gated_delta_net",
+                format!(
+                    "qkv {:?}, a {:?}, b {:?}, state {:?} for {p:?}",
+                    qkv.shape, a.shape, b.shape, state.shape
+                ),
+            ));
+        }
+        // Value heads are independent: each one is computed whole by one
+        // thread, its state and outputs in one block `[state | m x dv]`.
+        let block = dk * dv + m * dv;
+        let mut blocks = vec![0f32; nv * block];
+        for (h, chunk) in blocks.chunks_exact_mut(block).enumerate() {
+            chunk[..dk * dv].copy_from_slice(&state.data[h * dk * dv..][..dk * dv]);
+        }
+        parallel::for_each_chunk(&mut blocks, block, m * dk * dv * 4, |first, chunk| {
+            for (h, head) in (first..).zip(chunk.chunks_exact_mut(block)) {
+                let (s, out) = head.split_at_mut(dk * dv);
+                delta_net_head(qkv, a, b, a_log, dt_bias, p, h, s, out);
+            }
+        });
+        let mut out = vec![0f32; m * nv * dv];
+        let mut new_state = match std::sync::Arc::try_unwrap(state.data) {
+            // The caller held the only handle: reuse its memory.
+            Ok(mut data) => {
+                data.clear();
+                data
+            }
+            Err(_) => Vec::with_capacity(nv * dk * dv),
+        };
+        for (h, head) in blocks.chunks_exact(block).enumerate() {
+            new_state.extend_from_slice(&head[..dk * dv]);
+            for (t, row) in head[dk * dv..].chunks_exact(dv).enumerate() {
+                out[t * nv * dv + h * dv..][..dv].copy_from_slice(row);
+            }
+        }
+        Ok((
+            CpuTensor::new(out, [m, nv * dv]),
+            CpuTensor::new(new_state, p.state_shape()),
+        ))
+    }
+}
+
+/// The Gated DeltaNet recurrence of value head `h` over every row of
+/// `qkv`: updates its state `s` (`[k_head_dim, v_head_dim]`) and writes its
+/// outputs (`[m, v_head_dim]`) to `out`. Plain scalar code in a fixed order
+/// (vectorized across the value dimension, never reassociated), so results
+/// do not depend on the instruction set or thread count.
+#[allow(clippy::too_many_arguments)]
+fn delta_net_head(
+    qkv: &CpuTensor,
+    a: &CpuTensor,
+    b: &CpuTensor,
+    a_log: &CpuTensor,
+    dt_bias: &CpuTensor,
+    p: &DeltaNetParams,
+    h: usize,
+    s: &mut [f32],
+    out: &mut [f32],
+) {
+    let (nk, nv, dk, dv) = (p.num_k_heads, p.num_v_heads, p.k_head_dim, p.v_head_dim);
+    let kh = h / (nv / nk);
+    let width = qkv.cols();
+    let q_scale = 1.0 / (dk as f32).sqrt();
+    let neg_a = -libm::expf(a_log.data[h]);
+    let (mut q, mut k, mut kv) = (vec![0f32; dk], vec![0f32; dk], vec![0f32; dv]);
+    let mut v = vec![0f32; dv];
+    // `x / sqrt(Σ x² + 1e-6)` in place, the sum in f64.
+    let l2norm = |x: &mut [f32], scale: f32| {
+        let inv = (1.0 / (kernels::sum_squares(x) + 1e-6).sqrt()) as f32;
+        x.iter_mut().for_each(|v| *v = *v * inv * scale);
+    };
+    for (t, o) in out.chunks_exact_mut(dv).enumerate() {
+        let row = &qkv.data[t * width..][..width];
+        for (dst, &x) in q.iter_mut().zip(&row[kh * dk..][..dk]) {
+            *dst = kernels::silu(x);
+        }
+        for (dst, &x) in k.iter_mut().zip(&row[nk * dk + kh * dk..][..dk]) {
+            *dst = kernels::silu(x);
+        }
+        for (dst, &x) in v.iter_mut().zip(&row[2 * nk * dk + h * dv..][..dv]) {
+            *dst = kernels::silu(x);
+        }
+        l2norm(&mut q, q_scale);
+        l2norm(&mut k, 1.0);
+        let beta = 1.0 / (1.0 + libm::expf(-b.data[t * nv + h]));
+        let x = a.data[t * nv + h] + dt_bias.data[h];
+        let softplus = if x > 20.0 {
+            x
+        } else {
+            libm::log1pf(libm::expf(x))
+        };
+        let decay = libm::expf(neg_a * softplus);
+        // Decay the state and read it with the key: kv = (decay S)ᵀ k.
+        kv.fill(0.0);
+        for (srow, &ki) in s.chunks_exact_mut(dv).zip(&k) {
+            for (sv, acc) in srow.iter_mut().zip(kv.iter_mut()) {
+                *sv *= decay;
+                *acc += *sv * ki;
+            }
+        }
+        // delta = β (v - kv), stored in `kv`.
+        for (d, &vj) in kv.iter_mut().zip(&v) {
+            *d = (vj - *d) * beta;
+        }
+        // S += k ⊗ delta, and read it with the query: o = Sᵀ q.
+        o.fill(0.0);
+        for ((srow, &ki), &qi) in s.chunks_exact_mut(dv).zip(&k).zip(&q) {
+            for ((sv, &d), acc) in srow.iter_mut().zip(&kv).zip(o.iter_mut()) {
+                *sv += ki * d;
+                *acc += *sv * qi;
+            }
+        }
     }
 }
 
@@ -790,5 +1051,74 @@ mod tests {
                 assert_eq!(run(threads), single, "m = {m}, {threads} threads");
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn delta_net_is_bit_identical_for_any_thread_count() {
+        use webslm_ops::conformance::random;
+        let b = CpuBackend;
+        let p = DeltaNetParams {
+            num_k_heads: 4,
+            num_v_heads: 8,
+            k_head_dim: 32,
+            v_head_dim: 16,
+        };
+        let (m, nv, width) = (6, p.num_v_heads, p.qkv_width());
+        let t = |x: &[f32], shape: Shape| b.tensor(x, shape).unwrap();
+        let qkv = t(&random(m * width, 1, 2.0), [m, width]);
+        let (a, gb) = (
+            t(&random(m * nv, 2, 2.0), [m, nv]),
+            t(&random(m * nv, 3, 2.0), [m, nv]),
+        );
+        let (a_log, dt) = (
+            t(&random(nv, 4, 1.0), [1, nv]),
+            t(&random(nv, 5, 1.0), [1, nv]),
+        );
+        let [sr, sc] = p.state_shape();
+        let state = t(&random(sr * sc, 6, 0.5), [sr, sc]);
+        let run = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let (y, s) = pool.install(|| {
+                b.gated_delta_net(&qkv, &a, &gb, &a_log, &dt, state.clone(), &p)
+                    .unwrap()
+            });
+            let bits = |x: &CpuTensor| x.data().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            (bits(&y), bits(&s))
+        };
+        let single = run(1);
+        for threads in [2, 3, 8] {
+            assert_eq!(run(threads), single, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn ring_attention_refuses_dropped_positions() {
+        let b = CpuBackend;
+        let mut cache = b.kv_cache_ring(1, 2, 4, 64).unwrap();
+        let rows = b.tensor(&[0.5; 12], [6, 2]).unwrap();
+        b.kv_append(&mut cache, &rows, &rows).unwrap();
+        assert_eq!(b.kv_len(&cache), 6);
+        let q = b.tensor(&[1.0; 12], [6, 2]).unwrap();
+        let params = AttentionParams {
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            scale: 1.0,
+            start_pos: 0,
+            sliding_window: Some(2),
+        };
+        // Position 0 was overwritten: six queries cannot run at once.
+        assert!(b.attention(&q, &cache, &params).is_err());
+        let last = b.slice_rows(&q, 5, 1).unwrap();
+        let params = AttentionParams {
+            start_pos: 5,
+            ..params
+        };
+        let y = b.attention(&last, &cache, &params).unwrap();
+        assert_eq!(y.data(), [0.5, 0.5]);
     }
 }

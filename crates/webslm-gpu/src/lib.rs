@@ -34,7 +34,7 @@ use std::future::Future;
 use std::rc::Rc;
 
 use webslm_core::{HostWeight, WeightFormat};
-use webslm_ops::{AttentionParams, Backend, Rope, Shape};
+use webslm_ops::{AttentionParams, Backend, DeltaNetParams, Rope, Shape};
 
 pub mod runtime;
 pub mod weights;
@@ -148,15 +148,30 @@ impl GpuTensor {
 
 /// Keys and values of one attention layer, `[len, kv_heads * head_dim]`,
 /// in buffers that grow (by doubling, up to `capacity`) as positions are
-/// appended.
+/// appended; or, for a ring buffer ([`Backend::kv_cache_ring`]), the last
+/// `slots` positions in buffers of `slots` rows (position `p` in row
+/// `p % slots`).
 #[derive(Debug)]
 pub struct GpuKvCache {
     width: usize,
     capacity: usize,
     allocated: usize,
     len: usize,
+    /// Ring size, 0 for a cache that keeps every position.
+    slots: usize,
     keys: Option<PooledBuffer>,
     values: Option<PooledBuffer>,
+}
+
+impl GpuKvCache {
+    /// The row holding position `pos`.
+    fn row(&self, pos: usize) -> usize {
+        if self.slots > 0 {
+            pos % self.slots
+        } else {
+            pos
+        }
+    }
 }
 
 /// The last `kernel - 1` inputs of a causal convolution, oldest first.
@@ -391,13 +406,17 @@ impl GpuBackend {
         Ok(())
     }
 
-    /// The cos/sin table of `rope` at `positions`, staged for this batch.
+    /// The cos/sin table of `rope` at `positions` (laid out as described
+    /// in [`Rope`]), staged for this batch: per row, `half` cosines then
+    /// `half` sines.
     fn rope_table(&self, positions: &[u32], rope: &Rope) -> ArenaSlice {
         let half = rope.rotary_dim / 2;
-        let mut table = Vec::with_capacity(positions.len() * 2 * half);
+        let rows = positions.len() / rope.axes();
+        let mut table = Vec::with_capacity(rows * 2 * half);
         let mut sin = vec![0f32; half];
-        for &pos in positions {
-            for (&f, sin) in rope.inv_freq.iter().zip(sin.iter_mut()) {
+        for row in 0..rows {
+            for (i, (&f, sin)) in rope.inv_freq.iter().zip(sin.iter_mut()).enumerate() {
+                let pos = rope.position(positions, rows, row, i);
                 // Same values as the CPU backend: the angle rounded to f32
                 // like `transformers`, sin and cos from libm in f64.
                 let (s, c) = libm::sincos(f64::from(pos as f32 * f));
@@ -409,8 +428,10 @@ impl GpuBackend {
         self.rt.stage(&f32_bytes(&table))
     }
 
-    /// Makes room for `needed` positions in `cache`.
+    /// Makes room for `needed` positions in `cache` (a ring buffer is
+    /// allocated whole, once).
     fn kv_reserve(&self, cache: &mut GpuKvCache, needed: usize) -> Result<(), GpuError> {
+        let needed = if cache.slots > 0 { cache.slots } else { needed };
         if needed <= cache.allocated && cache.keys.is_some() {
             return Ok(());
         }
@@ -938,7 +959,6 @@ impl Backend for GpuBackend {
         let fused = q.rows() == 1
             && k.shape == v.shape
             && k.cols() == cache.width
-            && positions.len() == 1
             && d > 0
             && d <= 256
             && q.cols().is_multiple_of(d)
@@ -950,7 +970,8 @@ impl Backend for GpuBackend {
             && Rc::ptr_eq(&q.buf, &v.buf)
             && k.offset == q.offset + q.len() as u64 * 4
             && v.offset == k.offset + k.len() as u64 * 4
-            && cache.len < cache.capacity;
+            && cache.len < cache.capacity
+            && rope.check(positions, 1);
         if !fused {
             let (q, k) = match head_norms {
                 Some((qn, kn, eps)) => (
@@ -964,8 +985,8 @@ impl Backend for GpuBackend {
             self.kv_append(cache, &k, v)?;
             return Ok(q);
         }
-        let row = cache.len;
-        self.kv_reserve(cache, row + 1)?;
+        let row = cache.row(cache.len);
+        self.kv_reserve(cache, cache.len + 1)?;
         let (Some(keys), Some(values)) = (&cache.keys, &cache.values) else {
             return Err(GpuError::Unsupported("unallocated KV cache".to_owned()));
         };
@@ -1012,7 +1033,7 @@ impl Backend for GpuBackend {
             ],
             [(heads + kv_heads) as u32, 1, 1],
         );
-        cache.len = row + 1;
+        cache.len += 1;
         Ok(q_out)
     }
 
@@ -1040,6 +1061,39 @@ impl Backend for GpuBackend {
 
     fn mul(&self, a: &GpuTensor, b: &GpuTensor) -> Result<GpuTensor, GpuError> {
         self.binary("mul", a, b)
+    }
+
+    fn sigmoid_mul(&self, x: &GpuTensor, gate: &GpuTensor) -> Result<GpuTensor, GpuError> {
+        let groups = gate.cols();
+        if gate.rows() != x.rows() || groups == 0 || !x.cols().is_multiple_of(groups) {
+            return Err(shape_error(
+                "sigmoid_mul",
+                format!("{:?} gated by {:?}", x.shape, gate.shape),
+            ));
+        }
+        let y = self.output(x.shape);
+        let n = x.len();
+        if n == 0 {
+            return Ok(y);
+        }
+        let kernel = self.kernel(
+            "gate",
+            include_str!("shaders/gate.wgsl"),
+            &[Read, Read, Write, Uniform],
+            &[],
+        );
+        let p = self.params(&[
+            to_u32("sigmoid_mul", n)?,
+            to_u32("sigmoid_mul", x.cols())?,
+            to_u32("sigmoid_mul", groups)?,
+            0,
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[x.bind(), gate.bind(), y.bind(), Bind::Arena(p)],
+            self.rt.grid(n.div_ceil(256) as u64),
+        );
+        Ok(y)
     }
 
     fn rms_norm(
@@ -1115,12 +1169,7 @@ impl Backend for GpuBackend {
 
     fn rope(&self, x: &GpuTensor, positions: &[u32], rope: &Rope) -> Result<GpuTensor, GpuError> {
         let half = rope.rotary_dim / 2;
-        if positions.len() != x.rows()
-            || rope.head_dim == 0
-            || !x.cols().is_multiple_of(rope.head_dim)
-            || rope.rotary_dim > rope.head_dim
-            || rope.inv_freq.len() != half
-        {
+        if !rope.check(positions, x.rows()) || !x.cols().is_multiple_of(rope.head_dim) {
             return Err(shape_error(
                 "rope",
                 format!(
@@ -1177,9 +1226,28 @@ impl Backend for GpuBackend {
             capacity,
             allocated: 0,
             len: 0,
+            slots: 0,
             keys: None,
             values: None,
         })
+    }
+
+    fn kv_cache_ring(
+        &self,
+        num_kv_heads: usize,
+        head_dim: usize,
+        slots: usize,
+        capacity: usize,
+    ) -> Result<GpuKvCache, GpuError> {
+        let mut cache = self.kv_cache(num_kv_heads, head_dim, capacity)?;
+        if slots == 0 {
+            return Err(shape_error("kv_cache_ring", "a ring of 0 slots"));
+        }
+        // A ring as large as the capacity is a plain cache.
+        if slots < capacity {
+            cache.slots = slots;
+        }
+        Ok(cache)
     }
 
     fn kv_len(&self, cache: &GpuKvCache) -> usize {
@@ -1196,6 +1264,7 @@ impl Backend for GpuBackend {
             capacity: cache.capacity,
             allocated: 0,
             len: 0,
+            slots: cache.slots,
             keys: None,
             values: None,
         };
@@ -1203,7 +1272,13 @@ impl Backend for GpuBackend {
             if let Err(e) = self.kv_reserve(&mut copy, cache.len) {
                 return Some(Err(e));
             }
-            let bytes = (cache.len * cache.width * 4) as u64;
+            // A ring holds at most `slots` rows, wherever the wrap is.
+            let rows = if cache.slots > 0 {
+                cache.len.min(cache.slots)
+            } else {
+                cache.len
+            };
+            let bytes = (rows * cache.width * 4) as u64;
             for (src, dst) in [(&cache.keys, &copy.keys), (&cache.values, &copy.values)] {
                 if let (Some(src), Some(dst)) = (src, dst) {
                     self.rt.copy_buffer(src.buffer(), dst.buffer(), bytes);
@@ -1240,6 +1315,32 @@ impl Backend for GpuBackend {
             return Ok(());
         }
         self.kv_reserve(cache, end)?;
+        if cache.slots > 0 {
+            // Only the last `slots` rows survive; write them in at most two
+            // runs of consecutive rows (before and after the wrap).
+            let w = cache.width;
+            let skip = k.rows().saturating_sub(cache.slots);
+            let mut src_row = skip;
+            while src_row < k.rows() {
+                let slot = cache.row(cache.len + src_row);
+                let run = (cache.slots - slot).min(k.rows() - src_row);
+                if let (Some(keys), Some(values)) = (&cache.keys, &cache.values) {
+                    for (src, dst) in [(k, keys), (v, values)] {
+                        self.copy(
+                            src.bind(),
+                            Bind::Buffer(dst.buffer()),
+                            1,
+                            run * w,
+                            (run * w, src_row * w),
+                            (run * w, slot * w),
+                        )?;
+                    }
+                }
+                src_row += run;
+            }
+            cache.len = end;
+            return Ok(());
+        }
         let n = k.len();
         let off = cache.len * cache.width;
         if let (Some(keys), Some(values)) = (&cache.keys, &cache.values) {
@@ -1293,6 +1394,21 @@ impl Backend for GpuBackend {
         if d > 256 {
             return Err(GpuError::Unsupported(format!("head_dim {d} > 256")));
         }
+        if cache.slots > 0 {
+            // The first query must not see positions the ring dropped.
+            let lo = p
+                .sliding_window
+                .map_or(0, |w| (p.start_pos + 1).saturating_sub(w));
+            if lo < cache.len.saturating_sub(cache.slots) {
+                return Err(shape_error(
+                    "attention",
+                    format!(
+                        "position {lo} is no longer in the ring of {} slots ({m} queries from {}, window {:?})",
+                        cache.slots, p.start_pos, p.sliding_window
+                    ),
+                ));
+            }
+        }
         let y = self.output(q.shape);
         let (Some(keys), Some(values)) = (&cache.keys, &cache.values) else {
             return Ok(y);
@@ -1336,7 +1452,7 @@ impl Backend for GpuBackend {
             keys_per_split as u32,
             p.scale.to_bits(),
             u32::from(direct),
-            0,
+            cache.slots as u32,
             0,
             0,
         ]);
@@ -1462,6 +1578,107 @@ impl Backend for GpuBackend {
         let y = self.output([len, x.cols()]);
         self.copy(x.bind(), y.bind(), 1, n, (n, start * x.cols()), (n, 0))?;
         Ok(y)
+    }
+
+    fn concat_rows(&self, parts: &[GpuTensor]) -> Result<GpuTensor, GpuError> {
+        let Some(first) = parts.first() else {
+            return Err(shape_error("concat_rows", "nothing to concatenate"));
+        };
+        let cols = first.cols();
+        if let Some(p) = parts.iter().find(|p| p.cols() != cols) {
+            return Err(shape_error(
+                "concat_rows",
+                format!("{:?} under {cols}-column rows", p.shape),
+            ));
+        }
+        if let [only] = parts {
+            return Ok(only.clone());
+        }
+        let rows = parts.iter().map(GpuTensor::rows).sum();
+        let y = self.output([rows, cols]);
+        let mut off = 0;
+        for p in parts {
+            let n = p.len();
+            if n > 0 {
+                self.copy(p.bind(), y.bind(), 1, n, (n, 0), (n, off))?;
+            }
+            off += n;
+        }
+        Ok(y)
+    }
+
+    fn gated_delta_net(
+        &self,
+        qkv: &GpuTensor,
+        a: &GpuTensor,
+        b: &GpuTensor,
+        a_log: &GpuTensor,
+        dt_bias: &GpuTensor,
+        state: GpuTensor,
+        p: &DeltaNetParams,
+    ) -> Result<(GpuTensor, GpuTensor), GpuError> {
+        let (nv, dk, dv) = (p.num_v_heads, p.k_head_dim, p.v_head_dim);
+        let m = qkv.rows();
+        if !p.is_valid()
+            || qkv.cols() != p.qkv_width()
+            || a.shape != [m, nv]
+            || b.shape != [m, nv]
+            || a_log.shape != [1, nv]
+            || dt_bias.shape != [1, nv]
+            || state.shape != p.state_shape()
+        {
+            return Err(shape_error(
+                "gated_delta_net",
+                format!(
+                    "qkv {:?}, a {:?}, b {:?}, state {:?} for {p:?}",
+                    qkv.shape, a.shape, b.shape, state.shape
+                ),
+            ));
+        }
+        if dk > 256 || !dk.is_multiple_of(4) {
+            return Err(GpuError::Unsupported(format!(
+                "key head_dim {dk} (the kernel takes multiples of 4 up to 256)"
+            )));
+        }
+        let y = self.output([m, nv * dv]);
+        let new_state = self.output(p.state_shape());
+        if m == 0 {
+            let n = state.len();
+            self.copy(state.bind(), new_state.bind(), 1, n, (n, 0), (n, 0))?;
+            return Ok((y, new_state));
+        }
+        let kernel = self.kernel(
+            "delta_net",
+            include_str!("shaders/delta_net.wgsl"),
+            &[Read, Read, Read, Read, Read, Read, Write, Write, Uniform],
+            &[],
+        );
+        let params = self.params(&[
+            to_u32("gated_delta_net", m)?,
+            to_u32("gated_delta_net", p.num_k_heads)?,
+            to_u32("gated_delta_net", nv)?,
+            to_u32("gated_delta_net", dk)?,
+            to_u32("gated_delta_net", dv)?,
+            to_u32("gated_delta_net", qkv.cols())?,
+            0,
+            0,
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[
+                qkv.bind(),
+                a.bind(),
+                b.bind(),
+                a_log.bind(),
+                dt_bias.bind(),
+                state.bind(),
+                new_state.bind(),
+                y.bind(),
+                Bind::Arena(params),
+            ],
+            [nv as u32, dv.div_ceil(32) as u32, 1],
+        );
+        Ok((y, new_state))
     }
 }
 

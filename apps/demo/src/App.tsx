@@ -147,7 +147,7 @@ export function App() {
           setChoice({
             repo: picked.repo,
             name: picked.repo.split("/").pop() ?? picked.repo,
-            thinking: picked.modelType === "qwen3",
+            thinking: THINKING_MODEL_TYPES.includes(picked.modelType ?? ""),
             ...(picked.sizeBytes === undefined ? {} : { sizeBytes: picked.sizeBytes }),
           });
           setBrowsing(false);
@@ -156,6 +156,9 @@ export function App() {
     </div>
   );
 }
+
+/** Architectures whose chat templates read `enable_thinking`. */
+const THINKING_MODEL_TYPES: readonly string[] = ["qwen3", "qwen3_5", "qwen3_5_text", "lfm3"];
 
 function describeError(code: string, message: string): string {
   switch (code) {

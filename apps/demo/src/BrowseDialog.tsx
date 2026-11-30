@@ -73,8 +73,8 @@ export function BrowseDialog({
           </label>
         </div>
         <p className="browse-hint">
-          webslm runs Llama, Mistral, Qwen2, Qwen3 and LFM2 checkpoints in safetensors, up to 2B
-          parameters. Sorted by downloads.
+          webslm runs Llama, Mistral, Qwen2, Qwen3, Qwen3.5, LFM2 and LFM3 checkpoints in
+          safetensors, up to 2B parameters. Sorted by downloads.
         </p>
         <div className="browse-results" aria-live="polite" aria-busy={status === "searching"}>
           {status === "idle" && <p className="muted">Type at least two characters to search.</p>}

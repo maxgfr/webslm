@@ -11,7 +11,7 @@ struct Params {
     kv_heads: u32,
     head_dim: u32,
     half: u32,      // rotary_dim / 2
-    row: u32,       // cache position written
+    row: u32,       // cache row written (the position, or its ring slot)
     norm: u32,      // 1: RMSNorm each head first
     eps: f32,
     _pad: u32,

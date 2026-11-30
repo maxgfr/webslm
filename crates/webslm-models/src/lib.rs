@@ -7,7 +7,8 @@
 //! - [`TextModel`]: the network, loaded tensor by tensor from a checkpoint
 //!   with weights converted to the requested [`WeightFormat`]
 //!   (`TextModel::forward` handles prefill and decode alike);
-//! - [`State`]: KV caches and convolution histories of one sequence;
+//! - [`State`]: KV caches, convolution histories and recurrent states of one
+//!   sequence;
 //! - [`LanguageModel`] and [`Session`]: tokenizer, chat template, sampling
 //!   and streaming generation with KV-cache reuse across turns, forking and
 //!   context shifting;
@@ -47,6 +48,11 @@ pub enum Architecture {
     Qwen3,
     /// LFM2 / LFM2.5 conv + attention hybrids (`model_type: "lfm2"`).
     Lfm2,
+    /// LFM3 conv + sliding/full attention hybrids (`model_type: "lfm3"`).
+    Lfm3,
+    /// Qwen3.5 Gated DeltaNet + attention hybrids, language model only
+    /// (`model_type: "qwen3_5"`, `"qwen3_5_text"`).
+    Qwen3_5,
     /// SmolVLM vision-language models (`model_type: "idefics3"` or `"smolvlm"`).
     SmolVlm,
 }
@@ -58,6 +64,8 @@ impl Architecture {
         Self::Qwen2,
         Self::Qwen3,
         Self::Lfm2,
+        Self::Lfm3,
+        Self::Qwen3_5,
         Self::SmolVlm,
     ];
 
@@ -68,6 +76,8 @@ impl Architecture {
             "qwen2" => Some(Self::Qwen2),
             "qwen3" => Some(Self::Qwen3),
             "lfm2" => Some(Self::Lfm2),
+            "lfm3" => Some(Self::Lfm3),
+            "qwen3_5" | "qwen3_5_text" => Some(Self::Qwen3_5),
             "idefics3" | "smolvlm" => Some(Self::SmolVlm),
             _ => None,
         }
@@ -86,14 +96,26 @@ impl Architecture {
     /// Whether this build can load and run checkpoints of the architecture
     /// (known architectures may not be implemented yet).
     pub const fn is_implemented(self) -> bool {
-        matches!(self, Self::Llama | Self::Qwen2 | Self::Qwen3 | Self::Lfm2)
+        matches!(
+            self,
+            Self::Llama | Self::Qwen2 | Self::Qwen3 | Self::Lfm2 | Self::Lfm3 | Self::Qwen3_5
+        )
     }
 }
 
 /// The `config.json` `model_type` values this build can load and run, the
 /// single list hub search and compatibility checks filter on.
 pub fn supported_model_types() -> &'static [&'static str] {
-    &["llama", "mistral", "qwen2", "qwen3", "lfm2"]
+    &[
+        "llama",
+        "mistral",
+        "qwen2",
+        "qwen3",
+        "lfm2",
+        "lfm3",
+        "qwen3_5",
+        "qwen3_5_text",
+    ]
 }
 
 #[cfg(test)]

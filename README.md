@@ -16,7 +16,7 @@ This runs as is in a browser bundle, a plain Node 20+ script or Bun. The first c
 
 No conversion step, no custom format: webslm reads `config.json`, `tokenizer.json` and `*.safetensors` from the Hub, streaming weights with HTTP Range requests.
 
-**Status: early development.** The engine runs SmolLM2, Qwen2/Qwen3 and LFM2.5 on WebGPU (in the browser, and natively on Metal, Vulkan or DX12) and on the CPU, natively (multithreaded) and in the browser through WebAssembly, matching the `transformers` reference on both backends (golden tests). The `webslm` and `webslm-react` npm packages wrap it in a worker with an offline cache; the `webslm` command-line tool searches, downloads and runs models and serves them over an OpenAI-compatible API. The CPU kernels use NEON, AVX2 and WebAssembly SIMD (relaxed SIMD and Web Worker threads where the browser allows). Demo: <https://maxgfr.github.io/webslm/>.
+**Status: early development.** The engine runs SmolLM2, Qwen2/Qwen3, Qwen3.5, LFM2.5 and LFM3 on WebGPU (in the browser, and natively on Metal, Vulkan or DX12) and on the CPU, natively (multithreaded) and in the browser through WebAssembly, matching the `transformers` reference on both backends (golden tests). The `webslm` and `webslm-react` npm packages wrap it in a worker with an offline cache; the `webslm` command-line tool searches, downloads and runs models and serves them over an OpenAI-compatible API. The CPU kernels use NEON, AVX2 and WebAssembly SIMD (relaxed SIMD and Web Worker threads where the browser allows). Demo: <https://maxgfr.github.io/webslm/>.
 
 ## Command-line tool
 
@@ -60,11 +60,11 @@ webslm run ./my-checkpoint "Hello"     # a local directory works anywhere a repo
 webslm run HuggingFaceTB/SmolLM2-135M-Instruct "Hi" --adapter user/my-lora --adapter-scale 0.8
 ```
 
-`run` streams the answer to stdout and prints load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults come from the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `q8` (default), `q4` (4-bit blocks of 16 values; `q4_0`, `q4_1` and `q4_k` select ggml's formats), `f32`, `f16` or `bf16`. Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `lfm2`.
+`run` streams the answer to stdout and prints load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults come from the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `q8` (default), `q4` (4-bit blocks of 16 values; `q4_0`, `q4_1` and `q4_k` select ggml's formats), `f32`, `f16` or `bf16`. Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_5` (and `qwen3_5_text`), `lfm2`, `lfm3`. `--no-think` turns off the thinking phase of the reasoning models (Qwen3 and LFM3 think by default, Qwen3.5 only when asked: `--template-arg enable_thinking=true`).
 
 ### LoRA adapters
 
-`--adapter <repo|dir>` (on `run`, `chat` and `serve`) merges a PEFT LoRA adapter, as published on the Hub (`adapter_config.json` and `adapter_model.safetensors`), into the model at load: `W' = W + (lora_alpha / r) · scale · B·A` (`lora_alpha / sqrt(r)` with `use_rslora`), computed in f32 before the weights are quantized, so decoding runs at the speed of the base model. `--adapter-scale` multiplies the adapter's effect (default 1). An adapter repository is pulled like a model (only its two files). The configuration's `target_modules` (a list of module names, a regular expression or `"all-linear"`), `exclude_modules`, `layers_to_transform` / `layers_pattern`, `rank_pattern` and `alpha_pattern` are honoured; DoRA, LoRA biases, `modules_to_save` and embedding adapters are refused. Loading fails, naming the modules, when the adapter does not fit the model: a module the model does not have, other shapes, or a targeted layer without weights (an adapter for another base model). Any linear layer works, including LFM2's `self_attn.out_proj`, `conv.in_proj` / `conv.out_proj` and `feed_forward.w1` / `w2` / `w3`. Results match `peft`'s `PeftModel` (golden tests).
+`--adapter <repo|dir>` (on `run`, `chat` and `serve`) merges a PEFT LoRA adapter, as published on the Hub (`adapter_config.json` and `adapter_model.safetensors`), into the model at load: `W' = W + (lora_alpha / r) · scale · B·A` (`lora_alpha / sqrt(r)` with `use_rslora`), computed in f32 before the weights are quantized, so decoding runs at the speed of the base model. `--adapter-scale` multiplies the adapter's effect (default 1). An adapter repository is pulled like a model (only its two files). The configuration's `target_modules` (a list of module names, a regular expression or `"all-linear"`), `exclude_modules`, `layers_to_transform` / `layers_pattern`, `rank_pattern` and `alpha_pattern` are honoured; DoRA, LoRA biases, `modules_to_save` and embedding adapters are refused. Loading fails, naming the modules, when the adapter does not fit the model: a module the model does not have, other shapes, or a targeted layer without weights (an adapter for another base model). Any linear layer works, including LFM2's `self_attn.out_proj`, `conv.in_proj` / `conv.out_proj` and `feed_forward.w1` / `w2` / `w3`, LFM3's `self_attn.gate_proj`, and Qwen3.5's gated `self_attn.q_proj` and Gated DeltaNet projections (`linear_attn.in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, `out_proj`). Results match `peft`'s `PeftModel` (golden tests).
 
 ### OpenAI-compatible server
 
@@ -144,7 +144,7 @@ console.log(await chat.send("What is my name?"));
 await llm.unload();
 ```
 
-Generation options are few and optional: `maxTokens`, `temperature` (`0` is greedy), `system`, `think` (Qwen3's reasoning switch), `stop`, `seed`, `signal`, `onToken`. Reasoning models' `<think>` blocks are kept out of the answer; `{ withReasoning: true }` returns them. See [packages/webslm](packages/webslm/README.md).
+Generation options are few and optional: `maxTokens`, `temperature` (`0` is greedy), `system`, `think` (the reasoning switch of Qwen3, Qwen3.5 and LFM3), `stop`, `seed`, `signal`, `onToken`. Reasoning models' `<think>` blocks are kept out of the answer; `{ withReasoning: true }` returns them. See [packages/webslm](packages/webslm/README.md).
 
 ## Generation controls
 
@@ -224,7 +224,24 @@ Applying or removing an adapter reads the affected base matrices again from the 
 
 ## Models
 
-Running today: SmolLM2 (and other Llama-style or Mistral checkpoints), Qwen2, Qwen3 and LFM2 / LFM2.5, from safetensors. Planned: Qwen3.5, LFM3 and SmolVLM.
+Running today, from safetensors: SmolLM2 (and other Llama-style or Mistral checkpoints), Qwen2, Qwen3, Qwen3.5, LFM2 / LFM2.5 and LFM3. Planned: SmolVLM and Qwen3.5's vision encoder.
+
+| Model | `model_type` | Layers | Thinking | CPU, 1 thread | CPU, 4 threads | WebGPU (Metal) |
+| --- | --- | --- | --- | --- | --- | --- |
+| SmolLM2-135M-Instruct | `llama` | 30 attention | | 485 / 296 | 915 / 234 | 3,597 / 269 |
+| SmolLM2-360M-Instruct | `llama` | 32 attention | | 193 / 117 | 426 / 121 | 1,654 / 152 |
+| LFM2.5-350M | `lfm2` | 10 conv, 6 attention | | 225 / 136 | 498 / 160 | 2,352 / 147 |
+| Qwen3-0.6B | `qwen3` | 28 attention | on by default | 130 / 70 | 270 / 85 | 1,086 / 92 |
+| Qwen3.5-0.8B | `qwen3_5` | 18 Gated DeltaNet, 6 gated attention | when asked | 106 / 54 | 246 / 67 | 1,022 / 85 |
+| LFM3-1.7B | `lfm3` | 13 conv, 5 sliding, 6 full attention | on by default | 46 / 24 | 117 / 38 | 492 / 54 |
+
+Tokens per second in Q8_0, prefill / decode (128-token prompt then 64 tokens on the CPU, `cargo xtask bench`; 256 then 64 on the GPU, `examples/throughput.rs`), on an Apple M5 (16 GB).
+
+**Memory per layer type.** Only full-attention layers keep a cache that grows with the sequence. LFM3's sliding-window layers (window 256) keep the last `2 × 256 - 1` positions in a fixed ring buffer (one batch of up to 256 new positions can be appended and attended at once; longer prefills run in batches of 256), its convolution layers a 6-position history, and Qwen3.5's Gated DeltaNet layers a 3-position convolution history and a `16 × 128 × 128` recurrent state (1 MiB in f32). For LFM3-1.7B and Qwen3.5-0.8B only 6 of 24 layers grow, 24 KiB per position in f32.
+
+**Rewinding.** Attention caches rewind for free. Convolution histories, DeltaNet states and ring buffers cannot be rewound: `truncate` (and a chat whose new prompt diverges inside the cache) recomputes them from the kept tokens, a prefill of that length. Forks and snapshots copy them (`Backend::kv_copy`, `conv_copy`; the DeltaNet state is never modified in place, so a copy shares it until the next step).
+
+**LFM3's partial RoPE.** Full-attention layers rotate half of each head (`partial_rotary_factor: 0.5`): the first 32 of the 64 frequencies keep the progression of the whole 128-wide head and the other 32 are zero (the checkpoint's own `modeling_lfm3.py` and llama.cpp do the same). `transformers` 5.24.1 ignores `partial_rotary_factor` for LFM3; the golden script patches its frequencies to match the checkpoint's code.
 
 ## Architecture
 
@@ -287,7 +304,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ```sh
 cargo run -p webslm-cli --release -- run HuggingFaceTB/SmolLM2-135M-Instruct "Write a haiku about the sea."
-cargo xtask fixtures --download-only   # SmolLM2-135M, Qwen3-0.6B, LFM2.5-350M into fixtures/cache/ (needs uv)
+cargo xtask fixtures --download-only   # every golden checkpoint into fixtures/cache/ (needs uv; --models smollm2,lfm3,qwen35... for a subset)
 cargo run -p webslm-cli --release -- run fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct "Hi" --quant f32
 ```
 
@@ -304,7 +321,7 @@ WEBSLM_CPU_KERNELS=scalar cargo test --release -p webslm-models --test golden   
 
 ### Golden tests
 
-`cargo xtask fixtures` downloads the reference checkpoints and regenerates `fixtures/golden/*.json` with `transformers` in float32 (rendered prompt, token ids, top-20 logits, per-position argmax, a few hidden states, 32 greedy tokens). `cargo test --release -p webslm-models --test golden -- --nocapture` compares the engine against them; tests whose checkpoint is not downloaded are skipped. The LoRA goldens (`smollm2_lora`, `smollm2_lora_b`) hold the outputs of `peft`'s `PeftModel` with random adapters that the script saves, from a fixed seed, under `fixtures/cache/adapters/`; `lora_swap_and_remove` applies, swaps and removes them on a loaded model and requires the base logits back bit for bit, in f32, Q8_0 and Q4 on the CPU and on WebGPU. CI runs the SmolLM2 and LoRA tests, and the `webslm serve` integration tests (`cargo test --release -p webslm-cli --test serve`), which start a server on SmolLM2-135M and check its greedy answers against the engine.
+`cargo xtask fixtures` downloads the reference checkpoints and regenerates `fixtures/golden/*.json` with `transformers` in float32 (rendered prompt, token ids, top-20 logits, per-position argmax, a few hidden states, 32 greedy tokens). LFM3 and Qwen3.5 also get a prompt of 700 to 1,100 tokens, so that sliding windows slide, ring buffers wrap and DeltaNet states run long; their multi-turn prompt switches thinking (off for LFM3, on for Qwen3.5). LFM3-1.7B is kept in bfloat16 and run in float32 one module at a time, which gives the float32 results with half the memory. `cargo test --release -p webslm-models --test golden -- --nocapture` compares the engine against them; tests whose checkpoint is not downloaded are skipped. The LoRA goldens (`smollm2_lora`, `smollm2_lora_b`) hold the outputs of `peft`'s `PeftModel` with random adapters that the script saves, from a fixed seed, under `fixtures/cache/adapters/`; `lora_swap_and_remove` applies, swaps and removes them on a loaded model and requires the base logits back bit for bit, in f32, Q8_0 and Q4 on the CPU and on WebGPU. CI runs the SmolLM2 and LoRA tests, and the `webslm serve` integration tests (`cargo test --release -p webslm-cli --test serve`), which start a server on SmolLM2-135M and check its greedy answers against the engine.
 
 ### Releases
 

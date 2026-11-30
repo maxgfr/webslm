@@ -10,6 +10,7 @@ use webslm_cpu::CpuBackend;
 use webslm_ops::conformance::random;
 
 use super::*;
+use crate::blocks::{DecoderLayer, Mixer};
 
 mod controls;
 
@@ -208,6 +209,175 @@ pub(crate) fn lfm2_checkpoint() -> FilesSource {
     source
 }
 
+/// LFM3: conv, sliding (window 4, its own RoPE) and full attention (zero-tail
+/// partial RoPE), per-head output gates, sandwich norms.
+pub(crate) fn lfm3_checkpoint() -> FilesSource {
+    let mut b = Builder {
+        tensors: Vec::new(),
+        seed: 200,
+    };
+    b.add("model.embed_tokens.weight", &[VOCAB, HIDDEN], 1.0);
+    let types = ["conv", "sliding_attention", "full_attention", "conv"];
+    for (i, kind) in types.iter().enumerate() {
+        let p = format!("model.layers.{i}");
+        for norm in [
+            "operator_norm",
+            "ffn_norm",
+            "post_operator_norm",
+            "post_ffn_norm",
+        ] {
+            b.norm(&format!("{p}.{norm}.weight"), HIDDEN);
+        }
+        if *kind == "conv" {
+            b.add(
+                &format!("{p}.conv.in_proj.weight"),
+                &[3 * HIDDEN, HIDDEN],
+                0.2,
+            );
+            b.add(&format!("{p}.conv.conv.weight"), &[HIDDEN, 1, 5], 0.5);
+            b.add(&format!("{p}.conv.out_proj.weight"), &[HIDDEN, HIDDEN], 0.2);
+        } else {
+            b.attention(&p, "o_proj", Some(("q_norm", "k_norm")));
+            b.add(
+                &format!("{p}.self_attn.gate_proj.weight"),
+                &[HEADS, HIDDEN],
+                0.5,
+            );
+        }
+        b.add(&format!("{p}.feed_forward.w1.weight"), &[FFN, HIDDEN], 0.2);
+        b.add(&format!("{p}.feed_forward.w3.weight"), &[FFN, HIDDEN], 0.2);
+        b.add(&format!("{p}.feed_forward.w2.weight"), &[HIDDEN, FFN], 0.2);
+    }
+    b.norm("model.embedding_norm.weight", HIDDEN);
+
+    let mut source = FilesSource::new();
+    source.insert("model.safetensors", safetensors(&b.tensors));
+    source.insert(
+        "config.json",
+        json!({"model_type": "lfm3", "hidden_size": HIDDEN, "num_hidden_layers": 4,
+               "num_attention_heads": HEADS, "num_key_value_heads": KV_HEADS, "head_dim": HEAD_DIM,
+               "norm_eps": 1e-5, "conv_L_cache": 5, "conv_bias": false, "layer_types": types,
+               "sliding_window": 4, "use_sandwich_norm": true,
+               "rope_parameters": {
+                   "full_attention": {"partial_rotary_factor": 0.5, "rope_theta": 1e6, "rope_type": "default"},
+                   "sliding_attention": {"rope_theta": 10000, "rope_type": "default"}},
+               "tie_word_embeddings": true, "eos_token_id": 257})
+        .to_string(),
+    );
+    source.insert("tokenizer.json", tokenizer_json());
+    source.insert("chat_template.jinja", CHATML.to_owned());
+    source.insert(
+        "tokenizer_config.json",
+        json!({"eos_token": "<|im_end|>"}).to_string(),
+    );
+    source
+}
+
+/// Qwen3.5 language model inside a vision-language checkpoint: Gated
+/// DeltaNet and gated full attention, zero-centered norms, interleaved
+/// M-RoPE over half of each head.
+pub(crate) fn qwen3_5_checkpoint() -> FilesSource {
+    const NK: usize = 2;
+    const NV: usize = 4;
+    const DK: usize = 16;
+    const DV: usize = 8;
+    let mut b = Builder {
+        tensors: Vec::new(),
+        seed: 300,
+    };
+    let lm = "model.language_model";
+    b.add(&format!("{lm}.embed_tokens.weight"), &[VOCAB, HIDDEN], 1.0);
+    let types = ["linear_attention", "full_attention", "linear_attention"];
+    for (i, kind) in types.iter().enumerate() {
+        let p = format!("{lm}.layers.{i}");
+        // Zero-centered norms: stored small, applied as 1 + w.
+        b.add(&format!("{p}.input_layernorm.weight"), &[HIDDEN], 0.2);
+        b.add(
+            &format!("{p}.post_attention_layernorm.weight"),
+            &[HIDDEN],
+            0.2,
+        );
+        if *kind == "linear_attention" {
+            let a = format!("{p}.linear_attn");
+            let conv_dim = 2 * NK * DK + NV * DV;
+            b.add(&format!("{a}.in_proj_qkv.weight"), &[conv_dim, HIDDEN], 0.2);
+            b.add(&format!("{a}.in_proj_z.weight"), &[NV * DV, HIDDEN], 0.2);
+            b.add(&format!("{a}.in_proj_b.weight"), &[NV, HIDDEN], 0.2);
+            b.add(&format!("{a}.in_proj_a.weight"), &[NV, HIDDEN], 0.2);
+            b.add(&format!("{a}.conv1d.weight"), &[conv_dim, 1, 4], 0.5);
+            b.add(&format!("{a}.A_log"), &[NV], 0.5);
+            b.add(&format!("{a}.dt_bias"), &[NV], 0.5);
+            b.norm(&format!("{a}.norm.weight"), DV);
+            b.add(&format!("{a}.out_proj.weight"), &[HIDDEN, NV * DV], 0.2);
+        } else {
+            let a = format!("{p}.self_attn");
+            b.add(
+                &format!("{a}.q_proj.weight"),
+                &[2 * HEADS * HEAD_DIM, HIDDEN],
+                0.2,
+            );
+            b.add(
+                &format!("{a}.k_proj.weight"),
+                &[KV_HEADS * HEAD_DIM, HIDDEN],
+                0.2,
+            );
+            b.add(
+                &format!("{a}.v_proj.weight"),
+                &[KV_HEADS * HEAD_DIM, HIDDEN],
+                0.2,
+            );
+            b.add(
+                &format!("{a}.o_proj.weight"),
+                &[HIDDEN, HEADS * HEAD_DIM],
+                0.2,
+            );
+            b.add(&format!("{a}.q_norm.weight"), &[HEAD_DIM], 0.2);
+            b.add(&format!("{a}.k_norm.weight"), &[HEAD_DIM], 0.2);
+        }
+        b.add(&format!("{p}.mlp.gate_proj.weight"), &[FFN, HIDDEN], 0.2);
+        b.add(&format!("{p}.mlp.up_proj.weight"), &[FFN, HIDDEN], 0.2);
+        b.add(&format!("{p}.mlp.down_proj.weight"), &[HIDDEN, FFN], 0.2);
+    }
+    b.add(&format!("{lm}.norm.weight"), &[HIDDEN], 0.2);
+    // Vision tower and multi-token prediction head: not read.
+    b.add("model.visual.patch_embed.proj.weight", &[8, 8], 1.0);
+    b.add("mtp.fc.weight", &[8, 8], 1.0);
+
+    let mut source = FilesSource::new();
+    source.insert("model.safetensors", safetensors(&b.tensors));
+    source.insert(
+        "config.json",
+        json!({"model_type": "qwen3_5", "image_token_id": 9999, "tie_word_embeddings": true,
+               "text_config": {
+                   "hidden_size": HIDDEN, "num_hidden_layers": 3, "num_attention_heads": HEADS,
+                   "num_key_value_heads": KV_HEADS, "head_dim": HEAD_DIM, "rms_norm_eps": 1e-6,
+                   "layer_types": types, "linear_key_head_dim": DK, "linear_num_key_heads": NK,
+                   "linear_value_head_dim": DV, "linear_num_value_heads": NV,
+                   "linear_conv_kernel_dim": 4, "attn_output_gate": true, "eos_token_id": 257,
+                   "rope_parameters": {"mrope_interleaved": true, "mrope_section": [2, 1, 1],
+                       "rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.5}},
+               "vision_config": {"depth": 1}})
+        .to_string(),
+    );
+    source.insert("tokenizer.json", tokenizer_json());
+    source.insert("chat_template.jinja", CHATML.to_owned());
+    source.insert(
+        "tokenizer_config.json",
+        json!({"eos_token": "<|im_end|>"}).to_string(),
+    );
+    source
+}
+
+/// Every synthetic checkpoint.
+fn all_checkpoints() -> [FilesSource; 4] {
+    [
+        llama_checkpoint(),
+        lfm2_checkpoint(),
+        lfm3_checkpoint(),
+        qwen3_5_checkpoint(),
+    ]
+}
+
 fn load_text(source: &FilesSource, format: WeightFormat) -> TextModel<CpuBackend> {
     let config = ModelConfig::from_slice(
         &block_on(webslm_core::WeightSource::read(source, "config.json", None)).unwrap(),
@@ -270,8 +440,82 @@ fn lfm2_decode_matches_prefill() {
 }
 
 #[test]
+fn lfm3_decode_matches_prefill() {
+    let model = load_text(&lfm3_checkpoint(), WeightFormat::F32);
+    assert_eq!(model.architecture(), Architecture::Lfm3);
+    assert!(model.has_recurrent_state());
+    let layers = model.layers();
+    assert!(layers.iter().all(DecoderLayer::has_sandwich_norms));
+    let Mixer::Attention(sliding) = layers[1].mixer() else {
+        panic!("layer 1 is attention");
+    };
+    assert_eq!(sliding.sliding_window(), Some(4));
+    assert_eq!(sliding.ring_slots(), Some(7));
+    assert_eq!(sliding.output_gate(), blocks::OutputGate::PerHead);
+    // Sliding layers rotate the whole head with their own base.
+    assert_eq!(sliding.rope().rotary_dim, HEAD_DIM);
+    assert!(sliding.rope().inv_freq.iter().all(|&f| f > 0.0));
+    let Mixer::Attention(full) = layers[2].mixer() else {
+        panic!("layer 2 is attention");
+    };
+    assert_eq!(full.sliding_window(), None);
+    // Zero-tail partial rotary: half of the frequencies are zero.
+    let freqs = &full.rope().inv_freq;
+    assert_eq!(freqs.len(), HEAD_DIM / 2);
+    assert!(freqs[..HEAD_DIM / 4].iter().all(|&f| f > 0.0));
+    assert!(freqs[HEAD_DIM / 4..].iter().all(|&f| f == 0.0));
+    // A prefill of 7 tokens runs the sliding layer in two chunks.
+    check_incremental(&model);
+}
+
+#[test]
+fn qwen3_5_decode_matches_prefill() {
+    let model = load_text(&qwen3_5_checkpoint(), WeightFormat::F32);
+    assert_eq!(model.architecture(), Architecture::Qwen3_5);
+    assert!(model.has_recurrent_state());
+    let Mixer::DeltaNet(net) = model.layers()[0].mixer() else {
+        panic!("layer 0 is a Gated DeltaNet");
+    };
+    let p = net.params();
+    assert_eq!(
+        (p.num_k_heads, p.num_v_heads, p.k_head_dim, p.v_head_dim),
+        (2, 4, 16, 8)
+    );
+    assert_eq!(net.kernel(), 4);
+    let Mixer::Attention(attn) = model.layers()[1].mixer() else {
+        panic!("layer 1 is attention");
+    };
+    assert_eq!(attn.output_gate(), blocks::OutputGate::PerValue);
+    assert_eq!(attn.num_heads(), HEADS);
+    assert_eq!(attn.rope().rotary_dim, HEAD_DIM / 2);
+    assert_eq!(attn.rope().position_axes, [0, 1, 2, 0]);
+    check_incremental(&model);
+}
+
+/// Rewinding a recurrent state recomputes it: the result matches a state
+/// that never went further.
+#[test]
+fn recurrent_states_rewind_by_recomputing() {
+    for source in [lfm2_checkpoint(), lfm3_checkpoint(), qwen3_5_checkpoint()] {
+        let model = load_text(&source, WeightFormat::F32);
+        let tokens = [5u32, 77, 200, 13, 42, 9, 101, 3, 250];
+        let mut state = model.new_state().unwrap();
+        block_on(model.forward(&mut state, &tokens, 0)).unwrap();
+        assert!(model.truncate_state(&mut state, 6));
+        assert_eq!(state.tokens(), &tokens[..6]);
+        let rewound = block_on(model.forward(&mut state, &[7], 6)).unwrap();
+        let mut fresh = model.new_state().unwrap();
+        block_on(model.forward(&mut fresh, &tokens[..6], 0)).unwrap();
+        let expected = block_on(model.forward(&mut fresh, &[7], 6)).unwrap();
+        assert_eq!(rewound, expected);
+        assert!(model.truncate_state(&mut state, 0));
+        assert!(state.is_empty());
+    }
+}
+
+#[test]
 fn quantized_models_stay_close_to_f32() {
-    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+    for source in all_checkpoints() {
         let reference = load_text(&source, WeightFormat::F32);
         let tokens = [1u32, 2, 3, 4, 5];
         let mut state = reference.new_state().unwrap();
@@ -280,7 +524,9 @@ fn quantized_models_stay_close_to_f32() {
         for (format, tolerance) in [
             (WeightFormat::BF16, 0.02),
             (WeightFormat::Q8_0, 0.03),
-            (WeightFormat::Q4_0, 0.25),
+            // LFM3's sandwich norms rescale the random blocks' small
+            // outputs to unit RMS, quantization noise included: 0.27.
+            (WeightFormat::Q4_0, 0.35),
         ] {
             let model = load_text(&source, format);
             assert_eq!(model.weight_format(), format);
@@ -306,8 +552,9 @@ fn rewinding_and_position_checks() {
     let lfm = load_text(&lfm2_checkpoint(), WeightFormat::F32);
     let mut state = lfm.new_state().unwrap();
     block_on(lfm.forward(&mut state, &[1, 2, 3], 0)).unwrap();
-    assert!(!lfm.truncate_state(&mut state, 1));
-    assert_eq!(state.len(), 3);
+    // Recurrent states rewind by recomputing.
+    assert!(lfm.truncate_state(&mut state, 1));
+    assert_eq!(state.len(), 1);
     lfm.reset_state(&mut state);
     assert!(state.is_empty());
 
@@ -326,7 +573,7 @@ fn generate(session: &mut Session<CpuBackend>, messages: &[ChatMessage]) -> Gene
 
 #[test]
 fn sessions_reuse_the_cached_prefix() {
-    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+    for source in all_checkpoints() {
         let options = LoadOptions {
             weight_format: WeightFormat::F32,
             context_length: Some(256),
@@ -370,7 +617,7 @@ fn sessions_reuse_the_cached_prefix() {
 
 #[test]
 fn continuing_a_cached_sequence_needs_no_rewind() {
-    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+    for source in all_checkpoints() {
         let options = LoadOptions {
             weight_format: WeightFormat::F32,
             context_length: Some(256),
@@ -504,7 +751,7 @@ fn f32_options() -> LoadOptions {
 
 #[test]
 fn score_then_step_matches_one_longer_score() {
-    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+    for source in all_checkpoints() {
         let lm = load_lm(&source, f32_options());
         let layers = lm.model.layers().len();
         let all = ForwardOptions {
@@ -578,12 +825,17 @@ fn session_truncate_and_reset() {
     session.reset();
     assert!(session.is_empty());
 
-    let lfm = load_lm(&lfm2_checkpoint(), f32_options());
-    let mut session = Session::new(lfm).unwrap();
-    block_on(session.score(&[1, 2, 3], &opts)).unwrap();
-    assert!(session.truncate(3).is_ok());
-    assert!(session.truncate(1).is_err());
-    assert_eq!(session.len(), 3);
+    for source in [lfm2_checkpoint(), lfm3_checkpoint(), qwen3_5_checkpoint()] {
+        let lm = load_lm(&source, f32_options());
+        let mut session = Session::new(lm).unwrap();
+        let a = block_on(session.score(&[1, 2, 3, 4, 5, 6], &opts)).unwrap();
+        assert!(session.truncate(6).is_ok());
+        // Recurrent states are recomputed up to the new length.
+        session.truncate(5).unwrap();
+        assert_eq!(session.state().tokens(), [1, 2, 3, 4, 5]);
+        let b = block_on(session.step(6, &opts)).unwrap();
+        assert_eq!(a.logits, b.logits);
+    }
 }
 
 /// Adds `delta` to one weight matrix; fails in `finish` if it never ran.
@@ -782,7 +1034,7 @@ pub(crate) fn forward_bits(model: &TextModel<CpuBackend>) -> Vec<u32> {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn outputs_do_not_depend_on_the_thread_count() {
-    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+    for source in all_checkpoints() {
         for format in [WeightFormat::F32, WeightFormat::Q8_0, WeightFormat::Q4_0] {
             // Models hold `Rc`s, so each pool loads its own copy.
             let run = |threads: usize| {

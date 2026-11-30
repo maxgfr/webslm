@@ -151,14 +151,12 @@ fn matches_the_cpu_backend_op_by_op() {
             g.tensor(&norm, [1, dim]).unwrap(),
             c.tensor(&norm, [1, dim]).unwrap(),
         );
-        let rope = Rope {
+        let rope = Rope::new(
             head_dim,
-            rotary_dim: head_dim,
-            inv_freq: (0..head_dim / 2)
+            (0..head_dim / 2)
                 .map(|i| 1.0 / 10_000f32.powf(2.0 * i as f32 / head_dim as f32))
                 .collect(),
-            attention_scaling: 1.0,
-        };
+        );
         let mut gcache = g.kv_cache(kv_heads, head_dim, 400).unwrap();
         let mut ccache = c.kv_cache(kv_heads, head_dim, 400).unwrap();
         // Prefill 70 tokens (crosses the 64-key blocks), then 230 more
@@ -378,14 +376,12 @@ fn fused_attention_inputs_match_the_cpu() {
     let c = CpuBackend;
     let (h, kvh, d) = (4, 2, 64);
     let width = (h + 2 * kvh) * d;
-    let rope = Rope {
-        head_dim: d,
-        rotary_dim: 32,
-        inv_freq: (0..16)
+    let rope = Rope::new(
+        d,
+        (0..16)
             .map(|i| 1.0 / 10_000f32.powf(i as f32 / 16.0))
             .collect(),
-        attention_scaling: 1.0,
-    };
+    );
     let (qn, kn) = (random(d, 80, 1.0), random(d, 81, 1.0));
     for with_norms in [false, true] {
         let mut gcache = g.kv_cache(kvh, d, 8).unwrap();

@@ -223,11 +223,15 @@ impl<B: Backend> TextModel<B> {
             let mut parts = Vec::with_capacity(linear.parts().len());
             for part in linear.parts() {
                 let name = format!("{}.weight", part.name);
-                parts.push(
-                    checkpoint
-                        .read_weight_with(&name, linear.format(), transform)
-                        .await?,
-                );
+                let host = checkpoint
+                    .read_weight_with(&name, linear.format(), transform)
+                    .await?;
+                // Parts that keep some rows of their matrix (Qwen3.5's
+                // query and gate halves of `q_proj`) select them again.
+                parts.push(match &part.rows {
+                    Some(rows) => host.gather_rows(rows)?,
+                    None => host,
+                });
             }
             let host = if parts.len() == 1 {
                 parts.remove(0)
@@ -289,7 +293,8 @@ mod tests {
 
     use super::*;
     use crate::tests::{
-        forward_bits, lfm2_checkpoint, llama_checkpoint, load_lm, max_diff, safetensors,
+        forward_bits, lfm2_checkpoint, lfm3_checkpoint, llama_checkpoint, load_lm, max_diff,
+        qwen3_5_checkpoint, safetensors,
     };
     use crate::{ForwardOptions, GenerateOptions, LoadOptions, Session};
 
@@ -386,12 +391,52 @@ mod tests {
         )
     }
 
+    /// LFM3's gated attention (layer 1, sliding) and convolution (layer 0).
+    fn lfm3_adapter(base: &FilesSource) -> FilesSource {
+        let modules: Vec<String> = ["q_proj", "v_proj", "gate_proj", "o_proj"]
+            .map(|m| format!("model.layers.1.self_attn.{m}"))
+            .into_iter()
+            .chain(["model.layers.0.conv.in_proj".to_owned()])
+            .collect();
+        adapter_files(
+            base,
+            &modules,
+            2,
+            json!({"r": 2, "lora_alpha": 4, "layers_to_transform": [0, 1],
+                   "target_modules": ["q_proj", "v_proj", "gate_proj", "o_proj", "in_proj"]}),
+        )
+    }
+
+    /// Qwen3.5's gated query projection (its query and gate halves are
+    /// separate parts of the stacked projection) and a Gated DeltaNet.
+    fn qwen3_5_adapter(base: &FilesSource) -> FilesSource {
+        let lm = "model.language_model.layers";
+        let modules = vec![
+            format!("{lm}.1.self_attn.q_proj"),
+            format!("{lm}.1.self_attn.k_proj"),
+            format!("{lm}.0.linear_attn.in_proj_qkv"),
+            format!("{lm}.0.linear_attn.in_proj_z"),
+            format!("{lm}.0.linear_attn.out_proj"),
+        ];
+        adapter_files(
+            base,
+            &modules,
+            2,
+            json!({"r": 2, "lora_alpha": 4, "layers_to_transform": [0, 1],
+                   "target_modules": ["q_proj", "k_proj", "in_proj_qkv", "in_proj_z", "out_proj"]}),
+        )
+    }
+
     /// `(base, adapter, module of layer 0 for a second adapter, its short name)`.
     fn cases() -> Vec<(FilesSource, FilesSource, &'static str, &'static str)> {
         let llama = llama_checkpoint();
         let lfm2 = lfm2_checkpoint();
+        let lfm3 = lfm3_checkpoint();
+        let qwen3_5 = qwen3_5_checkpoint();
         let llama_adapter = llama_adapter(&llama);
         let lfm2_adapter = lfm2_adapter(&lfm2);
+        let lfm3_adapter = lfm3_adapter(&lfm3);
+        let qwen3_5_adapter = qwen3_5_adapter(&qwen3_5);
         vec![
             (
                 llama,
@@ -400,6 +445,13 @@ mod tests {
                 "down_proj",
             ),
             (lfm2, lfm2_adapter, "model.layers.0.feed_forward.w2", "w2"),
+            (lfm3, lfm3_adapter, "model.layers.0.feed_forward.w2", "w2"),
+            (
+                qwen3_5,
+                qwen3_5_adapter,
+                "model.language_model.layers.0.mlp.down_proj",
+                "down_proj",
+            ),
         ]
     }
 

@@ -19,7 +19,7 @@ The first call downloads the default model ([SmolLM2 360M Instruct](https://hugg
 - Streams answers, keeps conversations, and exposes a low-level session API (teacher-forced scoring, step-wise decoding, logits and hidden states as `Float32Array`s).
 - Searches the Hub for models it can run.
 
-Supported architectures: Llama-style (SmolLM2, Mistral), Qwen2, Qwen3 and LFM2 / LFM2.5. Models run on WebGPU or on the CPU through WebAssembly (SIMD, and Web Worker threads where the page allows): with `device: "auto"` (the default), WebGPU for models above ~100M parameters when the browser has an adapter, the CPU otherwise; `ModelInfo.backend` says which one runs. ESM only; browsers with WebAssembly SIMD (every current browser). Demo: <https://maxgfr.github.io/webslm/>.
+Supported architectures: Llama-style (SmolLM2, Mistral), Qwen2, Qwen3, Qwen3.5 (language model; Gated DeltaNet hybrid), LFM2 / LFM2.5 and LFM3. Models run on WebGPU or on the CPU through WebAssembly (SIMD, and Web Worker threads where the page allows): with `device: "auto"` (the default), WebGPU for models above ~100M parameters when the browser has an adapter, the CPU otherwise; `ModelInfo.backend` says which one runs. ESM only; browsers with WebAssembly SIMD (every current browser). Demo: <https://maxgfr.github.io/webslm/>.
 
 ## Ask
 
@@ -40,7 +40,7 @@ Options, all optional:
 | `maxTokens` | `512` | Largest number of new tokens (reasoning included) |
 | `temperature` | the checkpoint's `generation_config.json`, else `0.7` | `0` is greedy, deterministic decoding |
 | `system` | | System prompt |
-| `think` | the template's default | `enable_thinking` for models that reason first (Qwen3); ignored by the others |
+| `think` | the template's default | `enable_thinking` for models that reason first (Qwen3, LFM3, and Qwen3.5 when asked); ignored by the others |
 | `stop` | | Strings that end the answer (never emitted, not even in part) |
 | `seed` | | Seed of the sampler: same seed, same answer |
 | `topK`, `topP`, `minP` | the checkpoint's | Sampling filters |
@@ -58,7 +58,7 @@ Options, all optional:
 
 ### Reasoning
 
-Models such as Qwen3 write their reasoning in a `<think>…</think>` block before the answer. `ask`, `stream` and chats return the answer without it; ask for it explicitly:
+Models such as Qwen3 and LFM3 write their reasoning in a `<think>…</think>` block before the answer. `ask`, `stream` and chats return the answer without it; ask for it explicitly:
 
 ```ts
 const { text, reasoning } = await ask("Is 97 prime?", { model: "Qwen/Qwen3-0.6B", withReasoning: true });
@@ -301,6 +301,8 @@ await session.reset();
 ```
 
 Hidden state `i` is the residual stream after layer `i` counted from 1 (`0` is the embedding output), before the final norm: the indexing of `transformers`' `output_hidden_states`. Buffers are transferred from the worker without copies.
+
+Attention caches rewind for free. Models with recurrent layers (LFM2 and LFM3 short convolutions, Qwen3.5 Gated DeltaNet, LFM3's sliding-window ring buffers) cannot rewind their state, so `truncate(n)` recomputes it from the first `n` tokens (a prefill of `n` tokens); chats that diverge inside the cache do the same.
 
 ## Hub helpers and cache
 
