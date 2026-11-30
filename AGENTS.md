@@ -26,6 +26,8 @@ Conventions for everyone working on this repository, human or automated.
 | `packages/webslm`        | npm package: TypeScript API around the wasm engine                      |
 | `packages/webslm-react`  | npm package: React hooks                                                |
 | `apps/demo`              | Vite + React demo deployed to GitHub Pages under `/webslm/`             |
+| `examples`               | Small real projects (Next.js, Express, Hono, the `openai` client, Bun, Deno, Vite, webpack, a CDN page), a pnpm workspace of their own installing the packed tarballs, each with an end-to-end test |
+| `docs`                   | Integration guides, one per framework or runtime                         |
 
 Dependencies flow one way: `core` ← `ops` ← `models`/`gpu`/`cpu` ← `wasm`/`cli`, and `core` ← `hub` ← `cli`. `.github/workflows/bench.yml` (run by hand) compares `webslm bench` with llama.cpp on 4-vCPU runners; `scripts/bench/report.py` renders its table. Hub logic that both the CLI and the browser need (request paths, search filtering, compatibility, file selection) lives in `webslm-core::hub` without I/O; HTTP stays in `webslm-hub` (native) and the JS packages (browser). The supported `model_type` list comes from `webslm_models::supported_model_types()`. Only `webslm-wasm` uses `wasm-bindgen` directly (`tokenizers` pulls it in through `getrandom` on wasm32); the other library crates compile natively and for `wasm32-unknown-unknown`.
 
@@ -36,7 +38,8 @@ Dependencies flow one way: `core` ← `ops` ← `models`/`gpu`/`cpu` ← `wasm`/
 - **Tests are required.** Every change ships with tests: Rust unit tests next to the code (`#[cfg(test)]`), vitest for TypeScript. Kernels are tested against a scalar reference implementation (`webslm_ops::conformance`), models against `transformers` golden outputs (`crates/webslm-models/tests/golden.rs`).
 - **Shapes come from the weights.** Models read tensor shapes from the safetensors header, never from `config.json` (configs can be wrong).
 - **Third-party code**: code adapted from huggingface/candle or other projects keeps a header naming the upstream file and license, and is listed in `THIRD_PARTY.md`.
-- **Generated files are not committed**: `packages/webslm/wasm/`, `dist/`, `apps/demo/public/coi-serviceworker.min.js`, `docker-bin/`.
+- **Generated files are not committed**: `packages/webslm/wasm/`, `dist/`, `apps/demo/public/coi-serviceworker.min.js`, `docker-bin/`, `examples/.tarballs/`.
+- **Bundler-friendly assets in `packages/webslm`**: browser workers are started as `new Worker(new URL("./file.js", import.meta.url), { type: "module", ... })` with literal options (Vite rejects others), and no worker script may start itself (Turbopack hangs on it: the `threads` build's pool runs `pool-worker.js`, see `pool.ts`). Node-only files are referenced through a variable base (`const base = import.meta.url`) so that browser bundlers do not emit them. `pnpm --dir examples test` checks Next.js (Turbopack and webpack), Vite, webpack and a CDN page.
 - **Native threads keep results bit-identical**: kernels split outputs across threads (each output computed whole by one thread, same reduction order), never a reduction; `webslm-cpu` tests assert identical bits for 1 to 8 threads.
 - **SIMD kernels reproduce the scalar reference**: every kernel set in `webslm-cpu` follows the evaluation order documented in `kernels/mod.rs`. Quantized kernels match the scalar reference bit for bit, and f32 kernels too in deterministic mode (no fused multiply-add); `cargo xtask parity` checks native and wasm32 logits bit for bit. `WEBSLM_CPU_KERNELS=<set>` (e.g. `scalar`, `neon-dotprod`, `avx2`) forces a kernel set natively, to run the tests on each.
 
@@ -56,6 +59,7 @@ cargo xtask parity                                     # deterministic logits: n
 cargo xtask build-wasm --release                       # the `threads` flavour installs a pinned nightly on first use
 pnpm install && pnpm -r build && pnpm -r typecheck && pnpm test
 pnpm --filter demo test:e2e                           # Playwright, after `pnpm -r build`
+node examples/scripts/pack.mjs && pnpm --dir examples install && pnpm --dir examples test   # examples, after the wasm and package builds
 ```
 
 The `wasm-bindgen` CLI version must match the `wasm-bindgen` crate pinned in the root `Cargo.toml`; `cargo xtask build-wasm` checks it. When bumping the crate, bump the CLI version in `.github/workflows/` too.

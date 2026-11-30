@@ -1,0 +1,12 @@
+{
+  "name": "example-cdn",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node ../shared/static-server.mjs . 4314",
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1"
+  }
+}

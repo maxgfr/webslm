@@ -260,9 +260,7 @@ fn ensure_nightly() -> Result {
     run(&mut install)
 }
 
-/// wasm-bindgen-rayon's worker script imports the bindings as `'../../..'`,
-/// a directory, which bundlers resolve through a `package.json` but Node's
-/// ES modules reject. Points it at the bindings file instead.
+/// Patches wasm-bindgen-rayon's worker script (see [`patch_worker_source`]).
 fn patch_worker_helpers(out_dir: &Path) -> Result {
     let snippets = out_dir.join("snippets");
     let entries =
@@ -280,15 +278,9 @@ fn patch_worker_helpers(out_dir: &Path) -> Result {
         }
         let source = fs::read_to_string(&helpers)
             .map_err(|e| format!("cannot read {}: {e}", helpers.display()))?;
-        let from = "import('../../..')";
-        if !source.contains(from) {
-            return Err(format!(
-                "{} no longer contains {from}; update patch_worker_helpers",
-                helpers.display()
-            ));
-        }
-        let to = format!("import('../../../{WASM_ARTIFACT}.js')");
-        fs::write(&helpers, source.replace(from, &to))
+        let patched_source = patch_worker_source(&source)
+            .map_err(|e| format!("{}: {e}; update patch_worker_source", helpers.display()))?;
+        fs::write(&helpers, patched_source)
             .map_err(|e| format!("cannot write {}: {e}", helpers.display()))?;
         patched += 1;
     }
@@ -300,6 +292,43 @@ fn patch_worker_helpers(out_dir: &Path) -> Result {
             snippets.display()
         ))
     }
+}
+
+/// How wasm-bindgen-rayon's worker script starts each pool worker.
+const WORKER_SPAWN: &str =
+    "const worker = new Worker(new URL('./workerHelpers.js', import.meta.url), {
+        type: 'module'
+      });";
+
+/// The spawn webslm does instead: `packages/webslm/src/pool.ts` registers the
+/// function, which starts webslm's own `pool-worker.js`.
+const WORKER_SPAWN_PATCHED: &str =
+    "// webslm: pool workers run webslm's pool-worker.js (see pool.ts in the
+      // webslm package): a worker script starting copies of itself cannot be
+      // built by every bundler (Turbopack hangs on it).
+      const worker = globalThis.__webslmStartPoolWorker();";
+
+/// Patches wasm-bindgen-rayon's worker script:
+///
+/// - it imports the bindings as `'../../..'`, a directory, which bundlers
+///   resolve through a `package.json` but Node's ES modules reject: point it
+///   at the bindings file instead;
+/// - it starts its pool workers as copies of itself, a worker referencing its
+///   own module, which Turbopack cannot build: call the factory webslm
+///   installs instead.
+fn patch_worker_source(source: &str) -> Result<String> {
+    // The crate ships the script with CRLF line endings.
+    let source = source.replace("\r\n", "\n");
+    let import = "import('../../..')";
+    if !source.contains(import) {
+        return Err(format!("no longer contains {import}"));
+    }
+    if !source.contains(WORKER_SPAWN) {
+        return Err("no longer starts its workers as expected".to_owned());
+    }
+    Ok(source
+        .replace(import, &format!("import('../../../{WASM_ARTIFACT}.js')"))
+        .replace(WORKER_SPAWN, WORKER_SPAWN_PATCHED))
 }
 
 #[cfg(test)]
@@ -328,6 +357,23 @@ mod tests {
         );
         assert!(parse_build_wasm(&args(&["--nope"])).is_err());
         assert!(parse_build_wasm(&args(&["--flavours", "avx"])).is_err());
+    }
+
+    #[test]
+    fn patches_the_worker_script() {
+        let source = format!(
+            "const pkg = await import('../../..');\n      {WORKER_SPAWN}\n      worker.postMessage(1);"
+        );
+        let patched = patch_worker_source(&source).unwrap();
+        assert!(patched.contains(&format!("import('../../../{WASM_ARTIFACT}.js')")));
+        // No worker script may start itself (Turbopack hangs).
+        assert!(!patched.contains("new Worker"));
+        assert!(patched.contains("const worker = globalThis.__webslmStartPoolWorker();"));
+        assert!(patched.ends_with("worker.postMessage(1);"));
+        let crlf = patch_worker_source(&source.replace('\n', "\r\n")).unwrap();
+        assert_eq!(crlf, patched);
+        assert!(patch_worker_source("import('../../..')").is_err());
+        assert!(patch_worker_source(WORKER_SPAWN).is_err());
     }
 
     #[test]

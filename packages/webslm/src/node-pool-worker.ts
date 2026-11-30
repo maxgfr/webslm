@@ -1,7 +1,7 @@
 /**
  * Entry point of the `worker_threads` workers started by
  * `node-web-worker.ts`: gives the thread the global scope of a Web Worker,
- * then runs the requested module (wasm-bindgen-rayon's worker script).
+ * then runs the requested module (`pool-worker.js`).
  */
 
 import { importNode } from "./runtime.js";

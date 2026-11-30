@@ -1,0 +1,22 @@
+{
+  "name": "example-express",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test.mjs"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "webslm": "file:../.tarballs/webslm.tgz"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

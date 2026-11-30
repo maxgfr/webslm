@@ -1,8 +1,8 @@
 /**
  * A minimal Web `Worker` for Node, on `worker_threads`, so the `threads`
- * wasm flavour can start its pool there: wasm-bindgen-rayon spawns
- * `new Worker(url, { type: "module" })` and talks to it with `postMessage`
- * and `message` events only.
+ * wasm flavour can start its pool there: `pool.ts` starts
+ * `new Worker(poolWorkerUrl, { type: "module" })` and wasm-bindgen-rayon talks
+ * to it with `postMessage` and `message` events only.
  *
  * Each worker runs `node-pool-worker.js`, which gives the thread a
  * worker-like global scope (`self`, `postMessage`, `addEventListener`) and
@@ -30,13 +30,22 @@ type MessageListener = (event: { data: unknown }) => void;
 const BOOTSTRAP = "./node-pool-worker.js";
 
 /**
+ * Where {@link BOOTSTRAP} lives. Not written as `new URL(…, import.meta.url)`:
+ * browser bundlers would try to resolve this Node-only file as an asset.
+ */
+function bootstrapUrl(): URL {
+  const base = import.meta.url;
+  return new URL(BOOTSTRAP, base);
+}
+
+/**
  * Whether pool workers can start: the compiled bootstrap script sits next to
  * this module (not the case when running from TypeScript sources).
  */
 export async function nodePoolAvailable(): Promise<boolean> {
   const fs = await importNode<{ access(path: URL): Promise<void> }>("fs/promises");
   try {
-    await fs.access(new URL(BOOTSTRAP, import.meta.url));
+    await fs.access(bootstrapUrl());
     return true;
   } catch {
     return false;
@@ -61,7 +70,7 @@ export async function installNodeWebWorker(): Promise<void> {
   scope.removeEventListener ??= () => {};
   if (typeof scope.Worker === "function") return;
   const { Worker } = await importNode<WorkerThreads>("worker_threads");
-  const bootstrap = new URL(BOOTSTRAP, import.meta.url);
+  const bootstrap = bootstrapUrl();
 
   class NodeWebWorker {
     readonly #worker: NodeWorker;

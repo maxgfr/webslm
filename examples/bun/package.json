@@ -1,0 +1,12 @@
+{
+  "name": "example-bun",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun index.ts",
+    "test": "node --test test.mjs"
+  },
+  "dependencies": {
+    "webslm": "file:../.tarballs/webslm.tgz"
+  }
+}

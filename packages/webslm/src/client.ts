@@ -5,7 +5,7 @@
 
 import { WebslmError, abortError, deserializeError, serializeError } from "./errors.js";
 import type { Request, Response } from "./protocol.js";
-import { importNode, isNode } from "./runtime.js";
+import { importingWorkerUrl, importNode, isNode, isSecurityError } from "./runtime.js";
 import type { FetchFile, LoadProgress } from "./types.js";
 
 type RequestBody = Request extends infer R ? (R extends Request ? Omit<R, "id"> : never) : never;
@@ -190,15 +190,28 @@ export class EngineClient {
 // ---------------------------------------------------------------------------
 // Channels
 
-function browserWorkerChannel(): (handlers: ChannelHandlers) => Channel {
+/** @internal The module Worker of browsers (exported for tests). */
+export function browserWorkerChannel(): (handlers: ChannelHandlers) => Channel {
   return (handlers) => {
     let worker: Worker;
+    let blobUrl: string | undefined;
     try {
-      // Bundlers recognize this exact pattern and emit the worker as its own chunk.
-      worker = new Worker(new URL("./worker.js", import.meta.url), {
-        type: "module",
-        name: "webslm",
-      });
+      try {
+        // Bundlers recognize this exact pattern and emit the worker as its own chunk.
+        worker = new Worker(new URL("./worker.js", import.meta.url), {
+          type: "module",
+          name: "webslm",
+        });
+      } catch (error) {
+        // Browsers refuse worker scripts from another origin, as when the
+        // package is imported from a CDN: start a same-origin worker that
+        // imports the script instead.
+        if (!isSecurityError(error)) throw error;
+        // Not `new URL(…, import.meta.url)`: bundlers would emit the file twice.
+        const base = import.meta.url;
+        blobUrl = importingWorkerUrl(new URL("./worker.js", base).href);
+        worker = new Worker(blobUrl, { type: "module", name: "webslm" });
+      }
     } catch (error) {
       throw new WebslmError("WORKER", `cannot start the webslm worker: ${String(error)}`, {
         cause: error,
@@ -214,7 +227,10 @@ function browserWorkerChannel(): (handlers: ChannelHandlers) => Channel {
     });
     return {
       post: (message, transfer) => worker.postMessage(message, transfer ?? []),
-      terminate: async () => worker.terminate(),
+      terminate: async () => {
+        worker.terminate();
+        if (blobUrl !== undefined) URL.revokeObjectURL(blobUrl);
+      },
     };
   };
 }
@@ -229,6 +245,11 @@ interface NodeWorker {
   unref(): void;
 }
 
+/** @internal Appended to errors of a Node worker that fails to start. */
+export const NODE_WORKER_HINT =
+  "webslm must run from its own files in node_modules: if a bundler builds it into a server bundle, " +
+  'mark it external (Next.js: `serverExternalPackages: ["webslm"]` in next.config)';
+
 async function nodeWorkerChannel(): Promise<(handlers: ChannelHandlers) => Channel> {
   const { Worker } = await importNode<{ Worker: new (url: URL) => NodeWorker }>("worker_threads");
   return (handlers) => {
@@ -239,9 +260,18 @@ async function nodeWorkerChannel(): Promise<(handlers: ChannelHandlers) => Chann
     // Idle until the first request (see `Channel.setBusy`).
     worker.unref();
     let terminated = false;
-    worker.on("message", (message) => handlers.message(message));
+    let answered = false;
+    worker.on("message", (message) => {
+      answered = true;
+      handlers.message(message);
+    });
     worker.on("error", (error) => {
-      handlers.fatal(new WebslmError("WORKER", `the webslm worker failed: ${error.message}`, { cause: error }));
+      // Failing before any answer means the worker's modules did not load,
+      // typically because a bundler copied webslm into a server bundle.
+      const hint = answered ? "" : ` (${NODE_WORKER_HINT})`;
+      handlers.fatal(
+        new WebslmError("WORKER", `the webslm worker failed: ${error.message}${hint}`, { cause: error }),
+      );
     });
     worker.on("exit", (code) => {
       if (!terminated) handlers.fatal(new WebslmError("WORKER", `the webslm worker exited with code ${code}`));

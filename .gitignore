@@ -15,6 +15,18 @@ apps/demo/public/coi-serviceworker.min.js
 apps/demo/test-results/
 apps/demo/playwright-report/
 
+# Examples: packed tarballs (examples/scripts/pack.mjs), their lockfile (the
+# tarballs change with every build) and build and test outputs
+examples/.tarballs/
+examples/pnpm-lock.yaml
+examples/*/test-results/
+examples/*/playwright-report/
+examples/nextjs/.next/
+examples/nextjs/next-env.d.ts
+examples/nextjs/tsconfig.tsbuildinfo
+# Written by `next dev`
+examples/nextjs/AGENTS.md
+
 # Local tooling
 .claude/
 .impeccable/

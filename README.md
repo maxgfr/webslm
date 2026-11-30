@@ -12,7 +12,7 @@ import { ask } from "webslm";
 console.log(await ask("Write a haiku about the sea"));
 ```
 
-This runs as is in a browser bundle, a plain Node 20+ script or Bun. The first call downloads the default model (SmolLM2 360M Instruct, about 720 MB) into a local cache (OPFS in browsers, `~/.cache/webslm` in Node); later runs load it offline. Pick another model with `ask(prompt, { model: "Qwen/Qwen3-0.6B" })`.
+This runs as is in a browser bundle, a plain Node 20+ script, Bun or Deno (guides for [Next.js, Vite, webpack, Node servers, Bun, Deno and CDNs](#frameworks-bundlers-and-runtimes)). The first call downloads the default model (SmolLM2 360M Instruct, about 720 MB) into a local cache (OPFS in browsers, `~/.cache/webslm` in Node); later runs load it offline. Pick another model with `ask(prompt, { model: "Qwen/Qwen3-0.6B" })`.
 
 No conversion step, no custom format: webslm reads `config.json`, `tokenizer.json` and `*.safetensors` from the Hub, streaming weights with HTTP Range requests.
 
@@ -141,7 +141,7 @@ Models are stored in `$WEBSLM_CACHE_DIR`, else `~/Library/Caches/webslm` on macO
 
 The first load of a Hub model in a format writes its converted (quantized) weights next to the snapshot; later loads memory-map that file instead of converting the BF16 checkpoint again (Qwen3-0.6B in Q8_0 on an Apple M5: 0.59 s to load, 0.22 s from the converted weights; writing them takes about 0.8 s once). The file has a versioned header and a CRC-32 per weight; a file of another layout or quantizer version, of another commit, or that fails a check is ignored and written again. Weights an adapter edits are never cached. `WEBSLM_QUANT_CACHE=0` turns it off; `webslm rm` removes it with the model; local checkpoint directories are left untouched.
 
-Only the files a model needs are downloaded (configs, tokenizer, chat template, safetensors weights; never ONNX, GGUF or training artifacts). Downloads resume with HTTP Range requests after an interruption and are checked against the size and the SHA-256 (LFS) or git blob hash the Hub reports. `refs/` lets a model pulled once load offline; `WEBSLM_OFFLINE=1` (or `HF_HUB_OFFLINE=1`) forbids network access: cached models load, while `search`, `info` of an uncached repository and pulls fail with `offline mode is on` instead of trying. The npm package honours the same variables in Node.
+Only the files a model needs are downloaded (configs, tokenizer, chat template, safetensors weights; never ONNX, GGUF or training artifacts). Downloads resume with HTTP Range requests after an interruption and are checked against the size and the SHA-256 (LFS) or git blob hash the Hub reports. `refs/` lets a model pulled once load offline; `WEBSLM_OFFLINE=1` (or `HF_HUB_OFFLINE=1`) forbids network access: cached models load, while `search`, `info` of an uncached repository and pulls fail with `offline mode is on` instead of trying. The npm package honours the same variables in Node. `HF_ENDPOINT` replaces `https://huggingface.co` (a mirror, or a local stand-in in tests), for the command-line tool and for the npm package in Node, Bun and Deno.
 
 `webslm search` keeps the repositories webslm can run: a supported `model_type`, plain F32, F16 or BF16 safetensors (pre-quantized MLX, GPTQ, AWQ or FP8 checkpoints are refused: webslm quantizes itself) and at most `--max-params` parameters; `--all` lists the others with the reason, and gated repositories are marked.
 
@@ -221,6 +221,22 @@ const { text } = await generateText({ model: webslm("HuggingFaceTB/SmolLM2-360M-
 ```
 
 Streaming, stop sequences, max tokens, temperature, top-p, top-k, penalties, seed, abort signals, usage, finish reasons, reasoning parts (with a thinking budget per reasoning level), JSON output constrained to its schema and forced single-tool calls are supported. See [packages/webslm](packages/webslm/README.md#ai-sdk). For a server instead, `webslm serve` speaks the OpenAI API: point the AI SDK's `@ai-sdk/openai-compatible` (or any OpenAI client) at `http://127.0.0.1:8080/v1`.
+
+## Frameworks, bundlers and runtimes
+
+Guides, each with a project in [`examples/`](examples) whose end-to-end test runs in CI with SmolLM2-135M, installing the packed npm tarballs:
+
+| Guide | Example | Covers |
+| --- | --- | --- |
+| [Next.js](docs/nextjs.md) | [`examples/nextjs`](examples/nextjs) | client component (`webslm-react`), route handler streaming from Node, AI SDK `useChat` + `streamText`; Turbopack and webpack, `next dev` and `next build` |
+| [Vite](docs/vite.md) | [`examples/vite-vanilla`](examples/vite-vanilla) | TypeScript without a framework; dev server and production build |
+| [webpack 5](docs/webpack.md) | [`examples/webpack5`](examples/webpack5) | no configuration needed; dev server and production build |
+| [Node servers](docs/node-servers.md) | [`examples/express`](examples/express), [`examples/hono`](examples/hono), [`examples/openai-client`](examples/openai-client) | server-sent events from Express and Hono; the `openai` client against `webslm serve` |
+| [Bun](docs/bun.md) | [`examples/bun`](examples/bun) | a plain script |
+| [Deno](docs/deno.md) | [`examples/deno`](examples/deno) | `npm:webslm`, no install step |
+| [CDN](docs/cdn.md) | [`examples/cdn`](examples/cdn) | a static page importing webslm from jsDelivr |
+
+In short: bundlers need no plugin (the worker and the `.wasm` files are found through `new URL(..., import.meta.url)`); Vite needs `optimizeDeps.exclude: ["webslm"]` and `worker.format: "es"`; server bundles must keep webslm external (Next.js: `serverExternalPackages: ["webslm"]`); and pages that send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` get the multithreaded CPU build, the others a single-threaded one.
 
 ## Advanced API
 
@@ -329,6 +345,7 @@ Other commands:
 pnpm build        # wasm + all packages + demo
 pnpm test         # vitest in every package (wasm smoke and Node script tests run after a build, with fixtures)
 pnpm --filter demo test:e2e   # Playwright: the built demo loads SmolLM2 from fixtures/cache
+node examples/scripts/pack.mjs && pnpm --dir examples install && pnpm --dir examples test   # the examples, one at a time
 pnpm typecheck    # tsc --noEmit in every package (run after a build)
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings

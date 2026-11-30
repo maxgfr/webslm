@@ -32,7 +32,8 @@
   "sideEffects": [
     "./dist/worker.js",
     "./dist/node-worker.js",
-    "./dist/node-pool-worker.js"
+    "./dist/node-pool-worker.js",
+    "./dist/pool-worker.js"
   ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

@@ -1,0 +1,14 @@
+# A workspace of its own, apart from the repository's (`pnpm -r` at the root
+# does not see it): each example installs the packed webslm and webslm-react
+# tarballs (`pnpm pack`, see scripts/pack.mjs), as an application installing
+# them from npm would, never workspace links. The Deno example has no
+# package.json: it imports `npm:webslm` itself.
+packages:
+  - nextjs
+  - express
+  - hono
+  - openai-client
+  - bun
+  - vite-vanilla
+  - webpack5
+  - cdn

@@ -183,6 +183,23 @@ describe("hub helpers", () => {
     );
   });
 
+  it("reads the endpoint from HF_ENDPOINT unless one is given", () => {
+    vi.stubEnv("HF_ENDPOINT", "http://127.0.0.1:4180/");
+    try {
+      expect(fileUrl("org/m", "abc", "f.json")).toBe("http://127.0.0.1:4180/org/m/resolve/abc/f.json");
+      expect(fileUrl("org/m", "abc", "f.json", "https://mirror.example")).toBe(
+        "https://mirror.example/org/m/resolve/abc/f.json",
+      );
+      expect(hubHeaders("http://127.0.0.1:4180/api/models", { token: "hf_x" })).toEqual({
+        authorization: "Bearer hf_x",
+      });
+      vi.stubEnv("HF_ENDPOINT", " ");
+      expect(fileUrl("org/m", "abc", "f.json")).toBe("https://huggingface.co/org/m/resolve/abc/f.json");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("sends the token only to the Hub's origin", () => {
     const options = { token: "hf_x" };
     expect(hubHeaders("https://huggingface.co/api/models", options)).toEqual({

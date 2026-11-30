@@ -319,7 +319,7 @@ await cacheUsage(); // { usedBytes, originUsageBytes, quotaBytes, persisted }
 
 ## Node, Bun and Deno
 
-The same API works in Node 20+ and Bun, as a plain ESM script with no bundler. The cache lives in `WEBSLM_CACHE_DIR` or `~/.cache/webslm` (`cacheDir` in the options overrides it). `WEBSLM_OFFLINE=1` (or `HF_HUB_OFFLINE=1`) forbids network access: models already in the cache load, anything else rejects with `NETWORK`. The engine runs in a `worker_threads` worker, which does not keep the process alive between calls; pass `worker: false` to run it on the calling thread. Deno 2 runs Hub models as is; for a `files` source of a few hundred megabytes, pass `worker: false` (Deno's `worker_threads` cannot copy buffers that large).
+The same API works in Node 20+ and Bun, as a plain ESM script with no bundler. The cache lives in `WEBSLM_CACHE_DIR` or `~/.cache/webslm` (`cacheDir` in the options overrides it). `WEBSLM_OFFLINE=1` (or `HF_HUB_OFFLINE=1`) forbids network access: models already in the cache load, anything else rejects with `NETWORK`. `HF_ENDPOINT` replaces `https://huggingface.co` (a mirror, or a local stand-in in tests) unless a source gives its own `hubUrl`. The engine runs in a `worker_threads` worker, which does not keep the process alive between calls; pass `worker: false` to run it on the calling thread. Deno 2 runs Hub models as is; for a `files` source of a few hundred megabytes, pass `worker: false` (Deno's `worker_threads` cannot copy buffers that large).
 
 ```ts
 import { readFile } from "node:fs/promises";
@@ -351,7 +351,7 @@ The package ships three WebAssembly builds of the engine and each worker picks t
 
 ## Bundlers
 
-The worker and the `.wasm` module are referenced with `new URL(..., import.meta.url)`, which Vite, webpack 5, Rollup and esbuild-based tools understand. With Vite, keep webslm out of dependency pre-bundling and emit ES workers:
+The workers (the engine's, and the thread pool's) and the `.wasm` modules are referenced with `new Worker(new URL(..., import.meta.url))` and `new URL(..., import.meta.url)`, which Vite, webpack 5, Turbopack, Rollup and esbuild-based tools understand. With Vite, keep webslm out of dependency pre-bundling and emit ES workers:
 
 ```ts
 // vite.config.ts
@@ -360,6 +360,8 @@ export default defineConfig({
   worker: { format: "es" },
 });
 ```
+
+Server code that imports webslm must not be bundled: webslm runs from its own files in `node_modules` (Next.js: `serverExternalPackages: ["webslm"]`). Without a bundler, a page can import it from jsDelivr (`https://cdn.jsdelivr.net/npm/webslm@0.1.0/dist/index.js`); webslm starts its workers through same-origin `blob:` workers when its files come from another origin. Guides for Next.js, Vite, webpack, Node servers, Bun, Deno and CDNs, each with a tested example: <https://github.com/maxgfr/webslm#frameworks-bundlers-and-runtimes>.
 
 ## Errors
 

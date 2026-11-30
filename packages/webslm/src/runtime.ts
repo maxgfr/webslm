@@ -15,6 +15,22 @@ export function importNode<T>(name: string): Promise<T> {
   return import(/* @vite-ignore */ /* webpackIgnore: true */ specifier) as Promise<T>;
 }
 
+/** Whether `error` is the `SecurityError` browsers throw for a cross-origin worker script. */
+export function isSecurityError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { name?: unknown }).name === "SecurityError";
+}
+
+/**
+ * A `blob:` URL (same origin as the page) of a module worker that imports
+ * `script`. Browsers refuse worker scripts from another origin, as when the
+ * package is imported from a CDN; a same-origin worker may still import them
+ * (with CORS).
+ */
+export function importingWorkerUrl(script: string): string {
+  const source = `import ${JSON.stringify(script)};\n`;
+  return URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+}
+
 /** Resolves after pending messages and events had a chance to run (a macrotask). */
 export function yieldToEventLoop(): Promise<void> {
   const setImmediate = (globalThis as { setImmediate?: (fn: () => void) => unknown })
