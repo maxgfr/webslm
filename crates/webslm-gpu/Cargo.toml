@@ -1,0 +1,30 @@
+[package]
+name = "webslm-gpu"
+description = "WebGPU backend for webslm, built on wgpu."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+webslm-core.workspace = true
+webslm-ops.workspace = true
+thiserror.workspace = true
+# On wasm32 only the browser WebGPU backend is compiled in (`webgpu` feature).
+wgpu.workspace = true
+
+# Native backends, used for local development and kernel tests.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+wgpu = { workspace = true, features = ["vulkan"] }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, features = ["dx12", "vulkan"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,36 @@
+{
+  "name": "webslm",
+  "version": "0.0.1",
+  "description": "Run small language and vision-language models in the browser from their original Hugging Face checkpoints, on WebGPU or the CPU.",
+  "license": "MIT",
+  "author": "Maxime Golfier",
+  "repository": "github:maxgfr/webslm",
+  "homepage": "https://maxgfr.github.io/webslm/",
+  "keywords": ["llm", "vlm", "webgpu", "wasm", "safetensors", "huggingface", "browser"],
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "wasm"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@webgpu/types": "^0.1.74",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

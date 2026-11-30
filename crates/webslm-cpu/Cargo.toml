@@ -1,0 +1,17 @@
+[package]
+name = "webslm-cpu"
+description = "CPU backend for webslm, using wasm SIMD128 kernels in the browser."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+webslm-core.workspace = true
+webslm-ops.workspace = true
+
+[lints]
+workspace = true

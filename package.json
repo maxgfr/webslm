@@ -1,0 +1,21 @@
+{
+  "name": "webslm-monorepo",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build:wasm": "cargo xtask build-wasm --release",
+    "build:wasm:debug": "cargo xtask build-wasm",
+    "build": "pnpm build:wasm && pnpm -r build",
+    "dev": "pnpm --filter webslm --filter webslm-react build && pnpm --filter demo dev",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "pnpm -r typecheck && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}

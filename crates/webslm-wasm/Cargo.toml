@@ -1,0 +1,22 @@
+[package]
+name = "webslm-wasm"
+description = "wasm-bindgen entry point of webslm, consumed by the `webslm` npm package."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+webslm-core.workspace = true
+serde.workspace = true
+wasm-bindgen.workspace = true
+serde-wasm-bindgen.workspace = true
+
+[lints]
+workspace = true
