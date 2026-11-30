@@ -47,7 +47,7 @@ jobs:
         run: cargo test --workspace --locked
 
   golden:
-    name: Golden tests (SmolLM2-135M)
+    name: Golden and server tests (SmolLM2-135M)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -76,6 +76,10 @@ jobs:
 
       - name: Golden tests
         run: cargo test --release --locked -p webslm-models --test golden smollm2 -- --nocapture
+
+      # Starts `webslm serve` on SmolLM2-135M and calls it over HTTP.
+      - name: Server integration tests
+        run: cargo test --release --locked -p webslm-cli --test serve
 
   web:
     name: WebAssembly + JavaScript

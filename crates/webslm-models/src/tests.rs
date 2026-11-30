@@ -749,3 +749,51 @@ fn unsupported_models_are_rejected() {
         "{err}"
     );
 }
+
+#[test]
+fn supported_model_types_are_implemented() {
+    for model_type in supported_model_types() {
+        let architecture = Architecture::from_model_type(model_type).unwrap();
+        assert!(architecture.is_implemented(), "{model_type}");
+    }
+    // Every implemented architecture is reachable from the list.
+    for architecture in Architecture::ALL {
+        let listed = supported_model_types()
+            .iter()
+            .any(|t| Architecture::from_model_type(t) == Some(*architecture));
+        assert_eq!(listed, architecture.is_implemented(), "{architecture:?}");
+    }
+    assert!(!supported_model_types().contains(&"idefics3"));
+}
+
+/// Logits of a whole prefill plus decode steps, as raw bits.
+fn forward_bits(model: &TextModel<CpuBackend>) -> Vec<u32> {
+    let tokens = [5u32, 77, 200, 13, 42, 9, 101, 3, 250, 17];
+    let mut state = model.new_state().unwrap();
+    let mut out = block_on(model.forward(&mut state, &tokens[..6], 0)).unwrap();
+    for (i, &t) in tokens.iter().enumerate().skip(6) {
+        out.extend(block_on(model.forward(&mut state, &[t], i)).unwrap());
+    }
+    out.iter().map(|v| v.to_bits()).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn outputs_do_not_depend_on_the_thread_count() {
+    for source in [llama_checkpoint(), lfm2_checkpoint()] {
+        for format in [WeightFormat::F32, WeightFormat::Q8_0, WeightFormat::Q4_0] {
+            // Models hold `Rc`s, so each pool loads its own copy.
+            let run = |threads: usize| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+                    .install(|| forward_bits(&load_text(&source, format)))
+            };
+            let single = run(1);
+            for threads in [2, 3, 8] {
+                assert_eq!(run(threads), single, "{format}, {threads} threads");
+            }
+        }
+    }
+}

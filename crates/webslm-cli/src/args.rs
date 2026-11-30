@@ -1,0 +1,359 @@
+//! Command-line arguments.
+
+use clap::{Args, Parser, Subcommand};
+use serde_json::{Map, Value};
+use webslm_core::WeightFormat;
+
+/// Run small language models from Hugging Face checkpoints, on the CPU.
+#[derive(Debug, Parser)]
+#[command(name = "webslm", version)]
+pub struct Cli {
+    /// CPU threads (default: every available core, the cgroup quota on Linux).
+    #[arg(long, global = true, env = "WEBSLM_THREADS", value_name = "N")]
+    pub threads: Option<usize>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Search Hugging Face for models webslm can run.
+    Search(SearchArgs),
+    /// Download a model into the cache.
+    Pull(PullArgs),
+    /// List cached models.
+    #[command(alias = "list")]
+    Ls,
+    /// Remove a model from the cache.
+    Rm(RmArgs),
+    /// Show a model's configuration, size and whether webslm supports it.
+    Info(InfoArgs),
+    /// Answer one prompt, streaming the text to stdout.
+    Run(RunArgs),
+    /// Chat interactively (/reset clears the history, /exit quits).
+    Chat(ChatArgs),
+    /// Serve models over an OpenAI-compatible HTTP API.
+    Serve(ServeArgs),
+}
+
+/// `webslm search`.
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    /// Words to look for in model names.
+    pub query: String,
+    /// Largest parameter count, e.g. 500M or 2B.
+    #[arg(long, default_value = "2B", value_parser = parse_count)]
+    pub max_params: u64,
+    /// Number of results.
+    #[arg(long, default_value_t = 20)]
+    pub limit: usize,
+    /// Also list models webslm cannot run, with the reason.
+    #[arg(long)]
+    pub all: bool,
+    /// Print JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `webslm pull`.
+#[derive(Debug, Args)]
+pub struct PullArgs {
+    /// Repository, `org/name` or `org/name@revision`.
+    pub repo: String,
+    /// Weight format the model will run in, used for the memory estimate.
+    #[arg(long, default_value = "q8", value_parser = parse_format)]
+    pub quant: WeightFormat,
+}
+
+/// `webslm rm`.
+#[derive(Debug, Args)]
+pub struct RmArgs {
+    /// Repository, `org/name`.
+    pub repo: String,
+}
+
+/// `webslm info`.
+#[derive(Debug, Args)]
+pub struct InfoArgs {
+    /// Repository (`org/name[@revision]`) or local directory.
+    pub repo: String,
+}
+
+/// Loading and sampling options shared by `run` and `chat`.
+#[derive(Debug, Clone, Args)]
+pub struct GenerationArgs {
+    /// System message.
+    #[arg(long)]
+    pub system: Option<String>,
+    /// Largest number of generated tokens.
+    #[arg(long, default_value_t = 1024)]
+    pub max_tokens: usize,
+    /// Sampling temperature; 0 is greedy (default: the checkpoint's
+    /// generation_config.json, else greedy).
+    #[arg(long)]
+    pub temperature: Option<f32>,
+    /// Keep only the k most likely tokens (0 disables).
+    #[arg(long)]
+    pub top_k: Option<usize>,
+    /// Nucleus sampling threshold (1 disables).
+    #[arg(long)]
+    pub top_p: Option<f32>,
+    /// Drop tokens less likely than this fraction of the best one.
+    #[arg(long)]
+    pub min_p: Option<f32>,
+    /// Penalize tokens already in the context (1 disables).
+    #[arg(long)]
+    pub repetition_penalty: Option<f32>,
+    /// Random seed, for reproducible sampling.
+    #[arg(long)]
+    pub seed: Option<u64>,
+    /// Weight format: q8, q4, f32, f16 or bf16.
+    #[arg(long, alias = "format", default_value = "q8", value_parser = parse_format)]
+    pub quant: WeightFormat,
+    /// Disable the thinking phase of reasoning models (enable_thinking=false).
+    #[arg(long)]
+    pub no_think: bool,
+    /// Extra chat template variable, `key=json`, e.g. enable_thinking=false.
+    #[arg(long = "template-arg", value_name = "KEY=JSON", value_parser = parse_template_arg)]
+    pub template_args: Vec<(String, Value)>,
+    /// Context length in tokens (default: 4096, capped by the model).
+    #[arg(long, value_name = "N")]
+    pub ctx: Option<usize>,
+}
+
+impl GenerationArgs {
+    /// Template variables from `--no-think` and `--template-arg`.
+    pub fn template_kwargs(&self) -> Map<String, Value> {
+        let mut kwargs = Map::new();
+        if self.no_think {
+            kwargs.insert("enable_thinking".to_owned(), Value::Bool(false));
+        }
+        for (key, value) in &self.template_args {
+            kwargs.insert(key.clone(), value.clone());
+        }
+        kwargs
+    }
+}
+
+/// `webslm run`.
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Repository (`org/name[@revision]`) or local directory.
+    pub repo: String,
+    /// The user message (or the text to continue with --raw).
+    pub prompt: String,
+    /// Continue the prompt as plain text, without the chat template.
+    #[arg(long)]
+    pub raw: bool,
+    #[command(flatten)]
+    pub generation: GenerationArgs,
+}
+
+/// `webslm chat`.
+#[derive(Debug, Args)]
+pub struct ChatArgs {
+    /// Repository (`org/name[@revision]`) or local directory.
+    pub repo: String,
+    #[command(flatten)]
+    pub generation: GenerationArgs,
+}
+
+/// `webslm serve`.
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// Repositories (`org/name[@revision]`) or local directories to serve
+    /// (or a comma-separated list in WEBSLM_MODELS).
+    #[arg(required = true, env = "WEBSLM_MODELS", value_delimiter = ',')]
+    pub repos: Vec<String>,
+    /// Address to listen on.
+    #[arg(long, default_value = "127.0.0.1", env = "WEBSLM_HOST")]
+    pub host: String,
+    /// Port to listen on (0 picks a free one).
+    #[arg(long, default_value_t = 8080, env = "WEBSLM_PORT")]
+    pub port: u16,
+    /// Require `Authorization: Bearer <KEY>` on /v1 routes.
+    #[arg(long, env = "WEBSLM_API_KEY", hide_env_values = true)]
+    pub api_key: Option<String>,
+    /// Weight format: q8, q4, f32, f16 or bf16.
+    #[arg(long, default_value = "q8", value_parser = parse_format)]
+    pub quant: WeightFormat,
+    /// Generations run at once per model, interleaved token by token; more
+    /// requests wait in a FIFO queue.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=256))]
+    pub max_concurrent: u32,
+    /// Context length in tokens (default: 4096, capped by the model).
+    #[arg(long, value_name = "N")]
+    pub ctx: Option<usize>,
+    /// Allow cross-origin requests from any origin (browser clients).
+    #[arg(long)]
+    pub cors: bool,
+}
+
+fn parse_format(s: &str) -> Result<WeightFormat, String> {
+    s.parse().map_err(|e| format!("{e}"))
+}
+
+fn parse_count(s: &str) -> Result<u64, String> {
+    webslm_core::hub::parse_count(s).map_err(|e| format!("{e}"))
+}
+
+fn parse_template_arg(s: &str) -> Result<(String, Value), String> {
+    let (key, json) = s
+        .split_once('=')
+        .ok_or_else(|| format!("expected key=value, got `{s}`"))?;
+    let value = serde_json::from_str(json).unwrap_or_else(|_| Value::String(json.to_owned()));
+    Ok((key.to_owned(), value))
+}
+
+/// Rewrites the development syntax of earlier versions,
+/// `webslm --model <dir> --prompt <text> [options]`, into
+/// `webslm run <dir> <text> [options]`.
+pub fn legacy_to_run(argv: Vec<String>) -> Vec<String> {
+    if !argv.iter().skip(1).any(|a| a == "--model") {
+        return argv;
+    }
+    let mut out = vec![argv[0].clone(), "run".to_owned()];
+    let mut model = None;
+    let mut prompt = None;
+    let mut rest = Vec::new();
+    let mut it = argv.into_iter().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--model" => model = it.next(),
+            "--prompt" => prompt = it.next(),
+            _ => rest.push(arg),
+        }
+    }
+    out.extend(model);
+    out.extend(prompt);
+    out.extend(rest);
+    out
+}
+
+/// Parses the arguments (exits with usage on error, like clap does).
+pub fn parse(argv: Vec<String>) -> Cli {
+    Cli::parse_from(argv)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    fn argv(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_run() {
+        let cli = Cli::try_parse_from(argv(&[
+            "webslm",
+            "run",
+            "Qwen/Qwen3-0.6B",
+            "hi",
+            "--quant",
+            "q4",
+            "--max-tokens",
+            "8",
+            "--temperature",
+            "0.7",
+            "--no-think",
+            "--template-arg",
+            "foo=1",
+            "--threads",
+            "2",
+        ]))
+        .unwrap();
+        assert_eq!(cli.threads, Some(2));
+        let Command::Run(run) = cli.command else {
+            panic!("not run")
+        };
+        assert_eq!(run.repo, "Qwen/Qwen3-0.6B");
+        assert_eq!(run.generation.quant, WeightFormat::Q4_0);
+        assert_eq!(run.generation.max_tokens, 8);
+        assert_eq!(run.generation.temperature, Some(0.7));
+        let kwargs = run.generation.template_kwargs();
+        assert_eq!(kwargs["enable_thinking"], Value::Bool(false));
+        assert_eq!(kwargs["foo"], Value::from(1));
+    }
+
+    #[test]
+    fn keeps_the_legacy_syntax() {
+        let rewritten = legacy_to_run(argv(&[
+            "webslm-cli",
+            "--model",
+            "dir",
+            "--prompt",
+            "hi",
+            "--format",
+            "f32",
+            "--raw",
+        ]));
+        assert_eq!(
+            rewritten,
+            argv(&["webslm-cli", "run", "dir", "hi", "--format", "f32", "--raw"])
+        );
+        let cli = Cli::try_parse_from(rewritten).unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("not run")
+        };
+        assert!(run.raw);
+        assert_eq!(run.generation.quant, WeightFormat::F32);
+        // Untouched otherwise.
+        assert_eq!(
+            legacy_to_run(argv(&["webslm", "ls"])),
+            argv(&["webslm", "ls"])
+        );
+    }
+
+    #[test]
+    fn parses_search_and_serve() {
+        let cli = Cli::try_parse_from(argv(&[
+            "webslm",
+            "search",
+            "qwen",
+            "--max-params",
+            "500M",
+            "--all",
+        ]))
+        .unwrap();
+        let Command::Search(search) = cli.command else {
+            panic!("not search")
+        };
+        assert_eq!(search.max_params, 500_000_000);
+        assert!(search.all);
+
+        let cli = Cli::try_parse_from(argv(&[
+            "webslm",
+            "serve",
+            "a/b",
+            "c/d",
+            "--port",
+            "0",
+            "--max-concurrent",
+            "2",
+            "--cors",
+        ]))
+        .unwrap();
+        let Command::Serve(serve) = cli.command else {
+            panic!("not serve")
+        };
+        assert_eq!(serve.repos, ["a/b", "c/d"]);
+        assert_eq!(serve.port, 0);
+        assert_eq!(serve.max_concurrent, 2);
+        assert!(serve.cors);
+        assert!(Cli::try_parse_from(argv(&["webslm", "serve"])).is_err());
+        assert!(
+            Cli::try_parse_from(argv(&["webslm", "serve", "a/b", "--max-concurrent", "0"]))
+                .is_err()
+        );
+    }
+}

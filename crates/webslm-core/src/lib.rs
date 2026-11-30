@@ -3,6 +3,8 @@
 //! This crate holds everything that does not depend on where the math runs:
 //!
 //! - [`source`]: the async [`WeightSource`] files are read from;
+//! - [`hub`]: Hugging Face Hub requests, search filtering, compatibility
+//!   checks and file selection (the host performs the HTTP);
 //! - [`safetensors`] and [`checkpoint`]: header parsing and per-tensor reads
 //!   of single-file or sharded checkpoints;
 //! - [`config`]: `config.json` and `generation_config.json`;
@@ -19,6 +21,7 @@ pub mod chat;
 pub mod checkpoint;
 pub mod config;
 pub mod error;
+pub mod hub;
 pub mod quant;
 pub mod safetensors;
 pub mod sampling;

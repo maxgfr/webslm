@@ -13,7 +13,8 @@
 //! order; norms and softmax sum sequentially. Rust never contracts `a*b+c`
 //! into an FMA, vectorization keeps per-lane order, and `exp`, `sin` and
 //! `cos` come from the pure-Rust `libm` crate, so native and wasm32 builds
-//! produce the same bits. Nothing here depends on thread count.
+//! produce the same bits. Nothing here depends on thread count: threads
+//! split outputs, never reductions.
 
 use webslm_core::quant::{BlockQ4_0, BlockQ8_0, QK, bf16_to_f32, f16_to_f32};
 use webslm_core::{HostWeight, WeightData};
@@ -97,26 +98,68 @@ fn row_to_f32(w: &HostWeight, row: usize, out: &mut [f32]) {
 /// dequantizing quantized blocks on the fly. For prefill, each weight row is
 /// expanded once into a `k`-float scratch buffer and reused for all `m`
 /// activation rows; the full f32 matrix is never materialized.
+///
+/// Weight rows are split across threads on native targets (see
+/// [`crate::parallel`]); every output is the same single dot product
+/// whatever the thread count, so the result does not depend on it.
 pub fn matmul(x: &[f32], m: usize, w: &HostWeight) -> Vec<f32> {
     let (n, k) = (w.rows, w.cols);
+    if m == 1 {
+        let mut y = vec![0f32; n];
+        crate::parallel::for_each_chunk(&mut y, 1, k, |first, out| {
+            weight_rows_times_x(x, 1, w, first, out);
+        });
+        return y;
+    }
+    // Transposed result `[n, m]`: one weight row's outputs are contiguous,
+    // so threads own disjoint ranges of weight rows.
+    let mut yt = vec![0f32; n * m];
+    crate::parallel::for_each_chunk(&mut yt, m, m * k, |first, out| {
+        weight_rows_times_x(x, m, w, first, out);
+    });
     let mut y = vec![0f32; m * n];
+    for (j, col) in yt.chunks_exact(m).enumerate() {
+        for (i, &v) in col.iter().enumerate() {
+            y[i * n + j] = v;
+        }
+    }
+    y
+}
+
+/// Computes weight rows `first..first + out.len() / m` against the `m`
+/// activation rows of `x`, writing `out[(j - first) * m + i] = x_i · w_j`.
+fn weight_rows_times_x(x: &[f32], m: usize, w: &HostWeight, first: usize, out: &mut [f32]) {
+    let k = w.cols;
+    let rows = out.len() / m;
+    let range = first..first + rows;
     let x_rows: Vec<&[f32]> = x.chunks_exact(k).collect();
     match &w.data {
         WeightData::F32(values) => {
-            for (j, wrow) in values.chunks_exact(k).enumerate() {
-                for (i, xrow) in x_rows.iter().enumerate() {
-                    y[i * n + j] = dot(xrow, wrow);
+            for (wrow, o) in values[range.start * k..range.end * k]
+                .chunks_exact(k)
+                .zip(out.chunks_exact_mut(m))
+            {
+                for (xrow, y) in x_rows.iter().zip(o) {
+                    *y = dot(xrow, wrow);
                 }
             }
         }
         WeightData::Q8_0(blocks) if m == 1 => {
-            for (j, wrow) in blocks.chunks_exact(k / QK).enumerate() {
-                y[j] = dot_q8_0(wrow, x);
+            let per_row = k / QK;
+            for (wrow, y) in blocks[range.start * per_row..range.end * per_row]
+                .chunks_exact(per_row)
+                .zip(out.iter_mut())
+            {
+                *y = dot_q8_0(wrow, x);
             }
         }
         WeightData::Q4_0(blocks) if m == 1 => {
-            for (j, wrow) in blocks.chunks_exact(k / QK).enumerate() {
-                y[j] = dot_q4_0(wrow, x);
+            let per_row = k / QK;
+            for (wrow, y) in blocks[range.start * per_row..range.end * per_row]
+                .chunks_exact(per_row)
+                .zip(out.iter_mut())
+            {
+                *y = dot_q4_0(wrow, x);
             }
         }
         WeightData::F16(bits) | WeightData::BF16(bits) if m == 1 => {
@@ -126,24 +169,26 @@ pub fn matmul(x: &[f32], m: usize, w: &HostWeight) -> Vec<f32> {
                 bf16_to_f32
             };
             let mut scratch = vec![0f32; k];
-            for (j, wrow) in bits.chunks_exact(k).enumerate() {
+            for (wrow, y) in bits[range.start * k..range.end * k]
+                .chunks_exact(k)
+                .zip(out.iter_mut())
+            {
                 for (s, &b) in scratch.iter_mut().zip(wrow) {
                     *s = to_f32(b);
                 }
-                y[j] = dot(&scratch, x);
+                *y = dot(&scratch, x);
             }
         }
         _ => {
             let mut scratch = vec![0f32; k];
-            for j in 0..n {
+            for (j, o) in range.zip(out.chunks_exact_mut(m)) {
                 row_to_f32(w, j, &mut scratch);
-                for (i, xrow) in x_rows.iter().enumerate() {
-                    y[i * n + j] = dot(xrow, &scratch);
+                for (xrow, y) in x_rows.iter().zip(o) {
+                    *y = dot(xrow, &scratch);
                 }
             }
         }
     }
-    y
 }
 
 /// `x * sigmoid(x)`.
@@ -204,6 +249,62 @@ mod tests {
                     "{format}: {} vs {expected}",
                     fused[j]
                 );
+            }
+        }
+    }
+
+    /// The single-threaded algorithm, element by element: what every thread
+    /// count must reproduce bit for bit.
+    fn serial_reference(x: &[f32], m: usize, w: &HostWeight) -> Vec<f32> {
+        let (n, k) = (w.rows, w.cols);
+        let mut y = vec![0f32; m * n];
+        let mut scratch = vec![0f32; k];
+        for j in 0..n {
+            for i in 0..m {
+                let xrow = &x[i * k..(i + 1) * k];
+                y[i * n + j] = match (&w.data, m) {
+                    (WeightData::F32(values), _) => dot(xrow, &values[j * k..(j + 1) * k]),
+                    (WeightData::Q8_0(blocks), 1) => {
+                        dot_q8_0(&blocks[j * k / QK..(j + 1) * k / QK], xrow)
+                    }
+                    (WeightData::Q4_0(blocks), 1) => {
+                        dot_q4_0(&blocks[j * k / QK..(j + 1) * k / QK], xrow)
+                    }
+                    _ => {
+                        row_to_f32(w, j, &mut scratch);
+                        dot(xrow, &scratch)
+                    }
+                };
+            }
+        }
+        y
+    }
+
+    fn bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn matmul_is_bit_identical_for_any_thread_count() {
+        use webslm_ops::conformance::random;
+        // Enough rows that the split really happens (several chunks per
+        // thread), an odd row count, and both decode and prefill.
+        let (n, k) = (1037, 256);
+        let w = random(n * k, 7, 0.5);
+        for format in WeightFormat::ALL {
+            let host = HostWeight::from_f32(n, k, &w, format).unwrap();
+            for m in [1, 2, 7] {
+                let x = random(m * k, 11 + m as u64, 1.0);
+                let expected = bits(&serial_reference(&x, m, &host));
+                for threads in [1, 2, 3, 4, 8] {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .unwrap();
+                    let got = pool.install(|| matmul(&x, m, &host));
+                    assert_eq!(bits(&got), expected, "{format}, m = {m}, {threads} threads");
+                }
             }
         }
     }

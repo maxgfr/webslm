@@ -4,7 +4,97 @@ Run small language and vision-language models in the browser, straight from thei
 
 No conversion step, no custom format: webslm reads `config.json`, `tokenizer.json` and `*.safetensors` from the Hub, streaming weights with HTTP Range requests.
 
-**Status: early development.** The Rust engine runs SmolLM2, Qwen3 and LFM2.5 natively on a scalar CPU backend, matching the `transformers` reference (golden tests); the browser API, WebGPU and SIMD kernels come next. Demo: <https://maxgfr.github.io/webslm/>.
+**Status: early development.** The Rust engine runs SmolLM2, Qwen2/Qwen3 and LFM2.5 on a multithreaded scalar CPU backend, matching the `transformers` reference (golden tests). The `webslm` command-line tool searches, downloads and runs them, and serves them over an OpenAI-compatible API. The browser API, WebGPU and SIMD kernels come next. Demo: <https://maxgfr.github.io/webslm/>.
+
+## Command-line tool
+
+`webslm` downloads models from Hugging Face by repository id, caches them, and runs them on the CPU (every available core; `--threads N` or `WEBSLM_THREADS` to override). It is a single static binary: no Python, no GPU drivers, no OpenSSL.
+
+### Install
+
+```sh
+# Homebrew (macOS and Linux)
+brew install maxgfr/tap/webslm
+
+# Prebuilt binaries: aarch64/x86_64 macOS, Linux gnu and static musl, with SHA256SUMS
+# https://github.com/maxgfr/webslm/releases
+curl -fLo webslm https://github.com/maxgfr/webslm/releases/latest/download/webslm-x86_64-unknown-linux-musl
+chmod +x webslm
+
+# Docker (linux/amd64 and linux/arm64), serving the models listed in WEBSLM_MODELS
+docker run --rm -p 8080:8080 -v webslm-cache:/cache \
+  -e WEBSLM_MODELS=HuggingFaceTB/SmolLM2-360M-Instruct ghcr.io/maxgfr/webslm
+
+# From source (Rust toolchain from rust-toolchain.toml)
+cargo install --locked --path crates/webslm-cli
+```
+
+### Usage
+
+```sh
+webslm search qwen                     # compatible models: parameters, size, estimated RAM in q8/q4
+webslm search llama --max-params 1B --all   # --all also lists unsupported repos, with the reason
+webslm info Qwen/Qwen3-0.6B            # config summary, size, supported or why not (no weights downloaded)
+webslm pull Qwen/Qwen3-0.6B            # download into the cache (resumable, verified)
+webslm pull HuggingFaceTB/SmolLM2-360M-Instruct@main
+webslm ls                              # cached models
+webslm rm Qwen/Qwen3-0.6B
+
+webslm run Qwen/Qwen3-0.6B "Explain RoPE in two sentences." --no-think
+webslm run HuggingFaceTB/SmolLM2-360M-Instruct "Write a haiku about the sea." \
+  --system "You are a poet." --max-tokens 64 --temperature 0.7 --seed 1 --quant q4
+webslm chat LiquidAI/LFM2.5-350M       # interactive; /reset clears the history, /exit quits
+webslm run ./my-checkpoint "Hello"     # a local directory works anywhere a repo id does
+```
+
+`run` streams the answer to stdout and prints load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults come from the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `q8` (default), `q4`, `f32`, `f16` or `bf16`. Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `lfm2`.
+
+### OpenAI-compatible server
+
+```sh
+webslm serve HuggingFaceTB/SmolLM2-360M-Instruct Qwen/Qwen3-0.6B \
+  [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--quant q8] [--threads N] \
+  [--max-concurrent 4] [--ctx 4096] [--cors]
+```
+
+Routes: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` (both with `stream: true` server-sent events ending with `data: [DONE]`, and `usage`), `GET /health`. Requests accept `model`, `messages`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`, `n` (1 only), `stream_options.include_usage`, and the extras `top_k`, `min_p`, `repetition_penalty` and `chat_template_kwargs` (e.g. `{"enable_thinking": false}`). Errors use the OpenAI error shape. With `--api-key` (or `WEBSLM_API_KEY`), `/v1` routes require `Authorization: Bearer <key>`; `--cors` allows browser clients from any origin. SIGINT or SIGTERM stops accepting connections and lets running requests finish.
+
+Each model runs on its own thread. Requests to a model are taken in FIFO order and up to `--max-concurrent` generations run at once, interleaved token by token; later requests wait. A client that disconnects cancels its generation. Each generation reuses the KV cache of an earlier request when it shares a prompt prefix, so a multi-turn conversation only prefills its new turn.
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "HuggingFaceTB/SmolLM2-360M-Instruct",
+  "messages": [{"role": "user", "content": "What is the capital of France?"}],
+  "max_tokens": 64, "stream": true
+}'
+```
+
+```js
+import OpenAI from "openai";
+
+const client = new OpenAI({ baseURL: "http://127.0.0.1:8080/v1", apiKey: "unused" });
+const stream = await client.chat.completions.create({
+  model: "Qwen/Qwen3-0.6B",
+  messages: [{ role: "user", content: "Name three rivers in Europe." }],
+  stream: true,
+  // webslm extension, passed through as-is by the client
+  chat_template_kwargs: { enable_thinking: false },
+});
+for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta?.content ?? "");
+```
+
+### Cache and Hugging Face tokens
+
+Models are stored in `$WEBSLM_CACHE_DIR`, else `~/Library/Caches/webslm` on macOS and `$XDG_CACHE_HOME/webslm` or `~/.cache/webslm` on Linux:
+
+```text
+<cache>/<org>/<name>/<commit sha>/      config.json, tokenizer files, chat template, *.safetensors
+<cache>/<org>/<name>/refs/<revision>    the commit a branch or tag resolved to at the last pull
+```
+
+Only the files a model needs are downloaded (configs, tokenizer, chat template, safetensors weights; never ONNX, GGUF or training artifacts). Downloads resume with HTTP Range requests after an interruption and are checked against the size and the SHA-256 (LFS) or git blob hash the Hub reports. `refs/` lets a model pulled once load offline; `WEBSLM_OFFLINE=1` (or `HF_HUB_OFFLINE=1`) forbids network access.
+
+Gated or private repositories need a Hugging Face token: `HF_TOKEN`, or the file `hf auth login` writes (`~/.cache/huggingface/token`, or `$HF_HOME/token`). The token is only sent to `huggingface.co`, never to the CDN downloads are redirected to.
 
 ## Planned models
 
@@ -19,10 +109,11 @@ packages/webslm-react  npm package: React hooks
 crates/webslm-wasm   wasm-bindgen entry point, built into packages/webslm/wasm/
 crates/webslm-models model architectures, written once against the Backend trait
 crates/webslm-gpu    WebGPU backend (wgpu + WGSL kernels)
-crates/webslm-cpu    CPU backend (wasm SIMD128, optional threads)
+crates/webslm-cpu    CPU backend (multithreaded natively; wasm SIMD128 and threads to come)
 crates/webslm-ops    Backend trait: the op set every backend implements
 crates/webslm-core   checkpoints, config.json, tokenizer, chat templates, sampling, quantization
-crates/webslm-cli    native command-line runner (development and benchmarks)
+crates/webslm-hub    native Hugging Face client: resolve, search, verified resumable downloads, cache
+crates/webslm-cli    the `webslm` command-line tool and OpenAI-compatible server
 xtask                build automation (`cargo xtask build-wasm`, `cargo xtask fixtures`)
 ```
 
@@ -50,16 +141,20 @@ cargo clippy --workspace --all-targets -- -D warnings
 ### Run a model natively
 
 ```sh
+cargo run -p webslm-cli --release -- run HuggingFaceTB/SmolLM2-135M-Instruct "Write a haiku about the sea."
 cargo xtask fixtures --download-only   # SmolLM2-135M, Qwen3-0.6B, LFM2.5-350M into fixtures/cache/ (needs uv)
-cargo run -p webslm-cli --release -- --model fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct \
-  --prompt "Write a haiku about the sea." --format q8
+cargo run -p webslm-cli --release -- run fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct "Hi" --quant f32
 ```
 
-Weights are read from the original BF16 safetensors and converted at load time (`--format q8|q4|f32|f16|bf16`).
+The earlier development syntax, `--model <dir> --prompt <text> [--format q8]`, still works and maps to `run`.
 
 ### Golden tests
 
-`cargo xtask fixtures` downloads the reference checkpoints and regenerates `fixtures/golden/*.json` with `transformers` in float32 (rendered prompt, token ids, top-20 logits, per-position argmax, a few hidden states, 32 greedy tokens). `cargo test --release -p webslm-models --test golden -- --nocapture` compares the engine against them; tests whose checkpoint is not downloaded are skipped. CI runs the SmolLM2 tests.
+`cargo xtask fixtures` downloads the reference checkpoints and regenerates `fixtures/golden/*.json` with `transformers` in float32 (rendered prompt, token ids, top-20 logits, per-position argmax, a few hidden states, 32 greedy tokens). `cargo test --release -p webslm-models --test golden -- --nocapture` compares the engine against them; tests whose checkpoint is not downloaded are skipped. CI runs the SmolLM2 tests, and the `webslm serve` integration tests (`cargo test --release -p webslm-cli --test serve`), which start a server on SmolLM2-135M and check its greedy answers against the engine.
+
+### Releases
+
+Pushing a `v*` tag matching the workspace version runs `.github/workflows/release.yml`: it builds `webslm` for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, publishes the binaries (named `webslm-<target>`) and `SHA256SUMS` on a GitHub Release, and pushes `ghcr.io/maxgfr/webslm:<version>` and `:latest` for linux/amd64 and linux/arm64. The Homebrew formula lives in [maxgfr/homebrew-tap](https://github.com/maxgfr/homebrew-tap). `docker build .` compiles the image from source.
 
 ## License
 

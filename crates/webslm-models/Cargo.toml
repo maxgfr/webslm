@@ -20,5 +20,8 @@ webslm-cpu.workspace = true
 pollster.workspace = true
 serde.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rayon.workspace = true
+
 [lints]
 workspace = true

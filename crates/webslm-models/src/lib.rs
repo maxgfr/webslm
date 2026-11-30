@@ -76,6 +76,18 @@ impl Architecture {
     pub const fn is_vision_language(self) -> bool {
         matches!(self, Self::SmolVlm)
     }
+
+    /// Whether this build can load and run checkpoints of the architecture
+    /// (known architectures may not be implemented yet).
+    pub const fn is_implemented(self) -> bool {
+        matches!(self, Self::Llama | Self::Qwen2 | Self::Qwen3 | Self::Lfm2)
+    }
+}
+
+/// The `config.json` `model_type` values this build can load and run, the
+/// single list hub search and compatibility checks filter on.
+pub fn supported_model_types() -> &'static [&'static str] {
+    &["llama", "mistral", "qwen2", "qwen3", "lfm2"]
 }
 
 #[cfg(test)]

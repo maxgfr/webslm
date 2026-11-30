@@ -1,0 +1,894 @@
+//! Hugging Face Hub logic shared by every host: repository references,
+//! search requests and their filtering, compatibility checks, memory
+//! estimates and the list of files a model needs.
+//!
+//! Nothing here performs I/O. The native CLI and the browser build the
+//! request paths below, run the HTTP requests themselves, and hand the JSON
+//! back to these functions, so both apply exactly the same rules.
+//!
+//! The list of supported architectures lives in `webslm-models`
+//! (`supported_model_types()`); it is passed in by the caller because this
+//! crate does not know about architectures.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::checkpoint::{INDEX_FILE, SINGLE_FILE};
+use crate::error::{Error, Result};
+use crate::quant::WeightFormat;
+use crate::safetensors::Dtype;
+
+/// Revision used when a reference names none.
+pub const DEFAULT_REVISION: &str = "main";
+
+/// Default largest parameter count kept by a search: 2 billion.
+pub const DEFAULT_MAX_PARAMS: u64 = 2_000_000_000;
+
+/// Small files a model may read besides its weights. Missing ones are
+/// skipped; `config.json` and `tokenizer.json` are required.
+pub const METADATA_FILES: &[&str] = &[
+    "config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "chat_template.jinja",
+    "chat_template.json",
+];
+
+/// Files a model cannot load without.
+pub const REQUIRED_FILES: &[&str] = &["config.json", "tokenizer.json"];
+
+/// A repository on the Hub, optionally pinned to a revision:
+/// `org/name`, `org/name@branch`, `org/name@<commit sha>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RepoRef {
+    /// `org/name`.
+    pub repo: String,
+    /// Branch, tag or commit; `None` means [`DEFAULT_REVISION`].
+    pub revision: Option<String>,
+}
+
+impl RepoRef {
+    /// The revision to resolve.
+    pub fn revision(&self) -> &str {
+        self.revision.as_deref().unwrap_or(DEFAULT_REVISION)
+    }
+
+    /// The `org` and `name` parts.
+    pub fn parts(&self) -> (&str, &str) {
+        self.repo.split_once('/').unwrap_or(("", &self.repo))
+    }
+}
+
+impl fmt::Display for RepoRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.revision {
+            Some(revision) => write!(f, "{}@{revision}", self.repo),
+            None => f.write_str(&self.repo),
+        }
+    }
+}
+
+/// Characters Hugging Face allows in an organization or repository name.
+fn valid_name(part: &str) -> bool {
+    !part.is_empty()
+        && part.len() <= 96
+        && part != "."
+        && part != ".."
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+impl FromStr for RepoRef {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let invalid = |reason: &str| {
+            Error::Unsupported(format!(
+                "repository `{s}`: {reason} (expected org/name or org/name@revision)"
+            ))
+        };
+        let (repo, revision) = match s.split_once('@') {
+            Some((repo, revision)) => (repo, Some(revision)),
+            None => (s, None),
+        };
+        let Some((org, name)) = repo.split_once('/') else {
+            return Err(invalid("missing the organization"));
+        };
+        if !valid_name(org) || !valid_name(name) {
+            return Err(invalid("invalid characters"));
+        }
+        if let Some(revision) = revision {
+            let ok = !revision.is_empty()
+                && revision.len() <= 256
+                && !revision.split('/').any(|p| p.is_empty() || p == "..")
+                && revision
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'));
+            if !ok {
+                return Err(invalid("invalid revision"));
+            }
+        }
+        Ok(Self {
+            repo: repo.to_owned(),
+            revision: revision.map(str::to_owned),
+        })
+    }
+}
+
+/// Whether `revision` is a full 40-character commit sha.
+pub fn is_commit_sha(revision: &str) -> bool {
+    revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Percent-encodes everything except RFC 3986 unreserved characters.
+pub fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Path and query of a model search, sorted by downloads, with the fields
+/// [`ModelInfo`] reads (`config`, `safetensors`, `gated`...).
+pub fn search_path(query: &str, limit: usize) -> String {
+    format!(
+        "/api/models?search={}&sort=downloads&direction=-1&limit={limit}\
+         &expand[]=safetensors&expand[]=config&expand[]=gated\
+         &expand[]=downloads&expand[]=pipeline_tag&expand[]=library_name",
+        percent_encode(query)
+    )
+}
+
+/// Path of the metadata of one revision, with file sizes and LFS hashes.
+pub fn model_info_path(repo: &str, revision: &str) -> String {
+    format!(
+        "/api/models/{repo}/revision/{}?blobs=true",
+        percent_encode(revision)
+    )
+}
+
+/// Path that downloads `file` at `revision` (a commit sha, ideally).
+pub fn resolve_path(repo: &str, revision: &str, file: &str) -> String {
+    let file: Vec<String> = file.split('/').map(percent_encode).collect();
+    format!(
+        "/{repo}/resolve/{}/{}",
+        percent_encode(revision),
+        file.join("/")
+    )
+}
+
+/// Whether access to a repository needs approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Gated {
+    /// Open to everyone.
+    #[default]
+    No,
+    /// Granted automatically once the user accepts the terms (needs a token).
+    Auto,
+    /// Granted by the authors (needs a token).
+    Manual,
+}
+
+impl Gated {
+    fn from_json(value: Option<&Value>) -> Self {
+        match value {
+            Some(Value::String(s)) if s == "manual" => Self::Manual,
+            Some(Value::String(_)) | Some(Value::Bool(true)) => Self::Auto,
+            _ => Self::No,
+        }
+    }
+
+    /// Whether downloading needs a token.
+    pub fn is_gated(self) -> bool {
+        self != Self::No
+    }
+}
+
+/// One file of a repository revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoFile {
+    /// Path relative to the repository root.
+    pub name: String,
+    /// Size in bytes, when the API reported it.
+    pub size: Option<u64>,
+    /// SHA-256 of the content, for files stored with Git LFS.
+    pub sha256: Option<String>,
+    /// Git blob id (SHA-1 of `blob <size>\0<content>`), for regular files.
+    pub blob_id: Option<String>,
+}
+
+/// What the Hub API says about a model, from a search hit or the metadata
+/// of one revision.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct ModelInfo {
+    /// `org/name`.
+    pub id: String,
+    /// Resolved commit (revision metadata only).
+    pub sha: Option<String>,
+    /// `config.json` `model_type`, as indexed by the Hub.
+    pub model_type: Option<String>,
+    /// `config.json` `architectures`.
+    pub architectures: Vec<String>,
+    /// Access restrictions.
+    pub gated: Gated,
+    /// Parameter count of the safetensors weights.
+    pub parameters: Option<u64>,
+    /// Parameter count per stored dtype (`"BF16"`, `"F32"`...).
+    pub parameters_by_dtype: BTreeMap<String, u64>,
+    /// Downloads over the last 30 days.
+    pub downloads: Option<u64>,
+    /// Hub task, e.g. `text-generation`.
+    pub pipeline_tag: Option<String>,
+    /// Files of the revision, when listed.
+    pub files: Option<Vec<RepoFile>>,
+}
+
+impl ModelInfo {
+    /// Reads one model object of the Hub API.
+    pub fn from_json(value: &Value) -> Result<Self> {
+        let object = value.as_object().ok_or_else(|| Error::InvalidFile {
+            file: "Hub API response".to_owned(),
+            reason: "expected a JSON object".to_owned(),
+        })?;
+        let str_field = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_owned);
+        let id = str_field("id")
+            .or_else(|| str_field("modelId"))
+            .ok_or_else(|| Error::InvalidFile {
+                file: "Hub API response".to_owned(),
+                reason: "model without an `id`".to_owned(),
+            })?;
+        let config = object.get("config").and_then(Value::as_object);
+        let model_type = config
+            .and_then(|c| c.get("model_type"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let architectures = config
+            .and_then(|c| c.get("architectures"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let safetensors = object.get("safetensors").and_then(Value::as_object);
+        let parameters_by_dtype: BTreeMap<String, u64> = safetensors
+            .and_then(|s| s.get("parameters"))
+            .and_then(Value::as_object)
+            .map(|p| {
+                p.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_u64()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let parameters = safetensors
+            .and_then(|s| s.get("total"))
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                (!parameters_by_dtype.is_empty()).then(|| parameters_by_dtype.values().sum())
+            });
+        let files = object
+            .get("siblings")
+            .and_then(Value::as_array)
+            .map(|siblings| {
+                siblings
+                    .iter()
+                    .filter_map(|s| {
+                        let name = s.get("rfilename")?.as_str()?.to_owned();
+                        let lfs = s.get("lfs");
+                        Some(RepoFile {
+                            name,
+                            size: s
+                                .get("size")
+                                .and_then(Value::as_u64)
+                                .or_else(|| lfs?.get("size")?.as_u64()),
+                            sha256: lfs
+                                .and_then(|l| l.get("sha256").or_else(|| l.get("oid")))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            blob_id: s.get("blobId").and_then(Value::as_str).map(str::to_owned),
+                        })
+                    })
+                    .collect()
+            });
+        Ok(Self {
+            id,
+            sha: str_field("sha"),
+            model_type,
+            architectures,
+            gated: Gated::from_json(object.get("gated")),
+            parameters,
+            parameters_by_dtype,
+            downloads: object.get("downloads").and_then(Value::as_u64),
+            pipeline_tag: str_field("pipeline_tag"),
+            files,
+        })
+    }
+
+    /// Reads a search response (a JSON array of models). Entries without an
+    /// id are skipped.
+    pub fn list_from_json(bytes: &[u8]) -> Result<Vec<Self>> {
+        let value: Value = serde_json::from_slice(bytes).map_err(|e| Error::InvalidFile {
+            file: "Hub search response".to_owned(),
+            reason: e.to_string(),
+        })?;
+        let array = value.as_array().ok_or_else(|| Error::InvalidFile {
+            file: "Hub search response".to_owned(),
+            reason: "expected a JSON array".to_owned(),
+        })?;
+        Ok(array
+            .iter()
+            .filter_map(|m| Self::from_json(m).ok())
+            .collect())
+    }
+
+    /// Size of the safetensors weights as stored, from the per-dtype
+    /// parameter counts.
+    pub fn weights_bytes(&self) -> Option<u64> {
+        if self.parameters_by_dtype.is_empty() {
+            return None;
+        }
+        Some(
+            self.parameters_by_dtype
+                .iter()
+                .map(|(dtype, &n)| n * dtype_bytes(dtype))
+                .sum(),
+        )
+    }
+
+    /// Whether the revision lists a file.
+    pub fn has_file(&self, name: &str) -> Option<bool> {
+        self.files
+            .as_ref()
+            .map(|files| files.iter().any(|f| f.name == name))
+    }
+}
+
+/// Bytes per value of a safetensors dtype name (unknown names count 2).
+fn dtype_bytes(dtype: &str) -> u64 {
+    match serde_json::from_value::<Dtype>(Value::String(dtype.to_owned())) {
+        Ok(Dtype::Bool | Dtype::U8 | Dtype::I8 | Dtype::F8E5M2 | Dtype::F8E4M3) => 1,
+        Ok(Dtype::I16 | Dtype::U16 | Dtype::F16 | Dtype::BF16) => 2,
+        Ok(Dtype::I64 | Dtype::U64 | Dtype::F64) => 8,
+        Ok(_) => 4,
+        Err(_) => 2,
+    }
+}
+
+/// Estimated resident memory, in bytes, of a model with `parameters`
+/// parameters loaded in `format`: the converted weights (with the embedding
+/// and output matrices kept in Q8_0 when loading in Q4_0, as the engine
+/// does) plus 10% and 64 MiB for activations, tokenizer and runtime. The
+/// KV cache comes on top and grows with the context.
+pub fn estimate_memory(parameters: u64, format: WeightFormat) -> u64 {
+    // Bytes per value times 32: Q8_0 blocks are 34 bytes per 32 values,
+    // Q4_0 blocks 18 bytes.
+    let per_32 = match format {
+        WeightFormat::F32 => 128,
+        WeightFormat::F16 | WeightFormat::BF16 => 64,
+        WeightFormat::Q8_0 => 34,
+        // Embeddings and the head (often a sixth of a small model) stay in
+        // Q8_0: count 20 bytes per 32 values on average.
+        WeightFormat::Q4_0 => 20,
+    };
+    let weights = parameters.saturating_mul(per_32) / 32;
+    weights + weights / 10 + (64 << 20)
+}
+
+/// Why a model can or cannot run with webslm.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct Compatibility {
+    /// Reasons the model cannot run; empty when it can.
+    pub problems: Vec<String>,
+    /// Things that do not block running it (e.g. gated access).
+    pub notes: Vec<String>,
+}
+
+impl Compatibility {
+    /// Whether nothing blocks the model.
+    pub fn is_supported(&self) -> bool {
+        self.problems.is_empty()
+    }
+}
+
+/// Checks the Hub metadata of a model against the architectures this build
+/// supports (`supported_model_types` from `webslm-models`) and a parameter
+/// limit. Uses only what the API returns: no file is downloaded.
+pub fn check_compatibility(
+    info: &ModelInfo,
+    supported_model_types: &[&str],
+    max_params: Option<u64>,
+) -> Compatibility {
+    let mut out = Compatibility::default();
+    match info.model_type.as_deref() {
+        None => out
+            .problems
+            .push("no config.json model_type (not a transformers checkpoint?)".to_owned()),
+        Some(t) if !supported_model_types.contains(&t) => out
+            .problems
+            .push(format!("model_type `{t}` is not supported yet")),
+        Some(_) => {}
+    }
+    let has_safetensors = info.parameters.is_some()
+        || info
+            .files
+            .as_ref()
+            .is_some_and(|f| f.iter().any(|f| f.name.ends_with(".safetensors")));
+    if !has_safetensors {
+        out.problems.push("no safetensors weights".to_owned());
+    }
+    if let (Some(n), Some(max)) = (info.parameters, max_params)
+        && n > max
+    {
+        out.problems.push(format!(
+            "{} parameters, above the {} limit",
+            format_count(n),
+            format_count(max)
+        ));
+    }
+    if let Some(files) = &info.files {
+        for required in REQUIRED_FILES {
+            if !files.iter().any(|f| f.name == *required) {
+                out.problems.push(format!("no {required}"));
+            }
+        }
+    }
+    if info.gated.is_gated() {
+        out.notes
+            .push("gated: accept the terms on huggingface.co and set HF_TOKEN".to_owned());
+    }
+    if let Some(tag) = &info.pipeline_tag
+        && !GENERATIVE_PIPELINES.contains(&tag.as_str())
+    {
+        out.notes
+            .push(format!("pipeline `{tag}`: not trained for text generation"));
+    }
+    out
+}
+
+/// Hub tasks of models that generate text.
+const GENERATIVE_PIPELINES: &[&str] =
+    &["text-generation", "text2text-generation", "conversational"];
+
+/// Options of [`filter_search`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchFilter {
+    /// Largest parameter count kept (`None`: no limit).
+    pub max_params: Option<u64>,
+    /// Keep incompatible models too (marked as such).
+    pub include_unsupported: bool,
+    /// Largest number of results.
+    pub limit: usize,
+}
+
+impl Default for SearchFilter {
+    fn default() -> Self {
+        Self {
+            max_params: Some(DEFAULT_MAX_PARAMS),
+            include_unsupported: false,
+            limit: 20,
+        }
+    }
+}
+
+/// One search result with its compatibility verdict and memory estimates.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SearchHit {
+    /// Hub metadata.
+    pub info: ModelInfo,
+    /// Whether it runs, and why not.
+    pub compatibility: Compatibility,
+    /// Size of the checkpoint's weights as stored.
+    pub weights_bytes: Option<u64>,
+    /// Estimated memory in Q8_0 ([`estimate_memory`]).
+    pub memory_q8: Option<u64>,
+    /// Estimated memory in Q4_0.
+    pub memory_q4: Option<u64>,
+}
+
+/// Turns search results into hits, keeping the order (most downloaded
+/// first) and, unless `include_unsupported`, only models webslm can run.
+pub fn filter_search(
+    models: Vec<ModelInfo>,
+    supported_model_types: &[&str],
+    filter: &SearchFilter,
+) -> Vec<SearchHit> {
+    models
+        .into_iter()
+        .map(|info| {
+            let compatibility =
+                check_compatibility(&info, supported_model_types, filter.max_params);
+            SearchHit {
+                weights_bytes: info.weights_bytes(),
+                memory_q8: info
+                    .parameters
+                    .map(|n| estimate_memory(n, WeightFormat::Q8_0)),
+                memory_q4: info
+                    .parameters
+                    .map(|n| estimate_memory(n, WeightFormat::Q4_0)),
+                compatibility,
+                info,
+            }
+        })
+        .filter(|hit| filter.include_unsupported || hit.compatibility.is_supported())
+        .take(filter.limit)
+        .collect()
+}
+
+/// The shard index of a sharded checkpoint.
+#[derive(Deserialize)]
+struct ShardIndex {
+    weight_map: BTreeMap<String, String>,
+}
+
+/// Safetensors files named by a `model.safetensors.index.json`.
+pub fn shards_from_index(index: &[u8]) -> Result<Vec<String>> {
+    let index: ShardIndex = serde_json::from_slice(index).map_err(|e| Error::InvalidFile {
+        file: INDEX_FILE.to_owned(),
+        reason: e.to_string(),
+    })?;
+    let files: BTreeSet<String> = index.weight_map.into_values().collect();
+    if files.is_empty() {
+        return Err(Error::InvalidFile {
+            file: INDEX_FILE.to_owned(),
+            reason: "weight_map is empty".to_owned(),
+        });
+    }
+    Ok(files.into_iter().collect())
+}
+
+/// What to download from a repository revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WeightFiles {
+    /// These safetensors files.
+    Files(Vec<String>),
+    /// Download [`INDEX_FILE`] first and pass it to [`shards_from_index`].
+    FromIndex,
+}
+
+/// The files a model needs among `available` (the revision's file list):
+/// the metadata files that exist and the weights, following the same order
+/// the loader uses: the shard index, else `model.safetensors`, else every
+/// top-level `*.safetensors` file. Other files (ONNX, GGUF, READMEs,
+/// training logs...) are never downloaded.
+pub fn needed_files(available: &[String]) -> Result<(Vec<String>, WeightFiles)> {
+    let has = |name: &str| available.iter().any(|f| f == name);
+    for required in REQUIRED_FILES {
+        if !has(required) {
+            return Err(Error::NotFound {
+                file: (*required).to_owned(),
+            });
+        }
+    }
+    let metadata = METADATA_FILES
+        .iter()
+        .filter(|f| has(f))
+        .map(|f| (*f).to_owned())
+        .collect();
+    let weights = if has(INDEX_FILE) {
+        WeightFiles::FromIndex
+    } else if has(SINGLE_FILE) {
+        WeightFiles::Files(vec![SINGLE_FILE.to_owned()])
+    } else {
+        let top_level: Vec<String> = available
+            .iter()
+            .filter(|f| !f.contains('/') && f.ends_with(".safetensors"))
+            .cloned()
+            .collect();
+        if top_level.is_empty() {
+            return Err(Error::NoWeights {
+                looked_for: format!("{INDEX_FILE}, {SINGLE_FILE}, *.safetensors"),
+            });
+        }
+        WeightFiles::Files(top_level)
+    };
+    Ok((metadata, weights))
+}
+
+/// Parses a parameter count such as `2B`, `500M`, `1.5b`, `360m`, `7e9` or
+/// `1000000`.
+pub fn parse_count(text: &str) -> Result<u64> {
+    let t = text.trim();
+    let (number, scale) = match t.chars().last().map(|c| c.to_ascii_lowercase()) {
+        Some('k') => (&t[..t.len() - 1], 1e3),
+        Some('m') => (&t[..t.len() - 1], 1e6),
+        Some('b' | 'g') => (&t[..t.len() - 1], 1e9),
+        Some('t') => (&t[..t.len() - 1], 1e12),
+        _ => (t, 1.0),
+    };
+    let value: f64 = number
+        .trim()
+        .parse()
+        .map_err(|_| Error::Unsupported(format!("parameter count `{text}` (e.g. 2B or 500M)")))?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(Error::Unsupported(format!("parameter count `{text}`")));
+    }
+    Ok((value * scale).round() as u64)
+}
+
+/// Formats a count with a K/M/B suffix: `134.5M`, `1.7B`.
+pub fn format_count(n: u64) -> String {
+    let n = n as f64;
+    if n >= 1e9 {
+        format!("{:.1}B", n / 1e9)
+    } else if n >= 1e6 {
+        format!("{:.1}M", n / 1e6)
+    } else if n >= 1e3 {
+        format!("{:.1}K", n / 1e3)
+    } else {
+        format!("{n}")
+    }
+}
+
+/// Formats a byte size in binary units: `256.6 MiB`, `1.4 GiB`.
+pub fn format_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const SUPPORTED: &[&str] = &["llama", "qwen3"];
+
+    #[test]
+    fn parses_repo_references() {
+        let r: RepoRef = "Qwen/Qwen3-0.6B".parse().unwrap();
+        assert_eq!(r.repo, "Qwen/Qwen3-0.6B");
+        assert_eq!(r.revision(), "main");
+        assert_eq!(r.parts(), ("Qwen", "Qwen3-0.6B"));
+        let r: RepoRef = "HuggingFaceTB/SmolLM2-135M-Instruct@refs/pr/1"
+            .parse()
+            .unwrap();
+        assert_eq!(r.revision(), "refs/pr/1");
+        assert_eq!(
+            r.to_string(),
+            "HuggingFaceTB/SmolLM2-135M-Instruct@refs/pr/1"
+        );
+        for bad in [
+            "noslash", "a/b/c", "../x", "a/..", "a/b@", "a/b@../x", "a b/c", "/x",
+        ] {
+            assert!(bad.parse::<RepoRef>().is_err(), "{bad}");
+        }
+        assert!(is_commit_sha("12fd25f77366fa6b3b4b768ec3050bf629380bac"));
+        assert!(!is_commit_sha("main"));
+    }
+
+    #[test]
+    fn builds_request_paths() {
+        assert_eq!(percent_encode("qwen 3/é"), "qwen%203%2F%C3%A9");
+        let path = search_path("smol lm", 50);
+        assert!(path.starts_with("/api/models?search=smol%20lm&sort=downloads"));
+        assert!(path.contains("limit=50"));
+        assert!(path.contains("expand[]=safetensors"));
+        assert_eq!(
+            model_info_path("Qwen/Qwen3-0.6B", "refs/pr/1"),
+            "/api/models/Qwen/Qwen3-0.6B/revision/refs%2Fpr%2F1?blobs=true"
+        );
+        assert_eq!(
+            resolve_path("a/b", "main", "sub dir/x.json"),
+            "/a/b/resolve/main/sub%20dir/x.json"
+        );
+    }
+
+    fn search_response() -> Vec<u8> {
+        json!([
+            {"id": "Qwen/Qwen3-0.6B", "gated": false, "downloads": 100,
+             "config": {"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]},
+             "safetensors": {"parameters": {"BF16": 751_632_384u64}, "total": 751_632_384u64}},
+            {"id": "Qwen/Qwen3-14B", "gated": false, "pipeline_tag": "text-generation",
+             "config": {"model_type": "qwen3"},
+             "safetensors": {"parameters": {"BF16": 14_768_307_200u64}, "total": 14_768_307_200u64}},
+            {"id": "meta-llama/Llama-3.2-1B", "gated": "manual",
+             "config": {"model_type": "llama"},
+             "safetensors": {"parameters": {"BF16": 1_235_814_400u64}}},
+            {"id": "unsloth/Qwen3-0.6B-GGUF", "config": {"model_type": "qwen3"}},
+            {"id": "google/gemma-3-1b-it", "gated": "auto",
+             "config": {"model_type": "gemma3_text"},
+             "safetensors": {"parameters": {"BF16": 999_885_952u64}}},
+            {"no_id": true}
+        ])
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn filters_search_results() {
+        let models = ModelInfo::list_from_json(&search_response()).unwrap();
+        assert_eq!(models.len(), 5);
+        assert_eq!(models[0].parameters, Some(751_632_384));
+        assert_eq!(models[0].weights_bytes(), Some(2 * 751_632_384));
+        assert_eq!(models[2].gated, Gated::Manual);
+        // `total` missing: summed from the dtype breakdown.
+        assert_eq!(models[2].parameters, Some(1_235_814_400));
+
+        let hits = filter_search(models.clone(), SUPPORTED, &SearchFilter::default());
+        let ids: Vec<&str> = hits.iter().map(|h| h.info.id.as_str()).collect();
+        assert_eq!(ids, ["Qwen/Qwen3-0.6B", "meta-llama/Llama-3.2-1B"]);
+        assert!(hits[1].compatibility.is_supported());
+        assert_eq!(hits[1].compatibility.notes.len(), 1);
+        let q8 = hits[0].memory_q8.unwrap();
+        let q4 = hits[0].memory_q4.unwrap();
+        assert!(q4 < q8 && q8 < 2 * 751_632_384, "{q4} {q8}");
+
+        let all = filter_search(
+            models,
+            SUPPORTED,
+            &SearchFilter {
+                include_unsupported: true,
+                limit: 4,
+                ..SearchFilter::default()
+            },
+        );
+        assert_eq!(all.len(), 4);
+        assert!(all[1].compatibility.problems[0].contains("above the 2.0B limit"));
+        assert_eq!(all[3].compatibility.problems, ["no safetensors weights"]);
+    }
+
+    #[test]
+    fn unknown_model_types_are_explained() {
+        let models = ModelInfo::list_from_json(&search_response()).unwrap();
+        let mut embedding = models[0].clone();
+        embedding.pipeline_tag = Some("feature-extraction".to_owned());
+        let verdict = check_compatibility(&embedding, SUPPORTED, None);
+        assert!(verdict.is_supported());
+        assert!(
+            verdict.notes[0].contains("feature-extraction"),
+            "{verdict:?}"
+        );
+        assert!(
+            check_compatibility(&models[1], SUPPORTED, None)
+                .notes
+                .is_empty()
+        );
+        let gemma = check_compatibility(&models[4], SUPPORTED, None);
+        assert_eq!(
+            gemma.problems,
+            ["model_type `gemma3_text` is not supported yet"]
+        );
+        let none = check_compatibility(&ModelInfo::default(), SUPPORTED, None);
+        assert_eq!(none.problems.len(), 2);
+    }
+
+    #[test]
+    fn reads_revision_metadata() {
+        let value = json!({
+            "id": "HuggingFaceTB/SmolLM2-135M-Instruct",
+            "sha": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+            "config": {"model_type": "llama"},
+            "siblings": [
+                {"rfilename": "config.json", "blobId": "36293b6099200eb8aeb55ae2c01bca2ba46d80d0", "size": 861},
+                {"rfilename": "model.safetensors", "blobId": "2ef7", "size": 269060552,
+                 "lfs": {"sha256": "5af571cb", "size": 269060552, "pointerSize": 134}},
+                {"rfilename": "tokenizer.json"}
+            ]
+        });
+        let info = ModelInfo::from_json(&value).unwrap();
+        assert_eq!(
+            info.sha.as_deref(),
+            Some("12fd25f77366fa6b3b4b768ec3050bf629380bac")
+        );
+        let files = info.files.as_ref().unwrap();
+        assert_eq!(files[0].size, Some(861));
+        assert_eq!(files[0].sha256, None);
+        assert_eq!(files[1].sha256.as_deref(), Some("5af571cb"));
+        assert_eq!(files[2].size, None);
+        assert_eq!(info.has_file("tokenizer.json"), Some(true));
+        // File list known: the safetensors file counts as weights.
+        assert!(check_compatibility(&info, SUPPORTED, None).is_supported());
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn selects_only_needed_files() {
+        let available = names(&[
+            ".gitattributes",
+            "README.md",
+            "config.json",
+            "generation_config.json",
+            "model.safetensors",
+            "onnx/model.safetensors",
+            "onnx/model.onnx",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "vocab.json",
+        ]);
+        let (metadata, weights) = needed_files(&available).unwrap();
+        assert_eq!(
+            metadata,
+            names(&[
+                "config.json",
+                "generation_config.json",
+                "tokenizer.json",
+                "tokenizer_config.json"
+            ])
+        );
+        assert_eq!(weights, WeightFiles::Files(names(&["model.safetensors"])));
+
+        let sharded = names(&[
+            "config.json",
+            "tokenizer.json",
+            "model.safetensors.index.json",
+            "model-00001-of-00002.safetensors",
+            "model-00002-of-00002.safetensors",
+            "consolidated.safetensors",
+        ]);
+        assert_eq!(needed_files(&sharded).unwrap().1, WeightFiles::FromIndex);
+        let index = json!({"metadata": {}, "weight_map": {
+            "a": "model-00002-of-00002.safetensors",
+            "b": "model-00001-of-00002.safetensors",
+            "c": "model-00001-of-00002.safetensors"}})
+        .to_string();
+        assert_eq!(
+            shards_from_index(index.as_bytes()).unwrap(),
+            names(&[
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors"
+            ])
+        );
+
+        let odd = names(&["config.json", "tokenizer.json", "weights.safetensors"]);
+        assert_eq!(
+            needed_files(&odd).unwrap().1,
+            WeightFiles::Files(names(&["weights.safetensors"]))
+        );
+        assert!(needed_files(&names(&["config.json", "tokenizer.json"])).is_err());
+        assert!(needed_files(&names(&["config.json", "model.safetensors"])).is_err());
+    }
+
+    #[test]
+    fn parses_and_formats_counts() {
+        assert_eq!(parse_count("2B").unwrap(), 2_000_000_000);
+        assert_eq!(parse_count("1.5b").unwrap(), 1_500_000_000);
+        assert_eq!(parse_count("360M").unwrap(), 360_000_000);
+        assert_eq!(parse_count("1000").unwrap(), 1000);
+        assert_eq!(parse_count("7e9").unwrap(), 7_000_000_000);
+        assert!(parse_count("lots").is_err());
+        assert!(parse_count("-1B").is_err());
+        assert_eq!(format_count(134_515_008), "134.5M");
+        assert_eq!(format_count(1_700_000_000), "1.7B");
+        assert_eq!(format_bytes(269_060_552), "256.6 MiB");
+        assert_eq!(format_bytes(512), "512 B");
+    }
+
+    #[test]
+    fn memory_estimates_follow_the_format() {
+        let n = 1_000_000_000;
+        assert!(estimate_memory(n, WeightFormat::Q4_0) < estimate_memory(n, WeightFormat::Q8_0));
+        assert!(estimate_memory(n, WeightFormat::Q8_0) < estimate_memory(n, WeightFormat::BF16));
+        assert!(estimate_memory(n, WeightFormat::BF16) < estimate_memory(n, WeightFormat::F32));
+        // 1B parameters in Q8_0: 1.0625 GB of weights plus overheads.
+        let q8 = estimate_memory(n, WeightFormat::Q8_0);
+        assert_eq!(q8, 1_062_500_000 + 106_250_000 + (64 << 20));
+    }
+}
