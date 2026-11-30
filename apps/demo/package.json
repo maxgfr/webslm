@@ -11,6 +11,7 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "ai": "^7.0.184",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "webslm": "workspace:^",

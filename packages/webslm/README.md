@@ -113,6 +113,57 @@ const { ask, stream, chat, status, progress, error } = useLLM(); // or useLLM("Q
 
 See [webslm-react](https://www.npmjs.com/package/webslm-react).
 
+## AI SDK
+
+`webslm/ai-sdk` is a provider for the [AI SDK](https://ai-sdk.dev) (`ai` v7, language model specification v4): `generateText`, `streamText`, `useChat` and everything else built on it run on a model in the page, with no server.
+
+```sh
+npm install webslm ai
+```
+
+```ts
+import { webslm } from "webslm/ai-sdk";
+import { generateText, streamText } from "ai";
+
+const { text, usage } = await generateText({
+  model: webslm("HuggingFaceTB/SmolLM2-360M-Instruct"),
+  prompt: "Write a haiku about the sea",
+});
+
+const result = streamText({ model: webslm("Qwen/Qwen3-0.6B"), prompt: "Is 97 prime?" });
+for await (const part of result.fullStream) {
+  if (part.type === "reasoning-delta") console.log("thinking:", part.text);
+  if (part.type === "text-delta") document.body.append(part.text);
+}
+```
+
+The model is downloaded (once, into the cache) and loaded on the first call, then kept: every `webslm(id)` with the same id and load options shares it, and calls run one after the other. Load it earlier to show progress:
+
+```ts
+const model = webslm("Qwen/Qwen3-0.6B", { quant: "q4", think: false });
+await model.load({ onProgress: (p) => console.log(p.phase, p.overallLoadedBytes, p.overallTotalBytes) });
+model.info; // ModelInfo once loaded
+await model.unload(); // or webslm.unloadAll()
+```
+
+`webslm(modelId, settings)` takes the [load options](#load-a-model-and-chat) of `loadModel` (`device`, `quant`, `revision`, `token`, `contextLength`, `worker`, `cacheDir`, `deterministic`, `onProgress`...) and call defaults: `think`, `maxTokens`, `temperature`, `topK`, `topP`, `minP`, `repetitionPenalty`, `thinkingBudget`, `templateKwargs`. `createWebslm({ loadOptions, engine })` makes a provider with its own defaults and model cache; `engine` is what loads the models (webslm's `loadModel` by default).
+
+| AI SDK | webslm |
+| ------ | ------ |
+| `maxOutputTokens`, `temperature`, `topP`, `topK`, `presencePenalty`, `frequencyPenalty`, `seed`, `stopSequences`, `abortSignal` | passed to the engine; unset `temperature` is the checkpoint's, else 0.7 |
+| `reasoning` | `"none"` turns thinking off (`enable_thinking: false`), any other level on, with a `thinkingBudget` of 128 (`minimal`), 512 (`low`) or 2048 (`medium`) tokens; reasoning comes back as reasoning parts |
+| `providerOptions.webslm` | `think`, `maxTokens`, `temperature`, `topK`, `topP`, `minP`, `repetitionPenalty`, `thinkingBudget`, `templateKwargs` for one call |
+| `usage` | prompt tokens (`cacheRead`: tokens served from the KV cache of earlier turns) and generated tokens |
+| `finishReason` | `stop` (end of turn or a stop sequence), `length` (`maxOutputTokens` or a full context), `other` (raw: `rawFinishReason`) |
+| `providerMetadata.webslm` | `backend`, `timeToFirstTokenMs`, `tokensPerSecond` |
+| `responseFormat: { type: "json", schema }` | constrained decoding (`schema`, or `json` without one), the schema also given in the system prompt; a schema with keywords the engine cannot enforce (`anyOf`, `minLength`, `format`...) falls back to any JSON object (a `compatibility` warning) |
+| `tools` with `toolChoice` forcing one function tool (`{ type: "tool" }`, or `"required"` with a single tool) | the tool's input, constrained to its schema, comes back as a tool call (`finishReason: "tool-calls"`), so `generateText` runs the tool |
+| other `tools` (`"auto"`, several tools, a schema the engine cannot enforce) | an `unsupported` warning, the model answers with text; `toolChoice: "none"` ignores them |
+
+Prompts are text: user and assistant text parts, and text documents (`file` parts whose data is text). Other files are refused. Tool calls and results of earlier turns are sent as plain text. Consecutive messages of one role are merged. A multi-turn conversation reuses the KV cache, so each call only processes the new messages.
+
+`CURATED_MODELS` (also exported by `webslm`) lists checkpoints known to run well, for a model picker; `searchModels` finds others on the Hub. `ai` and `@ai-sdk/provider` are optional peer dependencies: the main `webslm` entry does not need them. The demo's [AI SDK page](https://maxgfr.github.io/webslm/ai-sdk.html) (`apps/demo/src/ai-sdk.ts`) is a complete example.
+
 ## Advanced API
 
 The simple API above is built on `loadModel`, `Model` and `Session`, which expose every option.

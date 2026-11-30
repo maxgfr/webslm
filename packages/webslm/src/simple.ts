@@ -214,7 +214,8 @@ export type SharedStreamOptions = Omit<SharedAskOptions, "withReasoning">;
 const OPEN = "<think>";
 const CLOSE = "</think>";
 
-interface Sink {
+/** @internal Receives the answer and the reasoning of a {@link ReasoningSplitter}. */
+export interface Sink {
   text(text: string): void;
   reasoning(text: string): void;
 }
@@ -232,7 +233,7 @@ function partialTagLength(text: string, tag: string): number {
  * of text pieces. Tags split across pieces are handled; the whitespace
  * around the reasoning and at the start of the answer is dropped.
  */
-class ReasoningSplitter {
+export class ReasoningSplitter {
   readonly #sink: Sink;
   #mode: "start" | "reasoning" | "answer-start" | "answer";
   #buffer = "";
@@ -438,8 +439,8 @@ class TextStreamImpl implements TextStream {
   }
 }
 
-/** Runs async functions one at a time, in call order. */
-class Lock {
+/** @internal Runs async functions one at a time, in call order. */
+export class Lock {
   #tail: Promise<unknown> = Promise.resolve();
 
   run<T>(fn: () => Promise<T>): Promise<T> {
@@ -458,8 +459,8 @@ async function answerOf(stream: TextStream, withReasoning: boolean | undefined):
 // ---------------------------------------------------------------------------
 // Models
 
-/** How the chat template treats reasoning, probed once per model. */
-interface TemplateTraits {
+/** @internal How the chat template treats reasoning, probed once per model. */
+export interface TemplateTraits {
   /** The template reads `enable_thinking`. */
   readonly thinkingSwitch: boolean;
   /** Whether the rendered prompt ends inside an opened `<think>` block, by `think` value. */
@@ -578,26 +579,7 @@ class LLMImpl implements LLM {
 
   /** Renders a probe conversation to see how the template handles reasoning. */
   #templateTraits(): Promise<TemplateTraits> {
-    this.#traits ??= (async () => {
-      if (!this.model.info().hasChatTemplate) return NO_TRAITS;
-      const messages = [{ role: "user", content: "Hi" }];
-      try {
-        const [unset, on, off] = await Promise.all([
-          this.model.renderChat(messages),
-          this.model.renderChat(messages, { enable_thinking: true }),
-          this.model.renderChat(messages, { enable_thinking: false }),
-        ]);
-        const opens = (prompt: string) => prompt.trimEnd().endsWith(OPEN);
-        const thinkingSwitch = on !== off;
-        return {
-          thinkingSwitch,
-          opensReasoning: (think) =>
-            !thinkingSwitch || think === undefined ? opens(unset) : think ? opens(on) : opens(off),
-        };
-      } catch {
-        return NO_TRAITS;
-      }
-    })();
+    this.#traits ??= probeTemplateTraits(this.model);
     return this.#traits;
   }
 }
@@ -629,6 +611,30 @@ function templateKwargs(options: PromptOptions, thinkingSwitch: boolean): Comple
     ...(options.think !== undefined && thinkingSwitch ? { enable_thinking: options.think } : {}),
   };
   return Object.keys(kwargs).length === 0 ? {} : { templateKwargs: kwargs };
+}
+
+/** @internal Renders a probe conversation to see how a model's template handles reasoning. */
+export async function probeTemplateTraits(
+  model: Pick<Model, "info" | "renderChat">,
+): Promise<TemplateTraits> {
+  if (!model.info().hasChatTemplate) return NO_TRAITS;
+  const messages = [{ role: "user", content: "Hi" }];
+  try {
+    const [unset, on, off] = await Promise.all([
+      model.renderChat(messages),
+      model.renderChat(messages, { enable_thinking: true }),
+      model.renderChat(messages, { enable_thinking: false }),
+    ]);
+    const opens = (prompt: string) => prompt.trimEnd().endsWith(OPEN);
+    const thinkingSwitch = on !== off;
+    return {
+      thinkingSwitch,
+      opensReasoning: (think) =>
+        !thinkingSwitch || think === undefined ? opens(unset) : think ? opens(on) : opens(off),
+    };
+  } catch {
+    return NO_TRAITS;
+  }
 }
 
 function checkText(value: unknown, name: string): void {

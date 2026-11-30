@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="webslm as an AI SDK provider: generateText and streamText on a model running in the page."
+    />
+    <meta name="color-scheme" content="light dark" />
+    <title>webslm with the AI SDK</title>
+    <script>
+      window.coi = { coepCredentialless: () => false, quiet: true };
+    </script>
+    <script src="/coi-serviceworker.min.js"></script>
+  </head>
+  <body>
+    <main class="sdk">
+      <h1>webslm with the AI SDK</h1>
+      <p class="sdk-lead">
+        <code>streamText</code> and <code>generateText</code> from <code>ai</code>, on
+        <code>webslm("…")</code> from <code>webslm/ai-sdk</code>. The model runs in this page.
+        <a href="./">Back to the chat demo</a>
+      </p>
+      <form id="form" class="sdk-form">
+        <label>
+          Model
+          <select id="model" name="model"></select>
+        </label>
+        <label>
+          Prompt
+          <textarea id="prompt" name="prompt" rows="3" required>What is the capital of France? Answer in one sentence.</textarea>
+        </label>
+        <div class="sdk-row">
+          <label>
+            Temperature
+            <input id="temperature" name="temperature" type="number" min="0" max="2" step="0.1" value="0.7" />
+          </label>
+          <label>
+            Max output tokens
+            <input id="max-tokens" name="maxTokens" type="number" min="1" max="2048" value="128" />
+          </label>
+          <label class="sdk-check">
+            <input id="stream" name="stream" type="checkbox" checked />
+            Stream (<code>streamText</code>)
+          </label>
+        </div>
+        <div class="sdk-row">
+          <button id="run" type="submit">Generate</button>
+          <button id="stop" type="button" disabled>Stop</button>
+          <span id="status" role="status"></span>
+        </div>
+      </form>
+      <section class="sdk-output" aria-live="polite">
+        <details id="reasoning-box" hidden>
+          <summary>Reasoning</summary>
+          <pre id="reasoning"></pre>
+        </details>
+        <pre id="output" data-testid="output"></pre>
+        <p id="usage" class="sdk-usage" data-testid="usage"></p>
+      </section>
+    </main>
+    <script type="module" src="/src/ai-sdk.ts"></script>
+  </body>
+</html>

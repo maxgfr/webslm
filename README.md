@@ -179,6 +179,19 @@ const { ask, stream, chat, status, progress } = useLLM();
 
 `useModel` and `useChat` cover chat UIs with React state. See [packages/webslm-react](packages/webslm-react/README.md).
 
+## AI SDK
+
+`webslm/ai-sdk` plugs webslm into the [AI SDK](https://ai-sdk.dev) (`ai` v7): the model runs in the page or in Node, behind `generateText` and `streamText`.
+
+```ts
+import { webslm } from "webslm/ai-sdk";
+import { generateText } from "ai";
+
+const { text } = await generateText({ model: webslm("HuggingFaceTB/SmolLM2-360M-Instruct"), prompt: "Hello" });
+```
+
+Streaming, stop sequences, max tokens, temperature, top-p, top-k, penalties, seed, abort signals, usage, finish reasons, reasoning parts (with a thinking budget per reasoning level), JSON output constrained to its schema and forced single-tool calls are supported. See [packages/webslm](packages/webslm/README.md#ai-sdk). For a server instead, `webslm serve` speaks the OpenAI API: point the AI SDK's `@ai-sdk/openai-compatible` (or any OpenAI client) at `http://127.0.0.1:8080/v1`.
+
 ## Advanced API
 
 `load`, `ask`, `stream` and `chat` are built on `loadModel`, `Model` and `Session`, which expose every sampling option, raw completions, `model.session()` for teacher-forced `score`, `step`, logits and hidden states, and sources other than the Hub (`{ files }` held by the page, a custom `{ fetch }` store). `searchModels`, `checkModel`, `listCachedModels`, `deleteCachedModel` and `cacheUsage` cover the Hub and the cache.

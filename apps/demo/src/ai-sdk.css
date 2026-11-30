@@ -1,0 +1,93 @@
+/* The AI SDK example page. */
+
+.sdk {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 2rem 1.25rem 4rem;
+}
+
+.sdk h1 {
+  margin: 0 0 0.5rem;
+  font-size: 1.5rem;
+}
+
+.sdk-lead {
+  margin: 0 0 1.5rem;
+  color: var(--muted);
+}
+
+.sdk-form {
+  display: grid;
+  gap: 0.875rem;
+}
+
+.sdk-form label {
+  display: grid;
+  gap: 0.25rem;
+  font-weight: 500;
+}
+
+.sdk-form select,
+.sdk-form textarea,
+.sdk-form input[type="number"] {
+  font: inherit;
+  padding: 0.5rem 0.625rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--raised);
+  color: inherit;
+}
+
+.sdk-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem;
+}
+
+.sdk-form .sdk-check {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 400;
+}
+
+.sdk-form button {
+  font: inherit;
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--raised);
+  color: inherit;
+  cursor: pointer;
+}
+
+.sdk-form button[type="submit"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.sdk-form button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.sdk-output {
+  margin-top: 1.5rem;
+}
+
+.sdk-output pre {
+  margin: 0.5rem 0 0;
+  white-space: pre-wrap;
+  font: inherit;
+}
+
+.sdk-output details pre {
+  color: var(--muted);
+}
+
+.sdk-usage {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
