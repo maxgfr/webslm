@@ -1,6 +1,16 @@
 /**
- * webslm: small language and vision-language models in the browser, straight
- * from their original Hugging Face checkpoints, on WebGPU or the CPU.
+ * webslm: small language models in the browser and in Node, straight from
+ * their original Hugging Face checkpoints.
+ *
+ * ```ts
+ * import { ask } from "webslm";
+ *
+ * console.log(await ask("Write a haiku about the sea"));
+ * ```
+ *
+ * The simple API is {@link load}, {@link ask}, {@link stream} and
+ * {@link LLM.chat}; {@link loadModel}, {@link Model} and {@link Session} are
+ * the advanced layer it is built on.
  *
  * @packageDocumentation
  */
@@ -9,25 +19,86 @@ import type { SafetensorsHeader } from "./safetensors.js";
 import { loadWasm } from "./wasm.js";
 
 export {
+  ask,
+  DEFAULT_MAX_TOKENS,
+  DEFAULT_MODEL,
+  DEFAULT_TEMPERATURE,
+  load,
+  splitReasoning,
+  stream,
+  unloadAll,
+  type Answer,
+  type AskOptions,
+  type Chat,
+  type ChatOptions,
+  type ChatTurnOptions,
+  type LLM,
+  type PromptOptions,
+  type SharedAskOptions,
+  type SharedStreamOptions,
+  type TextStream,
+} from "./simple.js";
+export {
   detectCapabilities,
   getWebGpuAdapterSummary,
   type Capabilities,
   type CapabilityEnvironment,
+  type GpuAdapterLike,
+  type GpuLike,
   type WebGpuAdapterSummary,
 } from "./capabilities.js";
 export {
   loadModel,
+  Model,
   MODEL_FAMILIES,
-  type ChatMessage,
-  type Device,
-  type GenerateOptions,
-  type LoadModelOptions,
-  type LoadProgress,
-  type Model,
+  Session,
   type ModelFamily,
 } from "./models.js";
+export type {
+  ChatMessage,
+  ChatStream,
+  CompletionOptions,
+  Device,
+  FetchFile,
+  FileData,
+  FinishReason,
+  GenerateOptions,
+  GenerationConfig,
+  GenerationResult,
+  LoadedFile,
+  LoadModelOptions,
+  LoadProgress,
+  ModelInfo,
+  ModelSource,
+  Quant,
+  ScoreOptions,
+  ScoreOutput,
+  StepOptions,
+} from "./types.js";
+export { WebslmError, type WebslmErrorCode } from "./errors.js";
+export {
+  checkModel,
+  DEFAULT_HUB_URL,
+  formatParams,
+  searchModels,
+  SUPPORTED_MODEL_TYPES,
+  type CheckModelOptions,
+  type HubModel,
+  type HubOptions,
+  type ModelCheck,
+  type SearchModelsOptions,
+} from "./hub.js";
+export {
+  cacheUsage,
+  deleteCachedModel,
+  listCachedModels,
+  type CacheOptions,
+  type CachedModel,
+  type CachedRevision,
+  type CacheUsage,
+} from "./cache-management.js";
 export type { Dtype, SafetensorsHeader, TensorInfo } from "./safetensors.js";
-export { loadWasm, type WasmSource } from "./wasm.js";
+export { loadWasm, type WasmExports, type WasmSource } from "./wasm.js";
 
 /** Version of the Rust engine, read from the WebAssembly module. */
 export async function version(): Promise<string> {

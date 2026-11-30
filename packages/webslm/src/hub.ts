@@ -1,0 +1,474 @@
+/**
+ * Hugging Face Hub client: revision lookup, file URLs, model search and
+ * compatibility checks. Everything here is plain `fetch`; no weights are
+ * downloaded by the search and check helpers.
+ */
+
+import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
+
+/** Default Hub endpoint. */
+export const DEFAULT_HUB_URL = "https://huggingface.co";
+
+/**
+ * `model_type` values (from `config.json`) of the architectures this release
+ * runs. Kept in sync with the engine's `supportedModelTypes()` by a test.
+ */
+export const SUPPORTED_MODEL_TYPES: readonly string[] = ["llama", "mistral", "qwen2", "qwen3", "lfm2"];
+
+/** Files read besides the weights, when the repository has them. */
+export const CHECKPOINT_SIDE_FILES: readonly string[] = [
+  "config.json",
+  "generation_config.json",
+  "tokenizer.json",
+  "tokenizer_config.json",
+  "special_tokens_map.json",
+  "chat_template.jinja",
+  "chat_template.json",
+];
+
+export const SAFETENSORS_INDEX = "model.safetensors.index.json";
+export const SAFETENSORS_SINGLE = "model.safetensors";
+
+/** Options shared by the Hub helpers. */
+export interface HubOptions {
+  /** Hub endpoint (mirrors, self-hosting). Defaults to `https://huggingface.co`. */
+  readonly hubUrl?: string;
+  /** Access token for gated or private repositories. Only sent to `hubUrl`. */
+  readonly token?: string;
+  readonly signal?: AbortSignal;
+  /** `fetch` implementation (defaults to the global one). */
+  readonly fetch?: typeof fetch;
+}
+
+/** A file of a repository revision. */
+export interface HubFile {
+  readonly name: string;
+  readonly size?: number;
+  /** SHA-256 of LFS files (weights), as published by the Hub. */
+  readonly lfsSha256?: string;
+}
+
+/** A resolved repository revision. */
+export interface RevisionInfo {
+  readonly repo: string;
+  /** Commit sha. */
+  readonly sha: string;
+  readonly files: readonly HubFile[];
+  readonly gated: false | "auto" | "manual";
+}
+
+export function hubBase(hubUrl?: string): string {
+  return (hubUrl ?? DEFAULT_HUB_URL).replace(/\/+$/, "");
+}
+
+function encodePath(path: string): string {
+  return path.split("/").map(encodeURIComponent).join("/");
+}
+
+/** URL of a file at a revision. */
+export function fileUrl(repo: string, revision: string, file: string, hubUrl?: string): string {
+  return `${hubBase(hubUrl)}/${repo}/resolve/${encodeURIComponent(revision)}/${encodePath(file)}`;
+}
+
+/** Request headers, with the token only for requests to the Hub itself. */
+export function hubHeaders(url: string, options: HubOptions, extra?: Record<string, string>) {
+  const headers: Record<string, string> = { ...extra };
+  if (options.token !== undefined && options.token !== "") {
+    const hub = new URL(hubBase(options.hubUrl));
+    if (new URL(url).origin === hub.origin) headers.authorization = `Bearer ${options.token}`;
+  }
+  return headers;
+}
+
+/** Fetches `url`, mapping failures to {@link WebslmError}s. */
+export async function hubFetch(
+  url: string,
+  options: HubOptions,
+  init: { headers?: Record<string, string> } = {},
+  what = url,
+): Promise<Response> {
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+  if (isAborted(options.signal)) throw abortError(options.signal);
+  let response: Response;
+  try {
+    const requestInit: RequestInit = { headers: hubHeaders(url, options, init.headers) };
+    if (options.signal !== undefined) requestInit.signal = options.signal;
+    response = await fetchImpl(url, requestInit);
+  } catch (error) {
+    if (isAborted(options.signal)) throw abortError(options.signal);
+    throw toWebslmError(error, "NETWORK");
+  }
+  if (!response.ok) throw await httpError(response, what);
+  return response;
+}
+
+async function httpError(response: Response, what: string): Promise<WebslmError> {
+  let detail = "";
+  try {
+    const body = (await response.json()) as { error?: unknown };
+    if (typeof body.error === "string") detail = `: ${body.error}`;
+  } catch {
+    // Not JSON.
+  }
+  const { status } = response;
+  if (status === 401 || status === 403) {
+    return new WebslmError(
+      "UNAUTHORIZED",
+      `${what} needs authorization (HTTP ${status}${detail}); the repository may be gated or private: accept its terms on the Hub and pass a token`,
+    );
+  }
+  if (status === 404) return new WebslmError("NOT_FOUND", `${what} was not found (HTTP 404${detail})`);
+  return new WebslmError("NETWORK", `${what} failed with HTTP ${status}${detail}`);
+}
+
+interface RevisionResponse {
+  sha?: unknown;
+  gated?: unknown;
+  siblings?: { rfilename?: unknown; size?: unknown; lfs?: { sha256?: unknown } }[];
+}
+
+/** Resolves `revision` (branch, tag or sha) of `repo` and lists its files with sizes. */
+export async function fetchRevision(
+  repo: string,
+  revision: string,
+  options: HubOptions = {},
+): Promise<RevisionInfo> {
+  const url = `${hubBase(options.hubUrl)}/api/models/${repo}/revision/${encodeURIComponent(revision)}?blobs=true`;
+  const response = await hubFetch(url, options, {}, `${repo}@${revision}`);
+  const body = (await response.json()) as RevisionResponse;
+  if (typeof body.sha !== "string") {
+    throw new WebslmError("NETWORK", `unexpected Hub response for ${repo}@${revision}: no sha`);
+  }
+  const files: HubFile[] = [];
+  for (const sibling of body.siblings ?? []) {
+    if (typeof sibling.rfilename !== "string") continue;
+    const file: { name: string; size?: number; lfsSha256?: string } = { name: sibling.rfilename };
+    if (typeof sibling.size === "number") file.size = sibling.size;
+    if (typeof sibling.lfs?.sha256 === "string") file.lfsSha256 = sibling.lfs.sha256;
+    files.push(file);
+  }
+  return { repo, sha: body.sha, files, gated: parseGated(body.gated) };
+}
+
+function parseGated(value: unknown): false | "auto" | "manual" {
+  return value === "auto" || value === "manual" ? value : false;
+}
+
+/**
+ * Picks the files to download: the side files the repository has, plus the
+ * weights (the shards named by the index, `model.safetensors`, or every
+ * top-level `*.safetensors`). `index` is the parsed index when there is one.
+ */
+export function selectCheckpointFiles(
+  names: readonly string[],
+  index?: { weight_map?: Record<string, string> },
+): { side: string[]; weights: string[]; index?: string } {
+  const present = new Set(names);
+  const side = CHECKPOINT_SIDE_FILES.filter((f) => present.has(f));
+  if (present.has(SAFETENSORS_INDEX) && index !== undefined) {
+    const weights = [...new Set(Object.values(index.weight_map ?? {}))].sort();
+    return { side, weights, index: SAFETENSORS_INDEX };
+  }
+  if (present.has(SAFETENSORS_SINGLE)) return { side, weights: [SAFETENSORS_SINGLE] };
+  const weights = names.filter((n) => !n.includes("/") && n.endsWith(".safetensors")).sort();
+  return { side, weights };
+}
+
+// ---------------------------------------------------------------------------
+// Search
+
+/** A repository returned by {@link searchModels}. */
+export interface HubModel {
+  readonly repo: string;
+  /** `model_type` from the repository's config, when published. */
+  readonly modelType?: string;
+  readonly architectures?: readonly string[];
+  /** Parameter count from the safetensors metadata. */
+  readonly params?: number;
+  /** Size of the safetensors weights in bytes. */
+  readonly sizeBytes?: number;
+  /** Approximate engine memory for the weights, per quant. */
+  readonly estimatedMemoryBytes?: { readonly q8: number; readonly q4: number; readonly f32: number };
+  /** Whether a token with accepted terms is needed to download it. */
+  readonly gated: false | "auto" | "manual";
+  /** Whether webslm can run it (architecture supported, safetensors weights, under `maxParams`). */
+  readonly supported: boolean;
+  /** Why it is not supported. */
+  readonly reason?: string;
+  readonly downloads?: number;
+  readonly pipelineTag?: string;
+}
+
+export interface SearchModelsOptions extends HubOptions {
+  /** Largest parameter count considered runnable (default 2e9). */
+  readonly maxParams?: number;
+  /** Repositories requested from the Hub (default 20). */
+  readonly limit?: number;
+  /** Drop unsupported repositories from the result (default `false`). */
+  readonly supportedOnly?: boolean;
+}
+
+interface SearchEntry {
+  id?: unknown;
+  gated?: unknown;
+  downloads?: unknown;
+  pipeline_tag?: unknown;
+  config?: { model_type?: unknown; architectures?: unknown };
+  safetensors?: { total?: unknown; parameters?: Record<string, unknown> };
+}
+
+const DTYPE_BYTES: Readonly<Record<string, number>> = {
+  F64: 8,
+  I64: 8,
+  U64: 8,
+  F32: 4,
+  I32: 4,
+  U32: 4,
+  F16: 2,
+  BF16: 2,
+  I16: 2,
+  U16: 2,
+  F8_E4M3: 1,
+  F8_E5M2: 1,
+  I8: 1,
+  U8: 1,
+  BOOL: 1,
+};
+
+/** Bytes of a tensor collection given its parameter count per dtype. */
+export function bytesForParams(paramsByDtype: Readonly<Record<string, number>>): number {
+  let total = 0;
+  for (const [dtype, count] of Object.entries(paramsByDtype)) total += count * (DTYPE_BYTES[dtype] ?? 2);
+  return total;
+}
+
+/** Weight memory once loaded: Q8_0 stores 34 bytes per 32 values, Q4_0 18. */
+export function estimateMemory(params: number): { q8: number; q4: number; f32: number } {
+  return {
+    q8: Math.ceil((params * 34) / 32),
+    q4: Math.ceil((params * 18) / 32),
+    f32: params * 4,
+  };
+}
+
+/** Why a model type cannot run, or `undefined` when it can. */
+export function unsupportedReason(modelType: string | undefined): string | undefined {
+  if (modelType === undefined) return "no config.json model_type published";
+  if (SUPPORTED_MODEL_TYPES.includes(modelType)) return undefined;
+  return `architecture "${modelType}" is not supported yet`;
+}
+
+/**
+ * Searches the Hub for models matching `query`, most downloaded first, and
+ * tells for each whether webslm can run it. No weights are downloaded.
+ */
+export async function searchModels(
+  query: string,
+  options: SearchModelsOptions = {},
+): Promise<HubModel[]> {
+  const maxParams = options.maxParams ?? 2e9;
+  const limit = Math.max(1, Math.min(options.limit ?? 20, 100));
+  const params = new URLSearchParams({ search: query.trim(), sort: "downloads", limit: String(limit) });
+  for (const field of ["safetensors", "config", "gated", "downloads", "pipeline_tag"]) {
+    params.append("expand[]", field);
+  }
+  const url = `${hubBase(options.hubUrl)}/api/models?${params.toString()}`;
+  const response = await hubFetch(url, options, {}, `search "${query}"`);
+  const body = (await response.json()) as unknown;
+  if (!Array.isArray(body)) throw new WebslmError("NETWORK", "unexpected Hub search response");
+  const models = (body as SearchEntry[]).flatMap((entry) => {
+    const model = toHubModel(entry, maxParams);
+    return model === undefined ? [] : [model];
+  });
+  return options.supportedOnly === true ? models.filter((m) => m.supported) : models;
+}
+
+function toHubModel(entry: SearchEntry, maxParams: number): HubModel | undefined {
+  if (typeof entry.id !== "string") return undefined;
+  const modelType =
+    typeof entry.config?.model_type === "string" ? entry.config.model_type : undefined;
+  const architectures = Array.isArray(entry.config?.architectures)
+    ? entry.config.architectures.filter((a): a is string => typeof a === "string")
+    : undefined;
+  const byDtype: Record<string, number> = {};
+  for (const [dtype, count] of Object.entries(entry.safetensors?.parameters ?? {})) {
+    if (typeof count === "number") byDtype[dtype] = count;
+  }
+  const total = entry.safetensors?.total;
+  const params = typeof total === "number" ? total : undefined;
+  let reason = unsupportedReason(modelType);
+  if (reason === undefined && params === undefined) reason = "no safetensors weights";
+  if (reason === undefined && params !== undefined && params > maxParams) {
+    reason = `${formatParams(params)} parameters exceed the ${formatParams(maxParams)} limit`;
+  }
+  const model: {
+    -readonly [K in keyof HubModel]: HubModel[K];
+  } = {
+    repo: entry.id,
+    gated: parseGated(entry.gated),
+    supported: reason === undefined,
+  };
+  if (modelType !== undefined) model.modelType = modelType;
+  if (architectures !== undefined) model.architectures = architectures;
+  if (params !== undefined) {
+    model.params = params;
+    model.sizeBytes = bytesForParams(byDtype);
+    model.estimatedMemoryBytes = estimateMemory(params);
+  }
+  if (reason !== undefined) model.reason = reason;
+  if (typeof entry.downloads === "number") model.downloads = entry.downloads;
+  if (typeof entry.pipeline_tag === "string") model.pipelineTag = entry.pipeline_tag;
+  return model;
+}
+
+/** `1.5B`, `360M`, `135M`. */
+export function formatParams(params: number): string {
+  if (params >= 1e9) return `${+(params / 1e9).toFixed(params >= 1e10 ? 0 : 1)}B`;
+  if (params >= 1e6) return `${Math.round(params / 1e6)}M`;
+  if (params >= 1e3) return `${Math.round(params / 1e3)}K`;
+  return String(params);
+}
+
+// ---------------------------------------------------------------------------
+// Compatibility check
+
+/** Result of {@link checkModel}. */
+export interface ModelCheck {
+  readonly repo: string;
+  readonly revision: string;
+  /** Commit sha the revision resolved to. */
+  readonly sha: string;
+  readonly supported: boolean;
+  /** Everything that prevents loading (empty when supported). */
+  readonly reasons: readonly string[];
+  readonly modelType?: string;
+  readonly gated: false | "auto" | "manual";
+  readonly hasTokenizer: boolean;
+  readonly hasChatTemplate: boolean;
+  /** Safetensors files holding the weights. */
+  readonly weightFiles: readonly string[];
+  /** Every file a load downloads. */
+  readonly files: readonly string[];
+  /** Parameter count, from the safetensors headers. */
+  readonly params: number;
+  /** Parameters per dtype. */
+  readonly dtypes: Readonly<Record<string, number>>;
+  /** Bytes to download. */
+  readonly sizeBytes: number;
+  readonly estimatedMemoryBytes: { readonly q8: number; readonly q4: number; readonly f32: number };
+}
+
+export interface CheckModelOptions extends HubOptions {
+  /** Defaults to `"main"`. */
+  readonly revision?: string;
+}
+
+/** A parsed safetensors header: tensor name to dtype and shape. */
+export type HeaderTensors = Record<string, { dtype: string; shape: number[] }>;
+
+/** Reads a safetensors header with two Range requests. */
+export async function fetchSafetensorsHeader(url: string, options: HubOptions): Promise<HeaderTensors> {
+  const prefix = new Uint8Array(
+    await (await hubFetch(url, options, { headers: { range: "bytes=0-7" } })).arrayBuffer(),
+  );
+  if (prefix.length < 8) throw new WebslmError("INVALID_CHECKPOINT", `${url}: truncated safetensors header`);
+  const length = Number(new DataView(prefix.buffer, prefix.byteOffset, 8).getBigUint64(0, true));
+  if (length > 100 * 1024 * 1024) {
+    throw new WebslmError("INVALID_CHECKPOINT", `${url}: safetensors header of ${length} bytes`);
+  }
+  const response = await hubFetch(url, options, { headers: { range: `bytes=8-${8 + length - 1}` } });
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  // A server that ignores Range sends the whole file.
+  const json = bytes.length === length ? bytes : bytes.subarray(8, 8 + length);
+  const parsed = JSON.parse(new TextDecoder().decode(json)) as Record<string, unknown>;
+  const tensors: HeaderTensors = {};
+  for (const [name, info] of Object.entries(parsed)) {
+    if (name === "__metadata__") continue;
+    const { dtype, shape } = info as { dtype?: unknown; shape?: unknown };
+    if (typeof dtype === "string" && Array.isArray(shape)) {
+      tensors[name] = { dtype, shape: shape.map(Number) };
+    }
+  }
+  return tensors;
+}
+
+async function fetchJson(url: string, options: HubOptions): Promise<unknown> {
+  return (await hubFetch(url, options)).json();
+}
+
+/**
+ * Checks that webslm can run `repo` without downloading weights: config,
+ * tokenizer and chat template present, safetensors headers read by Range.
+ */
+export async function checkModel(repo: string, options: CheckModelOptions = {}): Promise<ModelCheck> {
+  const revision = options.revision ?? "main";
+  const info = await fetchRevision(repo, revision, options);
+  const names = info.files.map((f) => f.name);
+  const reasons: string[] = [];
+  const url = (file: string) => fileUrl(repo, info.sha, file, options.hubUrl);
+
+  let modelType: string | undefined;
+  if (names.includes("config.json")) {
+    const config = (await fetchJson(url("config.json"), options)) as { model_type?: unknown };
+    modelType = typeof config.model_type === "string" ? config.model_type : undefined;
+    const reason = unsupportedReason(modelType);
+    if (reason !== undefined) reasons.push(reason);
+  } else {
+    reasons.push("no config.json");
+  }
+
+  const hasTokenizer = names.includes("tokenizer.json");
+  if (!hasTokenizer) reasons.push("no tokenizer.json (only fast tokenizers are supported)");
+
+  let hasChatTemplate = names.includes("chat_template.jinja") || names.includes("chat_template.json");
+  if (!hasChatTemplate && names.includes("tokenizer_config.json")) {
+    const config = (await fetchJson(url("tokenizer_config.json"), options)) as {
+      chat_template?: unknown;
+    };
+    hasChatTemplate = config.chat_template !== undefined && config.chat_template !== null;
+  }
+
+  let index: { weight_map?: Record<string, string> } | undefined;
+  if (names.includes(SAFETENSORS_INDEX)) {
+    index = (await fetchJson(url(SAFETENSORS_INDEX), options)) as typeof index;
+  }
+  const selected = selectCheckpointFiles(names, index);
+  if (selected.weights.length === 0) reasons.push("no safetensors weights");
+
+  const dtypes: Record<string, number> = {};
+  let params = 0;
+  let hasEmbeddings = false;
+  for (const file of selected.weights) {
+    const tensors = await fetchSafetensorsHeader(url(file), options);
+    for (const [name, tensor] of Object.entries(tensors)) {
+      const count = tensor.shape.reduce((n, d) => n * d, 1);
+      params += count;
+      dtypes[tensor.dtype] = (dtypes[tensor.dtype] ?? 0) + count;
+      if (name === "model.embed_tokens.weight") hasEmbeddings = true;
+    }
+  }
+  if (selected.weights.length > 0 && !hasEmbeddings) {
+    reasons.push("unexpected weight layout (no model.embed_tokens.weight)");
+  }
+
+  const files = [...selected.side, ...(selected.index ? [selected.index] : []), ...selected.weights];
+  const sizes = new Map(info.files.map((f) => [f.name, f.size ?? 0]));
+  const check: { -readonly [K in keyof ModelCheck]: ModelCheck[K] } = {
+    repo,
+    revision,
+    sha: info.sha,
+    supported: reasons.length === 0,
+    reasons,
+    gated: info.gated,
+    hasTokenizer,
+    hasChatTemplate,
+    weightFiles: selected.weights,
+    files,
+    params,
+    dtypes,
+    sizeBytes: files.reduce((n, f) => n + (sizes.get(f) ?? 0), 0),
+    estimatedMemoryBytes: estimateMemory(params),
+  };
+  if (modelType !== undefined) check.modelType = modelType;
+  return check;
+}

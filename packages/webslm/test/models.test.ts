@@ -3,10 +3,22 @@ import { describe, expect, it } from "vitest";
 import { loadModel, MODEL_FAMILIES } from "../src/models.js";
 
 describe("loadModel", () => {
-  it("rejects until the engine lands", async () => {
-    await expect(loadModel("HuggingFaceTB/SmolLM2-135M-Instruct")).rejects.toThrow(
-      /not implemented/,
-    );
+  it("refuses WebGPU until the backend lands, before starting anything", async () => {
+    await expect(
+      loadModel("HuggingFaceTB/SmolLM2-135M-Instruct", { device: "webgpu" }),
+    ).rejects.toMatchObject({ code: "UNSUPPORTED_DEVICE" });
+  });
+
+  it("validates its arguments", async () => {
+    await expect(loadModel("org/m", { quant: "q3" as "q8" })).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+    });
+    await expect(loadModel({ files: {} })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(loadModel("org/m", { signal: controller.signal })).rejects.toMatchObject({
+      code: "ABORTED",
+    });
   });
 });
 

@@ -1,12 +1,27 @@
 {
   "name": "webslm-react",
-  "version": "0.0.1",
-  "description": "React hooks for webslm: run small language and vision-language models in the browser.",
+  "version": "0.1.0",
+  "description": "React hooks for webslm: load small language models in the browser, chat with them and search the Hugging Face Hub.",
   "license": "MIT",
   "author": "Maxime Golfier",
-  "repository": "github:maxgfr/webslm",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/maxgfr/webslm.git",
+    "directory": "packages/webslm-react"
+  },
   "homepage": "https://maxgfr.github.io/webslm/",
-  "keywords": ["react", "hooks", "llm", "vlm", "webgpu", "wasm"],
+  "bugs": "https://github.com/maxgfr/webslm/issues",
+  "keywords": [
+    "react",
+    "hooks",
+    "llm",
+    "slm",
+    "wasm",
+    "huggingface",
+    "language-model",
+    "chat",
+    "webassembly"
+  ],
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -22,15 +37,13 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },
-  "dependencies": {
-    "webslm": "workspace:^"
-  },
   "peerDependencies": {
-    "react": ">=18"
+    "react": ">=18",
+    "webslm": "^0.1.0"
   },
   "devDependencies": {
     "@testing-library/dom": "^10.4.2",
@@ -42,6 +55,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "webslm": "workspace:^"
   }
 }

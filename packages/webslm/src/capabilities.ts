@@ -54,6 +54,25 @@ function supportsSimd(wasm: CapabilityEnvironment["WebAssembly"]): boolean {
   }
 }
 
+/** The adapter returned by {@link GpuLike.requestAdapter}. */
+export interface GpuAdapterLike {
+  readonly info: {
+    readonly vendor: string;
+    readonly architecture: string;
+    readonly device: string;
+    readonly description: string;
+  };
+  readonly features: { has(feature: string): boolean };
+  readonly limits: { readonly maxStorageBufferBindingSize: number };
+}
+
+/** The subset of `GPU` (`navigator.gpu`) used here, so consumers need no WebGPU typings. */
+export interface GpuLike {
+  requestAdapter(options?: {
+    powerPreference?: "low-power" | "high-performance";
+  }): Promise<GpuAdapterLike | null>;
+}
+
 /** Description of the WebGPU adapter the browser would hand out. */
 export interface WebGpuAdapterSummary {
   readonly vendor: string;
@@ -71,10 +90,10 @@ export interface WebGpuAdapterSummary {
  * Resolves to `null` when WebGPU is missing or no adapter is available.
  */
 export async function getWebGpuAdapterSummary(
-  gpu: GPU | undefined = (globalThis as { navigator?: { gpu?: GPU } }).navigator?.gpu,
+  gpu: GpuLike | undefined = (globalThis as { navigator?: { gpu?: GpuLike } }).navigator?.gpu,
 ): Promise<WebGpuAdapterSummary | null> {
   if (gpu === undefined) return null;
-  let adapter: GPUAdapter | null;
+  let adapter: GpuAdapterLike | null;
   try {
     adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
   } catch {

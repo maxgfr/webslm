@@ -1,14 +1,37 @@
 {
   "name": "webslm",
-  "version": "0.0.1",
-  "description": "Run small language and vision-language models in the browser from their original Hugging Face checkpoints, on WebGPU or the CPU.",
+  "version": "0.1.0",
+  "description": "Run small language models in the browser and in Node, straight from their original Hugging Face checkpoints: a Rust engine compiled to WebAssembly, in a worker, with an offline cache.",
   "license": "MIT",
   "author": "Maxime Golfier",
-  "repository": "github:maxgfr/webslm",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/maxgfr/webslm.git",
+    "directory": "packages/webslm"
+  },
   "homepage": "https://maxgfr.github.io/webslm/",
-  "keywords": ["llm", "vlm", "webgpu", "wasm", "safetensors", "huggingface", "browser"],
+  "bugs": "https://github.com/maxgfr/webslm/issues",
+  "keywords": [
+    "llm",
+    "slm",
+    "wasm",
+    "webassembly",
+    "safetensors",
+    "huggingface",
+    "browser",
+    "worker",
+    "opfs",
+    "language-model",
+    "chat",
+    "inference",
+    "node",
+    "bun"
+  ],
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/worker.js",
+    "./dist/node-worker.js"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -20,10 +43,16 @@
   },
   "files": [
     "dist",
-    "wasm"
+    "wasm/simd/webslm_wasm.js",
+    "wasm/simd/webslm_wasm.d.ts",
+    "wasm/simd/webslm_wasm_bg.wasm",
+    "wasm/simd/webslm_wasm_bg.wasm.d.ts"
   ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },

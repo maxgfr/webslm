@@ -4,9 +4,7 @@
     "types": ["@webgpu/types"],
     "rootDir": "src",
     "outDir": "dist",
-    "declaration": true,
-    "declarationMap": true,
-    "sourceMap": true
+    "declaration": true
   },
   "include": ["src"]
 }

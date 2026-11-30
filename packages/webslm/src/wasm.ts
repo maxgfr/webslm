@@ -6,7 +6,25 @@
  * bundlers emit the `.wasm` file as a separate asset.
  */
 
-type Bindings = typeof import("../wasm/simd/webslm_wasm.js");
+import { importNode, isNode } from "./runtime.js";
+
+/** The engine's low-level exports used outside the worker. */
+export interface WasmExports {
+  /** Version of the Rust engine. */
+  version(): string;
+  /** `model_type` values the engine runs. */
+  supportedModelTypes(): string[];
+  /** Parses a safetensors header (see `parseSafetensorsHeader`). */
+  parseSafetensorsHeader(bytes: Uint8Array): unknown;
+  /** Incremental SHA-256 (`finish()` returns the hex digest and resets). */
+  readonly Sha256Hasher: new () => {
+    update(bytes: Uint8Array): void;
+    finish(): string;
+    free(): void;
+  };
+}
+
+type Bindings = WasmExports;
 
 /** Anything `WebAssembly.instantiate` or `fetch` accepts for the module. */
 export type WasmSource = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
@@ -17,14 +35,21 @@ let bindings: Promise<Bindings> | undefined;
  * Loads and instantiates the engine once; later calls share the same instance.
  *
  * @param source Where to load `webslm_wasm_bg.wasm` from. Defaults to the
- *   file shipped next to the bindings, resolved via `import.meta.url`.
+ *   file shipped next to the bindings, resolved via `import.meta.url` (read
+ *   from disk in Node).
  */
 export function loadWasm(source?: WasmSource): Promise<Bindings> {
   if (bindings === undefined) {
     const pending = (async () => {
       const module = await import("../wasm/simd/webslm_wasm.js");
-      await module.default(source === undefined ? undefined : { module_or_path: source });
-      return module;
+      let input = source;
+      if (input === undefined && isNode()) {
+        // Node's fetch cannot read file: URLs.
+        const fs = await importNode<{ readFile(path: URL): Promise<Uint8Array> }>("fs/promises");
+        input = await fs.readFile(new URL("../wasm/simd/webslm_wasm_bg.wasm", import.meta.url));
+      }
+      await module.default(input === undefined ? undefined : { module_or_path: input });
+      return module as WasmExports;
     })();
     // Allow a retry after a failed load (network error, CSP...).
     pending.catch(() => {

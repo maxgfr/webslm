@@ -64,6 +64,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 # process a module built with a different schema version. CI installs the
 # same version (see .github/workflows).
 wasm-bindgen = "=0.2.128"
+wasm-bindgen-futures = "0.4.78"
+js-sys = "0.3.105"
 serde-wasm-bindgen = "0.6.5"
 
 # Native backends are enabled per target in crates/webslm-gpu/Cargo.toml.

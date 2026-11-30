@@ -1,0 +1,222 @@
+import { describe, expect, it } from "vitest";
+
+import { MemoryStore } from "../src/cache/memory.js";
+import { filePath, readManifest } from "../src/cache/models.js";
+import { CacheApiStore } from "../src/cache/cache-api.js";
+import { prepareHubCheckpoint } from "../src/download.js";
+import { WebslmError } from "../src/errors.js";
+import type { LoadProgress } from "../src/types.js";
+import { fakeHub, nodeHasher, safetensorsFile, sha256, text } from "./helpers.js";
+
+const REPO = "org/tiny";
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+
+function repoFiles(): Record<string, Uint8Array> {
+  return {
+    "config.json": text('{"model_type":"llama"}'),
+    "tokenizer.json": text('{"model":{}}'),
+    "tokenizer_config.json": text('{"chat_template":"{{ messages }}"}'),
+    "README.md": text("# tiny"),
+    "model.safetensors": safetensorsFile({ "model.embed_tokens.weight": { dtype: "BF16", shape: [8, 4] } }),
+  };
+}
+
+describe("prepareHubCheckpoint", () => {
+  it("downloads the needed files once, then reads offline", async () => {
+    const files = repoFiles();
+    const hub = fakeHub({ repo: REPO, sha: SHA, files });
+    const store = new MemoryStore();
+    const progress: LoadProgress[] = [];
+
+    const first = await prepareHubCheckpoint(REPO, undefined, {
+      store,
+      fetch: hub.fetch,
+      createHasher: nodeHasher,
+      onProgress: (p) => progress.push(p),
+    });
+    expect(first.sha).toBe(SHA);
+    expect(first.fromCache).toBe(false);
+    // README is not a checkpoint file.
+    expect([...first.files].sort()).toEqual(
+      ["config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"].sort(),
+    );
+    expect(first.info["model.safetensors"]?.sha256).toBe(sha256(files["model.safetensors"]!));
+    expect(await first.read("model.safetensors", 0, 8)).toEqual(files["model.safetensors"]!.subarray(0, 8));
+    expect(await first.read("generation_config.json")).toBeNull();
+    expect(hub.requests.some((r) => r.url.includes("README"))).toBe(false);
+
+    const downloads = progress.filter((p) => p.phase === "download");
+    const total = Object.entries(files)
+      .filter(([name]) => name !== "README.md")
+      .reduce((n, [, b]) => n + b.length, 0);
+    expect(downloads.at(-1)).toMatchObject({ overallLoadedBytes: total, overallTotalBytes: total });
+    expect(progress[0]?.phase).toBe("resolve");
+
+    // Second load: the cached ref and manifest are enough, no request at all.
+    const offline = fakeHub({ repo: REPO, sha: SHA, files: {} });
+    const failingFetch = (async () => {
+      throw new TypeError("offline");
+    }) as typeof fetch;
+    const second = await prepareHubCheckpoint(REPO, "main", { store, fetch: failingFetch });
+    expect(second.fromCache).toBe(true);
+    expect(offline.requests).toEqual([]);
+    expect(await second.read("config.json")).toEqual(files["config.json"]);
+
+    // A sha revision is served from the cache as well.
+    const bySha = await prepareHubCheckpoint(REPO, SHA, { store, fetch: failingFetch });
+    expect(bySha.fromCache).toBe(true);
+  });
+
+  it("resumes an interrupted download with a Range request", async () => {
+    const files = repoFiles();
+    const weights = files["model.safetensors"]!;
+    const hub = fakeHub({
+      repo: REPO,
+      sha: SHA,
+      files,
+      dropAfter: { file: "model.safetensors", bytes: 50 },
+      chunkSize: 10,
+    });
+    const store = new MemoryStore();
+    const checkpoint = await prepareHubCheckpoint(REPO, "main", {
+      store,
+      fetch: hub.fetch,
+      createHasher: nodeHasher,
+      retries: 3,
+    });
+    const weightRequests = hub.requests.filter((r) => r.url.endsWith("model.safetensors"));
+    expect(weightRequests).toHaveLength(2);
+    expect(weightRequests[0]?.range).toBeUndefined();
+    expect(weightRequests[1]?.range).toBe("bytes=50-");
+    expect(await checkpoint.read("model.safetensors")).toEqual(weights);
+    expect(checkpoint.info["model.safetensors"]?.sha256).toBe(sha256(weights));
+  });
+
+  it("resumes a partial file left by an earlier session", async () => {
+    const files = repoFiles();
+    const weights = files["model.safetensors"]!;
+    const store = new MemoryStore();
+    const writer = await store.openWriter(filePath(REPO, SHA, "model.safetensors"), 0);
+    await writer.write(weights.subarray(0, 30));
+    await writer.close();
+    const hub = fakeHub({ repo: REPO, sha: SHA, files });
+    const checkpoint = await prepareHubCheckpoint(REPO, "main", {
+      store,
+      fetch: hub.fetch,
+      createHasher: nodeHasher,
+    });
+    const request = hub.requests.find((r) => r.url.endsWith("model.safetensors"));
+    expect(request?.range).toBe("bytes=30-");
+    expect(checkpoint.info["model.safetensors"]?.sha256).toBe(sha256(weights));
+    expect((await readManifest(store, REPO, SHA))?.complete).toBe(true);
+  });
+
+  it("restarts from zero when the store cannot append", async () => {
+    const files = repoFiles();
+    const cache = new Map<string, Response>();
+    const store = new CacheApiStore({
+      match: async (url) => cache.get(url)?.clone(),
+      put: async (url, response) => {
+        cache.set(url, new Response(await response.arrayBuffer()));
+      },
+      delete: async (url) => cache.delete(url),
+      keys: async () => [...cache.keys()].map((url) => ({ url })),
+    });
+    const hub = fakeHub({
+      repo: REPO,
+      sha: SHA,
+      files,
+      dropAfter: { file: "model.safetensors", bytes: 20 },
+    });
+    const checkpoint = await prepareHubCheckpoint(REPO, "main", {
+      store,
+      fetch: hub.fetch,
+      createHasher: nodeHasher,
+    });
+    const ranges = hub.requests.filter((r) => r.url.endsWith("model.safetensors")).map((r) => r.range);
+    expect(ranges).toEqual([undefined, undefined]);
+    expect(await checkpoint.read("model.safetensors")).toEqual(files["model.safetensors"]);
+  });
+
+  it("rejects a file whose SHA-256 does not match the Hub", async () => {
+    const hub = fakeHub({
+      repo: REPO,
+      sha: SHA,
+      files: repoFiles(),
+      lfsSha256: { "model.safetensors": "f".repeat(64) },
+    });
+    const store = new MemoryStore();
+    const error = await prepareHubCheckpoint(REPO, "main", {
+      store,
+      fetch: hub.fetch,
+      createHasher: nodeHasher,
+    }).catch((e: unknown) => e);
+    expect(WebslmError.is(error, "INTEGRITY")).toBe(true);
+    expect(await store.size(filePath(REPO, SHA, "model.safetensors"))).toBeUndefined();
+  });
+
+  it("downloads only the shards named by the index", async () => {
+    const shard = safetensorsFile({ a: { dtype: "F32", shape: [2] } });
+    const files: Record<string, Uint8Array> = {
+      "config.json": text("{}"),
+      "model.safetensors.index.json": text(
+        JSON.stringify({ weight_map: { a: "model-00001-of-00002.safetensors", b: "model-00002-of-00002.safetensors" } }),
+      ),
+      "model-00001-of-00002.safetensors": shard,
+      "model-00002-of-00002.safetensors": shard,
+      "consolidated.safetensors": shard,
+    };
+    const hub = fakeHub({ repo: REPO, sha: SHA, files });
+    const checkpoint = await prepareHubCheckpoint(REPO, "main", { store: new MemoryStore(), fetch: hub.fetch });
+    expect([...checkpoint.files].sort()).toEqual(
+      [
+        "config.json",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json",
+      ].sort(),
+    );
+    expect(hub.requests.some((r) => r.url.includes("consolidated"))).toBe(false);
+  });
+
+  it("maps Hub failures to typed errors", async () => {
+    const gated = fakeHub({ repo: REPO, sha: SHA, files: repoFiles(), gated: true });
+    await expect(
+      prepareHubCheckpoint(REPO, "main", { store: new MemoryStore(), fetch: gated.fetch }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+
+    const missing = fakeHub({ repo: "org/other", sha: SHA, files: {} });
+    await expect(
+      prepareHubCheckpoint(REPO, "main", { store: new MemoryStore(), fetch: missing.fetch }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    const noWeights = fakeHub({ repo: REPO, sha: SHA, files: { "config.json": text("{}") } });
+    await expect(
+      prepareHubCheckpoint(REPO, "main", { store: new MemoryStore(), fetch: noWeights.fetch }),
+    ).rejects.toMatchObject({ code: "UNSUPPORTED_MODEL" });
+
+    const controller = new AbortController();
+    controller.abort();
+    const hub = fakeHub({ repo: REPO, sha: SHA, files: repoFiles() });
+    await expect(
+      prepareHubCheckpoint(REPO, "main", {
+        store: new MemoryStore(),
+        fetch: hub.fetch,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ code: "ABORTED" });
+  });
+
+  it("sends the token to the Hub only", async () => {
+    const seen: { url: string; auth: string | null }[] = [];
+    const hub = fakeHub({ repo: REPO, sha: SHA, files: repoFiles() });
+    const spy = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push({ url: String(input), auth: new Headers(init?.headers).get("authorization") });
+      return hub.fetch(input, init);
+    }) as typeof fetch;
+    await prepareHubCheckpoint(REPO, "main", { store: new MemoryStore(), fetch: spy, token: "hf_x" });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((s) => s.auth === "Bearer hf_x")).toBe(true);
+
+  });
+});

@@ -106,6 +106,22 @@ jobs:
       - name: Build wasm
         run: cargo xtask build-wasm --release
 
+      # Same cache entry as the golden job: the wasm smoke test and the
+      # end-to-end test load SmolLM2-135M from fixtures/cache/.
+      - name: Cache SmolLM2 checkpoint
+        id: smollm2
+        uses: actions/cache@v6
+        with:
+          path: fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct
+          key: fixtures-smollm2-${{ hashFiles('scripts/fixtures/make_fixtures.py') }}
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        if: steps.smollm2.outputs.cache-hit != 'true'
+
+      - name: Download SmolLM2 checkpoint
+        if: steps.smollm2.outputs.cache-hit != 'true'
+        run: uv run scripts/fixtures/make_fixtures.py --models smollm2 --download-only
+
       - uses: pnpm/action-setup@v6
 
       - uses: actions/setup-node@v7
@@ -122,5 +138,29 @@ jobs:
       - name: Typecheck
         run: pnpm -r typecheck
 
+      # Includes the wasm smoke test (SmolLM2 golden tokens through the
+      # `files` source, in-thread and in a worker thread).
       - name: Test
-        run: pnpm -r test
+        run: pnpm -r --workspace-concurrency=1 test
+
+      - name: Install Chromium
+        run: pnpm --filter demo exec playwright install --with-deps chromium
+
+      # The demo, served by `vite preview`, loads SmolLM2 with huggingface.co
+      # routed to fixtures/cache/, then again from OPFS.
+      - name: End-to-end test
+        run: pnpm --filter demo test:e2e
+
+      - name: Check the package contents
+        run: |
+          for pkg in webslm webslm-react; do
+            (cd "packages/$pkg" && npm pack --dry-run)
+          done
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: playwright-report
+          path: apps/demo/test-results
+          if-no-files-found: ignore

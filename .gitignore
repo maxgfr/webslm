@@ -11,6 +11,10 @@ packages/webslm/wasm/
 # Copied from the coi-serviceworker npm package at build time
 apps/demo/public/coi-serviceworker.min.js
 
+# Playwright output
+apps/demo/test-results/
+apps/demo/playwright-report/
+
 # Local tooling
 .claude/
 .impeccable/

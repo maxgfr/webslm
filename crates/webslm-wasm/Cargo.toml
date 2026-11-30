@@ -14,8 +14,15 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 webslm-core.workspace = true
+webslm-ops.workspace = true
+webslm-models.workspace = true
+webslm-cpu.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
 serde-wasm-bindgen.workspace = true
 
 [lints]
