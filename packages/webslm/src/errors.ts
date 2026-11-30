@@ -16,6 +16,8 @@ export type WebslmErrorCode =
   | "UNSUPPORTED_DEVICE"
   /** Malformed checkpoint files (config, safetensors header, tokenizer...). */
   | "INVALID_CHECKPOINT"
+  /** A LoRA adapter that is malformed or does not fit the model. */
+  | "INVALID_ADAPTER"
   /** A chat call on a checkpoint without a chat template. */
   | "NO_CHAT_TEMPLATE"
   /** The call does not fit the session state (e.g. rewinding a recurrent model). */
@@ -45,6 +47,7 @@ const CODES: ReadonlySet<string> = new Set<WebslmErrorCode>([
   "UNSUPPORTED_MODEL",
   "UNSUPPORTED_DEVICE",
   "INVALID_CHECKPOINT",
+  "INVALID_ADAPTER",
   "NO_CHAT_TEMPLATE",
   "INVALID_STATE",
   "INVALID_ARGUMENT",

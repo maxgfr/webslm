@@ -16,6 +16,7 @@ use webslm_core::{Error, Result, WeightSource};
 /// `code` is `"NOT_FOUND"` (or whose `name` is `"NotFoundError"`, as OPFS
 /// throws). The optional `list()` returns the file names of the checkpoint.
 #[wasm_bindgen]
+#[derive(Clone)]
 pub struct JsSource {
     read: Function,
     list: Option<Function>,

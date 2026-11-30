@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressStyle};
 use webslm_core::hub::{RepoRef, format_bytes};
-use webslm_core::{GenerationConfig, LocalDirSource, SamplingParams, WeightFormat};
+use webslm_core::lora::{ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE};
+use webslm_core::{GenerationConfig, LocalDirSource, LoraAdapter, SamplingParams, WeightFormat};
 use webslm_cpu::CpuBackend;
 use webslm_hub::{Cache, HubClient, PullEvent, Snapshot};
-use webslm_models::{LanguageModel, LoadOptions};
+use webslm_models::{AdapterOptions, LanguageModel, LoadOptions};
 
 use crate::CliResult;
 
@@ -52,6 +53,60 @@ pub fn locate(arg: &str) -> CliResult<Located> {
             snapshot: None,
         });
     }
+    locate_repo(arg)
+}
+
+/// A LoRA adapter to merge at load.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdapterSpec {
+    /// Repository, or directory name for a local adapter.
+    pub id: String,
+    /// Directory holding `adapter_config.json` and
+    /// `adapter_model.safetensors`.
+    pub dir: PathBuf,
+    /// Multiplies the adapter's delta.
+    pub scale: f32,
+}
+
+/// Whether `arg` names a local PEFT adapter directory.
+pub fn is_local_adapter(arg: &str) -> bool {
+    let path = Path::new(arg);
+    path.is_dir() && path.join(ADAPTER_CONFIG_FILE).is_file()
+}
+
+/// Resolves an `--adapter` argument like [`locate`]: a local directory, or
+/// a repository from the cache or the Hub (only the adapter files are
+/// downloaded).
+pub fn locate_adapter(arg: &str, scale: f32) -> CliResult<AdapterSpec> {
+    if !scale.is_finite() {
+        return Err(format!("--adapter-scale must be a finite number, got {scale}").into());
+    }
+    let located = if is_local_adapter(arg) {
+        let dir = PathBuf::from(arg);
+        Located {
+            id: local_id(&dir),
+            dir,
+            snapshot: None,
+        }
+    } else {
+        locate_repo(arg)?
+    };
+    if !located.dir.join(ADAPTER_CONFIG_FILE).is_file()
+        || !located.dir.join(ADAPTER_WEIGHTS_FILE).is_file()
+    {
+        return Err(format!(
+            "{arg} is not a PEFT LoRA adapter (needs {ADAPTER_CONFIG_FILE} and {ADAPTER_WEIGHTS_FILE})"
+        )
+        .into());
+    }
+    Ok(AdapterSpec {
+        id: located.id,
+        dir: located.dir,
+        scale,
+    })
+}
+
+fn locate_repo(arg: &str) -> CliResult<Located> {
     let reference: RepoRef = arg.parse().map_err(|e| {
         if Path::new(arg).exists() {
             format!("{arg} is not a checkpoint directory (no config.json)")
@@ -140,15 +195,26 @@ pub fn pull_with_progress(cache: &Cache, reference: &RepoRef) -> CliResult<Snaps
     Ok(snapshot)
 }
 
-/// Loads a checkpoint directory on the CPU backend.
+/// Loads a checkpoint directory on the CPU backend, merging `adapter` into
+/// it when given.
 pub fn load(
     dir: &Path,
     format: WeightFormat,
     context_length: Option<usize>,
+    adapter: Option<&AdapterSpec>,
 ) -> CliResult<LanguageModel<CpuBackend>> {
+    let adapter = match adapter {
+        Some(spec) => {
+            let lora = pollster::block_on(LoraAdapter::load(LocalDirSource::new(&spec.dir)))
+                .map_err(|e| format!("adapter {}: {e}", spec.id))?;
+            Some(AdapterOptions::new(lora).with_scale(spec.scale))
+        }
+        None => None,
+    };
     let options = LoadOptions {
         weight_format: format,
         context_length,
+        adapter,
         ..LoadOptions::default()
     };
     Ok(pollster::block_on(LanguageModel::load(
@@ -199,6 +265,24 @@ mod tests {
             ..GenerationConfig::default()
         };
         assert!(default_sampling(&no_sample).is_greedy());
+    }
+
+    #[test]
+    fn local_adapters_need_their_files() {
+        let dir = std::env::temp_dir().join(format!("webslm-cli-adapter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let arg = dir.to_str().unwrap();
+        assert!(!is_local_adapter(arg));
+        std::fs::write(dir.join(ADAPTER_CONFIG_FILE), "{}").unwrap();
+        assert!(is_local_adapter(arg));
+        // The weights are missing.
+        assert!(locate_adapter(arg, 1.0).is_err());
+        std::fs::write(dir.join(ADAPTER_WEIGHTS_FILE), "").unwrap();
+        let spec = locate_adapter(arg, 0.5).unwrap();
+        assert_eq!(spec.scale, 0.5);
+        assert!(spec.id.starts_with("webslm-cli-adapter-"));
+        assert!(locate_adapter(arg, f32::NAN).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

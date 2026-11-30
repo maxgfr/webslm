@@ -137,6 +137,26 @@ impl GenerationArgs {
     }
 }
 
+/// A LoRA adapter merged into the model at load (`run`, `chat`).
+#[derive(Debug, Clone, Args)]
+pub struct AdapterArgs {
+    /// PEFT LoRA adapter to merge into the model: a repository
+    /// (`org/name[@revision]`) or a local directory holding
+    /// adapter_config.json and adapter_model.safetensors.
+    #[arg(long, value_name = "REPO|DIR")]
+    pub adapter: Option<String>,
+    /// Multiplies the adapter's effect (1 applies it as trained, 0 leaves
+    /// the base model unchanged).
+    #[arg(
+        long,
+        default_value_t = 1.0,
+        value_name = "SCALE",
+        requires = "adapter",
+        allow_negative_numbers = true
+    )]
+    pub adapter_scale: f32,
+}
+
 /// `webslm run`.
 #[derive(Debug, Args)]
 pub struct RunArgs {
@@ -149,6 +169,8 @@ pub struct RunArgs {
     pub raw: bool,
     #[command(flatten)]
     pub generation: GenerationArgs,
+    #[command(flatten)]
+    pub adapter: AdapterArgs,
 }
 
 /// `webslm chat`.
@@ -158,6 +180,8 @@ pub struct ChatArgs {
     pub repo: String,
     #[command(flatten)]
     pub generation: GenerationArgs,
+    #[command(flatten)]
+    pub adapter: AdapterArgs,
 }
 
 /// `webslm serve`.
@@ -189,6 +213,20 @@ pub struct ServeArgs {
     /// Allow cross-origin requests from any origin (browser clients).
     #[arg(long)]
     pub cors: bool,
+    /// PEFT LoRA adapter merged into every served model: a repository
+    /// (`org/name[@revision]`) or a local directory.
+    #[arg(long, env = "WEBSLM_ADAPTER", value_name = "REPO|DIR")]
+    pub adapter: Option<String>,
+    /// Multiplies the adapter's effect (1 applies it as trained).
+    #[arg(
+        long,
+        default_value_t = 1.0,
+        env = "WEBSLM_ADAPTER_SCALE",
+        value_name = "SCALE",
+        requires = "adapter",
+        allow_negative_numbers = true
+    )]
+    pub adapter_scale: f32,
 }
 
 fn parse_format(s: &str) -> Result<WeightFormat, String> {

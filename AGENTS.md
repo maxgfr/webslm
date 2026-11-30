@@ -11,7 +11,7 @@ Conventions for everyone working on this repository, human or automated.
 
 | Path                     | Role                                                                    |
 | ------------------------ | ----------------------------------------------------------------------- |
-| `crates/webslm-core`     | Backend-independent code: weight sources, checkpoints, `config.json`, tokenizer, chat templates, sampling, quantization |
+| `crates/webslm-core`     | Backend-independent code: weight sources, checkpoints, `config.json`, tokenizer, chat templates, sampling, quantization, PEFT LoRA adapters |
 | `crates/webslm-ops`      | `Backend` trait, scalar reference ops and the backend conformance suite |
 | `crates/webslm-models`   | Architectures and generation sessions, generic over `Backend`, dispatched on `model_type` |
 | `crates/webslm-gpu`      | WebGPU backend on `wgpu` (browser WebGPU on wasm32, Metal/Vulkan/DX12 natively) |

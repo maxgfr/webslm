@@ -146,6 +146,25 @@ type ModelSource =
 
 `model.info()` lists every file read with its SHA-256, so an application can check what it runs.
 
+## LoRA adapters
+
+PEFT LoRA adapters, as published on the Hub (`adapter_config.json` and `adapter_model.safetensors`), from the same kinds of sources as models (a repo id, `{ hub }`, `{ files }` or `{ fetch }`):
+
+```ts
+// Merged as the model loads (also with the simple API: `load(model, { adapter })`).
+const model = await loadModel("HuggingFaceTB/SmolLM2-135M-Instruct", {
+  adapter: "user/my-lora",
+  adapterScale: 1, // default
+});
+model.info().lora; // { modules: ["model.layers.20.self_attn.q_proj", ...], scale, rank, baseModel, repo, revision }
+
+// Later: swap to another adapter, then back to the base model.
+await model.applyAdapter({ files: { "adapter_config.json": config, "adapter_model.safetensors": weights } }, { scale: 0.5 });
+await model.removeAdapter();
+```
+
+The adapter is merged into the matrices it targets, `W' = W + (lora_alpha / r) · scale · B·A` (`lora_alpha / sqrt(r)` with `use_rslora`), in f32 before quantization, so decoding runs at the base model's speed. `target_modules` (names, a regular expression or `"all-linear"`), `exclude_modules`, `layers_to_transform`, `layers_pattern`, `rank_pattern` and `alpha_pattern` are honoured. `applyAdapter` reads the affected base matrices again from the model's source (the cache for Hub models; a `fetch` source is called again) and replaces the previous adapter; `removeAdapter` restores the base weights exactly (bit-identical logits). An adapter that does not fit the model rejects with `INVALID_ADAPTER` and leaves the model unchanged; DoRA, LoRA biases and `modules_to_save` are refused. Every session starts over at its next call after a change.
+
 ## Low-level sessions
 
 ```ts
@@ -220,7 +239,7 @@ export default defineConfig({
 
 ## Errors
 
-Every error is a `WebslmError` with a stable `code`: `ABORTED`, `NOT_FOUND`, `UNAUTHORIZED` (gated repository), `NETWORK`, `UNSUPPORTED_MODEL`, `UNSUPPORTED_DEVICE`, `INVALID_CHECKPOINT`, `NO_CHAT_TEMPLATE`, `INVALID_STATE`, `INVALID_ARGUMENT`, `BUSY`, `DISPOSED`, `READ_FAILED`, `INTEGRITY`, `CACHE`, `WORKER`, `ENGINE`.
+Every error is a `WebslmError` with a stable `code`: `ABORTED`, `NOT_FOUND`, `UNAUTHORIZED` (gated repository), `NETWORK`, `UNSUPPORTED_MODEL`, `UNSUPPORTED_DEVICE`, `INVALID_CHECKPOINT`, `INVALID_ADAPTER`, `NO_CHAT_TEMPLATE`, `INVALID_STATE`, `INVALID_ARGUMENT`, `BUSY`, `DISPOSED`, `READ_FAILED`, `INTEGRITY`, `CACHE`, `WORKER`, `ENGINE`.
 
 ## License
 

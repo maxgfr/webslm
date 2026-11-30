@@ -17,6 +17,9 @@
 //!
 //! A client that disconnects (or drops a stream) cancels its generation
 //! before the next token, and a request still waiting is skipped.
+//!
+//! A model can be served with a PEFT LoRA adapter merged into its weights
+//! at load (`--adapter`); `/v1/models` reports it.
 
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
@@ -45,7 +48,7 @@ use webslm_cpu::CpuBackend;
 use webslm_models::{FinishReason, GenerateOptions, LanguageModel, Session};
 
 use crate::args::ServeArgs;
-use crate::model::{default_sampling, load, locate};
+use crate::model::{AdapterSpec, default_sampling, load, locate, locate_adapter};
 use crate::{CliError, CliResult};
 
 /// Server settings.
@@ -72,6 +75,8 @@ pub struct ModelSpec {
     pub id: String,
     /// Checkpoint directory.
     pub dir: PathBuf,
+    /// LoRA adapter merged into the weights at load.
+    pub adapter: Option<AdapterSpec>,
 }
 
 /// A running server; dropping it does not stop it, call
@@ -140,23 +145,26 @@ struct ModelHandle {
     context_length: usize,
     /// Sampling defaults from the checkpoint's `generation_config.json`.
     defaults: SamplingParams,
+    /// The merged adapter, as listed by `/v1/models`.
+    adapter: Option<Value>,
     jobs: mpsc::UnboundedSender<Job>,
 }
 
 /// Loads `spec` on a new thread and serves its jobs there. Returns once the
 /// model is loaded.
 fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandle> {
-    type Ready = Result<(usize, SamplingParams), String>;
+    type Ready = Result<(usize, SamplingParams, Option<Value>), String>;
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Ready>();
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<Job>();
     let format = options.weight_format;
     let context = options.context_length;
     let max_concurrent = options.max_concurrent.max(1);
     let dir = spec.dir.clone();
+    let adapter = spec.adapter.clone();
     std::thread::Builder::new()
         .name(format!("model {}", spec.id))
         .spawn(move || {
-            let lm = match load(&dir, format, context) {
+            let lm = match load(&dir, format, context, adapter.as_ref()) {
                 Ok(lm) => lm,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e.to_string()));
@@ -174,11 +182,19 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
                 }
             };
             let defaults = default_sampling(&lm.generation_config);
-            let _ = ready_tx.send(Ok((lm.model.context_length(), defaults)));
+            let merged = adapter.as_ref().zip(lm.adapter()).map(|(spec, report)| {
+                json!({
+                    "id": spec.id,
+                    "scale": report.scale,
+                    "rank": report.rank,
+                    "modules": report.modules.len(),
+                })
+            });
+            let _ = ready_tx.send(Ok((lm.model.context_length(), defaults, merged)));
             let local = tokio::task::LocalSet::new();
             local.block_on(&runtime, model_loop(Rc::new(lm), jobs_rx, max_concurrent));
         })?;
-    let (context_length, defaults) = ready_rx
+    let (context_length, defaults, adapter) = ready_rx
         .recv()
         .map_err(|_| format!("the thread loading {} stopped", spec.id))?
         .map_err(|e| format!("cannot load {}: {e}", spec.id))?;
@@ -187,6 +203,7 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
         created: unix_now(),
         context_length,
         defaults,
+        adapter,
         jobs: jobs_tx,
     })
 }
@@ -727,13 +744,17 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
         .models
         .iter()
         .map(|m| {
-            json!({
+            let mut entry = json!({
                 "id": m.id,
                 "object": "model",
                 "created": m.created,
                 "owned_by": "webslm",
                 "context_length": m.context_length,
-            })
+            });
+            if let Some(adapter) = &m.adapter {
+                entry["adapter"] = adapter.clone();
+            }
+            entry
         })
         .collect();
     Json(json!({"object": "list", "data": data}))
@@ -1139,6 +1160,11 @@ pub async fn shutdown_signal() {
 
 /// `webslm serve`.
 pub fn run_cli(args: ServeArgs) -> CliResult {
+    let adapter = args
+        .adapter
+        .as_deref()
+        .map(|a| locate_adapter(a, args.adapter_scale))
+        .transpose()?;
     let mut specs = Vec::new();
     for repo in &args.repos {
         let located = locate(repo)?;
@@ -1148,6 +1174,7 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
         specs.push(ModelSpec {
             id: located.id,
             dir: located.dir,
+            adapter: adapter.clone(),
         });
     }
     let host = args.host.trim_start_matches('[').trim_end_matches(']');
@@ -1169,8 +1196,12 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
         .build()?;
     runtime.block_on(async move {
         let ids: Vec<String> = specs.iter().map(|s| s.id.clone()).collect();
+        let with_adapter = adapter
+            .as_ref()
+            .map(|a| format!(", adapter {} at scale {}", a.id, a.scale))
+            .unwrap_or_default();
         eprintln!(
-            "loading {} ({}, {} CPU threads)",
+            "loading {} ({}, {} CPU threads{with_adapter})",
             ids.join(", "),
             options.weight_format,
             webslm_cpu::num_threads()

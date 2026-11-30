@@ -68,6 +68,10 @@ pub enum Error {
     #[error("cannot convert `{name}`: {reason}")]
     Quantization { name: String, reason: String },
 
+    /// A LoRA adapter is malformed or does not fit the model.
+    #[error("adapter: {0}")]
+    Adapter(String),
+
     /// The checkpoint uses a feature this build does not implement.
     #[error("unsupported: {0}")]
     Unsupported(String),

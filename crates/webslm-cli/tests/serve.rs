@@ -13,10 +13,13 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use webslm_cli::model::AdapterSpec;
 use webslm_cli::serve::{ModelSpec, RunningServer, ServerOptions, start};
-use webslm_core::{ChatMessage, LocalDirSource, WeightFormat};
+use webslm_core::{ChatMessage, LocalDirSource, LoraAdapter, WeightFormat};
 use webslm_cpu::CpuBackend;
-use webslm_models::{FinishReason, GenerateOptions, LanguageModel, LoadOptions, Session};
+use webslm_models::{
+    AdapterOptions, FinishReason, GenerateOptions, LanguageModel, LoadOptions, Session,
+};
 
 const KEY: &str = "test-key";
 const QUESTION: &str = "What is the capital of France? Answer in one sentence.";
@@ -36,6 +39,21 @@ fn model_dir() -> Option<PathBuf> {
     }
 }
 
+/// The LoRA adapter the fixture script makes for SmolLM2-135M, if present.
+fn adapter_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/cache/adapters/smollm2-lora-upper");
+    if dir.join("adapter_model.safetensors").is_file() {
+        Some(dir)
+    } else {
+        eprintln!(
+            "skipping: {} is missing; run `cargo xtask fixtures --download-only --models smollm2_lora`",
+            dir.display()
+        );
+        None
+    }
+}
+
 /// What the engine answers directly, greedy: `(text, finish, prompt tokens,
 /// generated tokens)`.
 #[derive(Debug, Clone)]
@@ -46,10 +64,16 @@ struct Expected {
     completion_tokens: usize,
 }
 
-fn engine_output(dir: PathBuf, chat: bool) -> Expected {
+fn engine_output(dir: PathBuf, chat: bool, adapter: Option<AdapterSpec>) -> Expected {
     std::thread::spawn(move || {
+        let adapter = adapter.map(|spec| {
+            let lora =
+                pollster::block_on(LoraAdapter::load(LocalDirSource::new(&spec.dir))).unwrap();
+            AdapterOptions::new(lora).with_scale(spec.scale)
+        });
         let options = LoadOptions {
             weight_format: WeightFormat::Q8_0,
+            adapter,
             ..LoadOptions::default()
         };
         let lm = pollster::block_on(LanguageModel::load(
@@ -91,7 +115,11 @@ fn engine_output(dir: PathBuf, chat: bool) -> Expected {
     .unwrap()
 }
 
-async fn start_server(dir: PathBuf, api_key: Option<&str>) -> RunningServer {
+async fn start_server(
+    dir: PathBuf,
+    api_key: Option<&str>,
+    adapter: Option<AdapterSpec>,
+) -> RunningServer {
     let options = ServerOptions {
         addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         api_key: api_key.map(str::to_owned),
@@ -103,6 +131,7 @@ async fn start_server(dir: PathBuf, api_key: Option<&str>) -> RunningServer {
     let spec = ModelSpec {
         id: "HuggingFaceTB/SmolLM2-135M-Instruct".to_owned(),
         dir,
+        adapter,
     };
     start(vec![spec], options, std::future::pending())
         .await
@@ -173,8 +202,8 @@ fn read_chat_stream(events: &[String]) -> (String, String, Value) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serves_the_openai_api() {
     let Some(dir) = model_dir() else { return };
-    let expected = engine_output(dir.clone(), true);
-    let server = start_server(dir.clone(), Some(KEY)).await;
+    let expected = engine_output(dir.clone(), true, None);
+    let server = start_server(dir.clone(), Some(KEY), None).await;
     let base = format!("http://{}", server.addr);
     let client = reqwest::Client::new();
     let post = |path: &str, body: Value| {
@@ -265,7 +294,7 @@ async fn serves_the_openai_api() {
     assert_eq!(read_chat_stream(&b).0, expected.text);
 
     // Legacy completions, whole and streamed.
-    let completion = engine_output(dir.clone(), false);
+    let completion = engine_output(dir.clone(), false, None);
     let body = json!({
         "model": "SmolLM2-135M-Instruct",
         "prompt": "The capital of France is",
@@ -359,7 +388,7 @@ async fn serves_the_openai_api() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_server_and_unknown_routes() {
     let Some(dir) = model_dir() else { return };
-    let server = start_server(dir, None).await;
+    let server = start_server(dir, None, None).await;
     let base = format!("http://{}", server.addr);
     let client = reqwest::Client::new();
     // No key configured: no header needed, and `model` may be omitted.
@@ -382,5 +411,51 @@ async fn open_server_and_unknown_routes() {
     assert_eq!(response.status(), 404);
     let error: Value = response.json().await.unwrap();
     assert_eq!(error["error"]["code"], "unknown_url");
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serves_a_model_with_an_adapter() {
+    let (Some(dir), Some(adapter_dir)) = (model_dir(), adapter_dir()) else {
+        return;
+    };
+    // A strong scale, so the answer differs from the base model's.
+    let adapter = AdapterSpec {
+        id: "smollm2-lora-upper".to_owned(),
+        dir: adapter_dir,
+        scale: 4.0,
+    };
+    let base_answer = engine_output(dir.clone(), false, None);
+    let expected = engine_output(dir.clone(), false, Some(adapter.clone()));
+    assert_ne!(expected.text, base_answer.text);
+    let server = start_server(dir, None, Some(adapter)).await;
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::new();
+
+    let models: Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed = &models["data"][0]["adapter"];
+    assert_eq!(listed["id"], "smollm2-lora-upper");
+    assert_eq!(listed["scale"], 4.0);
+    assert_eq!(listed["rank"], 8);
+    // q, v, gate, up and down of ten layers.
+    assert_eq!(listed["modules"], 50);
+
+    let body: Value = client
+        .post(format!("{base}/v1/completions"))
+        .json(&json!({"prompt": "The capital of France is", "max_tokens": MAX_TOKENS, "temperature": 0}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["choices"][0]["text"], expected.text);
     server.shutdown().await.unwrap();
 }

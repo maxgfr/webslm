@@ -566,8 +566,18 @@ pub enum WeightFiles {
 /// the loader uses: the shard index, else `model.safetensors`, else every
 /// top-level `*.safetensors` file. Other files (ONNX, GGUF, READMEs,
 /// training logs...) are never downloaded.
+///
+/// A PEFT LoRA adapter repository (`adapter_config.json` and
+/// `adapter_model.safetensors`, no `config.json`) needs only those two
+/// files.
 pub fn needed_files(available: &[String]) -> Result<(Vec<String>, WeightFiles)> {
     let has = |name: &str| available.iter().any(|f| f == name);
+    if is_adapter_listing(available) {
+        return Ok((
+            vec![crate::lora::ADAPTER_CONFIG_FILE.to_owned()],
+            WeightFiles::Files(vec![crate::lora::ADAPTER_WEIGHTS_FILE.to_owned()]),
+        ));
+    }
     for required in REQUIRED_FILES {
         if !has(required) {
             return Err(Error::NotFound {
@@ -598,6 +608,16 @@ pub fn needed_files(available: &[String]) -> Result<(Vec<String>, WeightFiles)> 
         WeightFiles::Files(top_level)
     };
     Ok((metadata, weights))
+}
+
+/// Whether a repository file list is a PEFT LoRA adapter rather than a
+/// model: it has `adapter_config.json` and `adapter_model.safetensors` but
+/// no `config.json`.
+pub fn is_adapter_listing(available: &[String]) -> bool {
+    let has = |name: &str| available.iter().any(|f| f == name);
+    has(crate::lora::ADAPTER_CONFIG_FILE)
+        && has(crate::lora::ADAPTER_WEIGHTS_FILE)
+        && !has("config.json")
 }
 
 /// Parses a parameter count such as `2B`, `500M`, `1.5b`, `360m`, `7e9` or
@@ -857,6 +877,23 @@ mod tests {
                 "model-00002-of-00002.safetensors"
             ])
         );
+
+        let adapter = names(&[
+            "README.md",
+            "adapter_config.json",
+            "adapter_model.safetensors",
+            "tokenizer.json",
+            "training_args.bin",
+        ]);
+        assert!(is_adapter_listing(&adapter));
+        assert_eq!(
+            needed_files(&adapter).unwrap(),
+            (
+                names(&["adapter_config.json"]),
+                WeightFiles::Files(names(&["adapter_model.safetensors"]))
+            )
+        );
+        assert!(!is_adapter_listing(&sharded));
 
         let odd = names(&["config.json", "tokenizer.json", "weights.safetensors"]);
         assert_eq!(

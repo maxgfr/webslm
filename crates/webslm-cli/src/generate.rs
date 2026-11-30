@@ -9,14 +9,24 @@ use webslm_cpu::CpuBackend;
 use webslm_models::{GenerateOptions, Generation, LanguageModel, Session};
 
 use crate::CliResult;
-use crate::args::{ChatArgs, GenerationArgs, RunArgs};
-use crate::model::{default_sampling, load, locate};
+use crate::args::{AdapterArgs, ChatArgs, GenerationArgs, RunArgs};
+use crate::model::{AdapterSpec, default_sampling, load, locate, locate_adapter};
 
-/// Loads the model named on the command line and reports it on stderr.
-fn load_for(repo: &str, args: &GenerationArgs) -> CliResult<Rc<LanguageModel<CpuBackend>>> {
+/// Loads the model named on the command line (with its adapter) and
+/// reports it on stderr.
+fn load_for(
+    repo: &str,
+    args: &GenerationArgs,
+    adapter: &AdapterArgs,
+) -> CliResult<Rc<LanguageModel<CpuBackend>>> {
     let located = locate(repo)?;
+    let adapter = adapter
+        .adapter
+        .as_deref()
+        .map(|a| locate_adapter(a, adapter.adapter_scale))
+        .transpose()?;
     let started = Instant::now();
-    let lm = load(&located.dir, args.quant, args.ctx)?;
+    let lm = load(&located.dir, args.quant, args.ctx, adapter.as_ref())?;
     eprintln!(
         "loaded {} ({:?}, {} layers, {}) in {:.2} s on {} CPU threads",
         located.id,
@@ -26,7 +36,23 @@ fn load_for(repo: &str, args: &GenerationArgs) -> CliResult<Rc<LanguageModel<Cpu
         started.elapsed().as_secs_f64(),
         webslm_cpu::num_threads()
     );
+    if let Some(spec) = &adapter {
+        report_adapter(spec, &lm);
+    }
     Ok(Rc::new(lm))
+}
+
+/// Prints what an adapter merged into, on stderr.
+pub fn report_adapter(spec: &AdapterSpec, lm: &LanguageModel<CpuBackend>) {
+    if let Some(report) = lm.adapter() {
+        eprintln!(
+            "merged adapter {} (rank {}, scale {}) into {} modules",
+            spec.id,
+            report.rank,
+            report.scale,
+            report.modules.len()
+        );
+    }
 }
 
 /// Generation options from the flags, on top of the checkpoint's defaults.
@@ -116,7 +142,7 @@ fn report(generation: &Generation<'_, CpuBackend>, timing: &Timing) {
 
 /// `webslm run`.
 pub fn run(args: RunArgs) -> CliResult {
-    let lm = load_for(&args.repo, &args.generation)?;
+    let lm = load_for(&args.repo, &args.generation, &args.adapter)?;
     let options = generate_options(&lm, &args.generation);
     let mut session = Session::new(Rc::clone(&lm))?;
     let mut generation = if args.raw {
@@ -157,7 +183,7 @@ fn parse_input(line: &str) -> Input {
 /// `webslm chat`: a REPL keeping the conversation; earlier turns stay in
 /// the KV cache, so each turn only prefills the new message.
 pub fn chat(args: ChatArgs) -> CliResult {
-    let lm = load_for(&args.repo, &args.generation)?;
+    let lm = load_for(&args.repo, &args.generation, &args.adapter)?;
     let options = generate_options(&lm, &args.generation);
     let mut session = Session::new(Rc::clone(&lm))?;
     let mut history = Vec::new();

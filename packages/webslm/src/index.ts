@@ -55,6 +55,8 @@ export {
   type ModelFamily,
 } from "./models.js";
 export type {
+  AdapterSource,
+  ApplyAdapterOptions,
   ChatMessage,
   ChatStream,
   CpuInfo,
@@ -69,6 +71,7 @@ export type {
   LoadedFile,
   LoadModelOptions,
   LoadProgress,
+  LoraInfo,
   ModelInfo,
   ModelSource,
   Quant,

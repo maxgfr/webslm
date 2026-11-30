@@ -8,6 +8,10 @@
 //! A model runs on the CPU backend or on WebGPU (`device` load option); the
 //! rest of the bindings are the same code for both, generic over the
 //! backend.
+//!
+//! A PEFT LoRA adapter can be merged at load, applied later, swapped or
+//! removed (`applyAdapter`, `removeAdapter`). The model keeps its base
+//! source: merging and removing read the affected base matrices again.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -16,15 +20,19 @@ use js_sys::{Float32Array, Function, Object, Promise, Reflect};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
+use webslm_core::LoraAdapter;
 use webslm_core::checkpoint::Checkpoint;
 use webslm_cpu::CpuBackend;
 use webslm_gpu::GpuBackend;
-use webslm_models::{FinishReason, ForwardOutput, LanguageModel, Logits, Session};
+use webslm_models::{
+    AdapterOptions, AdapterReport, FinishReason, ForwardOutput, LanguageModel, Logits, Session,
+};
 use webslm_ops::Backend;
 
 use crate::error::BindingError;
 use crate::options::{
-    Device, ForwardOptionsJs, GenerateOptionsJs, LoadOptionsJs, parse_kwargs, parse_messages,
+    AdapterOptionsJs, Device, ForwardOptionsJs, GenerateOptionsJs, LoadOptionsJs, parse_kwargs,
+    parse_messages,
 };
 use crate::source::{JsSource, await_value};
 
@@ -59,6 +67,9 @@ pub struct WasmModel {
     device_note: Option<String>,
     /// The GPU adapter, when running on WebGPU.
     adapter: Option<String>,
+    /// The checkpoint the model was loaded from, read again to merge or
+    /// remove a LoRA adapter.
+    source: JsSource,
     default_session: WasmSession,
 }
 
@@ -86,9 +97,22 @@ impl WasmModel {
     /// the device cannot be created, the model loads on the CPU and
     /// `info().deviceNote` says why. `deterministic` runs on the CPU: GPU
     /// results depend on the adapter.
-    pub async fn load(source: JsSource, options_json: String) -> Result<WasmModel, JsValue> {
+    ///
+    /// `lora`, when given, serves a PEFT LoRA adapter (`adapter_config.json`
+    /// and `adapter_model.safetensors`) merged into the weights as they
+    /// load, at `adapterScale` (default 1).
+    pub async fn load(
+        source: JsSource,
+        options_json: String,
+        lora: Option<JsSource>,
+    ) -> Result<WasmModel, JsValue> {
         let parsed = LoadOptionsJs::parse(&options_json)?;
-        let options = parsed.to_load_options()?;
+        let mut options = parsed.to_load_options()?;
+        if let Some(lora) = &lora {
+            let adapter = LoraAdapter::load(lora).await.map_err(BindingError::from)?;
+            options.adapter =
+                Some(AdapterOptions::new(adapter).with_scale(parsed.adapter_scale()?));
+        }
         let device = parsed.device()?;
         let mut device_note = None;
         let use_gpu = match device {
@@ -118,7 +142,7 @@ impl WasmModel {
                     // Browsers often hide the adapter's name.
                     adapter = (!info.name.is_empty()).then(|| info.name.clone());
                     Engine::Gpu(Rc::new(
-                        LanguageModel::load(source, gpu, &options)
+                        LanguageModel::load(&source, gpu, &options)
                             .await
                             .map_err(BindingError::from)?,
                     ))
@@ -126,7 +150,7 @@ impl WasmModel {
                 Err(e) => {
                     device_note = Some(format!("WebGPU unavailable ({e}); running on the CPU"));
                     Engine::Cpu(Rc::new(
-                        LanguageModel::load(source, CpuBackend, &options)
+                        LanguageModel::load(&source, CpuBackend, &options)
                             .await
                             .map_err(BindingError::from)?,
                     ))
@@ -134,7 +158,7 @@ impl WasmModel {
             }
         } else {
             Engine::Cpu(Rc::new(
-                LanguageModel::load(source, CpuBackend, &options)
+                LanguageModel::load(&source, CpuBackend, &options)
                     .await
                     .map_err(BindingError::from)?,
             ))
@@ -144,7 +168,44 @@ impl WasmModel {
             model,
             device_note,
             adapter,
+            source,
             default_session,
+        })
+    }
+
+    /// Merges a PEFT LoRA adapter served by `lora` into the weights,
+    /// replacing the adapter applied before (if any). `options_json`:
+    /// `{ scale?: number }` (default 1). Resolves to the adapter's
+    /// description (see [`LoraInfo`]); rejects with `INVALID_ADAPTER`,
+    /// leaving the model unchanged, when the adapter does not fit the
+    /// model. Sessions start over at their next call.
+    #[wasm_bindgen(js_name = applyAdapter)]
+    pub fn apply_adapter(&self, lora: JsSource, options_json: String) -> Promise {
+        let model = self.model.clone();
+        let source = self.source.clone();
+        future_to_promise(async move {
+            let scale = AdapterOptionsJs::parse(&options_json)?.scale()?;
+            let adapter = LoraAdapter::load(&lora).await.map_err(BindingError::from)?;
+            let report = with_lm!(&model, lm => lm.apply_adapter(&source, &adapter, scale).await)
+                .map_err(BindingError::from)?;
+            Ok(LoraInfo::from(report).to_js()?)
+        })
+    }
+
+    /// Removes the adapter, restoring the base weights exactly. Resolves to
+    /// the description of the adapter removed, or `null` when there was
+    /// none.
+    #[wasm_bindgen(js_name = removeAdapter)]
+    pub fn remove_adapter(&self) -> Promise {
+        let model = self.model.clone();
+        let source = self.source.clone();
+        future_to_promise(async move {
+            let removed = with_lm!(&model, lm => lm.remove_adapter(&source).await)
+                .map_err(BindingError::from)?;
+            match removed {
+                Some(report) => Ok(LoraInfo::from(report).to_js()?),
+                None => Ok(JsValue::NULL),
+            }
         })
     }
 
@@ -164,6 +225,7 @@ impl WasmModel {
         };
         info.device_note = self.device_note.clone();
         info.adapter = self.adapter.clone();
+        info.lora = with_lm!(&self.model, lm => lm.adapter()).map(LoraInfo::from);
         Ok(info.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
     }
 
@@ -254,6 +316,41 @@ pub struct ModelInfo {
     /// The GPU adapter (vendor, architecture, name), on WebGPU.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
+    /// The LoRA adapter merged into the weights.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lora: Option<LoraInfo>,
+}
+
+/// A LoRA adapter merged into a model.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoraInfo {
+    /// Modules whose weights changed, e.g. `model.layers.0.self_attn.q_proj`.
+    pub modules: Vec<String>,
+    pub scale: f32,
+    /// Largest rank over the modules.
+    pub rank: usize,
+    /// `base_model_name_or_path` from `adapter_config.json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_model: Option<String>,
+}
+
+impl From<AdapterReport> for LoraInfo {
+    fn from(report: AdapterReport) -> Self {
+        Self {
+            modules: report.modules,
+            scale: report.scale,
+            rank: report.rank,
+            base_model: report.base_model,
+        }
+    }
+}
+
+impl LoraInfo {
+    fn to_js(&self) -> Result<JsValue, BindingError> {
+        self.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(|e| BindingError::new(crate::error::ENGINE, e.to_string()))
+    }
 }
 
 /// Sampling defaults of `generation_config.json` (fields it does not set are
@@ -346,6 +443,7 @@ impl ModelInfo {
                 .collect(),
             device_note: None,
             adapter: None,
+            lora: None,
         }
     }
 }
