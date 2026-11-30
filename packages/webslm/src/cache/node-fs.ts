@@ -1,0 +1,184 @@
+/**
+ * Directory store for Node.js: `WEBSLM_CACHE_DIR`, or `~/.cache/webslm`
+ * (`$XDG_CACHE_HOME/webslm` when set).
+ */
+
+import { importNode } from "../runtime.js";
+import {
+  pathSegments,
+  resolveRange,
+  type CacheEntry,
+  type CacheStore,
+  type CacheWriter,
+} from "./store.js";
+
+interface Stats {
+  size: number;
+  isDirectory(): boolean;
+}
+interface FileHandle {
+  write(buffer: Uint8Array, offset: number, length: number, position: number): Promise<unknown>;
+  read(buffer: Uint8Array, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
+  truncate(length: number): Promise<void>;
+  sync(): Promise<void>;
+  close(): Promise<void>;
+  stat(): Promise<Stats>;
+}
+interface Dirent {
+  name: string;
+  isDirectory(): boolean;
+  isFile(): boolean;
+}
+interface FsPromises {
+  open(path: string, flags: string): Promise<FileHandle>;
+  stat(path: string): Promise<Stats>;
+  mkdir(path: string, options: { recursive: true }): Promise<unknown>;
+  readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>;
+  rm(path: string, options: { recursive: true; force: true }): Promise<void>;
+}
+interface PathModule {
+  join(...parts: string[]): string;
+  dirname(path: string): string;
+}
+interface OsModule {
+  homedir(): string;
+}
+
+/** The default cache directory in Node. */
+export async function defaultCacheDir(): Promise<string> {
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
+    ?.env;
+  const path = await importNode<PathModule>("path");
+  if (env?.WEBSLM_CACHE_DIR) return env.WEBSLM_CACHE_DIR;
+  if (env?.XDG_CACHE_HOME) return path.join(env.XDG_CACHE_HOME, "webslm");
+  const os = await importNode<OsModule>("os");
+  return path.join(os.homedir(), ".cache", "webslm");
+}
+
+export class NodeFsStore implements CacheStore {
+  readonly kind = "fs";
+  readonly resumable = true;
+  readonly root: string;
+  readonly #fs: FsPromises;
+  readonly #path: PathModule;
+
+  private constructor(root: string, fs: FsPromises, path: PathModule) {
+    this.root = root;
+    this.#fs = fs;
+    this.#path = path;
+  }
+
+  /** Opens (and creates) the cache directory `root` (default {@link defaultCacheDir}). */
+  static async open(root?: string): Promise<NodeFsStore> {
+    const fs = await importNode<FsPromises>("fs/promises");
+    const path = await importNode<PathModule>("path");
+    const dir = root ?? (await defaultCacheDir());
+    await fs.mkdir(dir, { recursive: true });
+    return new NodeFsStore(dir, fs, path);
+  }
+
+  #resolve(path: string): string {
+    return this.#path.join(this.root, ...pathSegments(path));
+  }
+
+  async size(path: string): Promise<number | undefined> {
+    try {
+      const stats = await this.#fs.stat(this.#resolve(path));
+      return stats.isDirectory() ? undefined : stats.size;
+    } catch (error) {
+      if (isMissing(error)) return undefined;
+      throw error;
+    }
+  }
+
+  async openWriter(path: string, offset: number): Promise<CacheWriter> {
+    const file = this.#resolve(path);
+    await this.#fs.mkdir(this.#path.dirname(file), { recursive: true });
+    const size = (await this.size(path)) ?? 0;
+    if (offset > size) throw new RangeError(`cannot write "${path}" from ${offset}: it is shorter`);
+    const handle = await this.#fs.open(file, size === 0 ? "w" : "r+");
+    await handle.truncate(offset);
+    let position = offset;
+    let closed = false;
+    const finish = async () => {
+      if (closed) return;
+      closed = true;
+      await handle.sync();
+      await handle.close();
+    };
+    return {
+      write: async (chunk) => {
+        await handle.write(chunk, 0, chunk.length, position);
+        position += chunk.length;
+      },
+      close: finish,
+      abort: finish,
+    };
+  }
+
+  async read(path: string, start?: number, end?: number): Promise<Uint8Array> {
+    let handle: FileHandle;
+    try {
+      handle = await this.#fs.open(this.#resolve(path), "r");
+    } catch (error) {
+      if (isMissing(error)) {
+        const missing = new Error(`"${path}" is not in the cache`);
+        missing.name = "NotFoundError";
+        throw missing;
+      }
+      throw error;
+    }
+    try {
+      const { size } = await handle.stat();
+      const [s, e] = resolveRange(path, size, start, end);
+      const out = new Uint8Array(e - s);
+      let done = 0;
+      while (done < out.length) {
+        const { bytesRead } = await handle.read(out, done, out.length - done, s + done);
+        if (bytesRead === 0) throw new Error(`unexpected end of "${path}"`);
+        done += bytesRead;
+      }
+      return out;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async list(prefix: string): Promise<CacheEntry[]> {
+    const segments = pathSegments(prefix);
+    const entries: CacheEntry[] = [];
+    const walk = async (dir: string, base: string) => {
+      let children: Dirent[];
+      try {
+        children = await this.#fs.readdir(dir, { withFileTypes: true });
+      } catch (error) {
+        if (isMissing(error)) return;
+        throw error;
+      }
+      for (const child of children) {
+        const path = base === "" ? child.name : `${base}/${child.name}`;
+        const full = this.#path.join(dir, child.name);
+        if (child.isDirectory()) await walk(full, path);
+        else if (child.isFile()) entries.push({ path, size: (await this.#fs.stat(full)).size });
+      }
+    };
+    await walk(this.#path.join(this.root, ...segments), segments.join("/"));
+    return entries.sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  async remove(path: string): Promise<void> {
+    const segments = pathSegments(path);
+    if (segments.length === 0) {
+      for (const child of await this.#fs.readdir(this.root, { withFileTypes: true })) {
+        await this.#fs.rm(this.#path.join(this.root, child.name), { recursive: true, force: true });
+      }
+      return;
+    }
+    await this.#fs.rm(this.#resolve(path), { recursive: true, force: true });
+  }
+}
+
+function isMissing(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}

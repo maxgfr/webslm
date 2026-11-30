@@ -51,6 +51,25 @@ describe.skipIf(!existsSync(wasmFile))("wasm engine", () => {
     });
   });
 
+  it("lists the model types the TypeScript side advertises", async () => {
+    const { loadWasm } = await import("../src/wasm.js");
+    const wasm = await loadWasm(readFileSync(wasmFile));
+    const { SUPPORTED_MODEL_TYPES } = await import("../src/hub.js");
+    expect(wasm.supportedModelTypes()).toEqual(SUPPORTED_MODEL_TYPES);
+  });
+
+  it("hashes incrementally", async () => {
+    const { loadWasm } = await import("../src/wasm.js");
+    const wasm = await loadWasm(readFileSync(wasmFile));
+    const hasher = new wasm.Sha256Hasher();
+    hasher.update(new TextEncoder().encode("a"));
+    hasher.update(new TextEncoder().encode("bc"));
+    expect(hasher.finish()).toBe(
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+    hasher.free();
+  });
+
   it("throws on a malformed header", async () => {
     const { parseSafetensorsHeader } = await engine();
     await expect(parseSafetensorsHeader(new Uint8Array([1, 2, 3]))).rejects.toThrow(/at least 8/);

@@ -50,7 +50,8 @@ cargo test --workspace
 cargo test --release -p webslm-models --test golden   # after `cargo xtask fixtures --download-only`
 cargo test --release -p webslm-cli --test serve       # OpenAI server against SmolLM2-135M (same fixtures)
 cargo xtask build-wasm --release
-pnpm install && pnpm -r build && pnpm -r typecheck && pnpm -r test
+pnpm install && pnpm -r build && pnpm -r typecheck && pnpm test
+pnpm --filter demo test:e2e                           # Playwright, after `pnpm -r build`
 ```
 
 The `wasm-bindgen` CLI version must match the `wasm-bindgen` crate pinned in the root `Cargo.toml`; `cargo xtask build-wasm` checks it. When bumping the crate, bump the CLI version in `.github/workflows/` too.

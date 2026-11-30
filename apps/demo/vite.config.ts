@@ -13,7 +13,11 @@ export default defineConfig({
   plugins: [react()],
   server: { headers: isolationHeaders },
   preview: { headers: isolationHeaders },
-  // Keep `new URL("*.wasm", import.meta.url)` in the webslm bindings intact.
+  // Keep `new Worker(new URL("./worker.js", import.meta.url))` and
+  // `new URL("*.wasm", import.meta.url)` in webslm intact so Vite emits the
+  // worker and the wasm module as assets.
   optimizeDeps: { exclude: ["webslm"] },
+  // The engine worker is an ES module.
+  worker: { format: "es" },
   build: { target: "es2022" },
 });

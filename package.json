@@ -11,7 +11,8 @@
     "build:wasm:debug": "cargo xtask build-wasm",
     "build": "pnpm build:wasm && pnpm -r build",
     "dev": "pnpm --filter webslm --filter webslm-react build && pnpm --filter demo dev",
-    "test": "pnpm -r test",
+    "test": "pnpm -r --workspace-concurrency=1 test",
+    "test:e2e": "pnpm --filter demo test:e2e",
     "typecheck": "pnpm -r typecheck",
     "lint": "pnpm -r typecheck && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings"
   },

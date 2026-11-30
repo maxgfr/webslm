@@ -4,7 +4,7 @@ Run small language and vision-language models in the browser, straight from thei
 
 No conversion step, no custom format: webslm reads `config.json`, `tokenizer.json` and `*.safetensors` from the Hub, streaming weights with HTTP Range requests.
 
-**Status: early development.** The Rust engine runs SmolLM2, Qwen2/Qwen3 and LFM2.5 on a multithreaded scalar CPU backend, matching the `transformers` reference (golden tests). The `webslm` command-line tool searches, downloads and runs them, and serves them over an OpenAI-compatible API. The browser API, WebGPU and SIMD kernels come next. Demo: <https://maxgfr.github.io/webslm/>.
+**Status: early development.** The engine runs SmolLM2, Qwen2/Qwen3 and LFM2.5 on the CPU, natively (multithreaded) and in the browser through WebAssembly, matching the `transformers` reference (golden tests). The `webslm` and `webslm-react` npm packages wrap it in a worker with an offline cache; the `webslm` command-line tool searches, downloads and runs models and serves them over an OpenAI-compatible API. WebGPU and SIMD kernels come next. Demo: <https://maxgfr.github.io/webslm/>.
 
 ## Command-line tool
 
@@ -96,11 +96,49 @@ Only the files a model needs are downloaded (configs, tokenizer, chat template, 
 
 Gated or private repositories need a Hugging Face token: `HF_TOKEN`, or the file `hf auth login` writes (`~/.cache/huggingface/token`, or `$HF_HOME/token`). The token is only sent to `huggingface.co`, never to the CDN downloads are redirected to.
 
-## Planned models
+## Use it
 
-SmolLM2, Qwen3, Qwen3.5, LFM2.5, LFM3 and SmolVLM, starting with their smallest checkpoints.
+### Browser
 
-## Planned architecture
+```ts
+import { loadModel } from "webslm";
+
+const model = await loadModel("HuggingFaceTB/SmolLM2-135M-Instruct", {
+  onProgress: (p) => console.log(p.phase, p.overallLoadedBytes, p.overallTotalBytes),
+});
+for await (const delta of model.chat([{ role: "user", content: "Write a haiku about the sea." }])) {
+  document.body.append(delta);
+}
+```
+
+The engine runs in a module Worker. The first load downloads the checkpoint into the Origin Private File System (resumable, SHA-256 checked); later loads read it from there without network. Models can also come from files the page holds (`{ files }`) or a custom store (`{ fetch }`), and `model.session()` gives low-level access: teacher-forced `score`, `step`, logits and hidden states. `searchModels`, `checkModel`, `listCachedModels`, `deleteCachedModel` and `cacheUsage` cover the Hub and the cache. See [packages/webslm](packages/webslm/README.md).
+
+### React
+
+```tsx
+import { useChat, useModel } from "webslm-react";
+
+const { model, status, progress } = useModel("HuggingFaceTB/SmolLM2-135M-Instruct");
+const { messages, send, stop, isGenerating, streamingText } = useChat(model);
+```
+
+See [packages/webslm-react](packages/webslm-react/README.md).
+
+### Node
+
+```ts
+import { loadModel } from "webslm";
+
+const model = await loadModel("Qwen/Qwen3-0.6B"); // cached in ~/.cache/webslm (or WEBSLM_CACHE_DIR)
+console.log(await model.generate("What is 2 + 2?", { templateKwargs: { enable_thinking: false } }));
+await model.unload();
+```
+
+## Models
+
+Running today: SmolLM2 (and other Llama-style or Mistral checkpoints), Qwen2, Qwen3 and LFM2 / LFM2.5, from safetensors. Planned: Qwen3.5, LFM3 and SmolVLM.
+
+## Architecture
 
 ```text
 apps/demo            Vite + React demo, deployed to GitHub Pages
@@ -117,7 +155,7 @@ crates/webslm-cli    the `webslm` command-line tool and OpenAI-compatible server
 xtask                build automation (`cargo xtask build-wasm`, `cargo xtask fixtures`)
 ```
 
-The engine runs in a Web Worker. It picks WebGPU when an adapter is available and falls back to the CPU backend otherwise; multithreaded CPU kernels need a cross-origin isolated page (the demo uses [coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker) on GitHub Pages).
+The engine runs in a Web Worker, on the CPU backend today (`device: "auto"` resolves to it; `"webgpu"` reports that it is not available yet). Once the WebGPU backend lands, `"auto"` will pick it when an adapter is available; multithreaded CPU kernels will need a cross-origin isolated page (the demo uses [coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker) on GitHub Pages).
 
 ## Build locally
 
@@ -132,7 +170,8 @@ Other commands:
 
 ```sh
 pnpm build        # wasm + all packages + demo
-pnpm test         # vitest in every package
+pnpm test         # vitest in every package (with the wasm smoke test when fixtures are present)
+pnpm --filter demo test:e2e   # Playwright: the built demo loads SmolLM2 from fixtures/cache
 pnpm typecheck    # tsc --noEmit in every package (run after a build)
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings

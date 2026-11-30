@@ -1,0 +1,335 @@
+import { describe, expect, it } from "vitest";
+
+import { EngineClient, type ChannelHandlers } from "../src/client.js";
+import { WebslmError } from "../src/errors.js";
+import { Model, normalizeSource, resolveDevice } from "../src/models.js";
+import type { Request, Response, WireGenerationResult } from "../src/protocol.js";
+import type { ModelInfo } from "../src/types.js";
+
+/** A scripted engine behind a channel: `respond` decides what each request gets. */
+function fakeEngine(
+  respond: (request: Request, send: (message: Response) => void) => void,
+): { client: EngineClient; sent: Request[]; handlers: () => ChannelHandlers; terminated: () => boolean } {
+  const sent: Request[] = [];
+  let handlers: ChannelHandlers | undefined;
+  let terminated = false;
+  const client = EngineClient.fromChannel((h) => {
+    handlers = h;
+    return {
+      post: (message) => {
+        sent.push(message);
+        // Answer asynchronously, like a worker.
+        setTimeout(() => respond(message, (m) => h.message(m)), 0);
+      },
+      terminate: async () => {
+        terminated = true;
+      },
+    };
+  });
+  return {
+    client,
+    sent,
+    handlers: () => {
+      if (handlers === undefined) throw new Error("no channel");
+      return handlers;
+    },
+    terminated: () => terminated,
+  };
+}
+
+const INFO: ModelInfo = {
+  modelType: "llama",
+  architecture: "llama",
+  device: "cpu",
+  backend: "CPU (wasm)",
+  quant: "q8_0",
+  hiddenSize: 4,
+  numLayers: 2,
+  vocabSize: 8,
+  contextLength: 16,
+  tiesEmbeddings: true,
+  hasRecurrentState: false,
+  hasChatTemplate: true,
+  stopTokens: [2],
+  tokenizer: { vocabSize: 8, stopTokenStrings: ["</s>"] },
+  files: [],
+  fromCache: true,
+  loadTimeMs: 1,
+};
+
+function summary(text: string, finishReason: WireGenerationResult["finishReason"]): WireGenerationResult {
+  return {
+    text,
+    tokens: [1, 2],
+    finishReason,
+    promptTokens: 3,
+    reusedTokens: 0,
+    generatedTokens: 2,
+    length: 5,
+    timeToFirstTokenMs: 1,
+    tokensPerSecond: 10,
+  };
+}
+
+describe("EngineClient", () => {
+  it("routes results, errors and progress by request id", async () => {
+    const { client } = fakeEngine((request, send) => {
+      if (request.type === "load") {
+        send({
+          type: "progress",
+          id: request.id,
+          progress: { phase: "load", loadedBytes: 1, totalBytes: 2, overallLoadedBytes: 1, overallTotalBytes: 2 },
+        });
+        send({ type: "result", id: request.id, value: { model: 7, info: INFO } });
+      } else {
+        send({ type: "error", id: request.id, error: { code: "NO_CHAT_TEMPLATE", message: "none" } });
+      }
+    });
+    const progress: number[] = [];
+    const loaded = await client.request<{ model: number }>(
+      { type: "load", source: { kind: "fetch" }, options: { quant: "q8" } },
+      { onProgress: (p) => progress.push(p.loadedBytes) },
+    );
+    expect(loaded.model).toBe(7);
+    expect(progress).toEqual([1]);
+    const error = await client
+      .request({ type: "renderChat", model: 7, messages: [], templateKwargs: {} })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(WebslmError);
+    expect(error).toMatchObject({ code: "NO_CHAT_TEMPLATE", message: "none" });
+  });
+
+  it("serves reads of a fetch source and transfers copies", async () => {
+    const reads: [string, readonly [number, number] | undefined][] = [];
+    const { client, sent } = fakeEngine((request, send) => {
+      if (request.type === "load") {
+        send({ type: "read", id: request.id, readId: 1, path: "config.json" });
+        send({ type: "read", id: request.id, readId: 2, path: "w.safetensors", start: 2, end: 4 });
+        send({ type: "read", id: request.id, readId: 3, path: "missing.json" });
+        setTimeout(() => send({ type: "result", id: request.id, value: { model: 1, info: INFO } }), 20);
+      }
+    });
+    const data = new Uint8Array([1, 2, 3, 4, 5]);
+    await client.request(
+      { type: "load", source: { kind: "fetch" }, options: { quant: "q8" } },
+      {
+        onRead: async (path, range) => {
+          reads.push([path, range]);
+          if (path === "missing.json") return null;
+          return range === undefined ? data : data.subarray(range[0], range[1]);
+        },
+      },
+    );
+    expect(reads).toEqual([
+      ["config.json", undefined],
+      ["w.safetensors", [2, 4]],
+      ["missing.json", undefined],
+    ]);
+    const results = sent.filter((m) => m.type === "readResult");
+    expect(results.map((m) => [m.readId, m.bytes === null ? null : Array.from(m.bytes ?? [])])).toEqual([
+      [1, [1, 2, 3, 4, 5]],
+      [2, [3, 4]],
+      [3, null],
+    ]);
+    // The caller's buffer is intact (a copy was sent).
+    expect(data.byteLength).toBe(5);
+  });
+
+  it("sends abort when the signal fires and fails everything when the worker dies", async () => {
+    const { client, sent, handlers } = fakeEngine(() => {});
+    const controller = new AbortController();
+    const pending = client.request({ type: "createSession", model: 1 }, { signal: controller.signal });
+    controller.abort();
+    expect(sent.at(-1)).toMatchObject({ type: "abort", target: 1 });
+    handlers().fatal(new WebslmError("WORKER", "crashed"));
+    await expect(pending).rejects.toMatchObject({ code: "WORKER" });
+    await expect(client.request({ type: "createSession", model: 1 })).rejects.toMatchObject({
+      code: "WORKER",
+    });
+  });
+});
+
+describe("Model streaming", () => {
+  it("streams deltas and resolves the summary", async () => {
+    const { client, sent } = fakeEngine((request, send) => {
+      if (request.type === "chat") {
+        for (const [i, text] of ["Hel", "", "lo"].entries()) {
+          send({ type: "delta", id: request.id, text, token: i });
+        }
+        send({ type: "result", id: request.id, value: summary("Hello", "stop") });
+      }
+    });
+    const model = new Model(client, 3, INFO);
+    const stream = model.chat([{ role: "user", content: "hi" }], {
+      maxTokens: 4,
+      temperature: 0,
+      templateKwargs: { enable_thinking: false },
+    });
+    const deltas: string[] = [];
+    for await (const delta of stream) deltas.push(delta);
+    expect(deltas).toEqual(["Hel", "lo"]);
+    const result = await stream.result;
+    expect(result).toMatchObject({ text: "Hello", finishReason: "stop", tokensPerSecond: 10 });
+    expect(result).not.toHaveProperty("length");
+    expect(sent[0]).toMatchObject({
+      type: "chat",
+      model: 3,
+      messages: [{ role: "user", content: "hi" }],
+      options: { maxTokens: 4, temperature: 0, templateKwargs: { enable_thinking: false } },
+    });
+    expect(sent[0]).not.toHaveProperty("session");
+  });
+
+  it("stops the engine when the consumer breaks out", async () => {
+    const { client, sent } = fakeEngine((request, send) => {
+      if (request.type === "chat") {
+        send({ type: "delta", id: request.id, text: "a", token: 0 });
+        send({ type: "delta", id: request.id, text: "b", token: 1 });
+      }
+      if (request.type === "abort") {
+        send({ type: "result", id: request.target, value: summary("ab", "aborted") });
+      }
+    });
+    const model = new Model(client, 1, INFO);
+    const stream = model.chat([{ role: "user", content: "hi" }]);
+    for await (const delta of stream) {
+      expect(delta).toBe("a");
+      break;
+    }
+    expect((await stream.result).finishReason).toBe("aborted");
+    expect(sent.some((m) => m.type === "abort")).toBe(true);
+  });
+
+  it("generate() wraps a string prompt as a user message, or completes raw text", async () => {
+    const { client, sent } = fakeEngine((request, send) => {
+      if (request.type === "chat" || request.type === "generate") {
+        send({ type: "delta", id: request.id, text: "ok", token: 0 });
+        send({ type: "result", id: request.id, value: summary("ok", "stop") });
+      }
+    });
+    const model = new Model(client, 1, INFO);
+    const onDelta: string[] = [];
+    expect(await model.generate("hi", { onDelta: (d) => onDelta.push(d) })).toBe("ok");
+    expect(onDelta).toEqual(["ok"]);
+    expect(await model.generate("raw text", { raw: true })).toBe("ok");
+    expect(sent.map((m) => m.type)).toEqual(["chat", "generate"]);
+    expect(sent[1]).toMatchObject({ prompt: "raw text" });
+  });
+
+  it("surfaces engine errors through the iterator and the result", async () => {
+    const { client } = fakeEngine((request, send) => {
+      if (request.type === "chat") {
+        send({ type: "error", id: request.id, error: { code: "BUSY", message: "busy" } });
+      }
+    });
+    const stream = new Model(client, 1, INFO).chat([{ role: "user", content: "hi" }]);
+    await expect(
+      (async () => {
+        for await (const delta of stream) void delta;
+      })(),
+    ).rejects.toMatchObject({ code: "BUSY" });
+    await expect(stream.result).rejects.toMatchObject({ code: "BUSY" });
+  });
+});
+
+describe("Session", () => {
+  it("scores, steps and tracks the cache length", async () => {
+    const { client, sent } = fakeEngine((request, send) => {
+      switch (request.type) {
+        case "createSession":
+          send({ type: "result", id: request.id, value: 5 });
+          break;
+        case "score":
+        case "step": {
+          const positions = request.type === "score" ? request.ids.length : 1;
+          send({
+            type: "result",
+            id: request.id,
+            value: {
+              logits: new Float32Array(positions * 8),
+              hidden: { 1: new Float32Array(positions * 4) },
+              positions,
+              vocabSize: 8,
+              hiddenSize: 4,
+              length: request.type === "score" ? 3 : 4,
+            },
+          });
+          break;
+        }
+        case "truncate":
+          send({ type: "result", id: request.id, value: request.length });
+          break;
+        case "reset":
+        case "disposeSession":
+          send({ type: "result", id: request.id, value: 0 });
+          break;
+        default:
+          break;
+      }
+    });
+    const model = new Model(client, 1, INFO);
+    const session = await model.session();
+    expect(session.length).toBe(0);
+    const scored = await session.score([1, 2, 3], { logits: "all", hiddenStates: [1] });
+    expect(scored.logits?.length).toBe(24);
+    expect(scored.hidden[1]?.length).toBe(12);
+    expect(session.length).toBe(3);
+    await session.step(4, { logits: true });
+    expect(session.length).toBe(4);
+    await session.truncate(2);
+    expect(session.length).toBe(2);
+    await session.reset();
+    expect(session.length).toBe(0);
+    await session.dispose();
+    const score = sent.find((m) => m.type === "score");
+    expect(score).toMatchObject({ session: 5, options: { logits: "all", hiddenStates: [1] } });
+    expect(score?.type === "score" && score.ids).toEqual(new Uint32Array([1, 2, 3]));
+  });
+
+  it("unload frees the model and stops the worker", async () => {
+    const engine = fakeEngine((request, send) => {
+      send({ type: "result", id: request.id, value: true });
+    });
+    const model = new Model(engine.client, 1, INFO);
+    await model.unload();
+    expect(engine.sent.map((m) => m.type)).toEqual(["unload"]);
+    expect(engine.terminated()).toBe(true);
+    await expect(model.reset()).rejects.toMatchObject({ code: "DISPOSED" });
+  });
+});
+
+describe("sources and devices", () => {
+  it("turns a string into a hub source", () => {
+    expect(normalizeSource("org/m")).toEqual({ kind: "hub", repo: "org/m" });
+    expect(normalizeSource("org/m", "v1")).toEqual({ kind: "hub", repo: "org/m", revision: "v1" });
+    expect(normalizeSource({ hub: "org/m", hubUrl: "https://mirror" }, "v1")).toEqual({
+      kind: "hub",
+      repo: "org/m",
+      revision: "v1",
+      hubUrl: "https://mirror",
+    });
+  });
+
+  it("checks files and fetch sources", () => {
+    const files = { "config.json": new Uint8Array(1), "model.safetensors": new Blob([]) };
+    expect(normalizeSource({ files })).toEqual({ kind: "files", files });
+    const fetchFile = async () => null;
+    expect(normalizeSource({ fetch: fetchFile })).toEqual({ kind: "fetch", fetch: fetchFile });
+    expect(() => normalizeSource({ files: { "model.safetensors": new Uint8Array(1) } })).toThrow(/config\.json/);
+    expect(() => normalizeSource({ files: { "config.json": "text" as unknown as Blob } })).toThrow(WebslmError);
+    expect(() => normalizeSource({ hub: "a/b", files: {} } as never)).toThrow(/exactly one/);
+    expect(() => normalizeSource("  ")).toThrow(/empty/);
+  });
+
+  it("resolves devices", () => {
+    expect(resolveDevice(undefined)).toBe("cpu");
+    expect(resolveDevice("auto")).toBe("cpu");
+    expect(resolveDevice("cpu")).toBe("cpu");
+    expect(() => resolveDevice("webgpu")).toThrow(/not yet available/);
+    try {
+      resolveDevice("webgpu");
+    } catch (error) {
+      expect(error).toMatchObject({ code: "UNSUPPORTED_DEVICE" });
+    }
+  });
+});

@@ -2493,10 +2493,17 @@ dependencies = [
 name = "webslm-wasm"
 version = "0.1.0"
 dependencies = [
+ "js-sys",
  "serde",
  "serde-wasm-bindgen",
+ "serde_json",
+ "sha2",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "webslm-core",
+ "webslm-cpu",
+ "webslm-models",
+ "webslm-ops",
 ]
 
 [[package]]

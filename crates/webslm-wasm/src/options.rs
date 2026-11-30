@@ -1,0 +1,339 @@
+//! Options passed from JavaScript, as JSON documents with camelCase keys.
+//!
+//! Parsing lives here, away from `wasm-bindgen` types, so it is unit-tested
+//! natively.
+
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use webslm_core::{ChatMessage, GenerationConfig, SamplingParams, WeightFormat};
+use webslm_models::{ForwardOptions, GenerateOptions, LoadOptions, Logits};
+
+use crate::error::BindingError;
+
+/// Options of `WasmModel.load`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LoadOptionsJs {
+    /// `"q8"` (default), `"q4"`, `"f32"`, `"f16"` or `"bf16"`.
+    pub format: Option<String>,
+    /// Largest number of positions a session holds.
+    pub context_length: Option<usize>,
+}
+
+impl LoadOptionsJs {
+    pub fn parse(json: &str) -> Result<Self, BindingError> {
+        parse_json(json, "load options")
+    }
+
+    pub fn to_load_options(&self) -> Result<LoadOptions, BindingError> {
+        let weight_format = match &self.format {
+            Some(format) => format
+                .parse::<WeightFormat>()
+                .map_err(|e| BindingError::invalid_argument(e.to_string()))?,
+            None => WeightFormat::Q8_0,
+        };
+        if self.context_length == Some(0) {
+            return Err(BindingError::invalid_argument(
+                "contextLength must be positive",
+            ));
+        }
+        Ok(LoadOptions {
+            weight_format,
+            context_length: self.context_length,
+            ..LoadOptions::default()
+        })
+    }
+}
+
+/// Options of a generation (`chat` and `generate`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerateOptionsJs {
+    pub max_tokens: Option<usize>,
+    pub temperature: Option<f32>,
+    pub top_k: Option<usize>,
+    pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub stop: Vec<String>,
+    #[serde(default)]
+    pub template_kwargs: Map<String, Value>,
+    #[serde(default)]
+    pub ignore_stop_tokens: bool,
+    /// Raw completions only: let the tokenizer add its special tokens
+    /// (BOS...). Defaults to `true`.
+    pub add_special_tokens: Option<bool>,
+}
+
+/// Default number of new tokens.
+pub const DEFAULT_MAX_TOKENS: usize = 512;
+
+impl GenerateOptionsJs {
+    pub fn parse(json: &str) -> Result<Self, BindingError> {
+        parse_json(json, "generation options")
+    }
+
+    /// Sampling settings: greedy, or the checkpoint's sampling defaults
+    /// (`generation_config.json` with `do_sample: true`), overridden by
+    /// whatever the caller set.
+    pub fn sampling(&self, defaults: &GenerationConfig) -> Result<SamplingParams, BindingError> {
+        let mut params = SamplingParams::greedy();
+        if defaults.do_sample == Some(true) {
+            params.temperature = defaults.temperature.map_or(1.0, |t| t as f32);
+            params.top_k = defaults.top_k.unwrap_or(0);
+            params.top_p = defaults.top_p.map_or(1.0, |p| p as f32);
+            params.min_p = defaults.min_p.map_or(0.0, |p| p as f32);
+        }
+        if let Some(r) = defaults.repetition_penalty {
+            params.repetition_penalty = r as f32;
+        }
+        if let Some(t) = self.temperature {
+            params.temperature = t;
+        }
+        if let Some(k) = self.top_k {
+            params.top_k = k;
+        }
+        if let Some(p) = self.top_p {
+            params.top_p = p;
+        }
+        if let Some(p) = self.min_p {
+            params.min_p = p;
+        }
+        if let Some(r) = self.repetition_penalty {
+            params.repetition_penalty = r;
+        }
+        params.seed = self.seed;
+        let finite = [
+            params.temperature,
+            params.top_p,
+            params.min_p,
+            params.repetition_penalty,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        if !finite || params.temperature < 0.0 {
+            return Err(BindingError::invalid_argument(
+                "temperature must be >= 0 and sampling settings finite",
+            ));
+        }
+        if !(0.0..=1.0).contains(&params.top_p) || !(0.0..=1.0).contains(&params.min_p) {
+            return Err(BindingError::invalid_argument(
+                "topP and minP must be between 0 and 1",
+            ));
+        }
+        if params.repetition_penalty <= 0.0 {
+            return Err(BindingError::invalid_argument(
+                "repetitionPenalty must be positive",
+            ));
+        }
+        Ok(params)
+    }
+
+    pub fn to_generate_options(
+        &self,
+        defaults: &GenerationConfig,
+    ) -> Result<GenerateOptions, BindingError> {
+        Ok(GenerateOptions {
+            max_new_tokens: self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            sampling: self.sampling(defaults)?,
+            stop: self.stop.clone(),
+            template_kwargs: self.template_kwargs.clone(),
+            ignore_stop_tokens: self.ignore_stop_tokens,
+        })
+    }
+}
+
+/// Options of `score` and `step`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForwardOptionsJs {
+    /// `score`: `"all"`, `"last"` or `"none"`; `step`: `true` or `false`.
+    pub logits: Option<Value>,
+    #[serde(default)]
+    pub hidden_states: Vec<usize>,
+}
+
+impl ForwardOptionsJs {
+    pub fn parse(json: &str) -> Result<Self, BindingError> {
+        parse_json(json, "forward options")
+    }
+
+    /// `default` applies when `logits` is absent.
+    pub fn to_forward_options(
+        &self,
+        default: Logits,
+        num_layers: usize,
+    ) -> Result<ForwardOptions, BindingError> {
+        let logits = match &self.logits {
+            None | Some(Value::Null) => default,
+            Some(Value::Bool(true)) => Logits::Last,
+            Some(Value::Bool(false)) => Logits::None,
+            Some(Value::String(s)) => match s.as_str() {
+                "all" => Logits::All,
+                "last" => Logits::Last,
+                "none" => Logits::None,
+                other => {
+                    return Err(BindingError::invalid_argument(format!(
+                        "logits must be \"all\", \"last\" or \"none\", got \"{other}\""
+                    )));
+                }
+            },
+            Some(other) => {
+                return Err(BindingError::invalid_argument(format!(
+                    "logits must be a string or a boolean, got {other}"
+                )));
+            }
+        };
+        if let Some(bad) = self.hidden_states.iter().find(|&&i| i > num_layers) {
+            return Err(BindingError::invalid_argument(format!(
+                "hidden state index {bad} is out of range (0..={num_layers}: 0 is the embedding output, i the output of layer i)"
+            )));
+        }
+        Ok(ForwardOptions {
+            logits,
+            hidden_states: self.hidden_states.clone(),
+        })
+    }
+}
+
+/// Parses a JSON array of `{ role, content }` messages.
+pub fn parse_messages(json: &str) -> Result<Vec<ChatMessage>, BindingError> {
+    let messages: Vec<ChatMessage> = serde_json::from_str(json)
+        .map_err(|e| BindingError::invalid_argument(format!("invalid messages: {e}")))?;
+    if messages.is_empty() {
+        return Err(BindingError::invalid_argument("messages must not be empty"));
+    }
+    Ok(messages)
+}
+
+/// Parses a JSON object of chat template variables.
+pub fn parse_kwargs(json: &str) -> Result<Map<String, Value>, BindingError> {
+    if json.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    serde_json::from_str(json)
+        .map_err(|e| BindingError::invalid_argument(format!("invalid template kwargs: {e}")))
+}
+
+fn parse_json<T: for<'de> Deserialize<'de> + Default>(
+    json: &str,
+    what: &str,
+) -> Result<T, BindingError> {
+    if json.trim().is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_str(json)
+        .map_err(|e| BindingError::invalid_argument(format!("invalid {what}: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_options() {
+        let o = LoadOptionsJs::parse("").unwrap().to_load_options().unwrap();
+        assert_eq!(o.weight_format, WeightFormat::Q8_0);
+        let o = LoadOptionsJs::parse(r#"{"format":"q4","contextLength":512}"#)
+            .unwrap()
+            .to_load_options()
+            .unwrap();
+        assert_eq!(o.weight_format, WeightFormat::Q4_0);
+        assert_eq!(o.context_length, Some(512));
+        assert!(
+            LoadOptionsJs::parse(r#"{"format":"q3"}"#)
+                .unwrap()
+                .to_load_options()
+                .is_err()
+        );
+        assert!(LoadOptionsJs::parse(r#"{"bogus":1}"#).is_err());
+    }
+
+    #[test]
+    fn sampling_defaults_come_from_generation_config() {
+        let qwen = GenerationConfig {
+            do_sample: Some(true),
+            temperature: Some(0.6),
+            top_k: Some(20),
+            top_p: Some(0.95),
+            ..GenerationConfig::default()
+        };
+        let o = GenerateOptionsJs::parse("{}").unwrap();
+        let p = o.sampling(&qwen).unwrap();
+        assert_eq!((p.temperature, p.top_k, p.top_p), (0.6, 20, 0.95));
+        // Greedy when the checkpoint does not sample.
+        assert!(
+            o.sampling(&GenerationConfig::default())
+                .unwrap()
+                .is_greedy()
+        );
+        // Caller settings win.
+        let o = GenerateOptionsJs::parse(r#"{"temperature":0,"seed":7,"maxTokens":3}"#).unwrap();
+        let g = o.to_generate_options(&qwen).unwrap();
+        assert!(g.sampling.is_greedy());
+        assert_eq!(g.sampling.seed, Some(7));
+        assert_eq!(g.max_new_tokens, 3);
+    }
+
+    #[test]
+    fn rejects_bad_sampling() {
+        let defaults = GenerationConfig::default();
+        for json in [
+            r#"{"temperature":-1}"#,
+            r#"{"topP":2}"#,
+            r#"{"repetitionPenalty":0}"#,
+        ] {
+            let o = GenerateOptionsJs::parse(json).unwrap();
+            assert!(o.sampling(&defaults).is_err(), "{json}");
+        }
+        assert!(GenerateOptionsJs::parse(r#"{"maxNewTokens":3}"#).is_err());
+    }
+
+    #[test]
+    fn forward_options() {
+        let o = ForwardOptionsJs::parse(r#"{"logits":"all","hiddenStates":[0,4]}"#)
+            .unwrap()
+            .to_forward_options(Logits::Last, 30)
+            .unwrap();
+        assert_eq!(o.logits, Logits::All);
+        assert_eq!(o.hidden_states, [0, 4]);
+        let o = ForwardOptionsJs::parse(r#"{"logits":false}"#)
+            .unwrap()
+            .to_forward_options(Logits::Last, 30)
+            .unwrap();
+        assert_eq!(o.logits, Logits::None);
+        let o = ForwardOptionsJs::parse("")
+            .unwrap()
+            .to_forward_options(Logits::Last, 30)
+            .unwrap();
+        assert_eq!(o.logits, Logits::Last);
+        assert!(
+            ForwardOptionsJs::parse(r#"{"logits":"some"}"#)
+                .unwrap()
+                .to_forward_options(Logits::Last, 30)
+                .is_err()
+        );
+        assert!(
+            ForwardOptionsJs::parse(r#"{"hiddenStates":[31]}"#)
+                .unwrap()
+                .to_forward_options(Logits::Last, 30)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn messages_and_kwargs() {
+        let m = parse_messages(r#"[{"role":"user","content":"hi"}]"#).unwrap();
+        assert_eq!(m, [ChatMessage::user("hi")]);
+        assert!(parse_messages("[]").is_err());
+        assert!(parse_messages("{}").is_err());
+        assert_eq!(
+            parse_kwargs(r#"{"enable_thinking":false}"#).unwrap()["enable_thinking"],
+            Value::Bool(false)
+        );
+        assert!(parse_kwargs("").unwrap().is_empty());
+        assert!(parse_kwargs("[1]").is_err());
+    }
+}

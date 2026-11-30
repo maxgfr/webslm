@@ -1,0 +1,169 @@
+/**
+ * Messages between the page (client) and the engine (worker).
+ *
+ * Every request carries an `id`; the engine answers with exactly one
+ * `result` or `error` for it, possibly preceded by `progress`, `delta` and
+ * `read` messages. `abort` and `readResult` get no answer.
+ */
+
+import type { SerializedError } from "./errors.js";
+import type { FileData, LoadProgress, ModelInfo } from "./types.js";
+
+/** A model source in a form that can be posted to a worker. */
+export type WireSource =
+  | {
+      readonly kind: "hub";
+      readonly repo: string;
+      readonly revision?: string;
+      readonly hubUrl?: string;
+      readonly token?: string;
+    }
+  | { readonly kind: "files"; readonly files: Readonly<Record<string, FileData>> }
+  /** Reads are forwarded to the page with `read` messages. */
+  | { readonly kind: "fetch" };
+
+export interface WireLoadOptions {
+  readonly quant: string;
+  readonly contextLength?: number;
+  readonly cacheDir?: string;
+}
+
+/** Generation options as sent to the engine (no signal). */
+export interface WireGenerateOptions {
+  readonly maxTokens?: number;
+  readonly temperature?: number;
+  readonly topK?: number;
+  readonly topP?: number;
+  readonly minP?: number;
+  readonly repetitionPenalty?: number;
+  readonly seed?: number;
+  readonly stop?: readonly string[];
+  readonly templateKwargs?: Readonly<Record<string, unknown>>;
+  readonly ignoreStopTokens?: boolean;
+  readonly addSpecialTokens?: boolean;
+}
+
+export interface WireMessage {
+  readonly role: string;
+  readonly content: string;
+}
+
+type WithId<T> = T & { readonly id: number };
+
+export type Request = WithId<
+  | { readonly type: "load"; readonly source: WireSource; readonly options: WireLoadOptions }
+  | {
+      readonly type: "chat";
+      readonly model: number;
+      readonly session?: number;
+      readonly messages: readonly WireMessage[];
+      readonly options: WireGenerateOptions;
+    }
+  | {
+      readonly type: "generate";
+      readonly model: number;
+      readonly session?: number;
+      readonly prompt: string;
+      readonly options: WireGenerateOptions;
+    }
+  | { readonly type: "createSession"; readonly model: number }
+  | { readonly type: "disposeSession"; readonly model: number; readonly session: number }
+  | {
+      readonly type: "score";
+      readonly model: number;
+      readonly session: number;
+      readonly ids: Uint32Array;
+      readonly options: { readonly logits?: string; readonly hiddenStates?: readonly number[] };
+    }
+  | {
+      readonly type: "step";
+      readonly model: number;
+      readonly session: number;
+      readonly token: number;
+      readonly options: { readonly logits?: boolean; readonly hiddenStates?: readonly number[] };
+    }
+  | { readonly type: "truncate"; readonly model: number; readonly session: number; readonly length: number }
+  | { readonly type: "reset"; readonly model: number; readonly session?: number }
+  | {
+      readonly type: "tokenize";
+      readonly model: number;
+      readonly text: string;
+      readonly addSpecialTokens: boolean;
+    }
+  | {
+      readonly type: "detokenize";
+      readonly model: number;
+      readonly ids: Uint32Array;
+      readonly skipSpecialTokens: boolean;
+    }
+  | {
+      readonly type: "renderChat";
+      readonly model: number;
+      readonly messages: readonly WireMessage[];
+      readonly templateKwargs: Readonly<Record<string, unknown>>;
+    }
+  | { readonly type: "unload"; readonly model: number }
+  | { readonly type: "abort"; readonly target: number }
+  | {
+      readonly type: "readResult";
+      readonly readId: number;
+      readonly bytes?: Uint8Array | null;
+      readonly error?: SerializedError;
+    }
+>;
+
+export type RequestType = Request["type"];
+
+export type Response =
+  | { readonly type: "result"; readonly id: number; readonly value: unknown }
+  | { readonly type: "error"; readonly id: number; readonly error: SerializedError }
+  | { readonly type: "progress"; readonly id: number; readonly progress: LoadProgress }
+  | { readonly type: "delta"; readonly id: number; readonly text: string; readonly token: number }
+  | {
+      readonly type: "read";
+      readonly id: number;
+      readonly readId: number;
+      readonly path: string;
+      readonly start?: number;
+      readonly end?: number;
+    };
+
+/** Value of a `load` result. */
+export interface LoadResult {
+  readonly model: number;
+  readonly info: ModelInfo;
+}
+
+/** Value of a `chat` or `generate` result. */
+export interface WireGenerationResult {
+  readonly text: string;
+  readonly tokens: readonly number[];
+  readonly finishReason: "stop" | "stop_string" | "length" | "context_full" | "aborted";
+  readonly promptTokens: number;
+  readonly reusedTokens: number;
+  readonly generatedTokens: number;
+  readonly length: number;
+  readonly timeToFirstTokenMs: number;
+  readonly tokensPerSecond: number;
+}
+
+/** Value of a `score` or `step` result. */
+export interface WireScoreResult {
+  readonly logits?: Float32Array;
+  readonly hidden: Readonly<Record<number, Float32Array>>;
+  readonly positions: number;
+  readonly vocabSize: number;
+  readonly hiddenSize: number;
+  readonly length: number;
+}
+
+/** Buffers to transfer (not copy) along with a score result. */
+export function scoreTransferables(result: WireScoreResult): ArrayBuffer[] {
+  const buffers: ArrayBuffer[] = [];
+  const add = (array: Float32Array | undefined) => {
+    if (array !== undefined && array.buffer instanceof ArrayBuffer) buffers.push(array.buffer);
+  };
+  add(result.logits);
+  for (const array of Object.values(result.hidden)) add(array);
+  return buffers;
+}

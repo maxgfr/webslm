@@ -1,0 +1,253 @@
+/**
+ * The page side of the worker protocol: starts the engine (module Worker,
+ * `worker_threads`, or in-thread), sends requests and routes answers.
+ */
+
+import { WebslmError, abortError, deserializeError, serializeError } from "./errors.js";
+import type { Request, Response } from "./protocol.js";
+import { importNode, isNode } from "./runtime.js";
+import type { FetchFile, LoadProgress } from "./types.js";
+
+type RequestBody = Request extends infer R ? (R extends Request ? Omit<R, "id"> : never) : never;
+
+/** A bidirectional message channel to an engine. */
+export interface Channel {
+  post(message: Request, transfer?: Transferable[]): void;
+  /** Stops the engine. */
+  terminate(): Promise<void>;
+}
+
+export interface ChannelHandlers {
+  message(message: Response): void;
+  /** The engine died: every pending request fails with `error`. */
+  fatal(error: WebslmError): void;
+}
+
+/** Hooks of one request. */
+export interface RequestHooks {
+  readonly onProgress?: (progress: LoadProgress) => void;
+  readonly onDelta?: (text: string, token: number) => void;
+  /** Serves reads of a `fetch` source during a load. */
+  readonly onRead?: FetchFile;
+  readonly signal?: AbortSignal;
+  readonly transfer?: Transferable[];
+}
+
+interface Pending {
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (error: WebslmError) => void;
+  readonly hooks: RequestHooks;
+}
+
+/** Sends requests to an engine and matches the answers. */
+export class EngineClient {
+  readonly #channel: Channel;
+  readonly #pending = new Map<number, Pending>();
+  #nextId = 1;
+  #dead: WebslmError | undefined;
+
+  private constructor(start: (handlers: ChannelHandlers) => Channel) {
+    this.#channel = start({
+      message: (message) => this.#receive(message),
+      fatal: (error) => this.#fail(error),
+    });
+  }
+
+  /** Starts an engine: a worker unless `worker` is `false`. */
+  static async start(options: { worker?: boolean } = {}): Promise<EngineClient> {
+    const factory =
+      options.worker === false
+        ? await inThreadChannel()
+        : isNode()
+          ? await nodeWorkerChannel()
+          : browserWorkerChannel();
+    return new EngineClient(factory);
+  }
+
+  /** @internal Wraps a custom channel (tests, custom transports). */
+  static fromChannel(start: (handlers: ChannelHandlers) => Channel): EngineClient {
+    return new EngineClient(start);
+  }
+
+  /** Sends a request; resolves with its result. */
+  request<T>(body: RequestBody, hooks: RequestHooks = {}): Promise<T> {
+    if (this.#dead !== undefined) return Promise.reject(this.#dead);
+    const { signal } = hooks;
+    if (signal?.aborted === true) return Promise.reject(abortError(signal));
+    const id = this.#nextId++;
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => this.abort(id);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.#pending.set(id, {
+        resolve: (value) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(value as T);
+        },
+        reject: (error) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+        hooks,
+      });
+      this.#channel.post({ ...body, id } as Request, hooks.transfer);
+    });
+  }
+
+  /** Asks the engine to cancel request `id`. */
+  abort(id: number): void {
+    if (this.#dead === undefined) this.#channel.post({ type: "abort", id: 0, target: id });
+  }
+
+  async terminate(): Promise<void> {
+    this.#fail(new WebslmError("DISPOSED", "the model was unloaded"));
+    await this.#channel.terminate();
+  }
+
+  #receive(message: Response): void {
+    const pending = this.#pending.get(message.id);
+    if (pending === undefined) return;
+    switch (message.type) {
+      case "result":
+        this.#pending.delete(message.id);
+        pending.resolve(message.value);
+        break;
+      case "error":
+        this.#pending.delete(message.id);
+        pending.reject(deserializeError(message.error));
+        break;
+      case "progress":
+        pending.hooks.onProgress?.(message.progress);
+        break;
+      case "delta":
+        pending.hooks.onDelta?.(message.text, message.token);
+        break;
+      case "read":
+        void this.#serveRead(pending.hooks.onRead, message);
+        break;
+    }
+  }
+
+  async #serveRead(fetchFile: FetchFile | undefined, message: Extract<Response, { type: "read" }>) {
+    const reply = (body: { bytes?: Uint8Array | null; error?: ReturnType<typeof serializeError> }) => {
+      const transfer =
+        body.bytes instanceof Uint8Array && body.bytes.buffer instanceof ArrayBuffer
+          ? [body.bytes.buffer]
+          : undefined;
+      if (this.#dead === undefined) {
+        this.#channel.post({ type: "readResult", id: 0, readId: message.readId, ...body }, transfer);
+      }
+    };
+    try {
+      if (fetchFile === undefined) throw new WebslmError("ENGINE", "no source to read from");
+      const range =
+        message.start === undefined || message.end === undefined
+          ? undefined
+          : ([message.start, message.end] as const);
+      const result = await fetchFile(message.path, range);
+      if (result === null || result === undefined) {
+        reply({ bytes: null });
+        return;
+      }
+      // Copy so transferring never detaches the caller's own buffer.
+      const bytes = result instanceof Uint8Array ? result.slice() : new Uint8Array(result.slice(0));
+      reply({ bytes });
+    } catch (error) {
+      reply({ error: serializeError(error) });
+    }
+  }
+
+  #fail(error: WebslmError): void {
+    this.#dead ??= error;
+    for (const pending of this.#pending.values()) pending.reject(error);
+    this.#pending.clear();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Channels
+
+function browserWorkerChannel(): (handlers: ChannelHandlers) => Channel {
+  return (handlers) => {
+    let worker: Worker;
+    try {
+      // Bundlers recognize this exact pattern and emit the worker as its own chunk.
+      worker = new Worker(new URL("./worker.js", import.meta.url), {
+        type: "module",
+        name: "webslm",
+      });
+    } catch (error) {
+      throw new WebslmError("WORKER", `cannot start the webslm worker: ${String(error)}`, {
+        cause: error,
+      });
+    }
+    worker.addEventListener("message", (event: MessageEvent<Response>) => handlers.message(event.data));
+    worker.addEventListener("error", (event: ErrorEvent) => {
+      event.preventDefault();
+      handlers.fatal(new WebslmError("WORKER", `the webslm worker failed: ${event.message || "unknown error"}`));
+    });
+    worker.addEventListener("messageerror", () => {
+      handlers.fatal(new WebslmError("WORKER", "a message to the webslm worker could not be decoded"));
+    });
+    return {
+      post: (message, transfer) => worker.postMessage(message, transfer ?? []),
+      terminate: async () => worker.terminate(),
+    };
+  };
+}
+
+interface NodeWorker {
+  postMessage(message: unknown, transfer?: readonly Transferable[]): void;
+  on(event: "message", listener: (message: Response) => void): void;
+  on(event: "error", listener: (error: Error) => void): void;
+  on(event: "exit", listener: (code: number) => void): void;
+  terminate(): Promise<number>;
+  unref(): void;
+}
+
+async function nodeWorkerChannel(): Promise<(handlers: ChannelHandlers) => Channel> {
+  const { Worker } = await importNode<{ Worker: new (url: URL) => NodeWorker }>("worker_threads");
+  return (handlers) => {
+    // Not written as `new URL(…, import.meta.url)` so browser bundlers do not
+    // emit the Node worker as an asset.
+    const base = import.meta.url;
+    const worker = new Worker(new URL("./node-worker.js", base));
+    let terminated = false;
+    worker.on("message", (message) => handlers.message(message));
+    worker.on("error", (error) => {
+      handlers.fatal(new WebslmError("WORKER", `the webslm worker failed: ${error.message}`, { cause: error }));
+    });
+    worker.on("exit", (code) => {
+      if (!terminated) handlers.fatal(new WebslmError("WORKER", `the webslm worker exited with code ${code}`));
+    });
+    return {
+      post: (message, transfer) => worker.postMessage(message, transfer),
+      terminate: async () => {
+        terminated = true;
+        await worker.terminate();
+      },
+    };
+  };
+}
+
+/** Engines run in-thread share one WebAssembly instance (and its models). */
+async function inThreadChannel(): Promise<(handlers: ChannelHandlers) => Channel> {
+  const { Engine } = await import("./engine.js");
+  return (handlers) => {
+    let closed = false;
+    const engine = new Engine({
+      post: (message) => {
+        // Deliver asynchronously, as a worker would.
+        if (!closed) queueMicrotask(() => handlers.message(message));
+      },
+    });
+    return {
+      post: (message) => {
+        if (!closed) queueMicrotask(() => engine.handle(message));
+      },
+      terminate: async () => {
+        // Models were freed by their `unload` request.
+        closed = true;
+      },
+    };
+  };
+}

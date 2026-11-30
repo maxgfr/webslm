@@ -1,153 +1,610 @@
-import { useEffect, useState } from "react";
-import { getWebGpuAdapterSummary, MODEL_FAMILIES, version, type WebGpuAdapterSummary } from "webslm";
-import { useCapabilities } from "webslm-react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import type { GenerationResult, HubModel, LoadProgress, Model, ModelInfo } from "webslm";
+import { useChat, useModel } from "webslm-react";
 
-/** State of a value loaded asynchronously. */
-type Async<T> =
-  | { readonly status: "loading" }
-  | { readonly status: "done"; readonly value: T }
-  | { readonly status: "error"; readonly error: string };
+import { BrowseDialog } from "./BrowseDialog";
+import { CachePanel } from "./CachePanel";
+import { CATALOG, formatBytes, formatMs, splitThinking, type CatalogModel } from "./catalog";
+import { ChipIcon, DownloadIcon, PlusIcon, SearchIcon, SendIcon, StopIcon } from "./icons";
 
-function useAsync<T>(load: () => Promise<T>): Async<T> {
-  const [state, setState] = useState<Async<T>>({ status: "loading" });
-  useEffect(() => {
-    let active = true;
-    load().then(
-      (value) => active && setState({ status: "done", value }),
-      (error: unknown) => active && setState({ status: "error", error: String(error) }),
-    );
-    return () => {
-      active = false;
-    };
-  }, [load]);
-  return state;
+type Quant = "q8" | "q4";
+
+interface Choice {
+  readonly repo: string;
+  readonly name: string;
+  readonly thinking: boolean;
+  readonly sizeBytes?: number;
 }
+
+function fromCatalog(model: CatalogModel): Choice {
+  return {
+    repo: model.repo,
+    name: model.name,
+    thinking: model.thinking === true,
+    sizeBytes: model.sizeBytes,
+  };
+}
+
+const SUGGESTIONS = [
+  "What is the capital of France? Answer in one sentence.",
+  "Write a haiku about the sea.",
+  "Explain what WebAssembly is to a ten-year-old.",
+];
 
 export function App() {
-  const capabilities = useCapabilities();
-  const engine = useAsync(version);
-  const adapter = useAsync(getWebGpuAdapterSummary);
+  const [choice, setChoice] = useState<Choice>(() => fromCatalog(CATALOG[0]!));
+  const [quant, setQuant] = useState<Quant>("q8");
+  const [request, setRequest] = useState<{ choice: Choice; quant: Quant } | null>(null);
+  const [browsing, setBrowsing] = useState(false);
+  const [cacheVersion, setCacheVersion] = useState(0);
+  const [thinking, setThinking] = useState(false);
+
+  const { model, status, progress, error } = useModel(request?.choice.repo ?? null, {
+    quant: request?.quant ?? "q8",
+  });
+
+  // Refresh the storage panel once a load finishes (it may have downloaded).
+  useEffect(() => {
+    if (status === "ready" || status === "error") setCacheVersion((v) => v + 1);
+  }, [status]);
+
+  const loadedChoice = status === "ready" ? request?.choice : undefined;
+  const isCurrent =
+    request !== null && request.choice.repo === choice.repo && request.quant === quant;
 
   return (
-    <main>
-      <header>
-        <h1>webslm</h1>
-        <p className="lede">
-          Small language and vision-language models in the browser, straight from their original
-          Hugging Face checkpoints, on WebGPU or the CPU.
-        </p>
-        <p className="notice">Early development: no model runs yet. This page checks the build.</p>
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <span className="wordmark">webslm</span>
+          <span className="tagline">
+            Small language models running in this tab, from their original Hugging Face weights.
+          </span>
+        </div>
+        <a className="topbar-link" href="https://github.com/maxgfr/webslm">
+          Source on GitHub
+        </a>
       </header>
 
-      <section aria-labelledby="engine-heading">
-        <h2 id="engine-heading">Engine</h2>
-        <dl>
-          <div className="row">
-            <dt>Version (from WebAssembly)</dt>
-            <dd aria-live="polite">
-              {engine.status === "loading" && "Loading…"}
-              {engine.status === "done" && <code>{engine.value}</code>}
-              {engine.status === "error" && <span className="error">Failed: {engine.error}</span>}
-            </dd>
+      <div className="layout">
+        <aside className="sidebar" aria-label="Model">
+          <ModelPicker
+            choice={choice}
+            onChoose={setChoice}
+            onBrowse={() => setBrowsing(true)}
+            quant={quant}
+            onQuant={setQuant}
+          />
+          <div className="load-row">
+            <button
+              type="button"
+              className="button button-primary button-wide"
+              disabled={isCurrent && status !== "error"}
+              onClick={() => setRequest({ choice, quant })}
+            >
+              <DownloadIcon />
+              {isCurrent && status === "loading"
+                ? "Loading…"
+                : isCurrent && status === "ready"
+                  ? "Loaded"
+                  : isCurrent && status === "error"
+                    ? "Try again"
+                    : `Load ${choice.name}`}
+            </button>
           </div>
-        </dl>
-      </section>
+          {status === "loading" && <LoadProgressView progress={progress} />}
+          {status === "error" && error !== undefined && (
+            <p className="error-text" role="alert">
+              {describeError(error.code, error.message)}
+            </p>
+          )}
+          {model !== undefined && <ModelDetails info={model.info()} />}
+          <CachePanel refreshKey={cacheVersion} />
+        </aside>
 
-      <section aria-labelledby="env-heading">
-        <h2 id="env-heading">Environment</h2>
-        <dl>
-          <Flag label="WebGPU" value={capabilities.webgpu} />
-          <Flag label="Cross-origin isolated" value={capabilities.crossOriginIsolated} />
-          <Flag label="WebAssembly SIMD" value={capabilities.simd} />
-          <Flag label="WebAssembly threads" value={capabilities.threads} />
-        </dl>
-      </section>
+        <main className="main">
+          <Chat
+            key={model === undefined ? "none" : `${request?.choice.repo}:${request?.quant}`}
+            model={model}
+            name={loadedChoice?.name}
+            thinkingAvailable={loadedChoice?.thinking === true}
+            thinking={thinking}
+            onThinking={setThinking}
+            loading={status === "loading"}
+          />
+        </main>
+      </div>
 
-      <section aria-labelledby="gpu-heading">
-        <h2 id="gpu-heading">WebGPU adapter</h2>
-        <div aria-live="polite">
-          {adapter.status === "loading" && <p>Requesting adapter…</p>}
-          {adapter.status === "error" && <p className="error">Failed: {adapter.error}</p>}
-          {adapter.status === "done" &&
-            (adapter.value === null ? (
-              <p>No WebGPU adapter available. Models will run on the CPU.</p>
-            ) : (
-              <AdapterDetails adapter={adapter.value} />
-            ))}
-        </div>
-      </section>
-
-      <section aria-labelledby="models-heading">
-        <h2 id="models-heading">Models</h2>
-        <table>
-          <caption>Model families on the roadmap</caption>
-          <thead>
-            <tr>
-              <th scope="col">Family</th>
-              <th scope="col">Modality</th>
-              <th scope="col">Example checkpoint</th>
-              <th scope="col">Status</th>
-            </tr>
-          </thead>
-          <tbody>
-            {MODEL_FAMILIES.map((family) => (
-              <tr key={family.name}>
-                <th scope="row">{family.name}</th>
-                <td>{family.modality}</td>
-                <td>
-                  {family.exampleRepo === undefined ? (
-                    "To be announced"
-                  ) : (
-                    <a href={`https://huggingface.co/${family.exampleRepo}`}>
-                      {family.exampleRepo}
-                    </a>
-                  )}
-                </td>
-                <td>{family.status === "supported" ? "Supported" : "Planned"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
-
-      <footer>
-        <a href="https://github.com/maxgfr/webslm">Source on GitHub</a> · MIT License
-      </footer>
-    </main>
-  );
-}
-
-function Flag({ label, value }: { readonly label: string; readonly value: boolean }) {
-  return (
-    <div className="row">
-      <dt>{label}</dt>
-      <dd className={value ? "yes" : "no"}>{value ? "Yes" : "No"}</dd>
+      <BrowseDialog
+        open={browsing}
+        onClose={() => setBrowsing(false)}
+        onPick={(picked: HubModel) => {
+          setChoice({
+            repo: picked.repo,
+            name: picked.repo.split("/").pop() ?? picked.repo,
+            thinking: picked.modelType === "qwen3",
+            ...(picked.sizeBytes === undefined ? {} : { sizeBytes: picked.sizeBytes }),
+          });
+          setBrowsing(false);
+        }}
+      />
     </div>
   );
 }
 
-function AdapterDetails({ adapter }: { readonly adapter: WebGpuAdapterSummary }) {
-  const rows: [string, string][] = [
-    ["Vendor", adapter.vendor],
-    ["Architecture", adapter.architecture],
-    ["Device", adapter.device],
-    ["Description", adapter.description],
-    ["shader-f16", adapter.shaderF16 ? "Yes" : "No"],
-    ["Max storage binding", formatBytes(adapter.maxStorageBufferBindingSize)],
-  ];
+function describeError(code: string, message: string): string {
+  switch (code) {
+    case "UNAUTHORIZED":
+      return "This repository is gated or private. Accept its terms on Hugging Face, or pick another model.";
+    case "UNSUPPORTED_MODEL":
+      return `This model cannot run in webslm yet: ${message}`;
+    case "NETWORK":
+      return `The download failed: ${message}. Check your connection and try again; it resumes where it stopped.`;
+    case "CACHE":
+      return `The browser refused to store the model: ${message}. Free some space and try again.`;
+    default:
+      return message;
+  }
+}
+
+function ModelPicker({
+  choice,
+  onChoose,
+  onBrowse,
+  quant,
+  onQuant,
+}: {
+  readonly choice: Choice;
+  readonly onChoose: (choice: Choice) => void;
+  readonly onBrowse: () => void;
+  readonly quant: Quant;
+  readonly onQuant: (quant: Quant) => void;
+}) {
+  const custom = !CATALOG.some((m) => m.repo === choice.repo);
   return (
-    <dl>
-      {rows.map(([label, value]) => (
-        <div key={label} className="row">
-          <dt>{label}</dt>
-          <dd>{value === "" ? "Not reported" : value}</dd>
-        </div>
-      ))}
-    </dl>
+    <section className="panel" aria-labelledby="picker-heading">
+      <div className="panel-head">
+        <h2 id="picker-heading">Model</h2>
+        <button type="button" className="link-button" onClick={onBrowse}>
+          <SearchIcon />
+          Browse Hugging Face
+        </button>
+      </div>
+      <fieldset className="model-list">
+        <legend className="visually-hidden">Choose a model</legend>
+        {CATALOG.map((model) => (
+          <label key={model.repo} className="model-option">
+            <input
+              type="radio"
+              name="model"
+              value={model.repo}
+              checked={choice.repo === model.repo}
+              onChange={() => onChoose(fromCatalog(model))}
+            />
+            <span className="model-text">
+              <span className="model-name">
+                {model.name}
+                {model.thinking === true && <span className="tag">Thinking</span>}
+              </span>
+              <span className="model-meta tabular">
+                {formatBytes(model.sizeBytes)} download · {model.note}
+              </span>
+            </span>
+          </label>
+        ))}
+        {custom && (
+          <label className="model-option">
+            <input type="radio" name="model" value={choice.repo} checked readOnly />
+            <span className="model-text">
+              <span className="model-name">{choice.name}</span>
+              <span className="model-meta tabular">
+                {choice.repo}
+                {choice.sizeBytes === undefined ? "" : ` · ${formatBytes(choice.sizeBytes)} download`}
+              </span>
+            </span>
+          </label>
+        )}
+      </fieldset>
+
+      <fieldset className="segmented">
+        <legend>Weights</legend>
+        <label>
+          <input
+            type="radio"
+            name="quant"
+            value="q8"
+            checked={quant === "q8"}
+            onChange={() => onQuant("q8")}
+          />
+          <span>8-bit</span>
+        </label>
+        <label>
+          <input
+            type="radio"
+            name="quant"
+            value="q4"
+            checked={quant === "q4"}
+            onChange={() => onQuant("q4")}
+          />
+          <span>
+            4-bit <span className="tag tag-warn">Experimental</span>
+          </span>
+        </label>
+      </fieldset>
+      <p className="muted small">
+        {quant === "q8"
+          ? "8-bit keeps answers close to the original model."
+          : "4-bit uses about half the memory of 8-bit; answers drift more from the original."}
+      </p>
+    </section>
   );
 }
 
-function formatBytes(bytes: number): string {
-  const mib = bytes / (1024 * 1024);
-  return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${mib.toFixed(0)} MiB`;
+function LoadProgressView({ progress }: { readonly progress: LoadProgress | undefined }) {
+  const phase = progress?.phase ?? "resolve";
+  const total = progress?.overallTotalBytes ?? 0;
+  const done = progress?.overallLoadedBytes ?? 0;
+  const ratio = total > 0 ? Math.min(1, done / total) : undefined;
+  const label =
+    phase === "resolve"
+      ? "Looking up the model on Hugging Face"
+      : phase === "download"
+        ? progress?.cached === true
+          ? "Reading from browser storage"
+          : "Downloading"
+        : phase === "load"
+          ? "Preparing weights"
+          : "Ready";
+  return (
+    <div className="progress" role="status" aria-live="polite">
+      <div className="progress-line">
+        <span>{label}</span>
+        {ratio !== undefined && <span className="tabular">{Math.round(ratio * 100)}%</span>}
+      </div>
+      <div
+        className={ratio === undefined ? "meter meter-indeterminate" : "meter"}
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={ratio === undefined ? undefined : Math.round(ratio * 100)}
+      >
+        <span style={ratio === undefined ? undefined : { width: `${ratio * 100}%` }} />
+      </div>
+      {phase === "download" && total > 0 && (
+        <p className="muted small tabular">
+          {formatBytes(done)} of {formatBytes(total)}
+          {progress?.file === undefined ? "" : ` · ${progress.file}`}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function ModelDetails({ info }: { readonly info: ModelInfo }) {
+  const weights = info.files.find((f) => f.file.endsWith(".safetensors"));
+  const rows: [string, string][] = [
+    ["Backend", info.backend],
+    ["Weights", `${info.quant.replace("_0", "").toUpperCase()} · ${info.numLayers} layers`],
+    ["Source", info.fromCache ? "Browser storage (no download)" : "Downloaded from Hugging Face"],
+    ["Load time", formatMs(info.loadTimeMs)],
+    ["Context", `${info.contextLength.toLocaleString()} tokens`],
+  ];
+  return (
+    <section className="panel" aria-labelledby="details-heading">
+      <div className="panel-head">
+        <h2 id="details-heading">Loaded</h2>
+        <span className="backend">
+          <ChipIcon />
+          {info.backend}
+        </span>
+      </div>
+      <dl className="facts">
+        {rows.map(([label, value]) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd>{value}</dd>
+          </div>
+        ))}
+      </dl>
+      {weights?.sha256 !== undefined && (
+        <p className="hash muted small" title={weights.sha256}>
+          SHA-256 <code>{weights.sha256.slice(0, 16)}…</code>
+        </p>
+      )}
+      <p className="muted small">
+        Runs on one CPU thread through WebAssembly. A WebGPU backend comes in a later release.
+      </p>
+    </section>
+  );
+}
+
+/** Time to first token and approximate decode speed while an answer streams. */
+function useLiveMetrics(streamingText: string, isGenerating: boolean) {
+  const started = useRef<number | undefined>(undefined);
+  const first = useRef<number | undefined>(undefined);
+  const deltas = useRef(0);
+  const [, tick] = useState(0);
+
+  useEffect(() => {
+    if (isGenerating) {
+      started.current = performance.now();
+      first.current = undefined;
+      deltas.current = 0;
+    }
+  }, [isGenerating]);
+
+  useEffect(() => {
+    if (!isGenerating || streamingText === "") return;
+    // Each delta carries about one token.
+    deltas.current++;
+    first.current ??= performance.now();
+  }, [streamingText, isGenerating]);
+
+  useEffect(() => {
+    if (!isGenerating) return;
+    const timer = setInterval(() => tick((t) => t + 1), 250);
+    return () => clearInterval(timer);
+  }, [isGenerating]);
+
+  if (!isGenerating || started.current === undefined) return undefined;
+  const nowMs = performance.now();
+  const ttft = first.current === undefined ? undefined : first.current - started.current;
+  const decodeSeconds = first.current === undefined ? 0 : (nowMs - first.current) / 1000;
+  const rate = decodeSeconds > 0.25 && deltas.current > 1 ? (deltas.current - 1) / decodeSeconds : undefined;
+  return { ttft, rate, elapsed: nowMs - started.current };
+}
+
+interface Turn {
+  readonly role: string;
+  readonly content: string;
+  readonly result?: GenerationResult;
+}
+
+function Chat({
+  model,
+  name,
+  thinkingAvailable,
+  thinking,
+  onThinking,
+  loading,
+}: {
+  readonly model: Model | undefined;
+  readonly name: string | undefined;
+  readonly thinkingAvailable: boolean;
+  readonly thinking: boolean;
+  readonly onThinking: (on: boolean) => void;
+  readonly loading: boolean;
+}) {
+  const [results, setResults] = useState<readonly GenerationResult[]>([]);
+  const chat = useChat(model, {
+    maxTokens: 1024,
+    ...(thinkingAvailable ? { templateKwargs: { enable_thinking: thinking } } : {}),
+    onFinish: (_message, result) => setResults((r) => [...r, result]),
+  });
+  const live = useLiveMetrics(chat.streamingText, chat.isGenerating);
+  const [draft, setDraft] = useState("");
+  const log = useRef<HTMLDivElement>(null);
+  const thinkingId = useId();
+
+  const turns: Turn[] = useMemo(() => {
+    let answer = 0;
+    return chat.messages.map((m) => {
+      if (m.role !== "assistant") return m;
+      const result = results[answer++];
+      return result === undefined ? m : { ...m, result };
+    });
+  }, [chat.messages, results]);
+
+  // Follow the answer while it streams, unless the reader scrolled up.
+  useEffect(() => {
+    const element = log.current;
+    if (element === null) return;
+    const nearBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 120;
+    if (nearBottom) element.scrollTop = element.scrollHeight;
+  }, [chat.streamingText, turns.length]);
+
+  function submit(event?: FormEvent) {
+    event?.preventDefault();
+    const text = draft.trim();
+    if (text === "" || model === undefined || chat.isGenerating) return;
+    chat.send(text);
+    setDraft("");
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) submit(event);
+  }
+
+  const last = results.at(-1);
+  return (
+    <section className="chat" aria-label="Conversation">
+      <div className="chat-head">
+        <div className="chat-title">
+          <h1>{name ?? "No model loaded"}</h1>
+          <Metrics live={live} last={chat.isGenerating ? undefined : last} />
+        </div>
+        <button
+          type="button"
+          className="button"
+          disabled={chat.messages.length === 0 && !chat.isGenerating}
+          onClick={() => {
+            chat.clear();
+            setResults([]);
+          }}
+        >
+          <PlusIcon />
+          New conversation
+        </button>
+      </div>
+
+      <div className="log" ref={log} aria-live="polite" aria-busy={chat.isGenerating}>
+        {turns.length === 0 && !chat.isGenerating ? (
+          <div className="empty">
+            {model === undefined ? (
+              <>
+                <h2>{loading ? "Getting the model ready" : "Pick a model, then load it"}</h2>
+                <p>
+                  The weights download once from Hugging Face and stay in this browser, so the next
+                  visit loads offline. Nothing you type leaves your device.
+                </p>
+              </>
+            ) : (
+              <>
+                <h2>Ask anything</h2>
+                <ul className="suggestions">
+                  {SUGGESTIONS.map((s) => (
+                    <li key={s}>
+                      <button type="button" className="suggestion" onClick={() => chat.send(s)}>
+                        {s}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </div>
+        ) : (
+          <ol className="turns">
+            {turns.map((turn, i) => (
+              <Message key={i} role={turn.role} content={turn.content} result={turn.result} />
+            ))}
+            {chat.isGenerating && <Message role="assistant" content={chat.streamingText} streaming />}
+          </ol>
+        )}
+        {chat.error !== undefined && (
+          <p className="error-text" role="alert">
+            {chat.error.message}
+          </p>
+        )}
+      </div>
+
+      <form className="composer" onSubmit={submit}>
+        <label className="visually-hidden" htmlFor="prompt">
+          Message
+        </label>
+        <textarea
+          id="prompt"
+          rows={2}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={onKeyDown}
+          placeholder={model === undefined ? "Load a model to start" : "Message the model"}
+          disabled={model === undefined}
+        />
+        <div className="composer-bar">
+          {thinkingAvailable ? (
+            <label className="switch" htmlFor={thinkingId}>
+              <input
+                id={thinkingId}
+                type="checkbox"
+                role="switch"
+                checked={thinking}
+                onChange={(e) => onThinking(e.target.checked)}
+                disabled={chat.isGenerating}
+              />
+              <span className="switch-track" aria-hidden="true" />
+              Think before answering
+            </label>
+          ) : (
+            <span className="muted small">Enter to send, Shift+Enter for a new line</span>
+          )}
+          {chat.isGenerating ? (
+            <button type="button" className="button button-primary" onClick={chat.stop}>
+              <StopIcon />
+              Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="button button-primary"
+              disabled={model === undefined || draft.trim() === ""}
+            >
+              <SendIcon />
+              Send
+            </button>
+          )}
+        </div>
+      </form>
+    </section>
+  );
+}
+
+function Metrics({
+  live,
+  last,
+}: {
+  readonly live: ReturnType<typeof useLiveMetrics>;
+  readonly last: GenerationResult | undefined;
+}) {
+  if (live !== undefined) {
+    return (
+      <p className="metrics tabular" aria-label="Live metrics">
+        <span>
+          First token{" "}
+          <strong>{live.ttft === undefined ? formatMs(live.elapsed) + "…" : formatMs(live.ttft)}</strong>
+        </span>
+        <span>
+          Speed <strong>{live.rate === undefined ? "…" : `${live.rate.toFixed(1)} tokens/s`}</strong>
+        </span>
+      </p>
+    );
+  }
+  if (last === undefined) return null;
+  return (
+    <p className="metrics tabular" aria-label="Last answer metrics">
+      <span>
+        First token <strong>{formatMs(last.timeToFirstTokenMs)}</strong>
+      </span>
+      <span>
+        Speed <strong data-testid="tokens-per-second">{last.tokensPerSecond.toFixed(1)} tokens/s</strong>
+      </span>
+      <span>
+        <strong>{last.generatedTokens}</strong> tokens
+        {last.reusedTokens > 0 ? `, ${last.reusedTokens} reused from cache` : ""}
+      </span>
+    </p>
+  );
+}
+
+function Message({
+  role,
+  content,
+  result,
+  streaming = false,
+}: {
+  readonly role: string;
+  readonly content: string;
+  readonly result?: GenerationResult | undefined;
+  readonly streaming?: boolean;
+}) {
+  if (role === "user") {
+    return (
+      <li className="turn turn-user">
+        <p>{content}</p>
+      </li>
+    );
+  }
+  const { thinking, answer, open } = splitThinking(content);
+  return (
+    <li className="turn turn-assistant">
+      {thinking !== undefined && (
+        <details className="reasoning" open={open}>
+          <summary>{open ? "Thinking…" : "Reasoning"}</summary>
+          <p>{thinking}</p>
+        </details>
+      )}
+      <p className={streaming ? "answer streaming" : "answer"}>
+        {answer}
+        {streaming && <span className="caret" aria-hidden="true" />}
+      </p>
+      {result !== undefined && (
+        <p className="turn-meta tabular">
+          {result.tokensPerSecond.toFixed(1)} tokens/s · first token {formatMs(result.timeToFirstTokenMs)}
+          {result.finishReason === "aborted" ? " · stopped" : ""}
+          {result.finishReason === "length" ? " · hit the length limit" : ""}
+        </p>
+      )}
+    </li>
+  );
 }

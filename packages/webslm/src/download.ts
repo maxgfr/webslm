@@ -1,0 +1,357 @@
+/**
+ * Downloads a Hub checkpoint into the cache, then serves reads from it.
+ *
+ * The first load resolves the revision to a commit sha, downloads every
+ * needed file fully (resuming partial files with `Range`), hashes it and
+ * checks the Hub's SHA-256 for LFS files. Later loads of the same revision
+ * read from the cache without any network request: a revision given as a
+ * commit sha, or a branch already resolved once (the cached ref is reused;
+ * delete the cached model to pick up new commits).
+ */
+
+import {
+  checkRepoId,
+  filePath,
+  readManifest,
+  readRef,
+  writeManifest,
+  writeRef,
+  type CacheManifest,
+  type CachedFileInfo,
+} from "./cache/models.js";
+import type { CacheStore } from "./cache/store.js";
+import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
+import {
+  SAFETENSORS_INDEX,
+  fetchRevision,
+  fileUrl,
+  hubFetch,
+  selectCheckpointFiles,
+  type HubOptions,
+} from "./hub.js";
+import type { LoadProgress } from "./types.js";
+
+/** Incremental hash (the engine's SHA-256, or `node:crypto` in tests). */
+export interface Hasher {
+  update(bytes: Uint8Array): void;
+  /** Lowercase hex digest of everything fed so far; resets the hasher. */
+  finish(): string;
+}
+
+export interface HubDownloadOptions extends HubOptions {
+  readonly store: CacheStore;
+  readonly onProgress?: (progress: LoadProgress) => void;
+  readonly createHasher?: () => Hasher;
+  /** Attempts per file when the connection drops (default 4). */
+  readonly retries?: number;
+  /** Minimum delay between two progress events of the same file, in ms (default 50). */
+  readonly progressIntervalMs?: number;
+}
+
+/** A checkpoint ready to be read from the cache. */
+export interface CachedCheckpoint {
+  readonly repo: string;
+  readonly sha: string;
+  /** Files of the checkpoint, as the engine names them. */
+  readonly files: readonly string[];
+  readonly info: Readonly<Record<string, CachedFileInfo>>;
+  /** Whether nothing had to be downloaded. */
+  readonly fromCache: boolean;
+  /** Reads a file or a range of it; `null` for files the checkpoint does not have. */
+  read(file: string, start?: number, end?: number): Promise<Uint8Array | null>;
+}
+
+const SHA_PATTERN = /^[0-9a-f]{40}$/;
+
+/** Makes `repo@revision` available in `options.store` and returns a reader over it. */
+export async function prepareHubCheckpoint(
+  repoId: string,
+  revision: string | undefined,
+  options: HubDownloadOptions,
+): Promise<CachedCheckpoint> {
+  const repo = checkRepoId(repoId);
+  const rev = revision ?? "main";
+  const { store } = options;
+  const emit = options.onProgress ?? (() => {});
+
+  // Offline path: a known sha whose files are all complete.
+  const knownSha = SHA_PATTERN.test(rev) ? rev : await readRef(store, repo, rev);
+  if (knownSha !== undefined) {
+    const manifest = await readManifest(store, repo, knownSha);
+    if (manifest?.complete === true && (await filesPresent(store, manifest))) {
+      emitCachedProgress(manifest, emit);
+      return reader(store, manifest, true);
+    }
+  }
+
+  emit({ phase: "resolve", loadedBytes: 0, totalBytes: 0, overallLoadedBytes: 0, overallTotalBytes: 0 });
+  const revisionInfo = await fetchRevision(repo, rev, options);
+  const { sha } = revisionInfo;
+  const hubFiles = new Map(revisionInfo.files.map((f) => [f.name, f]));
+  const names = revisionInfo.files.map((f) => f.name);
+
+  return withLock(`webslm:${repo}@${sha}`, async () => {
+    const previous = await readManifest(store, repo, sha);
+    const done: Record<string, CachedFileInfo> = { ...previous?.files };
+    let downloaded = false;
+
+    const download = async (file: string, progress: (loaded: number) => void) => {
+      const hubFile = hubFiles.get(file);
+      const known = done[file];
+      const path = filePath(repo, sha, file);
+      if (known?.complete === true && (await store.size(path)) === known.size) {
+        progress(known.size);
+        return;
+      }
+      downloaded = true;
+      const expected: { size?: number; sha256?: string } = {};
+      if (hubFile?.size !== undefined) expected.size = hubFile.size;
+      if (hubFile?.lfsSha256 !== undefined) expected.sha256 = hubFile.lfsSha256;
+      const result = await downloadFile(fileUrl(repo, sha, file, options.hubUrl), path, expected, options, progress);
+      const entry: { size: number; complete: boolean; sha256?: string } = {
+        size: result.size,
+        complete: true,
+      };
+      if (result.sha256 !== undefined) entry.sha256 = result.sha256;
+      done[file] = entry;
+      await writeManifest(store, manifestOf(repo, sha, done, false));
+    };
+
+    // The index decides which shards are needed: fetch it first.
+    let index: { weight_map?: Record<string, string> } | undefined;
+    if (names.includes(SAFETENSORS_INDEX)) {
+      await download(SAFETENSORS_INDEX, () => {});
+      const bytes = await store.read(filePath(repo, sha, SAFETENSORS_INDEX));
+      try {
+        index = JSON.parse(new TextDecoder().decode(bytes)) as typeof index;
+      } catch (error) {
+        throw new WebslmError("INVALID_CHECKPOINT", `invalid ${SAFETENSORS_INDEX}`, { cause: error });
+      }
+    }
+    const selected = selectCheckpointFiles(names, index);
+    if (selected.weights.length === 0) {
+      throw new WebslmError("UNSUPPORTED_MODEL", `${repo}@${rev} has no safetensors weights`);
+    }
+    if (!names.includes("config.json")) {
+      throw new WebslmError("INVALID_CHECKPOINT", `${repo}@${rev} has no config.json`);
+    }
+    const files = [...selected.side, ...(selected.index ? [selected.index] : []), ...selected.weights];
+    const sizes = files.map((f) => hubFiles.get(f)?.size ?? 0);
+    const overallTotal = sizes.reduce((a, b) => a + b, 0);
+    let finished = 0;
+    const interval = options.progressIntervalMs ?? 50;
+
+    for (const [i, file] of files.entries()) {
+      const total = sizes[i] ?? 0;
+      let last = 0;
+      const wasCached = done[file]?.complete === true;
+      const report = (loaded: number, force = false) => {
+        const t = Date.now();
+        if (!force && t - last < interval && loaded < total) return;
+        last = t;
+        emit({
+          phase: "download",
+          file,
+          loadedBytes: loaded,
+          totalBytes: total,
+          overallLoadedBytes: finished + loaded,
+          overallTotalBytes: overallTotal,
+          cached: wasCached,
+        });
+      };
+      report(0, true);
+      await download(file, (loaded) => report(loaded));
+      report(total, true);
+      finished += total;
+    }
+
+    // Keep only the files of this checkpoint in the manifest.
+    const manifestFiles: Record<string, CachedFileInfo> = {};
+    for (const file of files) {
+      const info = done[file];
+      if (info !== undefined) manifestFiles[file] = info;
+    }
+    const manifest = manifestOf(repo, sha, manifestFiles, true);
+    await writeManifest(store, manifest);
+    if (rev !== sha) await writeRef(store, repo, rev, sha);
+    return reader(store, manifest, !downloaded);
+  });
+}
+
+function manifestOf(
+  repo: string,
+  sha: string,
+  files: Record<string, CachedFileInfo>,
+  complete: boolean,
+): CacheManifest {
+  return { version: 1, repo, sha, files, complete, updatedAt: new Date().toISOString() };
+}
+
+async function filesPresent(store: CacheStore, manifest: CacheManifest): Promise<boolean> {
+  for (const [file, info] of Object.entries(manifest.files)) {
+    if (!info.complete) return false;
+    if ((await store.size(filePath(manifest.repo, manifest.sha, file))) !== info.size) return false;
+  }
+  return true;
+}
+
+function emitCachedProgress(manifest: CacheManifest, emit: (p: LoadProgress) => void): void {
+  const total = Object.values(manifest.files).reduce((n, f) => n + f.size, 0);
+  let done = 0;
+  for (const [file, info] of Object.entries(manifest.files)) {
+    done += info.size;
+    emit({
+      phase: "download",
+      file,
+      loadedBytes: info.size,
+      totalBytes: info.size,
+      overallLoadedBytes: done,
+      overallTotalBytes: total,
+      cached: true,
+    });
+  }
+}
+
+function reader(store: CacheStore, manifest: CacheManifest, fromCache: boolean): CachedCheckpoint {
+  const files = Object.keys(manifest.files);
+  const known = new Set(files);
+  return {
+    repo: manifest.repo,
+    sha: manifest.sha,
+    files,
+    info: manifest.files,
+    fromCache,
+    read: async (file, start, end) => {
+      if (!known.has(file)) return null;
+      try {
+        return await store.read(filePath(manifest.repo, manifest.sha, file), start, end);
+      } catch (error) {
+        throw toWebslmError(error, "CACHE");
+      }
+    },
+  };
+}
+
+/** Runs `task` under a Web Lock when the platform has them (one download per file across tabs). */
+async function withLock<T>(name: string, task: () => Promise<T>): Promise<T> {
+  const locks = (
+    globalThis as {
+      navigator?: { locks?: { request(name: string, cb: () => Promise<T>): Promise<T> } };
+    }
+  ).navigator?.locks;
+  return locks === undefined ? task() : locks.request(name, task);
+}
+
+/** Downloads `url` into `path`, resuming from the bytes already stored. */
+export async function downloadFile(
+  url: string,
+  path: string,
+  expected: { readonly size?: number; readonly sha256?: string },
+  options: HubDownloadOptions,
+  onBytes: (loaded: number) => void,
+): Promise<{ size: number; sha256?: string }> {
+  const { store, signal } = options;
+  const retries = options.retries ?? 4;
+  let have = store.resumable ? ((await store.size(path)) ?? 0) : 0;
+  if (expected.size !== undefined && have > expected.size) have = 0;
+
+  if (expected.size === 0) {
+    const writer = await store.openWriter(path, 0);
+    await writer.close();
+    onBytes(0);
+    const hasher = options.createHasher?.();
+    return hasher === undefined ? { size: 0 } : { size: 0, sha256: hasher.finish() };
+  }
+
+  const hasher = options.createHasher?.();
+  if (hasher !== undefined && have > 0) {
+    // Resuming: hash the bytes already stored.
+    const step = 8 * 1024 * 1024;
+    for (let offset = 0; offset < have; offset += step) {
+      hasher.update(await store.read(path, offset, Math.min(have, offset + step)));
+    }
+  }
+  onBytes(have);
+
+  for (let attempt = 0; ; attempt++) {
+    if (expected.size !== undefined && have === expected.size) break;
+    if (isAborted(signal)) throw abortError(signal);
+    const headers: Record<string, string> = have > 0 ? { range: `bytes=${have}-` } : {};
+    let response: Response;
+    try {
+      response = await hubFetch(url, options, { headers }, path.split("/").pop());
+    } catch (error) {
+      if (WebslmError.is(error, "NETWORK") && attempt + 1 < retries) {
+        await delay(500 * 2 ** attempt, signal);
+        continue;
+      }
+      throw error;
+    }
+    if (have > 0 && response.status !== 206) {
+      // The server ignored Range: start over.
+      have = 0;
+      if (hasher !== undefined) hasher.finish();
+    }
+    const writer = await store.openWriter(path, have);
+    let failure: unknown;
+    try {
+      const body = response.body;
+      if (body === null) {
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        await writer.write(bytes);
+        hasher?.update(bytes);
+        have += bytes.length;
+        onBytes(have);
+      } else {
+        const chunks = body.getReader();
+        for (;;) {
+          const { done, value } = await chunks.read();
+          if (done) break;
+          await writer.write(value);
+          hasher?.update(value);
+          have += value.length;
+          onBytes(have);
+        }
+      }
+      await writer.close();
+    } catch (error) {
+      failure = error;
+      await writer.abort().catch(() => {});
+      if (!store.resumable) {
+        have = 0;
+        if (hasher !== undefined) hasher.finish();
+      }
+    }
+    if (failure === undefined) {
+      if (expected.size === undefined || have === expected.size) break;
+      failure = new WebslmError("NETWORK", `${url}: got ${have} of ${expected.size} bytes`);
+    }
+    if (isAborted(signal)) throw abortError(signal);
+    if (attempt + 1 >= retries) throw toWebslmError(failure, "NETWORK");
+    await delay(500 * 2 ** attempt, signal);
+  }
+
+  const sha256 = hasher?.finish();
+  if (expected.sha256 !== undefined && sha256 !== undefined && sha256 !== expected.sha256) {
+    await store.remove(path);
+    throw new WebslmError(
+      "INTEGRITY",
+      `${path}: SHA-256 ${sha256} does not match the Hub's ${expected.sha256}; the partial file was removed`,
+    );
+  }
+  return sha256 === undefined ? { size: have } : { size: have, sha256 };
+}
+
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
