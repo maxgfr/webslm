@@ -2,8 +2,8 @@
 //! `wasm32-wasip1` module under Node (see `cargo xtask bench`).
 //!
 //! ```text
-//! bench speed  <checkpoint dir> [--format f32|q8|q4] [--threads N] [--prefill N] [--decode N] [--runs N] [--kernels ISA] [--deterministic]
-//! bench logits <checkpoint dir> <golden.json> [--format f32|q8|q4] [--steps N] [--kernels ISA] [--deterministic]
+//! bench speed  <checkpoint dir> [--format f32|q8|q4] [--activations quantized|f32] [--threads N] [--prefill N] [--decode N] [--runs N] [--kernels ISA] [--deterministic]
+//! bench logits <checkpoint dir> <golden.json> [--format f32|q8|q4] [--activations quantized|f32] [--steps N] [--kernels ISA] [--deterministic]
 //! ```
 //!
 //! `speed` prefills `--prefill` tokens then decodes `--decode` tokens greedily, and prints one JSON
@@ -21,7 +21,7 @@ use pollster::block_on;
 use webslm_core::sampling::argmax;
 use webslm_core::{Checkpoint, LocalDirSource, ModelConfig, WeightFormat, WeightSource};
 use webslm_cpu::{CpuBackend, CpuOptions, Isa};
-use webslm_models::{LoadOptions, TextModel};
+use webslm_models::{Activations, LoadOptions, TextModel};
 
 /// Prompt token ids for throughput runs: arbitrary ids below every
 /// supported vocabulary size (speed does not depend on which tokens run).
@@ -34,6 +34,7 @@ struct Args {
     dir: PathBuf,
     golden: Option<PathBuf>,
     format: WeightFormat,
+    activations: Activations,
     threads: Option<usize>,
     prefill: usize,
     decode: usize,
@@ -50,6 +51,7 @@ fn parse() -> Result<Args, String> {
     let mut args = Args {
         golden: None,
         format: WeightFormat::Q8_0,
+        activations: Activations::Quantized,
         threads: None,
         prefill: 128,
         decode: 64,
@@ -69,6 +71,9 @@ fn parse() -> Result<Args, String> {
         match flag.as_str() {
             // `q8` is Q8_0 and `q4` the default 4-bit format (Q4_0_16).
             "--format" => args.format = value()?.parse().map_err(|e| format!("--format: {e}"))?,
+            "--activations" => {
+                args.activations = value()?.parse().map_err(|e| format!("--activations: {e}"))?
+            }
             "--threads" => args.threads = Some(number(value()?)?),
             "--prefill" => args.prefill = number(value()?)?,
             "--decode" => args.decode = number(value()?)?,
@@ -93,11 +98,13 @@ fn load(args: &Args, context: usize) -> TextModel<CpuBackend> {
         weight_format: args.format,
         context_length: Some(context),
         deterministic: args.deterministic,
+        activations: args.activations,
         ..LoadOptions::default()
     };
     let backend = CpuBackend::new(CpuOptions {
         isa: args.kernels,
         deterministic: false,
+        ..CpuOptions::default()
     })
     .expect("kernel set");
     block_on(TextModel::load(&config, &checkpoint, backend, &options)).expect("load model")

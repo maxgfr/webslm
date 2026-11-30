@@ -41,6 +41,7 @@ export const INFO: ModelInfo = {
   device: "cpu",
   backend: "CPU (wasm)",
   quant: "q8_0",
+  activations: "quantized",
   hiddenSize: 4,
   numLayers: 2,
   vocabSize: 8,

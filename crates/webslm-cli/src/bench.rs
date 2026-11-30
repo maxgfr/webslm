@@ -90,6 +90,7 @@ pub fn run(args: BenchArgs) -> CliResult {
     let loaded = load(&LoadRequest {
         dir: located.dir.clone(),
         format: args.quant,
+        activations: args.activations,
         context_length: Some(prompt_tokens + tokens + 1),
         adapter: None,
         device: args.device,

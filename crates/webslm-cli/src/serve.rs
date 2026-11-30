@@ -68,6 +68,8 @@ pub struct ServerOptions {
     pub api_key: Option<String>,
     /// Weight format of every model.
     pub weight_format: WeightFormat,
+    /// Activations against quantized weights, for every model.
+    pub activations: webslm_models::Activations,
     /// Generations interleaved per model.
     pub max_concurrent: usize,
     /// Context length of every session (`None`: model default).
@@ -220,6 +222,7 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
     let request = LoadRequest {
         dir: spec.dir.clone(),
         format: options.weight_format,
+        activations: options.activations,
         context_length: options.context_length,
         adapter: spec.adapter.clone(),
         device: options.device,
@@ -1526,6 +1529,7 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
         addr: SocketAddr::new(ip, args.port),
         api_key: args.api_key.clone(),
         weight_format: args.quant,
+        activations: args.activations,
         max_concurrent: args.max_concurrent as usize,
         context_length: args.ctx,
         cors: args.cors,

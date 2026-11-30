@@ -22,6 +22,7 @@ use crate::{Result, check_wasm_bindgen_version, run, workspace_root};
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
 const WASM_CRATE: &str = "webslm-wasm";
 const WASM_ARTIFACT: &str = "webslm_wasm";
+const WASM_MODULE: &str = "webslm_wasm_bg.wasm";
 const OUT_ROOT: &str = "packages/webslm/wasm";
 
 /// Nightly toolchain of the `threads` flavour, pinned so builds are
@@ -154,6 +155,19 @@ pub fn build_wasm(options: BuildWasm) -> Result {
     for &flavour in &options.flavours {
         println!("== wasm flavour {} ==", flavour.name());
         build_flavour(&root, flavour, options.release)?;
+    }
+    let absent: Vec<&str> = Flavour::ALL
+        .into_iter()
+        .filter(|f| !root.join(OUT_ROOT).join(f.name()).join(WASM_MODULE).exists())
+        .map(Flavour::name)
+        .collect();
+    if !absent.is_empty() {
+        println!(
+            "note: not built: {}. `pnpm --filter webslm build` writes placeholders for them \
+             (the package compiles and bundles; the automatic choice skips them, asking for \
+             one fails with UNSUPPORTED_DEVICE); packing or publishing the package needs all three.",
+            absent.join(", ")
+        );
     }
     Ok(())
 }

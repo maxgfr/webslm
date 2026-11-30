@@ -30,12 +30,12 @@ import { scoreTransferables } from "./protocol.js";
 import { installNodeWebWorker, nodePoolAvailable } from "./node-web-worker.js";
 import { installPoolWorkerFactory } from "./pool.js";
 import { isNode, now, yieldToEventLoop } from "./runtime.js";
-import type { CpuInfo, FileData, LoadedFile, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
+import type { Activations, CpuInfo, FileData, LoadedFile, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
 import {
   defaultThreadCount,
   type FlavourBindings,
-  importFlavour,
   readFlavourModule,
+  resolveFlavour,
   selectWasmFlavour,
   type WasmFlavour,
 } from "./wasm-flavour.js";
@@ -87,6 +87,8 @@ export interface EngineWasm {
   readonly flavour: WasmFlavour;
   /** Threads the CPU kernels use (1 unless `flavour` is `"threads"`). */
   readonly threads: number;
+  /** Why `flavour` is not the one preferred (builds that are not installed). */
+  readonly note?: string;
 }
 
 /** How {@link initEngineWasm} instantiates the engine. */
@@ -123,7 +125,7 @@ export function initEngineWasm(options: EngineWasmOptions = {}): Promise<EngineW
         await installNodeWebWorker();
       }
     }
-    const { flavour, bindings } = await importBindings(preferred, options.flavour !== undefined);
+    const { flavour, bindings, note } = await resolveFlavour(preferred, options.flavour !== undefined);
     let source = options.source;
     // Node's fetch cannot read file: URLs.
     if (source === undefined && isNode()) source = await readFlavourModule(flavour);
@@ -134,40 +136,12 @@ export function initEngineWasm(options: EngineWasmOptions = {}): Promise<EngineW
       installPoolWorkerFactory();
       await bindings.startThreadPool(threads);
     }
-    return { bindings, flavour, threads };
+    return { bindings, flavour, threads, ...(note === undefined ? {} : { note }) };
   })();
   wasmReady.catch(() => {
     wasmReady = undefined;
   });
   return wasmReady;
-}
-
-/** Fallbacks when a flavour was not built (development builds). */
-const FALLBACK: Readonly<Record<WasmFlavour, WasmFlavour[]>> = {
-  threads: ["threads", "relaxed", "simd"],
-  relaxed: ["relaxed", "simd"],
-  simd: ["simd"],
-};
-
-/**
- * Imports `preferred` when `forced`; otherwise, when the bindings of the
- * preferred flavour are missing, falls back to a simpler one.
- */
-async function importBindings(
-  preferred: WasmFlavour,
-  forced: boolean,
-): Promise<{ flavour: WasmFlavour; bindings: FlavourBindings }> {
-  if (forced) return { flavour: preferred, bindings: await importFlavour(preferred) };
-  const candidates = FALLBACK[preferred];
-  let lastError: unknown;
-  for (const flavour of candidates) {
-    try {
-      return { flavour, bindings: await importFlavour(flavour) };
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  throw lastError;
 }
 
 const FLAVOUR_NAMES: Readonly<Record<WasmFlavour, string>> = {
@@ -176,11 +150,15 @@ const FLAVOUR_NAMES: Readonly<Record<WasmFlavour, string>> = {
   threads: "relaxed SIMD",
 };
 
-/** Human-readable CPU backend, e.g. `"CPU (wasm, relaxed SIMD, 8 threads)"`. */
-export function describeCpu(cpu: CpuInfo): string {
+/**
+ * Human-readable CPU backend, e.g. `"CPU (wasm, relaxed SIMD, 8 threads)"` or
+ * `"CPU (wasm, SIMD128, 1 thread, deterministic, f32 activations)"`.
+ */
+export function describeCpu(cpu: CpuInfo, activations: Activations = "quantized"): string {
   const threads = cpu.threads === 1 ? "1 thread" : `${cpu.threads} threads`;
   const mode = cpu.deterministic ? ", deterministic" : "";
-  return `CPU (wasm, ${FLAVOUR_NAMES[cpu.flavour]}, ${threads}${mode})`;
+  const precision = activations === "f32" ? ", f32 activations" : "";
+  return `CPU (wasm, ${FLAVOUR_NAMES[cpu.flavour]}, ${threads}${mode}${precision})`;
 }
 
 export class Engine {
@@ -511,6 +489,7 @@ export class Engine {
         device: options.device ?? "auto",
         ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
         ...(options.deterministic === true ? { deterministic: true } : {}),
+        ...(options.activations === undefined ? {} : { activations: options.activations }),
         ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
       }),
       adapter === undefined ? undefined : this.#jsSource(adapter, active, () => {}, engine.bindings).source,
@@ -566,7 +545,13 @@ export class Engine {
       ...rest
     } = raw;
     void _files;
-    const cpu: CpuInfo = { flavour: engine.flavour, kernels, threads, deterministic };
+    const cpu: CpuInfo = {
+      flavour: engine.flavour,
+      kernels,
+      threads,
+      deterministic,
+      ...(engine.note === undefined ? {} : { flavourNote: engine.note }),
+    };
     const gpu = backend === "webgpu";
     const { repo, revision } = opened;
     const info: ModelInfo = {
@@ -574,7 +559,9 @@ export class Engine {
       ...(repo === undefined ? {} : { repo }),
       ...(revision === undefined ? {} : { revision }),
       device: gpu ? "webgpu" : "cpu",
-      backend: gpu ? `WebGPU${gpuAdapter === undefined ? "" : ` (${gpuAdapter})`}` : describeCpu(cpu),
+      backend: gpu
+        ? `WebGPU${gpuAdapter === undefined ? "" : ` (${gpuAdapter})`}`
+        : describeCpu(cpu, rest.activations),
       ...(gpu ? {} : { cpu }),
       ...(deviceNote === undefined ? {} : { deviceNote }),
       ...(lora === undefined || adapter === undefined ? {} : { lora: withOrigin(lora, adapter) }),

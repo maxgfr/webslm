@@ -7,7 +7,7 @@
  */
 
 import type { SerializedError } from "./errors.js";
-import type { FileData, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
+import type { Activations, FileData, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
 import type { WasmFlavour } from "./wasm-flavour.js";
 
 /** A model source in a form that can be posted to a worker. */
@@ -32,6 +32,7 @@ export interface WireLoadOptions {
   readonly adapterScale?: number;
   readonly cacheDir?: string;
   readonly deterministic?: boolean;
+  readonly activations?: Activations;
   readonly wasmFlavour?: WasmFlavour;
   readonly threads?: number;
 }

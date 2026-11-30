@@ -44,6 +44,11 @@
 //!
 //!   The two products of a term are added together before the running
 //!   sum, which halves its chain of dependent additions.
+//! - **Quantized weights, f32 activations** ([`Activations::F32`], see
+//!   [`matmul_with`]): weight rows are dequantized to f32 a few at a time
+//!   (pure element-wise Rust, no contraction: the same values on every
+//!   target) and go through the f32 panel, so the result is the f32 dot
+//!   product above on the dequantized values.
 //!
 //! In **deterministic** tables the f32 multiply-adds are an explicit
 //! multiply then add (two roundings) on every instruction set, so every
@@ -59,6 +64,7 @@
 
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK, QK_K};
 use webslm_core::{HostWeight, WeightData};
+use webslm_ops::Activations;
 
 use crate::isa::Isa;
 
@@ -159,6 +165,25 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// on the thread count. For quantized weights the activations are quantized
 /// once, before the split.
 pub fn matmul(kernels: &Kernels, x: &[f32], m: usize, w: &HostWeight) -> Vec<f32> {
+    matmul_with(kernels, Activations::Quantized, x, m, w)
+}
+
+/// [`matmul`] with the activation precision for block-quantized weights.
+///
+/// With [`Activations::F32`], weight rows of every format are converted to
+/// f32 a few at a time (`d · q` for `Q8_0`, each value exactly as
+/// [`HostWeight::dequantize_row`] gives it, the same on every target) and
+/// multiplied with the f32 panel, in the f32 evaluation order: the result
+/// is bit for bit the one f32 weights holding the dequantized values give,
+/// with the same kernel table (so deterministic tables agree across
+/// instruction sets here too).
+pub fn matmul_with(
+    kernels: &Kernels,
+    activations: Activations,
+    x: &[f32],
+    m: usize,
+    w: &HostWeight,
+) -> Vec<f32> {
     let (n, k) = (w.rows, w.cols);
     debug_assert_eq!(x.len(), m * k);
     if m == 0 || n == 0 {
@@ -174,22 +199,8 @@ pub fn matmul(kernels: &Kernels, x: &[f32], m: usize, w: &HostWeight) -> Vec<f32
                 (kernels.f32_panel)(&values[first * k..(first + rows) * k], x, k, out);
             });
         }
-        WeightData::F16(_) | WeightData::BF16(_) => {
-            // Exact conversion to f32, a bounded number of rows at a time,
-            // then the f32 panel.
-            const ROWS: usize = 16;
-            crate::parallel::for_each_chunk(&mut yt, m, m * k, |first, out| {
-                let mut scratch = vec![0f32; ROWS.min(out.len() / m) * k];
-                for (c, part) in out.chunks_mut(ROWS * m).enumerate() {
-                    let rows = part.len() / m;
-                    let row0 = first + c * ROWS;
-                    for (r, dst) in scratch.chunks_exact_mut(k).take(rows).enumerate() {
-                        w.dequantize_row(row0 + r, dst);
-                    }
-                    (kernels.f32_panel)(&scratch[..rows * k], x, k, part);
-                }
-            });
-        }
+        WeightData::F16(_) | WeightData::BF16(_) => dequantized(kernels, w, x, m, &mut yt),
+        _ if activations == Activations::F32 => dequantized(kernels, w, x, m, &mut yt),
         WeightData::Q8_0(blocks) => {
             let xq = quantize(kernels.quantize14, BlockQ14x::ZERO, x, m, k);
             quantized(kernels.q8_0, blocks, &xq, 1, 1, m, k, &mut yt);
@@ -224,6 +235,25 @@ pub fn matmul(kernels: &Kernels, x: &[f32], m: usize, w: &HostWeight) -> Vec<f32
         }
     }
     y
+}
+
+/// The f32 panel over weight rows converted to f32 (exactly, by
+/// [`HostWeight::dequantize_row`]) a bounded number at a time, into a
+/// scratch buffer that stays in cache, per thread chunk of rows.
+fn dequantized(kernels: &Kernels, w: &HostWeight, x: &[f32], m: usize, yt: &mut [f32]) {
+    const ROWS: usize = 16;
+    let k = w.cols;
+    crate::parallel::for_each_chunk(yt, m, m * k, |first, out| {
+        let mut scratch = vec![0f32; ROWS.min(out.len() / m) * k];
+        for (c, part) in out.chunks_mut(ROWS * m).enumerate() {
+            let rows = part.len() / m;
+            let row0 = first + c * ROWS;
+            for (r, dst) in scratch.chunks_exact_mut(k).take(rows).enumerate() {
+                w.dequantize_row(row0 + r, dst);
+            }
+            (kernels.f32_panel)(&scratch[..rows * k], x, k, part);
+        }
+    });
 }
 
 /// Register tiles of f32 dot products, implemented per instruction set.

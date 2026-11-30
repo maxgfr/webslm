@@ -178,6 +178,55 @@ pub struct AttentionParams {
     pub sliding_window: Option<usize>,
 }
 
+/// Precision of the activations multiplied against block-quantized weights
+/// (`Q8_0` and the 4-bit formats); f32, f16 and bf16 weights always meet
+/// f32 activations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Activations {
+    /// Whatever the backend runs fastest. The CPU backend quantizes the
+    /// activations once per matmul (to 14 bits against `Q8_0`, to 8 bits
+    /// against the 4-bit formats) and runs exact integer dot products, like
+    /// ggml's `vec_dot_type`; the WebGPU backend keeps them in f32.
+    #[default]
+    Quantized,
+    /// f32 activations: each weight value is dequantized in f32 (`d · q`
+    /// for `Q8_0`, exactly the value [`HostWeight::dequantize`] gives) and
+    /// multiplied by the f32 activations. On weights that hold exact `Q8_0`
+    /// values (a `Q8_0` model dequantized to f32), `Q8_0` then computes what
+    /// f32 weights compute, with the memory footprint of `Q8_0`.
+    F32,
+}
+
+impl Activations {
+    /// `"quantized"` or `"f32"`, as [`str::parse`] reads it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Quantized => "quantized",
+            Self::F32 => "f32",
+        }
+    }
+}
+
+impl std::fmt::Display for Activations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Activations {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "quantized" => Ok(Self::Quantized),
+            "f32" => Ok(Self::F32),
+            other => Err(format!(
+                "activations `{other}` (expected quantized or f32)"
+            )),
+        }
+    }
+}
+
 /// What a backend knows about the memory it can use. Every field is
 /// `None` when unknown (the CPU backend leaves memory to the OS).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -226,6 +275,15 @@ pub trait Backend {
     /// kernels that are not. The default implementation has none.
     fn set_deterministic(&mut self, deterministic: bool) -> bool {
         !deterministic
+    }
+
+    /// Chooses the precision of the activations multiplied against
+    /// block-quantized weights (see [`Activations`]). Returns `false` when
+    /// the backend cannot run `activations`, so that loaders refuse the
+    /// request instead of silently running another precision. The default
+    /// implementation only runs [`Activations::Quantized`].
+    fn set_activations(&mut self, activations: Activations) -> bool {
+        activations == Activations::Quantized
     }
 
     // ---- Memory -------------------------------------------------------

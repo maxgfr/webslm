@@ -9,8 +9,16 @@
  * - `threads`: relaxed SIMD with shared memory and a pool of Web Workers
  *   (wasm-bindgen-rayon). Needs `SharedArrayBuffer`, so a cross-origin
  *   isolated page in browsers; always available in Node.
+ *
+ * The published package ships all three. A package built from source may
+ * lack `relaxed` or `threads` (the `threads` build needs a nightly Rust
+ * toolchain): `pnpm --filter webslm build` then writes a placeholder module
+ * in their place (`scripts/wasm-flavours.mjs`), so that the package compiles
+ * and bundlers resolve every import. Asking for a missing flavour fails with
+ * `UNSUPPORTED_DEVICE`; the automatic choice skips it.
  */
 
+import { WebslmError } from "./errors.js";
 import { importNode, isNode } from "./runtime.js";
 
 export type WasmFlavour = "simd" | "relaxed" | "threads";
@@ -73,16 +81,106 @@ export type FlavourBindings = typeof import("../wasm/simd/webslm_wasm.js") & {
   readonly startThreadPool?: (threads: number) => Promise<void>;
 };
 
-/** Imports the bindings of `flavour`. Literal paths let bundlers emit each flavour. */
+/**
+ * What a placeholder module exports instead of the bindings: the name of
+ * the flavour that was not built.
+ */
+interface Placeholder {
+  readonly missingFlavour?: string;
+}
+
+/** The error for a flavour that is not installed, with how to build it. */
+export function missingFlavourError(flavour: WasmFlavour): WebslmError {
+  const toolchain = flavour === "threads" ? " (it needs the pinned nightly Rust toolchain)" : "";
+  return new WebslmError(
+    "UNSUPPORTED_DEVICE",
+    `the "${flavour}" WebAssembly build is not installed in this copy of webslm: build it with ` +
+      `\`cargo xtask build-wasm --release --flavours ${flavour}\`${toolchain} and rebuild the package, ` +
+      "or leave wasmFlavour unset to run the builds that are installed",
+  );
+}
+
+/** Whether `error` says that a module file does not exist (Node). */
+function isModuleNotFound(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "ERR_MODULE_NOT_FOUND";
+}
+
+/**
+ * Imports the bindings of `flavour`. Literal paths let bundlers emit each
+ * flavour. Fails with `UNSUPPORTED_DEVICE` when the flavour was not built
+ * (a placeholder module, or no file at all when running from the sources).
+ */
 export async function importFlavour(flavour: WasmFlavour): Promise<FlavourBindings> {
-  switch (flavour) {
-    case "simd":
-      return import("../wasm/simd/webslm_wasm.js");
-    case "relaxed":
-      return (await import("../wasm/relaxed/webslm_wasm.js")) as unknown as FlavourBindings;
-    case "threads":
-      return (await import("../wasm/threads/webslm_wasm.js")) as unknown as FlavourBindings;
+  let module: FlavourBindings & Placeholder;
+  try {
+    // The `relaxed` and `threads` builds may be missing (a package built
+    // from source with some flavours only); their types come from `simd`.
+    switch (flavour) {
+      case "simd":
+        module = await import("../wasm/simd/webslm_wasm.js");
+        break;
+      case "relaxed":
+        // @ts-ignore: present once built (or as a placeholder).
+        module = (await import("../wasm/relaxed/webslm_wasm.js")) as FlavourBindings;
+        break;
+      case "threads":
+        // @ts-ignore: present once built (or as a placeholder).
+        module = (await import("../wasm/threads/webslm_wasm.js")) as FlavourBindings;
+        break;
+    }
+  } catch (error) {
+    if (isModuleNotFound(error)) throw missingFlavourError(flavour);
+    throw error;
   }
+  if (typeof module.missingFlavour === "string") throw missingFlavourError(flavour);
+  return module;
+}
+
+/** Simpler flavours to try, in order, when the automatic choice is missing. */
+const FALLBACK: Readonly<Record<WasmFlavour, readonly WasmFlavour[]>> = {
+  threads: ["threads", "relaxed", "simd"],
+  relaxed: ["relaxed", "simd"],
+  simd: ["simd"],
+};
+
+/** The flavour {@link resolveFlavour} settled on. */
+export interface ResolvedFlavour {
+  readonly flavour: WasmFlavour;
+  readonly bindings: FlavourBindings;
+  /** Why `flavour` is not the one preferred: the builds that were skipped. */
+  readonly note?: string;
+}
+
+/**
+ * Imports `preferred` when `forced` (an explicit `wasmFlavour`: a missing
+ * build fails with `UNSUPPORTED_DEVICE`); otherwise falls back from a
+ * missing build to the next simpler one (`threads`, then `relaxed`, then
+ * `simd`), saying so in `note`.
+ */
+export async function resolveFlavour(
+  preferred: WasmFlavour,
+  forced: boolean,
+  load: (flavour: WasmFlavour) => Promise<FlavourBindings> = importFlavour,
+): Promise<ResolvedFlavour> {
+  if (forced) return { flavour: preferred, bindings: await load(preferred) };
+  const skipped: string[] = [];
+  let lastError: unknown;
+  for (const flavour of FALLBACK[preferred]) {
+    try {
+      const bindings = await load(flavour);
+      if (skipped.length === 0) return { flavour, bindings };
+      return { flavour, bindings, note: `${skipped.join("; ")}; running the "${flavour}" build` };
+    } catch (error) {
+      lastError = error;
+      // Other failures (a network error in a browser...) fall back too.
+      const missing = error instanceof WebslmError && error.code === "UNSUPPORTED_DEVICE";
+      const reason = missing
+        ? "is not installed (webslm built from source without it)"
+        : `failed to load (${error instanceof Error ? error.message : String(error)})`;
+      skipped.push(`the "${flavour}" build ${reason}`);
+    }
+  }
+  throw lastError;
 }
 
 /** Reads the `.wasm` file of `flavour` from disk (Node, where fetch cannot read files). */

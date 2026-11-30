@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use webslm_core::{ChatMessage, GenerationConfig, JsonGrammar, SamplingParams, WeightFormat};
 use webslm_models::{
-    ContextShift, ForwardOptions, GenerateOptions, LoadOptions, Logits, LoopDetection,
+    Activations, ContextShift, ForwardOptions, GenerateOptions, LoadOptions, Logits, LoopDetection,
     ThinkingBudget,
 };
 
@@ -27,6 +27,9 @@ pub struct LoadOptionsJs {
     /// build (see `webslm_cpu`).
     #[serde(default)]
     pub deterministic: bool,
+    /// Precision of the activations against quantized weights:
+    /// `"quantized"` (default) or `"f32"` (see `webslm_models::Activations`).
+    pub activations: Option<String>,
     /// `"cpu"` (default), `"webgpu"` or `"auto"`.
     pub device: Option<String>,
     /// Scale of the LoRA adapter passed to `WasmModel.load` (default 1).
@@ -76,10 +79,17 @@ impl LoadOptionsJs {
                 "contextLength must be positive",
             ));
         }
+        let activations = match &self.activations {
+            Some(activations) => activations
+                .parse::<Activations>()
+                .map_err(BindingError::invalid_argument)?,
+            None => Activations::Quantized,
+        };
         Ok(LoadOptions {
             weight_format,
             context_length: self.context_length,
             deterministic: self.deterministic,
+            activations,
             ..LoadOptions::default()
         })
     }
@@ -389,6 +399,18 @@ mod tests {
             .to_load_options()
             .unwrap();
         assert!(o.deterministic);
+        assert_eq!(o.activations, Activations::Quantized);
+        let o = LoadOptionsJs::parse(r#"{"format":"q8","activations":"f32"}"#)
+            .unwrap()
+            .to_load_options()
+            .unwrap();
+        assert_eq!(o.activations, Activations::F32);
+        assert!(
+            LoadOptionsJs::parse(r#"{"activations":"f16"}"#)
+                .unwrap()
+                .to_load_options()
+                .is_err()
+        );
         let device = |json: &str| LoadOptionsJs::parse(json).unwrap().device();
         assert_eq!(device("{}").unwrap(), Device::Cpu);
         assert_eq!(device(r#"{"device":"webgpu"}"#).unwrap(), Device::WebGpu);

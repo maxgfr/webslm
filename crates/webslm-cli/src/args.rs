@@ -3,6 +3,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value};
 use webslm_core::WeightFormat;
+use webslm_models::Activations;
 
 /// Run small language models from Hugging Face checkpoints, on the CPU or
 /// the GPU.
@@ -167,6 +168,11 @@ pub struct GenerationArgs {
     /// Weight format: q8, q4, f32, f16 or bf16.
     #[arg(long, alias = "format", default_value = "q8", value_parser = parse_format)]
     pub quant: WeightFormat,
+    /// Activations against quantized weights: quantized (fast, integer dot
+    /// products on the CPU) or f32 (weights dequantized in f32: the
+    /// precision of f32 weights for checkpoints holding exact Q8_0 values).
+    #[arg(long, default_value = "quantized", value_parser = parse_activations)]
+    pub activations: Activations,
     /// Disable the thinking phase of reasoning models (enable_thinking=false).
     #[arg(long)]
     pub no_think: bool,
@@ -261,6 +267,9 @@ pub struct ServeArgs {
     /// Weight format: q8, q4, f32, f16 or bf16.
     #[arg(long, default_value = "q8", value_parser = parse_format)]
     pub quant: WeightFormat,
+    /// Activations against quantized weights: quantized or f32.
+    #[arg(long, default_value = "quantized", value_parser = parse_activations)]
+    pub activations: Activations,
     /// Where each model runs: auto (decided per model), gpu or cpu.
     #[arg(long, value_enum, default_value_t = Device::Auto, env = "WEBSLM_DEVICE")]
     pub device: Device,
@@ -298,6 +307,9 @@ pub struct BenchArgs {
     /// Weight format: q8, q4, f32, f16 or bf16.
     #[arg(long, default_value = "q8", value_parser = parse_format)]
     pub quant: WeightFormat,
+    /// Activations against quantized weights: quantized or f32.
+    #[arg(long, default_value = "quantized", value_parser = parse_activations)]
+    pub activations: Activations,
     /// Tokens of the fixed prompt to prefill.
     #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..))]
     pub prompt_tokens: u32,
@@ -318,6 +330,10 @@ pub struct BenchArgs {
 
 fn parse_format(s: &str) -> Result<WeightFormat, String> {
     s.parse().map_err(|e| format!("{e}"))
+}
+
+fn parse_activations(s: &str) -> Result<Activations, String> {
+    s.parse()
 }
 
 fn parse_count(s: &str) -> Result<u64, String> {
@@ -454,6 +470,42 @@ mod tests {
             panic!("not pull")
         };
         assert_eq!(pull.quant, None);
+    }
+
+    #[test]
+    fn parses_activations() {
+        let parse = |extra: &[&str]| {
+            let mut list = vec!["webslm", "run", "dir", "hi"];
+            list.extend_from_slice(extra);
+            Cli::try_parse_from(argv(&list))
+        };
+        let Command::Run(run) = parse(&[]).unwrap().command else {
+            panic!("not run")
+        };
+        assert_eq!(run.generation.activations, Activations::Quantized);
+        let Command::Run(run) = parse(&["--activations", "f32"]).unwrap().command else {
+            panic!("not run")
+        };
+        assert_eq!(run.generation.activations, Activations::F32);
+        assert!(parse(&["--activations", "f16"]).is_err());
+        let cli = Cli::try_parse_from(argv(&[
+            "webslm",
+            "bench",
+            "dir",
+            "--activations",
+            "f32",
+        ]))
+        .unwrap();
+        let Command::Bench(bench) = cli.command else {
+            panic!("not bench")
+        };
+        assert_eq!(bench.activations, Activations::F32);
+        let cli = Cli::try_parse_from(argv(&["webslm", "serve", "dir", "--activations", "f32"]))
+            .unwrap();
+        let Command::Serve(serve) = cli.command else {
+            panic!("not serve")
+        };
+        assert_eq!(serve.activations, Activations::F32);
     }
 
     #[test]

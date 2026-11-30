@@ -254,6 +254,7 @@ export async function loadModel(
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
           ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
           ...(options.deterministic === true ? { deterministic: true } : {}),
+          ...(options.activations === undefined ? {} : { activations: options.activations }),
           ...(options.wasmFlavour === undefined ? {} : { wasmFlavour: options.wasmFlavour }),
           ...(options.threads === undefined ? {} : { threads: options.threads }),
         },

@@ -734,6 +734,12 @@ impl Backend for GpuBackend {
         SUPPORTED_FORMATS.contains(&format)
     }
 
+    /// Every kernel decodes weights in registers and multiplies them by f32
+    /// activations: both settings run the same kernels.
+    fn set_activations(&mut self, _activations: webslm_ops::Activations) -> bool {
+        true
+    }
+
     fn memory_limits(&self) -> webslm_ops::MemoryLimits {
         self.limits.clone()
     }

@@ -37,6 +37,7 @@ pub use session::{
 pub use text::{
     ForwardOptions, ForwardOutput, ForwardTensors, LoadOptions, Logits, State, TextModel,
 };
+pub use webslm_ops::Activations;
 
 /// Architecture families, keyed by Hugging Face `model_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -7,7 +7,9 @@
 //! same ground truth.
 
 use crate::reference;
-use crate::{AttentionParams, Backend, DeltaNetParams, HostWeight, Rope, WeightFormat};
+use crate::{
+    Activations, AttentionParams, Backend, DeltaNetParams, HostWeight, Rope, WeightFormat,
+};
 
 /// Deterministic pseudo-random values in `[-scale, scale]`.
 pub fn random(n: usize, seed: u64, scale: f32) -> Vec<f32> {
@@ -119,12 +121,29 @@ pub async fn check_synchronize<B: Backend>(backend: &B) -> Result<(), String> {
 /// [`activation_rounding_bound`]); the GPU backend keeps f32 activations.
 pub async fn check_matmul<B: Backend>(backend: &B) -> Result<(), String> {
     for (k, n) in [(96, 40), (512, 24)] {
-        check_matmul_shape(backend, k, n).await?;
+        check_matmul_shape(backend, k, n, Activations::Quantized).await?;
     }
     Ok(())
 }
 
-async fn check_matmul_shape<B: Backend>(backend: &B, k: usize, n: usize) -> Result<(), String> {
+/// For a backend switched to [`Activations::F32`] (callers check that
+/// [`Backend::set_activations`] accepted it): matmuls ([`check_matmul`]'s)
+/// and the fused matmuls ([`check_fusions`]') against block-quantized
+/// weights within `1e-4` absolute and relative of the f64 reference on the
+/// dequantized weights, without the allowance for quantized activations.
+pub async fn check_f32_activations<B: Backend>(backend: &B) -> Result<(), String> {
+    for (k, n) in [(96, 40), (512, 24)] {
+        check_matmul_shape(backend, k, n, Activations::F32).await?;
+    }
+    fusions(backend, Activations::F32).await
+}
+
+async fn check_matmul_shape<B: Backend>(
+    backend: &B,
+    k: usize,
+    n: usize,
+    activations: Activations,
+) -> Result<(), String> {
     let w = random(n * k, 1, 0.5);
     for format in WeightFormat::ALL {
         if !backend.supports_format(format) {
@@ -147,7 +166,8 @@ async fn check_matmul_shape<B: Backend>(backend: &B, k: usize, n: usize) -> Resu
             let expected = reference::matmul(&x, &wq, m, k, n);
             let got = read(backend, &y).await?;
             let what = format!("matmul {format} k={k} m={m}");
-            assert_matmul_close(&what, &got, &expected, format, (&x, &wq), (m, k, n))?;
+            let close = (format, activations);
+            assert_matmul_close(&what, &got, &expected, close, (&x, &wq), (m, k, n))?;
         }
     }
     Ok(())
@@ -181,16 +201,16 @@ fn activation_rounding_bound(x: &[f32], w: &[f32], m: usize, k: usize, n: usize)
 
 /// `got` against the matmul `expected = x · wᵀ` (`(m, k, n)`), within
 /// `1e-4` absolute and relative, plus [`activation_rounding_bound`] for
-/// block-quantized weights.
+/// block-quantized weights when the activations may be quantized.
 fn assert_matmul_close(
     what: &str,
     got: &[f32],
     expected: &[f32],
-    format: WeightFormat,
+    (format, activations): (WeightFormat, Activations),
     (x, w): (&[f32], &[f32]),
     (m, k, n): (usize, usize, usize),
 ) -> Result<(), String> {
-    if !format.is_block_quantized() {
+    if !format.is_block_quantized() || activations == Activations::F32 {
         return assert_close(what, got, expected, 1e-4, 1e-4);
     }
     if got.len() != expected.len() {
@@ -772,6 +792,10 @@ pub async fn check_top_k<B: Backend>(backend: &B) -> Result<(), String> {
 /// `matmul_add`, on F32 and Q8_0 weights. Same tolerances as
 /// [`check_matmul`].
 pub async fn check_fusions<B: Backend>(backend: &B) -> Result<(), String> {
+    fusions(backend, Activations::Quantized).await
+}
+
+async fn fusions<B: Backend>(backend: &B, activations: Activations) -> Result<(), String> {
     let (k, n) = (256, 48);
     let w = random(n * k, 18, 0.5);
     let norm = random(k, 19, 1.0);
@@ -795,7 +819,7 @@ pub async fn check_fusions<B: Backend>(backend: &B) -> Result<(), String> {
                     &format!("rms_norm_matmul {format} m={m} offset={unit_offset}"),
                     &read(backend, &y).await?,
                     &reference::matmul(&normed, &wq, m, k, n),
-                    format,
+                    (format, activations),
                     (&normed, &wq),
                     (m, k, n),
                 )?;
@@ -814,7 +838,7 @@ pub async fn check_fusions<B: Backend>(backend: &B) -> Result<(), String> {
                 &format!("matmul_add {format} m={m}"),
                 &read(backend, &y).await?,
                 &expected,
-                format,
+                (format, activations),
                 (&x, &wq),
                 (m, k, n),
             )?;
@@ -855,7 +879,7 @@ pub async fn check_block_fusions<B: Backend>(backend: &B) -> Result<(), String> 
             &format!("swiglu_matmul_add m={m}"),
             &read(backend, &y).await?,
             &expected,
-            WeightFormat::Q8_0,
+            (WeightFormat::Q8_0, Activations::Quantized),
             (&h, &wq),
             (m, k, n),
         )?;

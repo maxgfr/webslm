@@ -57,6 +57,7 @@ export {
   type ModelFamily,
 } from "./models.js";
 export type {
+  Activations,
   AdapterSource,
   ApplyAdapterOptions,
   ChatMessage,
