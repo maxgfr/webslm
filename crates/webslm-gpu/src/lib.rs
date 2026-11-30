@@ -2,10 +2,11 @@
 //!
 //! In the browser this talks to `navigator.gpu` directly; natively it uses
 //! Metal, Vulkan or DX12 so kernels can be developed and tested outside the
-//! browser. Only device discovery exists for now.
+//! browser. Only device discovery exists for now: the
+//! [`webslm_ops::Backend`] implementation arrives with the WGSL kernels, and
+//! will be validated with `webslm_ops::conformance`.
 
-use webslm_core::Dtype;
-use webslm_ops::Backend;
+use webslm_core::WeightFormat;
 
 pub use wgpu;
 
@@ -50,16 +51,18 @@ pub async fn request_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter,
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GpuBackend;
 
-impl Backend for GpuBackend {
-    type Tensor = ();
-    type Error = GpuError;
-
-    fn name(&self) -> &'static str {
+impl GpuBackend {
+    /// Short, stable identifier for logs and diagnostics.
+    pub fn name(&self) -> &'static str {
         "webgpu"
     }
 
-    fn supports_dtype(&self, dtype: Dtype) -> bool {
-        matches!(dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16)
+    /// Weight formats the kernels will consume directly.
+    pub fn supports_format(&self, format: WeightFormat) -> bool {
+        matches!(
+            format,
+            WeightFormat::F32 | WeightFormat::F16 | WeightFormat::Q8_0 | WeightFormat::Q4_0
+        )
     }
 }
 
@@ -80,6 +83,7 @@ mod tests {
     #[test]
     fn reports_name() {
         assert_eq!(GpuBackend.name(), "webgpu");
-        assert!(!GpuBackend.supports_dtype(Dtype::U64));
+        assert!(GpuBackend.supports_format(WeightFormat::Q8_0));
+        assert!(!GpuBackend.supports_format(WeightFormat::BF16));
     }
 }

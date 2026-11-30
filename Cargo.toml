@@ -19,6 +19,27 @@ webslm-models = { path = "crates/webslm-models" }
 webslm-gpu = { path = "crates/webslm-gpu" }
 webslm-cpu = { path = "crates/webslm-cpu" }
 
+half = { version = "2.7.1", default-features = false }
+# `unstable_wasm` selects the pure-Rust `fancy-regex` engine (no C `onig`) and
+# the `wasm_js` getrandom backend; the default features pull in C code
+# (`onig`, `esaxx_fast`) and terminal progress bars.
+tokenizers = { version = "0.23.2", default-features = false, features = ["unstable_wasm"] }
+minijinja = { version = "3.1.0", default-features = false, features = [
+  "builtins",
+  "macros",
+  "loop_controls",
+  "serde",
+  "preserve_order",
+  "std_collections",
+  "adjacent_loop_items",
+] }
+minijinja-contrib = { version = "3.1.0", default-features = false, features = ["pycompat"] }
+pollster = "1.0.3"
+# Pure-Rust math functions: identical results on every target (the platform
+# libm differs between native builds and wasm32).
+libm = "0.2.16"
+sha2 = { version = "0.11.2", default-features = false }
+
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
@@ -37,6 +58,17 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Kernels, weight conversion and dependencies (tokenizers, regex) are slow
+# enough unoptimized that golden-model tests would take minutes in debug.
+[profile.dev.package.webslm-core]
+opt-level = 3
+
+[profile.dev.package.webslm-cpu]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

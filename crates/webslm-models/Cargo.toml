@@ -12,6 +12,13 @@ publish.workspace = true
 [dependencies]
 webslm-core.workspace = true
 webslm-ops.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+webslm-cpu.workspace = true
+pollster.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

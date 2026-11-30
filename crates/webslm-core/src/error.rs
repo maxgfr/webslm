@@ -3,8 +3,10 @@
 /// Convenience alias for results produced by `webslm-core`.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Errors raised while reading checkpoints and model configuration.
+/// Errors raised while reading checkpoints, configuration, tokenizers and
+/// chat templates.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The buffer is shorter than the 8-byte safetensors length prefix.
     #[error("safetensors buffer is {len} bytes long, expected at least 8 for the header length")]
@@ -29,4 +31,52 @@ pub enum Error {
     /// `config.json` could not be parsed.
     #[error("invalid model config: {0}")]
     InvalidConfig(#[source] serde_json::Error),
+
+    /// A `config.json` field is missing or has an unexpected value.
+    #[error("invalid model config field `{field}`: {reason}")]
+    ConfigField { field: String, reason: String },
+
+    /// A checkpoint file does not exist in the weight source.
+    #[error("file `{file}` not found")]
+    NotFound { file: String },
+
+    /// Reading a file from the weight source failed.
+    #[error("cannot read `{file}`: {reason}")]
+    Read { file: String, reason: String },
+
+    /// No safetensors file could be found in the weight source.
+    #[error("no safetensors weights found (looked for {looked_for})")]
+    NoWeights { looked_for: String },
+
+    /// A JSON side file (index, tokenizer config...) could not be parsed.
+    #[error("invalid `{file}`: {reason}")]
+    InvalidFile { file: String, reason: String },
+
+    /// A tensor the model needs is absent from the checkpoint.
+    #[error("tensor `{name}` not found in the checkpoint")]
+    MissingTensor { name: String },
+
+    /// The tokenizer failed to load, encode or decode.
+    #[error("tokenizer error: {0}")]
+    Tokenizer(String),
+
+    /// The chat template failed to compile or render.
+    #[error("chat template error: {0}")]
+    Template(String),
+
+    /// A weight cannot be converted to the requested format.
+    #[error("cannot convert `{name}`: {reason}")]
+    Quantization { name: String, reason: String },
+
+    /// The checkpoint uses a feature this build does not implement.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+}
+
+impl Error {
+    /// Whether the error means "this file does not exist", as opposed to an
+    /// I/O or network failure. Used to probe optional files.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::NotFound { .. })
+    }
 }

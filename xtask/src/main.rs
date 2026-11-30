@@ -6,6 +6,10 @@
 //!   `wasm32-unknown-unknown` (SIMD128 enabled by `.cargo/config.toml`), runs
 //!   `wasm-bindgen --target web` into `packages/webslm/wasm/simd/`, and, for
 //!   release builds, optimizes the module with `wasm-opt` when it is on PATH.
+//! - `fixtures [--models a,b] [--download-only]`: runs
+//!   `scripts/fixtures/make_fixtures.py` with `uv`, which downloads the
+//!   reference checkpoints into `fixtures/cache/` and regenerates the golden
+//!   outputs in `fixtures/golden/`.
 
 use std::env;
 use std::fs;
@@ -19,6 +23,7 @@ const WASM_TARGET: &str = "wasm32-unknown-unknown";
 const WASM_CRATE: &str = "webslm-wasm";
 const WASM_ARTIFACT: &str = "webslm_wasm";
 const SIMD_OUT_DIR: &str = "packages/webslm/wasm/simd";
+const FIXTURES_SCRIPT: &str = "scripts/fixtures/make_fixtures.py";
 
 /// WebAssembly features the Rust target emits, passed to `wasm-opt` so it
 /// validates and optimizes the module without stripping them.
@@ -37,12 +42,15 @@ Usage: cargo xtask <command>
 
 Commands:
   build-wasm [--release]   Build webslm-wasm and generate JS bindings into packages/webslm/wasm/simd/
+  fixtures [--models a,b] [--download-only]
+                           Download reference checkpoints and regenerate golden outputs (needs uv)
   help                     Show this message";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("build-wasm") => parse_build_wasm(&args[1..]).and_then(build_wasm),
+        Some("fixtures") => parse_fixtures(&args[1..]).and_then(|a| fixtures(&a)),
         Some("help" | "-h" | "--help") | None => {
             println!("{USAGE}");
             Ok(())
@@ -146,6 +154,42 @@ fn build_wasm(options: BuildWasm) -> Result {
     Ok(())
 }
 
+/// Checks the `fixtures` arguments, which are forwarded to the script.
+fn parse_fixtures(args: &[String]) -> Result<Vec<String>> {
+    let mut forwarded = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--download-only" => forwarded.push(arg.clone()),
+            "--models" => {
+                let models = it.next().ok_or("--models needs a comma-separated list")?;
+                forwarded.extend(["--models".to_owned(), models.clone()]);
+            }
+            other => return Err(format!("unexpected argument `{other}` for fixtures")),
+        }
+    }
+    Ok(forwarded)
+}
+
+/// Runs the fixture script with `uv run`, which installs its pinned
+/// dependencies (CPU-only PyTorch, transformers) in an isolated environment.
+fn fixtures(args: &[String]) -> Result {
+    let root = workspace_root();
+    let mut uv = Command::new("uv");
+    uv.current_dir(&root)
+        .arg("run")
+        .arg(root.join(FIXTURES_SCRIPT))
+        .args(args);
+    match uv.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{FIXTURES_SCRIPT} failed with {status}")),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err("uv not found on PATH; install it from https://docs.astral.sh/uv/".to_owned())
+        }
+        Err(e) => Err(format!("cannot run uv: {e}")),
+    }
+}
+
 /// Fails early with an actionable message when the `wasm-bindgen` CLI does
 /// not match the `wasm-bindgen` crate locked in `Cargo.lock`.
 fn check_wasm_bindgen_version(root: &Path) -> Result {
@@ -220,6 +264,18 @@ mod tests {
             Ok(BuildWasm { release: true })
         );
         assert!(parse_build_wasm(&["--nope".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn parses_fixtures_flags() {
+        let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_fixtures(&[]), Ok(vec![]));
+        assert_eq!(
+            parse_fixtures(&args(&["--models", "smollm2", "--download-only"])),
+            Ok(args(&["--models", "smollm2", "--download-only"]))
+        );
+        assert!(parse_fixtures(&args(&["--models"])).is_err());
+        assert!(parse_fixtures(&args(&["--nope"])).is_err());
     }
 
     #[test]

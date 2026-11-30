@@ -46,6 +46,37 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+  golden:
+    name: Golden tests (SmolLM2-135M)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Only the smallest model runs in CI; Qwen3 and LFM2.5 run locally.
+      # The key follows the script, which pins the checkpoint revision.
+      - name: Cache SmolLM2 checkpoint
+        id: smollm2
+        uses: actions/cache@v6
+        with:
+          path: fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct
+          key: fixtures-smollm2-${{ hashFiles('scripts/fixtures/make_fixtures.py') }}
+
+      - uses: astral-sh/setup-uv@v10
+        if: steps.smollm2.outputs.cache-hit != 'true'
+
+      # Downloads only: the committed goldens stay the reference.
+      - name: Download SmolLM2 checkpoint
+        if: steps.smollm2.outputs.cache-hit != 'true'
+        run: uv run scripts/fixtures/make_fixtures.py --models smollm2 --download-only
+
+      - name: Golden tests
+        run: cargo test --release --locked -p webslm-models --test golden smollm2 -- --nocapture
+
   web:
     name: WebAssembly + JavaScript
     runs-on: ubuntu-latest

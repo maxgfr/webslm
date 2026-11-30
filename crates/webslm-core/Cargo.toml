@@ -1,6 +1,6 @@
 [package]
 name = "webslm-core"
-description = "Backend-independent building blocks for webslm: checkpoint parsing and model configuration."
+description = "Backend-independent building blocks for webslm: checkpoints, configuration, tokenizer, chat templates, sampling and quantization."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,15 @@ publish.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+half.workspace = true
+tokenizers.workspace = true
+minijinja.workspace = true
+minijinja-contrib.workspace = true
+sha2.workspace = true
+libm.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true
 
 [lints]
 workspace = true

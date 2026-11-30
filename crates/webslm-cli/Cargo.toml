@@ -1,0 +1,24 @@
+[package]
+name = "webslm-cli"
+description = "Native command-line runner for webslm models, for development and benchmarks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "webslm-cli"
+path = "src/main.rs"
+
+[dependencies]
+webslm-core.workspace = true
+webslm-cpu.workspace = true
+webslm-models.workspace = true
+serde_json.workspace = true
+pollster.workspace = true
+
+[lints]
+workspace = true
