@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/maxgfr/webslm"
+homepage = "https://maxgfr.github.io/webslm/"
+authors = ["Maxime Golfier"]
+publish = false
+
+[workspace.dependencies]
+webslm-core = { path = "crates/webslm-core" }
+webslm-ops = { path = "crates/webslm-ops" }
+webslm-models = { path = "crates/webslm-models" }
+webslm-gpu = { path = "crates/webslm-gpu" }
+webslm-cpu = { path = "crates/webslm-cpu" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+# Must match the installed `wasm-bindgen` CLI exactly: the CLI refuses to
+# process a module built with a different schema version. CI installs the
+# same version (see .github/workflows).
+wasm-bindgen = "=0.2.128"
+serde-wasm-bindgen = "0.6.5"
+
+# Native backends are enabled per target in crates/webslm-gpu/Cargo.toml.
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "webgpu"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
