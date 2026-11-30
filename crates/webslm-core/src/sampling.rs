@@ -1,12 +1,16 @@
 //! Picking the next token from logits.
 //!
-//! Processing follows `transformers`' order: repetition penalty, then
-//! temperature, top-k, top-p and min-p, then a draw from the remaining
-//! distribution. A temperature of zero means greedy decoding (argmax after the
-//! repetition penalty).
+//! Processing follows `transformers`' order: repetition penalty (and the
+//! OpenAI-style presence and frequency penalties), then temperature, top-k,
+//! top-p and min-p, then a draw from the remaining distribution. A
+//! temperature of zero means greedy decoding (argmax after the penalties).
 //!
 //! The random generator is a seeded xoshiro256**, so runs are reproducible
-//! and no OS entropy source is needed when a seed is given.
+//! and no OS entropy source is needed when a seed is given: the same seed,
+//! settings and logits always draw the same tokens.
+//!
+//! [`logsumexp`] and [`top_logprobs`] turn logits into log-probabilities
+//! (per-token log-probs of a generation).
 
 use std::cmp::Ordering;
 use std::hash::{BuildHasher, Hasher};
@@ -28,6 +32,14 @@ pub struct SamplingParams {
     /// CTRL: positive logits are divided by it, negative ones multiplied
     /// (`1` disables).
     pub repetition_penalty: f32,
+    /// OpenAI presence penalty: subtracted once from the logit of every
+    /// token already generated (`0` disables; negative values encourage
+    /// repetition).
+    pub presence_penalty: f32,
+    /// OpenAI frequency penalty: subtracted from the logit of every token
+    /// already generated, times the number of times it was generated (`0`
+    /// disables).
+    pub frequency_penalty: f32,
     /// Seed of the random generator. `None` draws one from the process's
     /// hash-map randomness, which needs no extra entropy dependency.
     pub seed: Option<u64>,
@@ -48,6 +60,8 @@ impl SamplingParams {
             top_p: 1.0,
             min_p: 0.0,
             repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: None,
         }
     }
@@ -140,6 +154,86 @@ pub fn apply_repetition_penalty(logits: &mut [f32], context: &[u32], penalty: f3
     }
 }
 
+/// Applies the OpenAI presence and frequency penalties in place:
+/// `logit[t] -= presence * (count[t] > 0) + frequency * count[t]`, where
+/// `count[t]` is the number of times `t` occurs in `generated`.
+pub fn apply_presence_frequency_penalty(
+    logits: &mut [f32],
+    generated: &[u32],
+    presence: f32,
+    frequency: f32,
+) {
+    if presence == 0.0 && frequency == 0.0 {
+        return;
+    }
+    let mut counts = std::collections::HashMap::<u32, u32>::with_capacity(generated.len());
+    for &id in generated {
+        *counts.entry(id).or_default() += 1;
+    }
+    for (id, count) in counts {
+        if let Some(logit) = logits.get_mut(id as usize) {
+            *logit -= presence + frequency * count as f32;
+        }
+    }
+}
+
+/// `log(sum(exp(logits)))`, computed stably in f64. Infinite or NaN logits
+/// are skipped; an all-masked row gives negative infinity.
+pub fn logsumexp(logits: &[f32]) -> f32 {
+    let max = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if max == f32::NEG_INFINITY {
+        return f32::NEG_INFINITY;
+    }
+    let sum: f64 = logits
+        .iter()
+        .filter(|v| v.is_finite())
+        .map(|&v| libm::exp(f64::from(v - max)))
+        .sum();
+    (f64::from(max) + libm::log(sum)) as f32
+}
+
+/// A token and its log-probability.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TokenLogprob {
+    /// The token id.
+    pub token: u32,
+    /// Natural log of its probability.
+    pub logprob: f32,
+}
+
+/// The `n` most likely tokens of `logits`, most likely first (ties keep the
+/// lower id first), with their log-probabilities.
+pub fn top_logprobs(logits: &[f32], n: usize) -> Vec<TokenLogprob> {
+    if n == 0 || logits.is_empty() {
+        return Vec::new();
+    }
+    let lse = logsumexp(logits);
+    let mut ids: Vec<u32> = (0..logits.len() as u32)
+        .filter(|&i| !logits[i as usize].is_nan())
+        .collect();
+    let order = |a: &u32, b: &u32| {
+        logits[*b as usize]
+            .partial_cmp(&logits[*a as usize])
+            .unwrap_or(Ordering::Equal)
+            .then(a.cmp(b))
+    };
+    if n < ids.len() {
+        ids.select_nth_unstable_by(n - 1, order);
+        ids.truncate(n);
+    }
+    ids.sort_by(order);
+    ids.into_iter()
+        .map(|token| TokenLogprob {
+            token,
+            logprob: logits[token as usize] - lse,
+        })
+        .collect()
+}
+
 /// Stateful sampler: settings plus random generator.
 #[derive(Debug, Clone)]
 pub struct Sampler {
@@ -163,11 +257,29 @@ impl Sampler {
     }
 
     /// Picks a token. `logits` is modified in place; `context` holds the
-    /// tokens seen so far (prompt and generated), used by the repetition
-    /// penalty.
+    /// tokens seen so far (prompt and generated), used by every penalty.
     pub fn sample(&mut self, logits: &mut [f32], context: &[u32]) -> u32 {
+        self.sample_with_history(logits, context, context)
+    }
+
+    /// Picks a token like [`Sampler::sample`], with the repetition penalty
+    /// applied over `context` (prompt and generated tokens, as in
+    /// `transformers`) and the presence and frequency penalties over
+    /// `generated` only (as in the OpenAI API and vLLM).
+    pub fn sample_with_history(
+        &mut self,
+        logits: &mut [f32],
+        context: &[u32],
+        generated: &[u32],
+    ) -> u32 {
         let p = &self.params;
         apply_repetition_penalty(logits, context, p.repetition_penalty);
+        apply_presence_frequency_penalty(
+            logits,
+            generated,
+            p.presence_penalty,
+            p.frequency_penalty,
+        );
         if p.is_greedy() || logits.len() <= 1 {
             return argmax(logits);
         }
@@ -181,6 +293,11 @@ impl Sampler {
             .collect();
         if candidates.is_empty() {
             return 0;
+        }
+        // Every token masked out (constrained decoding gone wrong): there is
+        // no distribution to draw from.
+        if candidates.iter().all(|c| c.1 == f32::NEG_INFINITY) {
+            return argmax(logits);
         }
         // Ties go to the smaller id, so the order (and thus every draw) is
         // the same as from a backend's `top_k`.
@@ -199,12 +316,12 @@ impl Sampler {
 
     /// How many of the largest logits [`Sampler::sample_candidates`] needs
     /// to pick exactly what [`Sampler::sample`] would, or `None` when every
-    /// logit matters (a repetition penalty, or temperature sampling
-    /// without top-k). Lets a backend select the candidates on its side
+    /// logit matters (a repetition, presence or frequency penalty, or
+    /// temperature sampling without top-k). Lets a backend select the candidates on its side
     /// (`webslm_ops::Backend::top_k`) instead of returning all logits.
     pub fn candidates_needed(&self) -> Option<usize> {
         let p = &self.params;
-        if p.repetition_penalty != 1.0 {
+        if p.repetition_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 {
             None
         } else if p.is_greedy() {
             Some(1)
@@ -387,6 +504,11 @@ mod tests {
             ..SamplingParams::greedy()
         };
         assert_eq!(Sampler::new(penalized).candidates_needed(), None);
+        let presence = SamplingParams {
+            presence_penalty: 0.5,
+            ..SamplingParams::greedy()
+        };
+        assert_eq!(Sampler::new(presence).candidates_needed(), None);
         let unrestricted = SamplingParams {
             temperature: 1.0,
             ..SamplingParams::greedy()
@@ -406,6 +528,52 @@ mod tests {
         for _ in 0..200 {
             assert!(sampler.sample(&mut logits.clone(), &[]) < 2);
         }
+    }
+
+    #[test]
+    fn presence_and_frequency_penalties_follow_openai() {
+        let mut logits = [1.0f32, 1.0, 1.0];
+        apply_presence_frequency_penalty(&mut logits, &[0, 0, 1], 0.5, 0.25);
+        assert_eq!(logits, [1.0 - 0.5 - 0.5, 1.0 - 0.5 - 0.25, 1.0]);
+        // Only generated tokens count, not the prompt.
+        let mut sampler = Sampler::new(SamplingParams {
+            presence_penalty: 2.0,
+            ..SamplingParams::greedy()
+        });
+        assert_eq!(sampler.sample_with_history(&mut [2.0, 1.0], &[0], &[]), 0);
+        assert_eq!(sampler.sample_with_history(&mut [2.0, 1.0], &[0], &[0]), 1);
+    }
+
+    #[test]
+    fn log_probabilities() {
+        let logits = [0.0f32, 1.0, f32::NEG_INFINITY, 1.0];
+        let lse = logsumexp(&logits);
+        let expected = (1.0f64 + 2.0 * std::f64::consts::E).ln() as f32;
+        assert!((lse - expected).abs() < 1e-6);
+        let top = top_logprobs(&logits, 2);
+        assert_eq!(top.iter().map(|t| t.token).collect::<Vec<_>>(), [1, 3]);
+        assert!((top[0].logprob - (1.0 - expected)).abs() < 1e-6);
+        let all = top_logprobs(&logits, 10);
+        assert_eq!(all.len(), 4);
+        let total: f32 = all.iter().map(|t| t.logprob.exp()).sum();
+        assert!((total - 1.0).abs() < 1e-6);
+        assert_eq!(logsumexp(&[f32::NEG_INFINITY]), f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn masked_tokens_are_never_sampled() {
+        let mut sampler = Sampler::new(SamplingParams {
+            temperature: 1.5,
+            seed: Some(3),
+            ..SamplingParams::greedy()
+        });
+        for _ in 0..100 {
+            let mut logits = [5.0f32, f32::NEG_INFINITY, 0.0, f32::NEG_INFINITY];
+            let token = sampler.sample(&mut logits, &[]);
+            assert!(token == 0 || token == 2);
+        }
+        let mut all_masked = [f32::NEG_INFINITY; 3];
+        assert_eq!(sampler.sample(&mut all_masked, &[]), 0);
     }
 
     #[test]

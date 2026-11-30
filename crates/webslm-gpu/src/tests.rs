@@ -456,3 +456,78 @@ fn fused_attention_inputs_match_the_cpu() {
         }
     }
 }
+
+#[test]
+fn copied_caches_and_histories_continue_independently() {
+    let Some(g) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    let (kvh, d, h) = (2, 16, 4);
+    let width = kvh * d;
+    let params = |start_pos: usize| AttentionParams {
+        num_heads: h,
+        num_kv_heads: kvh,
+        head_dim: d,
+        scale: 0.25,
+        start_pos,
+        sliding_window: None,
+    };
+    let rows = |n: usize, seed: u64| g.tensor(&random(n * width, seed, 1.0), [n, width]).unwrap();
+    let query = g.tensor(&random(h * d, 99, 1.0), [1, h * d]).unwrap();
+
+    // A cache of 70 positions (past the first allocation), copied.
+    let mut cache = g.kv_cache(kvh, d, 128).unwrap();
+    g.kv_append(&mut cache, &rows(70, 1), &rows(70, 2)).unwrap();
+    let mut copy = g.kv_copy(&cache).unwrap().unwrap();
+    assert_eq!(g.kv_len(&copy), 70);
+    // Writing to the original afterwards does not reach the copy.
+    g.kv_append(&mut cache, &rows(1, 3), &rows(1, 4)).unwrap();
+    g.kv_append(&mut copy, &rows(1, 5), &rows(1, 6)).unwrap();
+    let got = block_on(g.read(&g.attention(&query, &copy, &params(70)).unwrap())).unwrap();
+    // The same 71 positions appended directly.
+    let mut direct = g.kv_cache(kvh, d, 128).unwrap();
+    g.kv_append(&mut direct, &rows(70, 1), &rows(70, 2))
+        .unwrap();
+    g.kv_append(&mut direct, &rows(1, 5), &rows(1, 6)).unwrap();
+    let expected = block_on(g.read(&g.attention(&query, &direct, &params(70)).unwrap())).unwrap();
+    assert_eq!(got, expected);
+    let original = block_on(g.read(&g.attention(&query, &cache, &params(70)).unwrap())).unwrap();
+    assert_ne!(original, expected);
+    // An empty cache copies to an empty cache.
+    let empty = g.kv_copy(&g.kv_cache(kvh, d, 8).unwrap()).unwrap().unwrap();
+    assert_eq!(g.kv_len(&empty), 0);
+
+    // Convolution histories.
+    let (channels, kernel) = (24, 3);
+    let weight = g
+        .tensor(&random(channels * kernel, 7, 0.5), [channels, kernel])
+        .unwrap();
+    let input = |seed: u64| {
+        g.tensor(&random(2 * channels, seed, 1.0), [2, channels])
+            .unwrap()
+    };
+    let mut state = g.conv_state(channels, kernel).unwrap();
+    g.causal_conv1d(&input(10), &weight, None, &mut state)
+        .unwrap();
+    let mut copied = g.conv_copy(&state).unwrap().unwrap();
+    g.causal_conv1d(&input(11), &weight, None, &mut state)
+        .unwrap();
+    let a = block_on(
+        g.read(
+            &g.causal_conv1d(&input(12), &weight, None, &mut copied)
+                .unwrap(),
+        ),
+    )
+    .unwrap();
+    let mut replay = g.conv_state(channels, kernel).unwrap();
+    g.causal_conv1d(&input(10), &weight, None, &mut replay)
+        .unwrap();
+    let b = block_on(
+        g.read(
+            &g.causal_conv1d(&input(12), &weight, None, &mut replay)
+                .unwrap(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(a, b);
+}

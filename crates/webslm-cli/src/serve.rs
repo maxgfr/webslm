@@ -43,9 +43,11 @@ use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use webslm_core::{ChatMessage, SamplingParams, WeightFormat};
+use webslm_core::{ChatMessage, JsonGrammar, SamplingParams, Tokenizer, WeightFormat};
 use webslm_cpu::CpuBackend;
-use webslm_models::{FinishReason, GenerateOptions, LanguageModel, Session};
+use webslm_models::{
+    FinishReason, GenerateOptions, LanguageModel, LoopDetection, Session, ThinkingBudget,
+};
 
 use crate::args::ServeArgs;
 use crate::model::{AdapterSpec, default_sampling, load, locate, locate_adapter};
@@ -126,10 +128,31 @@ struct Job {
     events: mpsc::UnboundedSender<Event>,
 }
 
+/// A token and its log-probability, as the OpenAI API reports them.
+#[derive(Debug, Clone, PartialEq)]
+struct TokenLogprob {
+    /// The token's text (`bytes` lossily decoded).
+    token: String,
+    bytes: Vec<u8>,
+    logprob: f32,
+}
+
+/// The log-probabilities of one generated token.
+#[derive(Debug, Clone, PartialEq)]
+struct Logprobs {
+    chosen: TokenLogprob,
+    top: Vec<TokenLogprob>,
+}
+
 /// Progress of a job, sent back to the HTTP handler.
 #[derive(Debug)]
 enum Event {
-    Text(String),
+    /// Text of the answer (possibly empty) and, when requested, the
+    /// log-probabilities of the token that produced it.
+    Token {
+        text: String,
+        logprobs: Option<Logprobs>,
+    },
     Done {
         finish: FinishReason,
         prompt_tokens: usize,
@@ -319,20 +342,76 @@ async fn run_job(lm: &Rc<LanguageModel<CpuBackend>>, pool: &SessionPool, mut job
     }
 }
 
+/// The OpenAI form of a token's log-probability.
+fn token_logprob(tokenizer: &Tokenizer, token: u32, logprob: f32) -> TokenLogprob {
+    let bytes = tokenizer.token_bytes(token).unwrap_or_else(|| {
+        tokenizer
+            .decode(&[token], false)
+            .unwrap_or_default()
+            .into_bytes()
+    });
+    TokenLogprob {
+        token: String::from_utf8_lossy(&bytes).into_owned(),
+        bytes,
+        logprob,
+    }
+}
+
+/// Prompt tokens run between two checks for a client that left.
+const PREFILL_CHUNK: usize = 256;
+
 async fn generate(
     session: &mut Session<CpuBackend>,
     ids: Vec<u32>,
     options: GenerateOptions,
     events: &mpsc::UnboundedSender<Event>,
 ) -> Result<(), ApiError> {
+    let lm = Rc::clone(session.model());
     let mut generation = session.tokens(ids, options).map_err(ApiError::internal)?;
+    // A long prompt runs in pieces, so that a client leaving (and the other
+    // running generations) need not wait for all of it.
+    loop {
+        if events.is_closed() {
+            return Ok(());
+        }
+        let before = generation.prefill(0).await.map_err(ApiError::internal)?;
+        let (done, total) = generation
+            .prefill(PREFILL_CHUNK)
+            .await
+            .map_err(ApiError::internal)?;
+        if done == before.0 || done + 1 >= total {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
     loop {
         if events.is_closed() {
             return Ok(()); // Cancelled by the client.
         }
         let step = generation.next().await.map_err(ApiError::internal)?;
         let Some(step) = step else { break };
-        if !step.text.is_empty() && events.send(Event::Text(step.text)).is_err() {
+        // The final stop token is not part of the answer, nor of its
+        // log-probabilities.
+        let is_stop_token = step.finish == Some(FinishReason::StopToken);
+        let logprobs = match step.logprob {
+            Some(logprob) if !is_stop_token => Some(Logprobs {
+                chosen: token_logprob(&lm.tokenizer, step.token, logprob),
+                top: step
+                    .top_logprobs
+                    .iter()
+                    .map(|t| token_logprob(&lm.tokenizer, t.token, t.logprob))
+                    .collect(),
+            }),
+            _ => None,
+        };
+        if (!step.text.is_empty() || logprobs.is_some())
+            && events
+                .send(Event::Token {
+                    text: step.text,
+                    logprobs,
+                })
+                .is_err()
+        {
             return Ok(());
         }
         if step.finish.is_some() {
@@ -503,6 +582,24 @@ struct Common {
     tools: Option<Vec<Value>>,
     #[serde(default)]
     logprobs: Option<Value>,
+    #[serde(default)]
+    top_logprobs: Option<usize>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    response_format: Option<Value>,
+    /// Extension (as in vLLM): token ids that end the generation.
+    #[serde(default)]
+    stop_token_ids: Option<Vec<u32>>,
+    /// Extension: most tokens of a reasoning block (`<think>`) before it is
+    /// closed.
+    #[serde(default)]
+    thinking_budget: Option<usize>,
+    /// Extension: stop when the answer starts repeating itself.
+    #[serde(default)]
+    loop_detection: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -571,9 +668,81 @@ fn chat_messages(messages: Vec<RequestMessage>) -> Result<Vec<ChatMessage>, ApiE
 }
 
 impl Common {
+    /// Per-token log-probabilities requested: chat completions take
+    /// `logprobs: true` and `top_logprobs: 0..=20`, completions
+    /// `logprobs: 0..=20` (the number of alternatives).
+    fn logprobs(&self, kind: Kind) -> Result<Option<usize>, ApiError> {
+        const MAX_TOP: usize = 20;
+        let top = match (kind, &self.logprobs) {
+            (_, None | Some(Value::Null)) | (Kind::Chat, Some(Value::Bool(false))) => {
+                if self.top_logprobs.is_some_and(|n| n > 0) {
+                    return Err(ApiError::bad_request(
+                        "`top_logprobs` needs `logprobs: true`",
+                        Some("top_logprobs"),
+                    ));
+                }
+                return Ok(None);
+            }
+            (Kind::Chat, Some(Value::Bool(true))) => self.top_logprobs.unwrap_or(0),
+            (Kind::Completion, Some(v)) if v.as_u64().is_some() => {
+                v.as_u64().unwrap_or_default() as usize
+            }
+            (Kind::Chat, _) => {
+                return Err(ApiError::bad_request(
+                    "`logprobs` must be a boolean",
+                    Some("logprobs"),
+                ));
+            }
+            (Kind::Completion, _) => {
+                return Err(ApiError::bad_request(
+                    "`logprobs` must be an integer (the number of alternatives)",
+                    Some("logprobs"),
+                ));
+            }
+        };
+        if top > MAX_TOP {
+            let param = if kind == Kind::Chat {
+                "top_logprobs"
+            } else {
+                "logprobs"
+            };
+            return Err(ApiError::bad_request(
+                format!("at most {MAX_TOP} alternatives per token are supported"),
+                Some(param),
+            ));
+        }
+        Ok(Some(top))
+    }
+
+    /// The JSON grammar of `response_format`, if any.
+    fn json_grammar(&self) -> Result<Option<Arc<JsonGrammar>>, ApiError> {
+        let Some(format) = &self.response_format else {
+            return Ok(None);
+        };
+        let bad = |message: String| ApiError::bad_request(message, Some("response_format"));
+        match format.get("type").and_then(Value::as_str) {
+            Some("text") => Ok(None),
+            Some("json_object") => Ok(Some(Arc::new(JsonGrammar::any_object()))),
+            Some("json_schema") => {
+                let schema = format
+                    .get("json_schema")
+                    .and_then(|s| s.get("schema"))
+                    .ok_or_else(|| {
+                        bad("`response_format.json_schema.schema` is required".to_owned())
+                    })?;
+                let grammar = JsonGrammar::from_schema(schema).map_err(|e| bad(e.to_string()))?;
+                Ok(Some(Arc::new(grammar)))
+            }
+            Some(other) => Err(bad(format!(
+                "unsupported response_format type `{other}` (use text, json_object or json_schema)"
+            ))),
+            None => Err(bad("`response_format.type` is required".to_owned())),
+        }
+    }
+
     /// Checks the fields and builds the generation options on top of the
     /// checkpoint's defaults.
-    fn options(&self, defaults: &SamplingParams) -> Result<GenerateOptions, ApiError> {
+    fn options(&self, kind: Kind, defaults: &SamplingParams) -> Result<GenerateOptions, ApiError> {
         if let Some(n) = self.n
             && n != 1
         {
@@ -585,16 +754,8 @@ impl Common {
                 Some("tools"),
             ));
         }
-        if self
-            .logprobs
-            .as_ref()
-            .is_some_and(|l| l.as_bool() == Some(true) || l.as_u64().is_some())
-        {
-            return Err(ApiError::bad_request(
-                "logprobs are not supported",
-                Some("logprobs"),
-            ));
-        }
+        let logprobs = self.logprobs(kind)?;
+        let json = self.json_grammar()?;
         let mut sampling = defaults.clone();
         if let Some(t) = self.temperature {
             if !(0.0..=2.0).contains(&t) {
@@ -629,6 +790,28 @@ impl Common {
             }
             sampling.repetition_penalty = r;
         }
+        for (value, param, slot) in [
+            (
+                self.presence_penalty,
+                "presence_penalty",
+                &mut sampling.presence_penalty,
+            ),
+            (
+                self.frequency_penalty,
+                "frequency_penalty",
+                &mut sampling.frequency_penalty,
+            ),
+        ] {
+            if let Some(v) = value {
+                if !(-2.0..=2.0).contains(&v) {
+                    return Err(ApiError::bad_request(
+                        format!("{param} must be between -2 and 2"),
+                        Some(param),
+                    ));
+                }
+                *slot = v;
+            }
+        }
         sampling.seed = self.seed;
         let stop = match &self.stop {
             None => Vec::new(),
@@ -645,8 +828,17 @@ impl Common {
             max_new_tokens: 0, // Set by the model thread from max_tokens.
             sampling,
             stop: stop.into_iter().filter(|s| !s.is_empty()).collect(),
+            stop_tokens: self.stop_token_ids.clone().unwrap_or_default(),
             template_kwargs: self.chat_template_kwargs.clone().unwrap_or_default(),
             ignore_stop_tokens: false,
+            logprobs,
+            json,
+            thinking_budget: self.thinking_budget.map(ThinkingBudget::new),
+            loop_detection: self
+                .loop_detection
+                .unwrap_or(false)
+                .then(LoopDetection::default),
+            context_shift: None,
         })
     }
 
@@ -722,9 +914,55 @@ fn response_id(prefix: &str) -> String {
 
 fn finish_reason(finish: FinishReason) -> &'static str {
     match finish {
-        FinishReason::StopToken | FinishReason::StopString => "stop",
+        FinishReason::StopToken
+        | FinishReason::StopString
+        | FinishReason::Complete
+        | FinishReason::Loop
+        | FinishReason::Aborted => "stop",
         FinishReason::MaxTokens | FinishReason::ContextFull => "length",
     }
+}
+
+/// `{token, logprob, bytes}` of a chat completion.
+fn chat_logprob(t: &TokenLogprob) -> Value {
+    json!({"token": t.token, "logprob": t.logprob, "bytes": t.bytes})
+}
+
+/// `choices[].logprobs` of a chat completion (or chunk).
+fn chat_logprobs(entries: &[Logprobs]) -> Value {
+    let content: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            let mut entry = chat_logprob(&e.chosen);
+            entry["top_logprobs"] = e.top.iter().map(chat_logprob).collect();
+            entry
+        })
+        .collect();
+    json!({"content": content, "refusal": null})
+}
+
+/// `choices[].logprobs` of a legacy completion (or chunk); `offset` is the
+/// length of the text before the first entry.
+fn completion_logprobs(entries: &[Logprobs], texts: &[String], mut offset: usize) -> Value {
+    let mut text_offset = Vec::with_capacity(entries.len());
+    for text in texts {
+        text_offset.push(offset);
+        offset += text.len();
+    }
+    json!({
+        "tokens": entries.iter().map(|e| e.chosen.token.clone()).collect::<Vec<_>>(),
+        "token_logprobs": entries.iter().map(|e| e.chosen.logprob).collect::<Vec<_>>(),
+        "top_logprobs": entries
+            .iter()
+            .map(|e| {
+                e.top
+                    .iter()
+                    .map(|t| (t.token.clone(), json!(t.logprob)))
+                    .collect::<Map<String, Value>>()
+            })
+            .collect::<Vec<_>>(),
+        "text_offset": text_offset,
+    })
 }
 
 fn usage(prompt_tokens: usize, completion_tokens: usize) -> Value {
@@ -839,7 +1077,8 @@ async fn respond(
     prompt: Prompt,
 ) -> Result<Response, ApiError> {
     let model = state.find(common.model.as_deref())?;
-    let options = common.options(&model.defaults)?;
+    let options = common.options(kind, &model.defaults)?;
+    let want_logprobs = options.logprobs.is_some();
     let max_tokens = match (kind, common.max_tokens()) {
         (_, Some(n)) => Some(n),
         // The legacy completions API defaults to 16 tokens.
@@ -865,20 +1104,37 @@ async fn respond(
 
     if !common.stream {
         let mut text = String::new();
+        let mut entries = Vec::new();
+        let mut texts = Vec::new();
         while let Some(event) = events.recv().await {
             match event {
-                Event::Text(delta) => text.push_str(&delta),
+                Event::Token {
+                    text: delta,
+                    logprobs,
+                } => {
+                    if let Some(logprobs) = logprobs {
+                        entries.push(logprobs);
+                        texts.push(delta.clone());
+                    }
+                    text.push_str(&delta);
+                }
                 Event::Done {
                     finish,
                     prompt_tokens,
                     completion_tokens,
                 } => {
-                    let body = kind.response(
+                    let mut body = kind.response(
                         &meta,
                         &text,
                         finish_reason(finish),
                         usage(prompt_tokens, completion_tokens),
                     );
+                    if want_logprobs {
+                        body["choices"][0]["logprobs"] = match kind {
+                            Kind::Chat => chat_logprobs(&entries),
+                            Kind::Completion => completion_logprobs(&entries, &texts, 0),
+                        };
+                    }
                     return Ok(Json(body).into_response());
                 }
                 Event::Error(e) => return Err(e),
@@ -911,6 +1167,8 @@ struct SseState {
     events: mpsc::UnboundedReceiver<Event>,
     include_usage: bool,
     sent_first: bool,
+    /// Bytes of text streamed so far (`text_offset` of completions).
+    offset: usize,
     /// Messages to send before reading the next event.
     queue: std::collections::VecDeque<String>,
     finished: bool,
@@ -930,6 +1188,7 @@ fn sse_stream(
         events,
         include_usage,
         sent_first: false,
+        offset: 0,
         queue: Default::default(),
         finished: false,
     };
@@ -957,8 +1216,18 @@ fn sse_stream(
             let first = !s.sent_first;
             s.sent_first = true;
             match event {
-                Event::Text(text) => {
-                    let chunk = s.kind.chunk(&s.meta, Some(&text), None, first);
+                Event::Token { text, logprobs } => {
+                    let mut chunk = s.kind.chunk(&s.meta, Some(&text), None, first);
+                    if let Some(logprobs) = logprobs {
+                        let entries = [logprobs];
+                        chunk["choices"][0]["logprobs"] = match s.kind {
+                            Kind::Chat => chat_logprobs(&entries),
+                            Kind::Completion => {
+                                completion_logprobs(&entries, std::slice::from_ref(&text), s.offset)
+                            }
+                        };
+                    }
+                    s.offset += text.len();
                     s.queue.push_back(chunk.to_string());
                 }
                 Event::Done {
@@ -1252,7 +1521,10 @@ mod tests {
         assert_eq!(messages[0], ChatMessage::system("be brief"));
         assert_eq!(messages[1], ChatMessage::user("hi!"));
         assert_eq!(messages[2], ChatMessage::assistant(""));
-        let options = request.common.options(&SamplingParams::greedy()).unwrap();
+        let options = request
+            .common
+            .options(Kind::Chat, &SamplingParams::greedy())
+            .unwrap();
         assert_eq!(request.common.max_tokens(), Some(5));
         assert_eq!(options.stop, ["x"]);
         assert_eq!(options.sampling.top_k, 3);
@@ -1268,7 +1540,9 @@ mod tests {
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
             let request: ChatRequest = parse_json(&Bytes::from(body.to_string())).unwrap();
-            request.common.options(&SamplingParams::greedy())
+            request
+                .common
+                .options(Kind::Chat, &SamplingParams::greedy())
         };
         assert!(check(json!({})).is_ok());
         assert!(check(json!({"n": 1})).is_ok());
@@ -1279,12 +1553,104 @@ mod tests {
         assert!(check(json!({"temperature": 3})).is_err());
         assert!(check(json!({"stop": ["a", "b", "c", "d", "e"]})).is_err());
         assert!(check(json!({"tools": [{"type": "function"}]})).is_err());
-        assert!(check(json!({"logprobs": true})).is_err());
+        assert!(check(json!({"logprobs": "yes"})).is_err());
+        assert!(check(json!({"top_logprobs": 2})).is_err());
+        assert!(check(json!({"logprobs": true, "top_logprobs": 21})).is_err());
+        assert!(check(json!({"presence_penalty": 3})).is_err());
+        assert!(check(json!({"response_format": {"type": "xml"}})).is_err());
+        assert!(check(json!({"response_format": {"type": "json_schema"}})).is_err());
+        let pattern = json!({"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "string", "pattern": "a+"}}});
+        assert_eq!(
+            check(json!({ "response_format": pattern }))
+                .unwrap_err()
+                .param
+                .as_deref(),
+            Some("response_format")
+        );
         let image = json!([{"role": "user", "content": [{"type": "image_url"}]}]);
         let messages: Vec<RequestMessage> = serde_json::from_value(image).unwrap();
         assert!(chat_messages(messages).is_err());
         assert!(chat_messages(Vec::new()).is_err());
         assert!(parse_json::<ChatRequest>(&Bytes::from_static(b"{")).is_err());
+    }
+
+    #[test]
+    fn parses_generation_controls() {
+        let common = |extra: Value| -> Common { serde_json::from_value(extra).unwrap() };
+        let chat = common(json!({
+            "logprobs": true, "top_logprobs": 3, "presence_penalty": 0.5,
+            "frequency_penalty": -0.5, "stop_token_ids": [7], "thinking_budget": 64,
+            "loop_detection": true,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {
+                "type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}}}
+        }))
+        .options(Kind::Chat, &SamplingParams::greedy())
+        .unwrap();
+        assert_eq!(chat.logprobs, Some(3));
+        assert_eq!(chat.sampling.presence_penalty, 0.5);
+        assert_eq!(chat.sampling.frequency_penalty, -0.5);
+        assert_eq!(chat.stop_tokens, [7]);
+        assert_eq!(chat.thinking_budget.unwrap().max_tokens, 64);
+        assert!(chat.loop_detection.is_some());
+        assert!(chat.json.is_some());
+
+        let plain = common(json!({"logprobs": false, "response_format": {"type": "text"}}))
+            .options(Kind::Chat, &SamplingParams::greedy())
+            .unwrap();
+        assert_eq!(plain.logprobs, None);
+        assert!(plain.json.is_none());
+        let object = common(json!({"response_format": {"type": "json_object"}}))
+            .options(Kind::Chat, &SamplingParams::greedy())
+            .unwrap();
+        assert_eq!(*object.json.unwrap(), JsonGrammar::any_object());
+
+        // Completions count alternatives in `logprobs` itself.
+        let completion = common(json!({"logprobs": 2}))
+            .options(Kind::Completion, &SamplingParams::greedy())
+            .unwrap();
+        assert_eq!(completion.logprobs, Some(2));
+        assert!(
+            common(json!({"logprobs": true}))
+                .options(Kind::Completion, &SamplingParams::greedy())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn logprobs_have_the_openai_shapes() {
+        let t = |token: &str, logprob: f32| TokenLogprob {
+            token: token.to_owned(),
+            bytes: token.as_bytes().to_vec(),
+            logprob,
+        };
+        let entries = [
+            Logprobs {
+                chosen: t("Hi", -0.5),
+                top: vec![t("Hi", -0.5), t("Hey", -1.5)],
+            },
+            Logprobs {
+                chosen: t("!", -0.25),
+                top: vec![t("!", -0.25)],
+            },
+        ];
+        assert_eq!(
+            chat_logprobs(&entries),
+            json!({"content": [
+                {"token": "Hi", "logprob": -0.5, "bytes": [72, 105], "top_logprobs": [
+                    {"token": "Hi", "logprob": -0.5, "bytes": [72, 105]},
+                    {"token": "Hey", "logprob": -1.5, "bytes": [72, 101, 121]}]},
+                {"token": "!", "logprob": -0.25, "bytes": [33], "top_logprobs": [
+                    {"token": "!", "logprob": -0.25, "bytes": [33]}]}
+            ], "refusal": null})
+        );
+        assert_eq!(
+            completion_logprobs(&entries, &["Hi".to_owned(), "!".to_owned()], 3),
+            json!({
+                "tokens": ["Hi", "!"], "token_logprobs": [-0.5, -0.25],
+                "top_logprobs": [{"Hi": -0.5, "Hey": -1.5}, {"!": -0.25}],
+                "text_offset": [3, 5],
+            })
+        );
     }
 
     #[test]

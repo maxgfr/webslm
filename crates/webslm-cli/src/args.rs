@@ -106,9 +106,38 @@ pub struct GenerationArgs {
     /// Penalize tokens already in the context (1 disables).
     #[arg(long)]
     pub repetition_penalty: Option<f32>,
+    /// Penalize tokens already generated, once each (OpenAI presence
+    /// penalty; 0 disables).
+    #[arg(long, allow_negative_numbers = true)]
+    pub presence_penalty: Option<f32>,
+    /// Penalize tokens already generated, by how often they were (OpenAI
+    /// frequency penalty; 0 disables).
+    #[arg(long, allow_negative_numbers = true)]
+    pub frequency_penalty: Option<f32>,
     /// Random seed, for reproducible sampling.
     #[arg(long)]
     pub seed: Option<u64>,
+    /// Stop when this text appears (not printed); repeatable.
+    #[arg(long, value_name = "TEXT")]
+    pub stop: Vec<String>,
+    /// Close the reasoning block of thinking models (`<think>`) after N
+    /// tokens and go on with the answer.
+    #[arg(long, value_name = "N")]
+    pub thinking_budget: Option<usize>,
+    /// Answer with a JSON object (constrained decoding).
+    #[arg(long, conflicts_with = "json_schema")]
+    pub json: bool,
+    /// Answer with JSON following the JSON schema in FILE (a supported
+    /// subset: types, properties, required, items, enum, const).
+    #[arg(long, value_name = "FILE")]
+    pub json_schema: Option<std::path::PathBuf>,
+    /// Stop when the answer starts repeating itself.
+    #[arg(long)]
+    pub loop_detection: bool,
+    /// When the context is full, drop the oldest tokens (keeping the system
+    /// prompt) instead of stopping.
+    #[arg(long)]
+    pub context_shift: bool,
     /// Weight format: q8, q4, f32, f16 or bf16.
     #[arg(long, alias = "format", default_value = "q8", value_parser = parse_format)]
     pub quant: WeightFormat,

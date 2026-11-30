@@ -32,7 +32,9 @@ export interface ChannelHandlers {
 /** Hooks of one request. */
 export interface RequestHooks {
   readonly onProgress?: (progress: LoadProgress) => void;
-  readonly onDelta?: (text: string, token: number) => void;
+  readonly onDelta?: (delta: Extract<Response, { type: "delta" }>) => void;
+  /** Progress of the prompt of a generation. */
+  readonly onPrefill?: (done: number, total: number) => void;
   /** Serves reads of a `fetch` model source. */
   readonly onRead?: FetchFile;
   /** Serves reads of a `fetch` LoRA adapter source. */
@@ -128,7 +130,10 @@ export class EngineClient {
         pending.hooks.onProgress?.(message.progress);
         break;
       case "delta":
-        pending.hooks.onDelta?.(message.text, message.token);
+        pending.hooks.onDelta?.(message);
+        break;
+      case "prefill":
+        pending.hooks.onPrefill?.(message.done, message.total);
         break;
       case "read":
         void this.#serveRead(

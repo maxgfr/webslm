@@ -291,7 +291,7 @@ mod tests {
     use crate::tests::{
         forward_bits, lfm2_checkpoint, llama_checkpoint, load_lm, max_diff, safetensors,
     };
-    use crate::{GenerateOptions, LoadOptions, Session};
+    use crate::{ForwardOptions, GenerateOptions, LoadOptions, Session};
 
     /// A random adapter of rank `rank` on `modules` of the checkpoint in
     /// `base`, with `config` as `adapter_config.json`.
@@ -647,5 +647,30 @@ mod tests {
         let mut fresh = Session::new(Rc::clone(&lm)).unwrap();
         let expected = block_on(fresh.generate(&messages, greedy, |_| {})).unwrap();
         assert_eq!(after.tokens, expected.tokens);
+    }
+
+    #[test]
+    fn stale_states_are_not_copied() {
+        let base = llama_checkpoint();
+        let adapter = load_adapter(&llama_adapter(&base));
+        let lm = load_lm(&base, options(WeightFormat::F32));
+        let prefix = [3u32, 14, 15, 92];
+        let continuations = vec![vec![65u32, 35], vec![89]];
+        let mut session = Session::new(Rc::clone(&lm)).unwrap();
+        block_on(session.score(&prefix, &ForwardOptions::default())).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        assert!(session.fork().is_ok());
+
+        block_on(lm.apply_adapter(&base, &adapter, 1.0)).unwrap();
+        // Copies of caches computed with the old weights are refused.
+        assert!(session.fork().is_err());
+        assert!(session.snapshot().is_err());
+        assert!(session.restore(&snapshot).is_err());
+        // Scoring starts over with the new weights.
+        let scores = block_on(session.score_continuations(&prefix, &continuations)).unwrap();
+        let mut fresh = Session::new(Rc::clone(&lm)).unwrap();
+        let expected = block_on(fresh.score_continuations(&prefix, &continuations)).unwrap();
+        assert_eq!(scores, expected);
+        assert!(session.fork().is_ok());
     }
 }

@@ -41,8 +41,16 @@ Options, all optional:
 | `temperature` | the checkpoint's `generation_config.json`, else `0.7` | `0` is greedy, deterministic decoding |
 | `system` | | System prompt |
 | `think` | the template's default | `enable_thinking` for models that reason first (Qwen3); ignored by the others |
-| `stop` | | Strings that end the answer |
-| `seed` | | Seed of the sampler |
+| `stop` | | Strings that end the answer (never emitted, not even in part) |
+| `seed` | | Seed of the sampler: same seed, same answer |
+| `topK`, `topP`, `minP` | the checkpoint's | Sampling filters |
+| `repetitionPenalty`, `presencePenalty`, `frequencyPenalty` | | Penalties on repeated tokens |
+| `json` | `false` | Answer with a JSON object (constrained decoding) |
+| `schema` | | Answer with JSON following this JSON schema (see [Generation controls](#generation-controls)) |
+| `thinkingBudget` | | Most reasoning tokens before the model must answer |
+| `loopDetection` | `false` | Stop when the answer starts repeating itself |
+| `contextShift` | `false` | When the context is full, drop the oldest turns (the system prompt stays) |
+| `templateKwargs` | | Extra chat template variables |
 | `signal` | | `AbortSignal`; `ask` then rejects with code `"ABORTED"` |
 | `onToken` | | Called with each piece of the answer |
 | `onReasoning` | | Called with each piece of the reasoning |
@@ -130,6 +138,69 @@ await model.unload();
 ```
 
 `chat` reuses the session's cache across turns, so a follow-up only processes the new message. Stop a stream with `stream.stop()`, by breaking out of the loop, or with `signal`. Sampling options left unset come from the checkpoint's `generation_config.json` (`model.info().generationConfig`) when it enables sampling, else decoding is greedy; `temperature: 0` is greedy. Chat template variables go through `templateKwargs`, e.g. `{ enable_thinking: false }` for Qwen3. Output is returned as generated, `<think>` blocks included.
+
+## Generation controls
+
+Every generation (`chat`, `generate`, and the simple API's options) takes these controls:
+
+```ts
+const city = await model.generate("Describe Paris.", {
+  schema: {
+    type: "object",
+    properties: { name: { type: "string" }, population: { type: "integer" } },
+    required: ["name"],
+  },
+});
+JSON.parse(city); // always valid, follows the schema
+
+const stream = model.chat(messages, {
+  stop: ["\nUser:"], // matched across token boundaries, never emitted in part
+  stopTokens: [42], // token ids that end the generation
+  temperature: 0.8,
+  seed: 7, // same seed and options: same tokens
+  presencePenalty: 0.5,
+  frequencyPenalty: 0.2,
+  logprobs: 5, // log-probability of each token and of the 5 most likely ones
+  thinkingBudget: 256, // Qwen3: close <think> after 256 tokens, then answer
+  loopDetection: true, // stop with finishReason "loop" on repetition
+  contextShift: true, // drop the oldest tokens instead of stopping when the context is full
+  onToken: (t) => {
+    console.log(t.id, t.text, t.logprob, t.topLogprobs, t.forced);
+    return t.text !== "."; // false stops right after this token
+  },
+  onPrefill: ({ done, total }) => console.log(`prompt ${done}/${total}`),
+  signal, // aborts, also in the middle of a long prompt
+});
+```
+
+- **JSON**: `json: true` constrains the output to a JSON object; `schema` to a JSON Schema subset: `type` (or a list), `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `enum`, `const`. Properties come in any order; an object with `properties` only accepts those unless `additionalProperties` says otherwise. Keywords that cannot be enforced (`pattern`, `format`, `minimum`, `minLength`, `anyOf`, `$ref`...) are rejected with `INVALID_ARGUMENT`. Whitespace runs are capped at 24 characters. Generation ends when the document closes; `maxTokens` can still cut it. A reasoning block before the JSON stays free.
+- **Log-probabilities** are the model's own (before temperature, penalties and constraints). Without them, and without other controls that need every logit (penalties, JSON), greedy and top-k sampling read back only the best candidates (the fast path on WebGPU).
+- **`onToken`** returning `false` stops the generation at that token: the result ends there, even if the worker had computed more.
+
+Sessions can reuse one computed prefix for several continuations:
+
+```ts
+const session = await model.session();
+const prefix = await model.tokenize(await model.renderChat([{ role: "user", content: "Capital of France?" }]));
+const [paris, lyon] = await session.scoreContinuations(prefix, [
+  await model.tokenize("Paris."),
+  await model.tokenize("Lyon."),
+]); // Float32Array of per-token log-probabilities; the prefix runs once
+const fork = await session.fork(); // a copy of the cache: continue in two directions
+await session.shiftContext(32, 512); // drop 512 positions after the first 32, recompute the rest
+```
+
+Several models can share one worker (one WebAssembly instance and thread pool):
+
+```ts
+import { createEngine, loadModel } from "webslm";
+
+const engine = await createEngine();
+const small = await loadModel("HuggingFaceTB/SmolLM2-135M-Instruct", { engine });
+const large = await loadModel("Qwen/Qwen3-0.6B", { engine });
+await small.unload(); // frees the model, keeps the engine
+await engine.terminate();
+```
 
 ## Sources
 

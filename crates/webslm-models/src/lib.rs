@@ -9,7 +9,9 @@
 //!   (`TextModel::forward` handles prefill and decode alike);
 //! - [`State`]: KV caches and convolution histories of one sequence;
 //! - [`LanguageModel`] and [`Session`]: tokenizer, chat template, sampling
-//!   and streaming generation with KV-cache reuse across turns.
+//!   and streaming generation with KV-cache reuse across turns, forking and
+//!   context shifting;
+//! - [`controls`]: logits processors, thinking budget, loop detection.
 //!
 //! [`WeightFormat`]: webslm_core::WeightFormat
 
@@ -17,15 +19,17 @@ use webslm_core::ModelConfig;
 
 pub mod adapter;
 pub mod blocks;
+pub mod controls;
 pub mod error;
 pub mod session;
 pub mod text;
 
 pub use adapter::{AdapterOptions, AdapterReport};
+pub use controls::{ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget};
 pub use error::{ModelError, Result};
 pub use session::{
     FinishReason, GenerateOptions, Generation, GenerationOutput, GenerationStats, LanguageModel,
-    Session, Step,
+    Session, Snapshot, Step,
 };
 pub use text::{
     ForwardOptions, ForwardOutput, ForwardTensors, LoadOptions, Logits, State, TextModel,

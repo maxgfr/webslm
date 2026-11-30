@@ -439,6 +439,14 @@ impl Backend for CpuBackend {
         cache.len()
     }
 
+    fn kv_copy(&self, cache: &CpuKvCache) -> Option<Result<CpuKvCache, CpuError>> {
+        Some(Ok(cache.clone()))
+    }
+
+    fn conv_copy(&self, state: &CpuConvState) -> Option<Result<CpuConvState, CpuError>> {
+        Some(Ok(state.clone()))
+    }
+
     fn kv_truncate(&self, cache: &mut CpuKvCache, len: usize) {
         let keep = len.min(cache.len()) * cache.width;
         cache.keys.truncate(keep);

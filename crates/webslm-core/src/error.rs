@@ -75,6 +75,10 @@ pub enum Error {
     /// The checkpoint uses a feature this build does not implement.
     #[error("unsupported: {0}")]
     Unsupported(String),
+
+    /// A JSON schema cannot be used for constrained decoding.
+    #[error("invalid or unsupported JSON schema: {0}")]
+    Schema(String),
 }
 
 impl Error {

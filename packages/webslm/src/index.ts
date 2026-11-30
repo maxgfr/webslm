@@ -48,6 +48,8 @@ export {
   type WebGpuAdapterSummary,
 } from "./capabilities.js";
 export {
+  createEngine,
+  EngineHandle,
   loadModel,
   Model,
   MODEL_FAMILIES,
@@ -59,6 +61,7 @@ export type {
   ApplyAdapterOptions,
   ChatMessage,
   ChatStream,
+  GeneratedToken,
   CpuInfo,
   CompletionOptions,
   Device,

@@ -39,6 +39,13 @@ import {
   type WasmFlavour,
 } from "./wasm-flavour.js";
 
+/** Third argument of the wasm token callback. */
+interface TokenInfo {
+  readonly logprob?: number;
+  readonly topLogprobs?: readonly (readonly [number, number])[];
+  readonly forced?: boolean;
+}
+
 /** How the engine talks back to the page. */
 export interface EngineHost {
   post(message: Response, transfer?: Transferable[]): void;
@@ -234,6 +241,25 @@ export class Engine {
         model.sessions.set(id, model.wasm.createSession());
         return [id];
       }
+      case "forkSession": {
+        const model = this.#model(request.model);
+        const fork = this.#session(request.model, request.session).fork();
+        const id = this.#nextSession++;
+        model.sessions.set(id, fork);
+        return [id];
+      }
+      case "scoreContinuations": {
+        const session = this.#session(request.model, request.session);
+        const scores = (await session.scoreContinuations(
+          request.prefix,
+          JSON.stringify(request.continuations),
+        )) as Float32Array[];
+        return [scores, scores.map((a) => a.buffer as ArrayBuffer)];
+      }
+      case "shiftContext": {
+        const session = this.#session(request.model, request.session);
+        return [(await session.shiftContext(request.keep, request.drop)) as number];
+      }
       case "disposeSession": {
         const model = this.#model(request.model);
         model.sessions.get(request.session)?.free();
@@ -308,18 +334,32 @@ export class Engine {
     const started = now();
     let first: number | undefined;
     let last = started;
-    const onDelta = async (text: string, token: number): Promise<boolean> => {
+    const onDelta = async (text: string, token: number, info?: TokenInfo): Promise<boolean> => {
       last = now();
       first ??= last;
-      this.#host.post({ type: "delta", id: request.id, text, token });
+      this.#host.post({
+        type: "delta",
+        id: request.id,
+        text,
+        token,
+        ...(info?.logprob === undefined ? {} : { logprob: info.logprob }),
+        ...(info?.topLogprobs === undefined ? {} : { topLogprobs: info.topLogprobs }),
+        ...(info?.forced === true ? { forced: true } : {}),
+      });
       // Let `abort` messages in before the next token.
+      await yieldToEventLoop();
+      return !signal.aborted;
+    };
+    // The prompt runs in pieces, so that an abort can stop a long prefill.
+    const onPrefill = async (done: number, total: number): Promise<boolean> => {
+      this.#host.post({ type: "prefill", id: request.id, done, total });
       await yieldToEventLoop();
       return !signal.aborted;
     };
     const options = JSON.stringify(request.options);
     const summary = (await (request.type === "chat"
-      ? target.chat(JSON.stringify(request.messages), options, onDelta)
-      : target.generate(request.prompt, options, onDelta))) as Omit<
+      ? target.chat(JSON.stringify(request.messages), options, onDelta, onPrefill)
+      : target.generate(request.prompt, options, onDelta, onPrefill))) as Omit<
       WireGenerationResult,
       "timeToFirstTokenMs" | "tokensPerSecond"
     >;

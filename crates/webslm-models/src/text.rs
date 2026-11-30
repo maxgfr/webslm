@@ -192,6 +192,8 @@ pub struct State<B: Backend> {
     version: u64,
     /// The model's current weights version.
     model_version: Arc<AtomicU64>,
+    /// Positions run through the network since the state was created.
+    computed: usize,
 }
 
 impl<B: Backend> State<B> {
@@ -219,6 +221,18 @@ impl<B: Backend> State<B> {
     /// Largest number of positions this state can hold.
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Positions run through the network since this state was created
+    /// (copies start from the count of their original), recomputations
+    /// included: what prefix reuse and forking save shows up here.
+    pub fn computed(&self) -> usize {
+        self.computed
+    }
+
+    /// Carries a computation count over to a restored copy.
+    pub(crate) fn set_computed(&mut self, computed: usize) {
+        self.computed = computed;
     }
 }
 
@@ -442,6 +456,53 @@ impl<B: Backend> TextModel<B> {
             capacity,
             version: self.weights_version.load(Ordering::Acquire),
             model_version: Arc::clone(&self.weights_version),
+            computed: 0,
+        })
+    }
+
+    /// An independent copy of `state` (to fork a sequence or snapshot it).
+    /// Fails on backends that cannot copy caches (see
+    /// [`Backend::kv_copy`]), and for a state computed before the weights
+    /// changed ([`State::is_stale`]).
+    pub fn copy_state(&self, state: &State<B>) -> Result<State<B>> {
+        // Caches computed with other weights would be dropped on the copy's
+        // first use: say so instead of handing out an empty copy.
+        if state.is_stale() {
+            return Err(ModelError::State(
+                "the model's weights changed (adapter) since this state was computed; reset it instead of copying it".to_owned(),
+            ));
+        }
+        let unsupported = || {
+            ModelError::State(format!(
+                "the {} backend cannot copy sequence states",
+                self.backend.name()
+            ))
+        };
+        let layers = state
+            .layers
+            .iter()
+            .map(|layer| match layer {
+                LayerState::Attention(cache) => self
+                    .backend
+                    .kv_copy(cache)
+                    .ok_or_else(unsupported)?
+                    .map(LayerState::Attention)
+                    .map_err(backend),
+                LayerState::Conv(conv) => self
+                    .backend
+                    .conv_copy(conv)
+                    .ok_or_else(unsupported)?
+                    .map(LayerState::Conv)
+                    .map_err(backend),
+            })
+            .collect::<Result<_>>()?;
+        Ok(State {
+            layers,
+            tokens: state.tokens.clone(),
+            capacity: state.capacity,
+            computed: state.computed,
+            version: state.version,
+            model_version: Arc::clone(&state.model_version),
         })
     }
 
@@ -540,6 +601,7 @@ impl<B: Backend> TextModel<B> {
         match self.run_layers(state, tokens, start_pos, options) {
             Ok(out) => {
                 state.tokens.extend_from_slice(tokens);
+                state.computed += tokens.len();
                 Ok(out)
             }
             Err(e) => {

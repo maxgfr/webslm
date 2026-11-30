@@ -5,6 +5,7 @@ import { EngineClient } from "./client.js";
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
 import type {
   LoadResult,
+  Response,
   WireGenerateOptions,
   WireGenerationResult,
   WireLoraResult,
@@ -20,6 +21,7 @@ import type {
   CompletionOptions,
   Device,
   FetchFile,
+  GeneratedToken,
   GenerateOptions,
   GenerationResult,
   LoadModelOptions,
@@ -33,6 +35,44 @@ import type {
 } from "./types.js";
 
 const QUANTS: readonly Quant[] = ["q8", "q4", "f32"];
+
+/**
+ * An engine (a worker, or the calling thread) that several models can share
+ * (see {@link LoadModelOptions.engine}): one WebAssembly instance, its memory
+ * and thread pool, for a small helper model next to a larger one.
+ */
+export class EngineHandle {
+  /** @internal */
+  readonly client: EngineClient;
+  #terminated = false;
+
+  /** @internal */
+  constructor(client: EngineClient) {
+    this.client = client;
+  }
+
+  /** Stops the engine: every model loaded in it is unloaded. */
+  async terminate(): Promise<void> {
+    if (this.#terminated) return;
+    this.#terminated = true;
+    await this.client.terminate();
+  }
+}
+
+/**
+ * Starts an engine to share between models: pass it as `engine` to
+ * {@link loadModel}. Unloading a model then frees it but keeps the engine;
+ * {@link EngineHandle.terminate} stops it.
+ *
+ * ```ts
+ * const engine = await createEngine();
+ * const small = await loadModel("HuggingFaceTB/SmolLM2-135M-Instruct", { engine });
+ * const large = await loadModel("Qwen/Qwen3-0.6B", { engine });
+ * ```
+ */
+export async function createEngine(options: { readonly worker?: boolean } = {}): Promise<EngineHandle> {
+  return new EngineHandle(await EngineClient.start(options.worker === false ? { worker: false } : {}));
+}
 
 /**
  * Validates `device` (default `"auto"`). The engine decides what actually
@@ -195,7 +235,11 @@ export async function loadModel(
   if (isAborted(options.signal)) throw abortError(options.signal);
   if (normalized.kind === "hub" && !isNode()) requestPersistentStorage();
 
-  const client = await EngineClient.start(options.worker === false ? { worker: false } : {});
+  const shared = options.engine;
+  if (shared !== undefined && !(shared instanceof EngineHandle)) {
+    throw new WebslmError("INVALID_ARGUMENT", "`engine` must come from createEngine()");
+  }
+  const client = shared?.client ?? (await EngineClient.start(options.worker === false ? { worker: false } : {}));
   const wire = toWire(normalized, options.token);
   try {
     const result = await client.request<LoadResult>(
@@ -224,9 +268,9 @@ export async function loadModel(
     return new Model(client, result.model, result.info, {
       ...(normalized.kind === "fetch" ? { fetch: normalized.fetch } : {}),
       ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
-    });
+    }, shared === undefined);
   } catch (error) {
-    await client.terminate().catch(() => {});
+    if (shared === undefined) await client.terminate().catch(() => {});
     if (isAborted(options.signal)) throw abortError(options.signal);
     throw toWebslmError(error);
   }
@@ -245,7 +289,31 @@ function wireOptions(options: GenerateOptions & { addSpecialTokens?: boolean }):
   if (options.templateKwargs !== undefined) out.templateKwargs = options.templateKwargs;
   if (options.ignoreStopTokens !== undefined) out.ignoreStopTokens = options.ignoreStopTokens;
   if (options.addSpecialTokens !== undefined) out.addSpecialTokens = options.addSpecialTokens;
+  if (options.presencePenalty !== undefined) out.presencePenalty = options.presencePenalty;
+  if (options.frequencyPenalty !== undefined) out.frequencyPenalty = options.frequencyPenalty;
+  if (options.stopTokens !== undefined) out.stopTokenIds = [...options.stopTokens];
+  if (options.logprobs !== undefined && options.logprobs !== false) {
+    out.logprobs = options.logprobs === true ? 0 : options.logprobs;
+  }
+  if (options.json !== undefined) out.json = options.json;
+  if (options.schema !== undefined) out.schema = options.schema;
+  if (options.thinkingBudget !== undefined) out.thinkingBudget = options.thinkingBudget;
+  if (options.loopDetection !== undefined) out.loopDetection = options.loopDetection;
+  if (options.contextShift !== undefined) out.contextShift = options.contextShift;
   return out;
+}
+
+/** A `delta` message as a {@link GeneratedToken}. */
+function generatedToken(delta: Extract<Response, { type: "delta" }>): GeneratedToken {
+  return {
+    id: delta.token,
+    text: delta.text,
+    forced: delta.forced === true,
+    ...(delta.logprob === undefined ? {} : { logprob: delta.logprob }),
+    ...(delta.topLogprobs === undefined
+      ? {}
+      : { topLogprobs: delta.topLogprobs.map(([id, logprob]) => ({ id, logprob })) }),
+  };
 }
 
 function checkMessages(messages: readonly ChatMessage[]): ChatMessage[] {
@@ -267,21 +335,42 @@ class GenerationStream implements ChatStream {
   readonly #stop: () => void;
 
   constructor(
-    run: (onDelta: (text: string) => void) => Promise<WireGenerationResult>,
+    run: (onDelta: (delta: Extract<Response, { type: "delta" }>) => void) => Promise<WireGenerationResult>,
     stop: () => void,
     signal?: AbortSignal,
+    onToken?: GenerateOptions["onToken"],
   ) {
     this.#stop = stop;
     const onAbort = () => this.stop();
     if (isAborted(signal)) queueMicrotask(onAbort);
     signal?.addEventListener("abort", onAbort, { once: true });
-    this.result = run((text) => {
-      if (text !== "") this.#queue.push(text);
+    // When `onToken` stops the generation, tokens the engine computed
+    // before it heard of it are dropped, so that the output ends exactly
+    // at that token.
+    let cut: { text: string; tokens: number[] } | undefined;
+    let text = "";
+    const tokens: number[] = [];
+    this.result = run((delta) => {
+      if (cut !== undefined) return;
+      text += delta.text;
+      tokens.push(delta.token);
+      if (delta.text !== "") this.#queue.push(delta.text);
+      if (onToken !== undefined && onToken(generatedToken(delta)) === false) {
+        cut = { text, tokens: [...tokens] };
+        this.stop();
+      }
     })
       .then((r) => {
         const { length: _length, ...rest } = r;
         void _length;
-        return rest;
+        if (cut === undefined) return rest;
+        return {
+          ...rest,
+          text: cut.text,
+          tokens: cut.tokens,
+          generatedTokens: cut.tokens.length,
+          finishReason: "aborted" as const,
+        };
       })
       .catch((error: unknown) => {
         const typed = toWebslmError(error);
@@ -327,11 +416,7 @@ abstract class Conversation {
    */
   chat(messages: readonly ChatMessage[], options: GenerateOptions = {}): ChatStream {
     const checked = checkMessages(messages);
-    return this.#stream(
-      { type: "chat", messages: checked },
-      wireOptions(options),
-      options.signal,
-    );
+    return this.#stream({ type: "chat", messages: checked }, options);
   }
 
   /**
@@ -347,7 +432,7 @@ abstract class Conversation {
     let stream: ChatStream;
     if (typeof prompt !== "string") stream = this.chat(prompt, options);
     else if (options.raw === true || !this.hasChatTemplate) {
-      stream = this.#stream({ type: "generate", prompt }, wireOptions(options), options.signal);
+      stream = this.#stream({ type: "generate", prompt }, options);
     } else {
       stream = this.chat([{ role: "user", content: prompt }], options);
     }
@@ -365,9 +450,10 @@ abstract class Conversation {
 
   #stream(
     body: { type: "chat"; messages: ChatMessage[] } | { type: "generate"; prompt: string },
-    options: WireGenerateOptions,
-    signal: AbortSignal | undefined,
+    generateOptions: GenerateOptions & { addSpecialTokens?: boolean },
   ): ChatStream {
+    const options = wireOptions(generateOptions);
+    const { onPrefill } = generateOptions;
     const session = this.sessionId === undefined ? {} : { session: this.sessionId };
     // Stopping aborts the request; the engine then ends the generation
     // normally, with `finishReason: "aborted"`.
@@ -376,13 +462,18 @@ abstract class Conversation {
       async (onDelta) => {
         const result = await this.client.request<WireGenerationResult>(
           { ...body, model: this.modelId, ...session, options },
-          { onDelta, signal: controller.signal },
+          {
+            onDelta,
+            signal: controller.signal,
+            ...(onPrefill === undefined ? {} : { onPrefill: (done, total) => onPrefill({ done, total }) }),
+          },
         );
         this.onLength(result.length);
         return result;
       },
       () => controller.abort(),
-      signal,
+      generateOptions.signal,
+      generateOptions.onToken,
     );
   }
 
@@ -435,19 +526,24 @@ export class Model extends Conversation {
   #unloaded = false;
   protected readonly sessionId = undefined;
 
+  readonly #ownsEngine: boolean;
+
   /**
    * @internal `base` holds what later reads of the model's own files need:
    * the custom store of a `fetch` source and the Node cache directory.
+   * `ownsEngine` is false for a model loaded into a shared engine.
    */
   constructor(
     client: EngineClient,
     modelId: number,
     info: ModelInfo,
     base: { readonly fetch?: FetchFile; readonly cacheDir?: string } = {},
+    ownsEngine = true,
   ) {
     super(client, modelId);
     this.#info = info;
     this.#base = base;
+    this.#ownsEngine = ownsEngine;
   }
 
   protected get hasChatTemplate(): boolean {
@@ -536,7 +632,10 @@ export class Model extends Conversation {
     return session;
   }
 
-  /** Frees the model and stops its worker. Every later call rejects with `DISPOSED`. */
+  /**
+   * Frees the model and stops its worker (unless it runs in a shared
+   * {@link EngineHandle}). Every later call rejects with `DISPOSED`.
+   */
   async unload(): Promise<void> {
     if (this.#unloaded) return;
     this.#unloaded = true;
@@ -545,7 +644,7 @@ export class Model extends Conversation {
     } catch {
       // The worker may already be gone.
     }
-    await this.client.terminate();
+    if (this.#ownsEngine) await this.client.terminate();
   }
 }
 
@@ -623,6 +722,59 @@ export class Session extends Conversation {
     );
     this.#length = result.length;
     return result;
+  }
+
+  /**
+   * A new session holding a copy of this one's cache: both continue from
+   * the same computed prefix (generate or score several continuations
+   * without recomputing it).
+   */
+  async fork(): Promise<Session> {
+    const id = await this.client.request<number>({
+      type: "forkSession",
+      model: this.modelId,
+      session: this.sessionId,
+    });
+    const fork = new Session(this.client, this.modelId, id, this.#info, () => {});
+    fork.#length = this.#length;
+    return fork;
+  }
+
+  /**
+   * Log-probabilities of several continuations of one prefix: entry `i`
+   * holds one value per token of `continuations[i]`, given the prefix and
+   * the tokens before it. The prefix runs through the model once (not at
+   * all when the session already holds it, but for its last token); the
+   * session then holds the prefix.
+   */
+  async scoreContinuations(
+    prefix: ArrayLike<number>,
+    continuations: readonly ArrayLike<number>[],
+  ): Promise<Float32Array[]> {
+    const scores = await this.client.request<Float32Array[]>({
+      type: "scoreContinuations",
+      model: this.modelId,
+      session: this.sessionId,
+      prefix: Uint32Array.from(prefix),
+      continuations: continuations.map((c) => Array.from(c)),
+    });
+    this.#length = prefix.length;
+    return scores;
+  }
+
+  /**
+   * Context shift: drops `drop` cached positions after the first `keep`
+   * and recomputes the rest, so a long conversation keeps going (see also
+   * the `contextShift` generation option).
+   */
+  async shiftContext(keep: number, drop: number): Promise<void> {
+    this.#length = await this.client.request<number>({
+      type: "shiftContext",
+      model: this.modelId,
+      session: this.sessionId,
+      keep,
+      drop,
+    });
   }
 
   /** Keeps the first `length` positions (recurrent models such as LFM2 can only `reset`). */

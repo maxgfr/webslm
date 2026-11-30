@@ -26,6 +26,11 @@ interface FakeOptions {
   readonly template?: "plain" | "qwen" | "prefill";
   /** Milliseconds between pieces (0: all at once). */
   readonly delayMs?: number;
+  /**
+   * Send only this many pieces, then wait for an abort: a generation that
+   * is stopped deterministically, without racing timers.
+   */
+  readonly holdAfter?: number;
 }
 
 /** A Model over a scripted engine, with every request it received. */
@@ -55,6 +60,12 @@ function fakeModel(options: FakeOptions = {}) {
           finished.add(request.id);
           send({ type: "result", id: request.id, value: summary(pieces.join(""), reason) });
         };
+        if (options.holdAfter !== undefined) {
+          pieces
+            .slice(0, options.holdAfter)
+            .forEach((text, i) => send({ type: "delta", id: request.id, text, token: i }));
+          break;
+        }
         const delay = options.delayMs ?? 0;
         if (delay === 0) {
           pieces.forEach((text, i) => send({ type: "delta", id: request.id, text, token: i }));
@@ -249,7 +260,9 @@ describe("LLM.ask and LLM.stream", () => {
     expect(sent.some((r) => r.type === "abort")).toBe(true);
 
     // Leaving the loop stops the generation too.
-    const second = llm.stream("Hi");
+    const held = fakeModel({ holdAfter: 1, answer: () => ["a", "b", "c"] });
+    loadModel.mockResolvedValue(held.model);
+    const second = (await load()).stream("Hi");
     for await (const text of second) {
       expect(text).toBe("a");
       break;
@@ -373,7 +386,7 @@ describe("LLM.chat", () => {
   });
 
   it("records a stopped turn with the text so far", async () => {
-    const { model } = fakeModel({ delayMs: 5, answer: () => ["a", "b", "c", "d"] });
+    const { model } = fakeModel({ holdAfter: 1, answer: () => ["a", "b", "c", "d"] });
     loadModel.mockResolvedValue(model);
     const chat = (await load()).chat();
     for await (const text of chat.stream("Hi")) {

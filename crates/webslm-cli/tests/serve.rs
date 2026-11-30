@@ -459,3 +459,159 @@ async fn serves_a_model_with_an_adapter() {
     assert_eq!(body["choices"][0]["text"], expected.text);
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generation_controls() {
+    let Some(dir) = model_dir() else { return };
+    let expected = engine_output(dir.clone(), true, None);
+    let server = start_server(dir, None, None).await;
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::new();
+    let post = |path: &str, body: Value| client.post(format!("{base}{path}")).json(&body).send();
+
+    // Log-probabilities: one entry per answer token, with alternatives; the
+    // greedy token is the most likely one.
+    let mut body = chat_body(false);
+    body["logprobs"] = json!(true);
+    body["top_logprobs"] = json!(3);
+    let answer: Value = post("/v1/chat/completions", body)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answer["choices"][0]["message"]["content"], expected.text);
+    let content = answer["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!content.is_empty());
+    let tokens: String = content
+        .iter()
+        .map(|e| e["token"].as_str().unwrap())
+        .collect();
+    assert_eq!(tokens, expected.text);
+    for entry in &content {
+        let top = entry["top_logprobs"].as_array().unwrap();
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0]["token"], entry["token"]);
+        assert!(entry["logprob"].as_f64().unwrap() <= 0.0);
+        assert!(entry["bytes"].is_array());
+    }
+
+    // Streamed, each chunk carries the entries of its tokens.
+    let mut body = chat_body(true);
+    body["logprobs"] = json!(true);
+    let events = sse_events(post("/v1/chat/completions", body).await.unwrap()).await;
+    let (text, _, _) = read_chat_stream(&events);
+    assert_eq!(text, expected.text);
+    let streamed: usize = events[..events.len() - 1]
+        .iter()
+        .map(|e| serde_json::from_str::<Value>(e).unwrap())
+        .filter_map(|c| {
+            c["choices"][0]["logprobs"]["content"]
+                .as_array()
+                .map(Vec::len)
+        })
+        .sum();
+    assert_eq!(streamed, content.len());
+
+    // Completions: `logprobs` is the number of alternatives.
+    let completion: Value = post(
+        "/v1/completions",
+        json!({"prompt": "The capital of France is", "max_tokens": 5, "temperature": 0, "logprobs": 2}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let logprobs = &completion["choices"][0]["logprobs"];
+    assert_eq!(logprobs["tokens"].as_array().unwrap().len(), 5);
+    assert_eq!(logprobs["top_logprobs"][0].as_object().unwrap().len(), 2);
+    assert_eq!(logprobs["text_offset"][0], 0);
+
+    // A stop string spanning tokens: the answer ends right before it.
+    let cut = expected
+        .text
+        .find("France")
+        .expect("reference mentions France");
+    let mut body = chat_body(false);
+    body["stop"] = json!(["Fra"]);
+    let answer: Value = post("/v1/chat/completions", body)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        answer["choices"][0]["message"]["content"],
+        expected.text[..cut]
+    );
+    assert_eq!(answer["choices"][0]["finish_reason"], "stop");
+
+    // JSON schema output.
+    let schema = json!({
+        "type": "object",
+        "properties": {"city": {"type": "string"}, "is_capital": {"type": "boolean"}},
+        "required": ["city", "is_capital"]
+    });
+    let answer: Value = post(
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "Paris as JSON with city and is_capital."}],
+            "max_tokens": 60,
+            "temperature": 0,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "city", "schema": schema}},
+        }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(answer["choices"][0]["finish_reason"], "stop");
+    let content = answer["choices"][0]["message"]["content"].as_str().unwrap();
+    let value: Value = serde_json::from_str(content).unwrap();
+    assert!(
+        value["city"].is_string() && value["is_capital"].is_boolean(),
+        "{content}"
+    );
+
+    // `json_object` mode, and an unsupported schema is a 400.
+    let mut body = chat_body(false);
+    body["max_tokens"] = json!(80);
+    body["response_format"] = json!({"type": "json_object"});
+    let answer: Value = post("/v1/chat/completions", body)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let content = answer["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(content.trim_start().starts_with('{'), "{content}");
+    if answer["choices"][0]["finish_reason"] == "stop" {
+        assert!(serde_json::from_str::<Value>(content).unwrap().is_object());
+    }
+    let mut body = chat_body(false);
+    body["response_format"] =
+        json!({"type": "json_schema", "json_schema": {"schema": {"anyOf": []}}});
+    let response = post("/v1/chat/completions", body).await.unwrap();
+    assert_eq!(response.status(), 400);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"]["param"], "response_format");
+
+    // Seeded sampling is reproducible.
+    let sampled = || {
+        let mut body = chat_body(false);
+        body["temperature"] = json!(1.0);
+        body["seed"] = json!(42);
+        body["presence_penalty"] = json!(0.5);
+        post("/v1/chat/completions", body)
+    };
+    let a: Value = sampled().await.unwrap().json().await.unwrap();
+    let b: Value = sampled().await.unwrap().json().await.unwrap();
+    assert_eq!(a["choices"][0]["message"], b["choices"][0]["message"]);
+
+    server.shutdown().await.unwrap();
+}

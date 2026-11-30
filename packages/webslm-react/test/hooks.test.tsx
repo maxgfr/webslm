@@ -22,6 +22,7 @@ const RESULT: GenerationResult = {
   promptTokens: 1,
   reusedTokens: 0,
   generatedTokens: 2,
+  droppedTokens: 0,
   timeToFirstTokenMs: 5,
   tokensPerSecond: 20,
 };
