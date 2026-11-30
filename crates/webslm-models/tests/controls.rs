@@ -434,6 +434,7 @@ fn qwen3_thinking_budget_closes_the_reasoning() {
 
 /// On WebGPU, controls that need every logit (log-probabilities, JSON) read
 /// them back; the others use the backend's top-k. Both paths agree.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn smollm2_controls_on_the_gpu() {
     let Some((cpu, cases)) = load("smollm2", WeightFormat::F32, 256) else {
@@ -503,6 +504,7 @@ fn smollm2_controls_on_the_gpu() {
 
 /// Forks, snapshots and continuation scoring on WebGPU (buffer copies of
 /// the caches), for an attention model and a recurrent one, against the CPU.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn forks_and_continuations_on_the_gpu() {
     for name in ["smollm2", "lfm2"] {
