@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url";
+
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
@@ -19,5 +21,14 @@ export default defineConfig({
   optimizeDeps: { exclude: ["webslm"] },
   // The engine worker is an ES module.
   worker: { format: "es" },
-  build: { target: "es2022" },
+  build: {
+    target: "es2022",
+    // The chat demo, and the AI SDK example page.
+    rolldownOptions: {
+      input: {
+        main: fileURLToPath(new URL("index.html", import.meta.url)),
+        aiSdk: fileURLToPath(new URL("ai-sdk.html", import.meta.url)),
+      },
+    },
+  },
 });

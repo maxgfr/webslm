@@ -25,7 +25,8 @@
     "chat",
     "inference",
     "node",
-    "bun"
+    "bun",
+    "ai-sdk"
   ],
   "type": "module",
   "sideEffects": [
@@ -39,6 +40,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./ai-sdk": {
+      "types": "./dist/ai-sdk/index.d.ts",
+      "default": "./dist/ai-sdk/index.js"
     },
     "./package.json": "./package.json"
   },
@@ -66,9 +71,23 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },
+  "peerDependencies": {
+    "@ai-sdk/provider": "^4.0.0",
+    "ai": "^7.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@ai-sdk/provider": {
+      "optional": true
+    },
+    "ai": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@ai-sdk/provider": "^4.0.39",
     "@types/node": "^26.6.11",
     "@webgpu/types": "^0.1.74",
+    "ai": "^7.0.184",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }

@@ -83,6 +83,7 @@ export type {
   StepOptions,
 } from "./types.js";
 export { WebslmError, type WebslmErrorCode } from "./errors.js";
+export { CURATED_MODELS, type CuratedModel } from "./curated.js";
 export {
   checkModel,
   DEFAULT_HUB_URL,
