@@ -246,7 +246,7 @@ const F32_REFERENCE_TOLERANCE: f64 = 5e-4;
 
 /// `cargo xtask parity [--model smollm2]`: deterministic logits of every
 /// native kernel set and every wasm flavour must be bit-identical, for f32,
-/// q8 and q4 weights, and f32 logits within 5e-4 of `transformers`.
+/// q8 (quantized and f32 activations) and q4 weights, and f32 logits within 5e-4 of `transformers`.
 pub fn parity(args: &[String]) -> Result {
     let mut model = "smollm2".to_owned();
     let mut it = args.iter();
@@ -283,18 +283,32 @@ pub fn parity(args: &[String]) -> Result {
     }
 
     let mut failures = Vec::new();
-    for format in ["f32", "q8", "q4"] {
+    // q8 twice: quantized activations (integer kernels) and f32 activations
+    // (the f32 kernels on dequantized weights).
+    for (format, activations) in [
+        ("f32", "quantized"),
+        ("q8", "quantized"),
+        ("q8", "f32"),
+        ("q4", "quantized"),
+    ] {
         let args: Vec<String> = [
             "logits",
             &checkpoint.display().to_string(),
             &golden.display().to_string(),
             "--format",
             format,
+            "--activations",
+            activations,
             "--deterministic",
         ]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
+        let what = if activations == "f32" {
+            format!("{format}+f32-activations")
+        } else {
+            format.to_owned()
+        };
         let mut reference: Option<(String, String)> = None;
         for runner in &runners {
             let output = runner.output(&args)?;
@@ -305,12 +319,12 @@ pub fn parity(args: &[String]) -> Result {
                 let diff = json_num(line, "max_abs_diff_top20").unwrap_or(f64::NAN);
                 hashes.push_str(&format!("{case}={hash} "));
                 println!(
-                    "{format} {:<28} {case:<10} hash {hash} max|Δ| vs transformers {diff:.2e}",
+                    "{what} {:<28} {case:<10} hash {hash} max|Δ| vs transformers {diff:.2e}",
                     runner.label
                 );
                 if format == "f32" && (diff.is_nan() || diff > F32_REFERENCE_TOLERANCE) {
                     failures.push(format!(
-                        "{format} {} {case}: {diff:.2e} from transformers",
+                        "{what} {} {case}: {diff:.2e} from transformers",
                         runner.label
                     ));
                 }
@@ -318,7 +332,7 @@ pub fn parity(args: &[String]) -> Result {
             match &reference {
                 None => reference = Some((runner.label.clone(), hashes)),
                 Some((label, expected)) if *expected != hashes => {
-                    failures.push(format!("{format}: {} differs from {label}", runner.label))
+                    failures.push(format!("{what}: {} differs from {label}", runner.label))
                 }
                 Some(_) => {}
             }

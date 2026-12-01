@@ -124,6 +124,7 @@ async fn start_server(
         addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         api_key: api_key.map(str::to_owned),
         weight_format: WeightFormat::Q8_0,
+        activations: webslm_models::Activations::Quantized,
         max_concurrent: 2,
         context_length: Some(1024),
         cors: false,

@@ -7,7 +7,9 @@
 //! AVX2 (with AVX-VNNI or AVX-512 VNNI), or WebAssembly SIMD128 and relaxed
 //! SIMD. Quantized weights are multiplied against activations quantized once
 //! per matmul (14 bits for Q8_0, 8 bits for the 4-bit formats), with exact
-//! integer dot products.
+//! integer dot products; with [`CpuOptions::activations`] set to
+//! [`Activations::F32`], against the f32 activations instead (the weights
+//! dequantized in f32, then the f32 kernels).
 //!
 //! On native targets, matmul rows and attention heads are split across a
 //! rayon pool ([`parallel`]); results are bit-identical for any thread count.
@@ -24,13 +26,14 @@
 //! multiply-adds change (an explicit multiply then add instead of a fused
 //! multiply-add): F32, F16 and BF16 matmuls and attention run slower on FMA
 //! hardware, quantized matmuls (exact integer dot products, the same float
-//! combination everywhere) not at all. See [`kernels`] for the evaluation
-//! order.
+//! combination everywhere) not at all, except with f32 activations, which
+//! run the f32 kernels. See [`kernels`] for the evaluation order.
 
 use std::future::{Future, ready};
 use std::sync::Arc;
 
 use webslm_core::{HostWeight, WeightFormat};
+pub use webslm_ops::Activations;
 use webslm_ops::{AttentionParams, Backend, DeltaNetParams, Rope, Shape};
 
 pub mod isa;
@@ -177,6 +180,12 @@ pub struct CpuOptions {
     /// Use kernels whose results are bit-identical on every instruction set
     /// and target (see the crate documentation).
     pub deterministic: bool,
+    /// Precision of the activations multiplied against block-quantized
+    /// weights: quantized (the default, exact integer dot products) or f32
+    /// (the weights dequantized, then the f32 kernels; slower, but on
+    /// weights holding exact `Q8_0` values `Q8_0` gives what f32 weights
+    /// give).
+    pub activations: Activations,
 }
 
 /// The CPU backend.
@@ -195,6 +204,7 @@ pub const CpuBackend: CpuBackend = CpuBackend {
     options: CpuOptions {
         isa: None,
         deterministic: false,
+        activations: Activations::Quantized,
     },
 };
 
@@ -226,6 +236,11 @@ impl CpuBackend {
     /// Whether the deterministic kernels are in use.
     pub fn is_deterministic(&self) -> bool {
         self.options.deterministic
+    }
+
+    /// The precision of the activations against block-quantized weights.
+    pub fn activations(&self) -> Activations {
+        self.options.activations
     }
 
     /// The kernel table in use.
@@ -277,6 +292,11 @@ impl Backend for CpuBackend {
 
     fn set_deterministic(&mut self, deterministic: bool) -> bool {
         self.options.deterministic = deterministic;
+        true
+    }
+
+    fn set_activations(&mut self, activations: Activations) -> bool {
+        self.options.activations = activations;
         true
     }
 
@@ -335,7 +355,13 @@ impl Backend for CpuBackend {
                 ),
             ));
         }
-        let y = kernels::matmul(self.kernels(), &x.data, x.rows(), w);
+        let y = kernels::matmul_with(
+            self.kernels(),
+            self.options.activations,
+            &x.data,
+            x.rows(),
+            w,
+        );
         Ok(CpuTensor::new(y, [x.rows(), w.rows]))
     }
 
@@ -911,10 +937,29 @@ mod tests {
                 let backend = CpuBackend::new(CpuOptions {
                     isa: Some(isa),
                     deterministic,
+                    ..CpuOptions::default()
                 })
                 .unwrap();
                 assert_eq!(backend.isa(), isa);
                 pollster::block_on(webslm_ops::conformance::run(&backend))
+                    .unwrap_or_else(|e| panic!("{isa} deterministic={deterministic}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn every_kernel_set_passes_the_f32_activation_checks() {
+        for isa in Isa::available() {
+            for deterministic in [false, true] {
+                let mut backend = CpuBackend::new(CpuOptions {
+                    isa: Some(isa),
+                    deterministic,
+                    ..CpuOptions::default()
+                })
+                .unwrap();
+                assert!(backend.set_activations(Activations::F32));
+                assert_eq!(backend.activations(), Activations::F32);
+                pollster::block_on(webslm_ops::conformance::check_f32_activations(&backend))
                     .unwrap_or_else(|e| panic!("{isa} deterministic={deterministic}: {e}"));
             }
         }
@@ -932,6 +977,7 @@ mod tests {
             let options = CpuOptions {
                 isa: Some(isa),
                 deterministic: false,
+                ..CpuOptions::default()
             };
             assert!(CpuBackend::new(options).is_err());
         }
@@ -947,6 +993,7 @@ mod tests {
             let b = CpuBackend::new(CpuOptions {
                 isa: Some(isa),
                 deterministic: true,
+                ..CpuOptions::default()
             })
             .unwrap();
             let mut cache = b.kv_cache(kvh, d, 64).unwrap();

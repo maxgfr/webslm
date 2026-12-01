@@ -12,7 +12,7 @@
 use std::time::Instant;
 
 use webslm_core::{HostWeight, WeightFormat};
-use webslm_cpu::{Isa, Kernels, kernels};
+use webslm_cpu::{Activations, Isa, Kernels, kernels};
 
 fn random(n: usize, seed: u64) -> Vec<f32> {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -49,7 +49,7 @@ fn main() {
     let w = random(n * k, 1);
     println!("matmul [m, {k}] x [{n}, {k}]^T, GMAC/s, 1 thread");
     println!(
-        "{:<14} {:<6} {:>5} {:>9} {:>9}",
+        "{:<14} {:<10} {:>5} {:>9} {:>9}",
         "kernels", "format", "mode", "m=1", "m=64"
     );
     #[cfg(not(target_arch = "wasm32"))]
@@ -57,14 +57,22 @@ fn main() {
         .num_threads(1)
         .build()
         .expect("pool");
-    for format in [WeightFormat::F32, WeightFormat::Q8_0, WeightFormat::Q4_0] {
+    for (format, activations) in [
+        (WeightFormat::F32, Activations::Quantized),
+        (WeightFormat::Q8_0, Activations::Quantized),
+        (WeightFormat::Q8_0, Activations::F32),
+        (WeightFormat::Q4_0, Activations::Quantized),
+    ] {
         let host = HostWeight::from_f32(n, k, &w, format).expect("weight");
         for isa in Isa::available() {
             for deterministic in [false, true] {
                 let table: &Kernels = Kernels::get(isa, deterministic).expect("supported");
                 // Quantized kernels, and every scalar kernel, are the same in
                 // both modes.
-                if deterministic && (isa == Isa::Scalar || format.is_block_quantized()) {
+                if deterministic
+                    && (isa == Isa::Scalar
+                        || (format.is_block_quantized() && activations == Activations::Quantized))
+                {
                     continue;
                 }
                 let mut rates = Vec::new();
@@ -72,7 +80,13 @@ fn main() {
                     let x = random(m * k, 2);
                     let runs = if m == 1 { 200 } else { 10 };
                     let mut run = || {
-                        std::hint::black_box(kernels::matmul(table, &x, m, &host));
+                        std::hint::black_box(kernels::matmul_with(
+                            table,
+                            activations,
+                            &x,
+                            m,
+                            &host,
+                        ));
                     };
                     #[cfg(not(target_arch = "wasm32"))]
                     let t = pool.install(|| best(runs, &mut run));
@@ -81,9 +95,13 @@ fn main() {
                     rates.push((m * n * k) as f64 / t / 1e9);
                 }
                 println!(
-                    "{:<14} {:<6} {:>5} {:>9.2} {:>9.2}",
+                    "{:<14} {:<10} {:>5} {:>9.2} {:>9.2}",
                     isa.name(),
-                    format.as_str(),
+                    if activations == Activations::F32 {
+                        format!("{format}+f32")
+                    } else {
+                        format.to_string()
+                    },
                     if table.fused { "fma" } else { "det" },
                     rates[0],
                     rates[1]

@@ -67,6 +67,19 @@ fn passes_the_conformance_suite() {
     block_on(webslm_ops::conformance::run(&b)).unwrap();
 }
 
+/// The kernels always multiply decoded weights by f32 activations: both
+/// settings are accepted and pass the f32-activation checks.
+#[test]
+fn keeps_f32_activations_for_quantized_weights() {
+    let Some(mut b) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    assert!(b.set_activations(webslm_ops::Activations::Quantized));
+    block_on(webslm_ops::conformance::check_f32_activations(&b)).unwrap();
+    assert!(b.set_activations(webslm_ops::Activations::F32));
+    block_on(webslm_ops::conformance::check_f32_activations(&b)).unwrap();
+}
+
 #[test]
 fn chunked_weights_match_whole_weights() {
     // 4 KiB chunks: a 100 x 512 f32 matrix becomes 100 chunks, Q8_0 and

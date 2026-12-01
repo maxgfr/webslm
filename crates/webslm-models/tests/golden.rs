@@ -32,6 +32,11 @@
 //! removes adapters on a loaded model (removal must give the base logits
 //! bit for bit).
 //!
+//! `smollm2_q8_f32_activations*` cover `Activations::F32`: against the
+//! goldens with the Q8_0 bars, and, on SmolLM2's matrices made `Q8_0`-exact
+//! (quantized and dequantized as they load), Q8_0 with f32 activations
+//! against f32 weights: the same logits bit for bit on the CPU.
+//!
 //! Run with `cargo test --release -p webslm-models --test golden -- --nocapture`
 //! to see the per-model report.
 
@@ -42,12 +47,15 @@ use std::sync::Arc;
 
 use pollster::block_on;
 use serde::Deserialize;
+use webslm_core::quant::{BlockQ8_0, QK};
 use webslm_core::sampling::argmax;
-use webslm_core::{ChatMessage, LocalDirSource, LoraAdapter, WeightFormat};
+use webslm_core::{ChatMessage, LocalDirSource, LoraAdapter, TensorTransform, WeightFormat};
 use webslm_cpu::CpuBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use webslm_gpu::GpuBackend;
-use webslm_models::{AdapterOptions, ForwardOptions, LanguageModel, LoadOptions, Logits};
+use webslm_models::{
+    Activations, AdapterOptions, ForwardOptions, LanguageModel, LoadOptions, Logits,
+};
 use webslm_ops::Backend;
 
 const ATOL: f32 = 1e-3;
@@ -487,6 +495,12 @@ fn assert_q8(model: &str, on: On) {
     let Some(reports) = compare(model, WeightFormat::Q8_0, on) else {
         return;
     };
+    check_q8(model, reports);
+}
+
+/// The Q8_0 bars: the reference argmax in our top 5, and greedy runs that
+/// part from the reference only at near-ties.
+fn check_q8(model: &str, reports: Vec<CaseReport>) {
     for r in reports {
         let name = &r.name;
         assert!(
@@ -783,4 +797,189 @@ fn lora_swap_and_remove() {
 #[cfg(not(target_arch = "wasm32"))]
 fn lora_swap_and_remove_gpu() {
     assert_swap_and_remove(On::Gpu, gpu_backend);
+}
+
+/// Quantizes and dequantizes every matrix in `Q8_0` blocks of 32 along its
+/// rows as it loads: the f32 checkpoint of a `Q8_0` model.
+struct Q8Exact;
+
+impl TensorTransform for Q8Exact {
+    fn applies_to(&self, _name: &str) -> bool {
+        true
+    }
+
+    fn apply(
+        &self,
+        _name: &str,
+        _rows: usize,
+        cols: usize,
+        values: &mut [f32],
+    ) -> webslm_core::Result<()> {
+        if cols.is_multiple_of(QK) {
+            for block in values.as_chunks_mut::<QK>().0 {
+                BlockQ8_0::quantize(block).dequantize(block);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Logits of every prompt position of SmolLM2's golden cases, its matrices
+/// made `Q8_0`-exact, loaded in `format` with `activations`.
+fn q8_exact_logits<B: Backend>(
+    backend: B,
+    dir: &PathBuf,
+    golden: &Golden,
+    format: WeightFormat,
+    activations: Activations,
+    deterministic: bool,
+) -> Vec<f32> {
+    let options = LoadOptions {
+        weight_format: format,
+        activations,
+        deterministic,
+        context_length: Some(2048),
+        transform: Some(Rc::new(Q8Exact)),
+        ..LoadOptions::default()
+    };
+    let lm = block_on(LanguageModel::load(
+        LocalDirSource::new(dir),
+        backend,
+        &options,
+    ))
+    .expect("load model");
+    prompt_logit_bits(golden, &lm)
+        .into_iter()
+        .map(f32::from_bits)
+        .collect()
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()))
+}
+
+/// Issue #40: on weights that hold exact `Q8_0` values, `Q8_0` with f32
+/// activations gives the logits of f32 weights bit for bit (the f32 kernels
+/// on the same values, in the same order), where quantized activations
+/// move them by about 1e-2. Natively and in wasm32, fast and deterministic.
+fn assert_q8_f32_activations_match_f32(deterministic: bool) {
+    let golden = golden("smollm2");
+    let Some(dir) = checkpoint("smollm2", &golden) else {
+        return;
+    };
+    // One model in memory at a time.
+    let f32 = q8_exact_logits(
+        CpuBackend,
+        &dir,
+        &golden,
+        WeightFormat::F32,
+        Activations::Quantized,
+        deterministic,
+    );
+    let q8_f32 = q8_exact_logits(
+        CpuBackend,
+        &dir,
+        &golden,
+        WeightFormat::Q8_0,
+        Activations::F32,
+        deterministic,
+    );
+    let q8 = q8_exact_logits(
+        CpuBackend,
+        &dir,
+        &golden,
+        WeightFormat::Q8_0,
+        Activations::Quantized,
+        deterministic,
+    );
+    let (exact, quantized) = (max_abs_diff(&q8_f32, &f32), max_abs_diff(&q8, &f32));
+    eprintln!(
+        "REPORT smollm2 Q8_0-exact weights (deterministic={deterministic}, {} logits): \
+         max |q8 f32-activations - f32| = {exact:e}, max |q8 quantized-activations - f32| = {quantized:e}",
+        f32.len()
+    );
+    assert!(
+        q8_f32
+            .iter()
+            .zip(&f32)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "Q8_0 with f32 activations differs from f32 weights by up to {exact}"
+    );
+    assert!(
+        quantized > 1e-4,
+        "quantized activations should move the logits"
+    );
+}
+
+#[test]
+fn smollm2_q8_f32_activations_match_f32() {
+    assert_q8_f32_activations_match_f32(false);
+}
+
+#[test]
+fn smollm2_q8_f32_activations_match_f32_deterministic() {
+    assert_q8_f32_activations_match_f32(true);
+}
+
+/// WebGPU always multiplies dequantized weights by f32 activations: on
+/// `Q8_0`-exact weights, `Q8_0` (either setting) stays within f32 rounding
+/// of f32 weights (other kernels, so other summation orders, not the same
+/// bits).
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn smollm2_q8_f32_activations_match_f32_gpu() {
+    let golden = golden("smollm2");
+    let Some(dir) = checkpoint("smollm2", &golden) else {
+        return;
+    };
+    let run = |format, activations| {
+        Some(q8_exact_logits(
+            gpu_backend()?,
+            &dir,
+            &golden,
+            format,
+            activations,
+            false,
+        ))
+    };
+    let Some(f32) = run(WeightFormat::F32, Activations::Quantized) else {
+        return;
+    };
+    for activations in [Activations::F32, Activations::Quantized] {
+        let q8 = run(WeightFormat::Q8_0, activations).expect("GPU");
+        let diff = max_abs_diff(&q8, &f32);
+        eprintln!(
+            "REPORT smollm2 Q8_0-exact weights on WebGPU, {activations} activations: max |q8 - f32| = {diff:e}"
+        );
+        assert!(diff <= 1e-3, "{activations} activations: {diff}");
+    }
+}
+
+/// `Q8_0` with f32 activations on the original weights, against the
+/// `transformers` goldens: the Q8_0 bars.
+#[test]
+fn smollm2_q8_f32_activations() {
+    let golden = golden("smollm2");
+    let Some(dir) = checkpoint("smollm2", &golden) else {
+        return;
+    };
+    let options = LoadOptions {
+        weight_format: WeightFormat::Q8_0,
+        activations: Activations::F32,
+        context_length: Some(2048),
+        ..LoadOptions::default()
+    };
+    let lm = Rc::new(
+        block_on(LanguageModel::load(
+            LocalDirSource::new(&dir),
+            CpuBackend,
+            &options,
+        ))
+        .expect("load model"),
+    );
+    check_q8(
+        "smollm2 (f32 activations)",
+        compare_on("smollm2", WeightFormat::Q8_0, &golden, lm),
+    );
 }

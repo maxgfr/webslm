@@ -15,7 +15,7 @@ use webslm_core::{
 use webslm_cpu::CpuBackend;
 use webslm_gpu::{GpuBackend, GpuOptions};
 use webslm_hub::{Cache, HubClient, PullEvent, QuantizedOutcome, QuantizedWeights, Snapshot};
-use webslm_models::{AdapterOptions, LanguageModel, LoadOptions, ModelError};
+use webslm_models::{Activations, AdapterOptions, LanguageModel, LoadOptions, ModelError};
 
 use crate::CliResult;
 pub use crate::args::Device;
@@ -252,6 +252,8 @@ pub struct LoadRequest {
     pub dir: PathBuf,
     /// Weight format.
     pub format: WeightFormat,
+    /// Activations against quantized weights.
+    pub activations: Activations,
     /// Context length (`None`: the model's default).
     pub context_length: Option<usize>,
     /// LoRA adapter merged at load.
@@ -398,6 +400,7 @@ pub fn load(request: &LoadRequest) -> CliResult<Loaded> {
         .map(|(dir, key)| Rc::new(QuantizedWeights::open(dir, key)));
     let options = LoadOptions {
         weight_format: request.format,
+        activations: request.activations,
         context_length: request.context_length,
         adapter,
         weight_cache: cache.clone().map(|c| c as Rc<dyn WeightCache>),
@@ -447,6 +450,10 @@ pub fn load(request: &LoadRequest) -> CliResult<Loaded> {
                 Err(e) => return Err(e.into()),
             }
         }
+    };
+    let device = match (&engine, request.activations) {
+        (Engine::Cpu(_), Activations::F32) => format!("{device} with f32 activations"),
+        _ => device,
     };
     let quantized = match &cache {
         Some(cache) => match cache.finish() {

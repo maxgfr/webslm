@@ -28,7 +28,7 @@ use webslm_models::{
     AdapterOptions, AdapterReport, FinishReason, ForwardOutput, LanguageModel, Logits, Session,
     Step,
 };
-use webslm_ops::Backend;
+use webslm_ops::{Activations, Backend};
 
 use crate::error::{BindingError, is_gpu_failure};
 use crate::options::{
@@ -90,7 +90,7 @@ impl WasmModel {
     /// Loads a checkpoint from `source`. `options_json` is a JSON object:
     /// `{ format?: "q8" | "q4" | "q4_0" | "f32" | "f16" | "bf16",
     /// contextLength?: number, deterministic?: boolean,
-    /// device?: "cpu" | "webgpu" | "auto" }`.
+    /// activations?: "quantized" | "f32", device?: "cpu" | "webgpu" | "auto" }`.
     ///
     /// `device` defaults to `"cpu"`. `"auto"` picks WebGPU when an adapter
     /// is available and the model has more than
@@ -234,9 +234,15 @@ impl WasmModel {
                     cpu.is_deterministic(),
                     webslm_cpu::num_threads(),
                 );
-                ModelInfo::new(lm, run)
+                let mut info = ModelInfo::new(lm, run);
+                info.activations = cpu.activations().as_str();
+                info
             }
-            Engine::Gpu(lm) => ModelInfo::new(lm, ("webgpu", false, 1)),
+            Engine::Gpu(lm) => {
+                let mut info = ModelInfo::new(lm, ("webgpu", false, 1));
+                info.activations = Activations::F32.as_str();
+                info
+            }
         };
         info.device_note = self.device_note.clone();
         info.adapter = self.adapter.clone();
@@ -323,6 +329,9 @@ pub struct ModelInfo {
     pub kernels: &'static str,
     /// Whether the deterministic kernels run.
     pub deterministic: bool,
+    /// Precision of the activations against quantized weights: `"quantized"`
+    /// or `"f32"` (WebGPU always multiplies f32 activations).
+    pub activations: &'static str,
     /// Threads the kernels split work across.
     pub threads: usize,
     pub weight_format: &'static str,
@@ -432,6 +441,7 @@ impl ModelInfo {
             backend: net.backend().name(),
             kernels,
             deterministic,
+            activations: Activations::Quantized.as_str(),
             threads,
             weight_format: net.weight_format().as_str(),
             hidden_size: net.hidden_size(),

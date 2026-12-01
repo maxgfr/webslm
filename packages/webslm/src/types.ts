@@ -12,6 +12,14 @@ export type Device = "auto" | "cpu" | "webgpu";
 /** How weight matrices are stored once loaded. */
 export type Quant = "q8" | "q4" | "f32";
 
+/**
+ * Precision of the activations multiplied against quantized weights (`"q8"`,
+ * `"q4"`). `"quantized"` (the default) quantizes them once per matmul on the
+ * CPU (exact integer dot products, fastest); `"f32"` keeps them in f32 and
+ * dequantizes the weights instead. WebGPU always uses f32 activations.
+ */
+export type Activations = "quantized" | "f32";
+
 /** Checkpoint files held by the page: bytes from OPFS, IndexedDB, an upload, a training job... */
 export type FileData = Blob | ArrayBuffer | Uint8Array;
 
@@ -103,6 +111,14 @@ export interface LoadModelOptions {
    * smaller and less accurate.
    */
   readonly quant?: Quant;
+  /**
+   * Precision of the activations against quantized weights (default
+   * `"quantized"`). With `"f32"`, `quant: "q8"` on a checkpoint whose
+   * matrices hold exact Q8_0 values (a Q8_0 model dequantized to f32) gives
+   * the results of `quant: "f32"`, bit for bit on the CPU, at a quarter of
+   * the memory; matmuls against quantized weights run slower on the CPU.
+   */
+  readonly activations?: Activations;
   /** Revision of a hub source given as a string (branch, tag or commit sha). */
   readonly revision?: string;
   /** Hugging Face access token, for gated or private repositories. Sent to the hub only. */
@@ -147,6 +163,8 @@ export interface LoadModelOptions {
    * environment supports: `"threads"` when the page is cross-origin
    * isolated or in Node, `"relaxed"` with relaxed SIMD, else `"simd"`). Each
    * worker instantiates one build: the first model loaded in it decides.
+   * A build missing from a package built from source (see the README)
+   * fails with `UNSUPPORTED_DEVICE`; the automatic choice skips it.
    */
   readonly wasmFlavour?: WasmFlavour;
   /**
@@ -166,6 +184,12 @@ export interface CpuInfo {
   readonly threads: number;
   /** Whether the deterministic kernels run (see {@link LoadModelOptions.deterministic}). */
   readonly deterministic: boolean;
+  /**
+   * Why the WebAssembly build is not the one the environment supports best:
+   * the automatic choice skipped builds that are not installed (a package
+   * built from source with only some flavours).
+   */
+  readonly flavourNote?: string;
 }
 
 export interface ChatMessage {
@@ -377,6 +401,8 @@ export interface ModelInfo {
   /** The LoRA adapter merged into the weights, if any. */
   readonly lora?: LoraInfo;
   readonly quant: string;
+  /** Precision of the activations against quantized weights (`"f32"` on WebGPU). */
+  readonly activations: Activations;
   readonly hiddenSize: number;
   readonly numLayers: number;
   readonly vocabSize: number;

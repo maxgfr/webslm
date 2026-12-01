@@ -44,6 +44,12 @@
 //!
 //!   The two products of a term are added together before the running
 //!   sum, which halves its chain of dependent additions.
+//! - **Quantized weights, f32 activations** ([`Activations::F32`], see
+//!   [`matmul_with`]): the f32 dot product above on the dequantized values.
+//!   For decode, `Q8_0` blocks are dequantized in registers inside the f32
+//!   tiles (`f32(q) · d`, exact); otherwise weight rows are dequantized
+//!   to f32 a few at a time (pure element-wise Rust, no contraction: the
+//!   same values on every target) and go through the f32 panel.
 //!
 //! In **deterministic** tables the f32 multiply-adds are an explicit
 //! multiply then add (two roundings) on every instruction set, so every
@@ -59,6 +65,7 @@
 
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK, QK_K};
 use webslm_core::{HostWeight, WeightData};
+use webslm_ops::Activations;
 
 use crate::isa::Isa;
 
@@ -80,6 +87,11 @@ pub use act::{BlockQ8x, BlockQ8x16, BlockQ14x};
 /// `out[r * m + i] = x_i · w_r` for every weight row `r` of `w` (`k` values
 /// each) and activation row `i` of `x` (`m = x.len() / k` rows).
 pub type F32Panel = fn(w: &[f32], x: &[f32], k: usize, out: &mut [f32]);
+
+/// `out[r * m + i] = x_i · w_r` for every weight row `r` of `w` (blocks of
+/// type `B`, `k` values per row) and f32 activation row `i` of `x`, the
+/// weights dequantized in registers.
+pub type DequantPanel<B> = fn(w: &[B], x: &[f32], k: usize, out: &mut [f32]);
 
 /// `out[r * m + i] = x_i · w_r` for every weight row `r` of `w` and
 /// quantized activation row `i` of `x` (`m = x.len() / nb` rows of `nb`
@@ -111,6 +123,9 @@ pub struct Kernels {
     pub f32_panel: F32Panel,
     /// Matmul against Q8_0 weight rows (14-bit activations).
     pub q8_0: QuantPanel<BlockQ8_0, BlockQ14x>,
+    /// Matmul against Q8_0 weight rows with f32 activations: the f32
+    /// panel on the dequantized weights, bit for bit.
+    pub q8_0_f32: DequantPanel<BlockQ8_0>,
     /// Matmul against Q4_0 weight rows (8-bit activations).
     pub q4_0: QuantPanel<BlockQ4_0, BlockQ8x>,
     /// Matmul against Q4_1 weight rows (8-bit activations).
@@ -159,6 +174,26 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// on the thread count. For quantized weights the activations are quantized
 /// once, before the split.
 pub fn matmul(kernels: &Kernels, x: &[f32], m: usize, w: &HostWeight) -> Vec<f32> {
+    matmul_with(kernels, Activations::Quantized, x, m, w)
+}
+
+/// [`matmul`] with the activation precision for block-quantized weights.
+///
+/// With [`Activations::F32`], `Q8_0` weights are dequantized in registers
+/// for one or two activation rows ([`Kernels::q8_0_f32`]); otherwise weight
+/// rows of every format are converted to f32 a few at a time (`d · q` for `Q8_0`, each value exactly as
+/// [`HostWeight::dequantize_row`] gives it, the same on every target) and
+/// multiplied with the f32 panel, in the f32 evaluation order: the result
+/// is bit for bit the one f32 weights holding the dequantized values give,
+/// with the same kernel table (so deterministic tables agree across
+/// instruction sets here too).
+pub fn matmul_with(
+    kernels: &Kernels,
+    activations: Activations,
+    x: &[f32],
+    m: usize,
+    w: &HostWeight,
+) -> Vec<f32> {
     let (n, k) = (w.rows, w.cols);
     debug_assert_eq!(x.len(), m * k);
     if m == 0 || n == 0 {
@@ -174,22 +209,19 @@ pub fn matmul(kernels: &Kernels, x: &[f32], m: usize, w: &HostWeight) -> Vec<f32
                 (kernels.f32_panel)(&values[first * k..(first + rows) * k], x, k, out);
             });
         }
-        WeightData::F16(_) | WeightData::BF16(_) => {
-            // Exact conversion to f32, a bounded number of rows at a time,
-            // then the f32 panel.
-            const ROWS: usize = 16;
+        WeightData::F16(_) | WeightData::BF16(_) => dequantized(kernels, w, x, m, &mut yt),
+        // Decode: dequantized in registers. Prefill reuses each weight row
+        // across many activation rows, so converting it once pays more.
+        WeightData::Q8_0(blocks)
+            if activations == Activations::F32 && m <= IN_REGISTERS_MAX_ROWS =>
+        {
+            let nb = k / QK;
             crate::parallel::for_each_chunk(&mut yt, m, m * k, |first, out| {
-                let mut scratch = vec![0f32; ROWS.min(out.len() / m) * k];
-                for (c, part) in out.chunks_mut(ROWS * m).enumerate() {
-                    let rows = part.len() / m;
-                    let row0 = first + c * ROWS;
-                    for (r, dst) in scratch.chunks_exact_mut(k).take(rows).enumerate() {
-                        w.dequantize_row(row0 + r, dst);
-                    }
-                    (kernels.f32_panel)(&scratch[..rows * k], x, k, part);
-                }
+                let rows = out.len() / m;
+                (kernels.q8_0_f32)(&blocks[first * nb..(first + rows) * nb], x, k, out);
             });
         }
+        _ if activations == Activations::F32 => dequantized(kernels, w, x, m, &mut yt),
         WeightData::Q8_0(blocks) => {
             let xq = quantize(kernels.quantize14, BlockQ14x::ZERO, x, m, k);
             quantized(kernels.q8_0, blocks, &xq, 1, 1, m, k, &mut yt);
@@ -226,31 +258,133 @@ pub fn matmul(kernels: &Kernels, x: &[f32], m: usize, w: &HostWeight) -> Vec<f32
     y
 }
 
-/// Register tiles of f32 dot products, implemented per instruction set.
-pub(crate) trait F32Tile {
+/// Largest number of activation rows for which `Q8_0` weights meet f32
+/// activations in registers ([`Kernels::q8_0_f32`]); larger matmuls
+/// dequantize weight rows once into a scratch buffer. Both give the same
+/// bits.
+const IN_REGISTERS_MAX_ROWS: usize = 2;
+
+/// The f32 panel over weight rows converted to f32 (exactly, by
+/// [`HostWeight::dequantize_row`]) a bounded number at a time, into a
+/// scratch buffer, per thread chunk of rows.
+fn dequantized(kernels: &Kernels, w: &HostWeight, x: &[f32], m: usize, yt: &mut [f32]) {
+    const ROWS: usize = 16;
+    let k = w.cols;
+    crate::parallel::for_each_chunk(yt, m, m * k, |first, out| {
+        let mut scratch = vec![0f32; ROWS.min(out.len() / m) * k];
+        for (c, part) in out.chunks_mut(ROWS * m).enumerate() {
+            let rows = part.len() / m;
+            let row0 = first + c * ROWS;
+            for (r, dst) in scratch.chunks_exact_mut(k).take(rows).enumerate() {
+                w.dequantize_row(row0 + r, dst);
+            }
+            (kernels.f32_panel)(&scratch[..rows * k], x, k, part);
+        }
+    });
+}
+
+/// A weight row of the f32 tiles: f32 values, or `Q8_0` blocks that the
+/// tiles dequantize in registers, 16 values at a time (`f32(q) · d`, exact:
+/// an f16 scale times an 8-bit integer fits in an f32 significand, so the
+/// values are those of [`HostWeight::dequantize`]).
+pub(crate) trait TileRow<'a>: Copy {
+    /// Number of values.
+    fn values(self) -> usize;
+    /// The values from `from` on, as f32 (only f32 rows have any: the
+    /// `len % 16` products the tiles add after their 16 lanes).
+    fn tail(self, from: usize) -> &'a [f32];
+}
+
+impl<'a> TileRow<'a> for &'a [f32] {
+    #[inline(always)]
+    fn values(self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn tail(self, from: usize) -> &'a [f32] {
+        &self[from..]
+    }
+}
+
+impl<'a> TileRow<'a> for &'a [BlockQ8_0] {
+    #[inline(always)]
+    fn values(self) -> usize {
+        self.len() * QK
+    }
+
+    #[inline(always)]
+    fn tail(self, _from: usize) -> &'a [f32] {
+        &[]
+    }
+}
+
+/// Register tiles of f32 dot products, implemented per instruction set,
+/// for f32 weight rows and for `Q8_0` rows dequantized in registers (the
+/// same instructions on the same values, so the same bits).
+pub(crate) trait F32Tile<W> {
     /// `out[r][c] = w[r] · x[c]`, each in the reference order (see the
     /// module documentation).
     ///
     /// # Safety
     ///
-    /// The CPU must support the implementation's instruction set, and all
-    /// slices must have the same length.
-    unsafe fn tile<const R: usize, const C: usize>(w: [&[f32]; R], x: [&[f32]; C])
-    -> [[f32; C]; R];
+    /// The CPU must support the implementation's instruction set, and every
+    /// row must hold as many values as every slice of `x`.
+    unsafe fn tile<const R: usize, const C: usize>(w: [W; R], x: [&[f32]; C]) -> [[f32; C]; R];
 }
 
-/// An f32 panel in 2×2 tiles, with 2×1, 1×2 and 1×1 tiles for odd rows,
-/// so decode (`m = 1`) shares each activation load between two weight
-/// rows and nothing is computed twice.
+/// An f32 panel in tiles (see [`panel_tiled`]).
 ///
 /// # Safety
 ///
-/// As [`F32Tile::tile`] (row lengths are checked here).
+/// The CPU must support the instruction set of `T`.
 #[inline(always)]
-pub(crate) unsafe fn f32_panel_tiled<T: F32Tile>(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
+pub(crate) unsafe fn f32_panel_tiled<T: for<'a> F32Tile<&'a [f32]>>(
+    w: &[f32],
+    x: &[f32],
+    k: usize,
+    out: &mut [f32],
+) {
+    // SAFETY: rows of `k` values; the caller guarantees the instruction set.
+    unsafe { panel_tiled::<_, T>(w.len() / k, |r| &w[r * k..(r + 1) * k], x, k, out) }
+}
+
+/// A `Q8_0` panel against f32 activations, in tiles that dequantize the
+/// weights in registers (see [`panel_tiled`]): the f32 panel of the same
+/// table on the dequantized weights, bit for bit.
+///
+/// # Safety
+///
+/// The CPU must support the instruction set of `T`.
+#[inline(always)]
+pub(crate) unsafe fn q8_0_f32_panel_tiled<T: for<'a> F32Tile<&'a [BlockQ8_0]>>(
+    w: &[BlockQ8_0],
+    x: &[f32],
+    k: usize,
+    out: &mut [f32],
+) {
+    let nb = k / QK;
+    // SAFETY: rows of `nb` blocks, `k` values; the caller guarantees the
+    // instruction set.
+    unsafe { panel_tiled::<_, T>(w.len() / nb, |r| &w[r * nb..(r + 1) * nb], x, k, out) }
+}
+
+/// A panel in 2×2 tiles, with 2×1, 1×2 and 1×1 tiles for odd rows, so
+/// decode (`m = 1`) shares each activation load between two weight rows
+/// and nothing is computed twice. `wr(r)` is weight row `r` of `rows`.
+///
+/// # Safety
+///
+/// As [`F32Tile::tile`]: every row from `wr` holds `k` values.
+#[inline(always)]
+unsafe fn panel_tiled<W, T: F32Tile<W>>(
+    rows: usize,
+    wr: impl Fn(usize) -> W,
+    x: &[f32],
+    k: usize,
+    out: &mut [f32],
+) {
     let m = x.len() / k;
-    let rows = w.len() / k;
-    let wr = |r: usize| &w[r * k..(r + 1) * k];
     let xr = |i: usize| &x[i * k..(i + 1) * k];
     let mut r = 0;
     // SAFETY: every row slice holds `k` values; the caller guarantees the

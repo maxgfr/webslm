@@ -8,7 +8,7 @@ use webslm_core::hub::{
 };
 use webslm_core::{LocalDirSource, ModelConfig, WeightFormat};
 use webslm_hub::{Cache, HubClient};
-use webslm_models::{LoadOptions, supported_model_types};
+use webslm_models::{Activations, LoadOptions, supported_model_types};
 use webslm_ops::Backend;
 
 use crate::args::{Cli, Command, InfoArgs, PullArgs, RmArgs, SearchArgs};
@@ -164,6 +164,7 @@ fn pull(args: PullArgs) -> CliResult {
         let loaded = load(&LoadRequest {
             dir: located.dir.clone(),
             format,
+            activations: Activations::Quantized,
             context_length: Some(16),
             adapter: None,
             device: Device::Cpu,

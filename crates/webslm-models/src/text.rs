@@ -39,7 +39,7 @@ use webslm_core::checkpoint::Checkpoint;
 use webslm_core::{
     LayerType, ModelConfig, TensorTransform, TextConfig, WeightCache, WeightFormat, WeightSource,
 };
-use webslm_ops::Backend;
+use webslm_ops::{Activations, Backend};
 
 use crate::Architecture;
 use crate::adapter::{AdapterOptions, AdapterReport, ChainTransform};
@@ -78,6 +78,13 @@ pub struct LoadOptions {
     /// native and wasm32 builds produce the same logits). Loading fails on
     /// backends without such a mode.
     pub deterministic: bool,
+    /// Precision of the activations multiplied against block-quantized
+    /// weights (see [`Activations`]). [`Activations::F32`] keeps them in
+    /// f32 and dequantizes the weights instead: slower on the CPU, but a
+    /// checkpoint whose matrices hold exact `Q8_0` values runs in `Q8_0`
+    /// with the results of f32 weights. Loading fails on backends that
+    /// cannot run it (see [`Backend::set_activations`]).
+    pub activations: Activations,
     /// Converted weights from an earlier load of the same checkpoint and
     /// format, read instead of converting again; weights converted now are
     /// offered to it. Matrices a transform or adapter edits skip it.
@@ -93,6 +100,7 @@ impl Default for LoadOptions {
             transform: None,
             adapter: None,
             deterministic: false,
+            activations: Activations::Quantized,
             weight_cache: None,
         }
     }
@@ -107,6 +115,7 @@ impl fmt::Debug for LoadOptions {
             .field("transform", &self.transform.as_ref().map(|_| "..."))
             .field("adapter", &self.adapter)
             .field("deterministic", &self.deterministic)
+            .field("activations", &self.activations)
             .field("weight_cache", &self.weight_cache.as_ref().map(|_| "..."))
             .finish()
     }
@@ -332,6 +341,12 @@ impl<B: Backend> TextModel<B> {
     ) -> Result<Self> {
         if options.deterministic && !backend.set_deterministic(true) {
             return Err(ModelError::NoDeterministicMode(backend.name()));
+        }
+        if !backend.set_activations(options.activations) {
+            return Err(ModelError::UnsupportedActivations {
+                backend: backend.name(),
+                activations: options.activations,
+            });
         }
         let architecture = Architecture::from_config(config)
             .ok_or_else(|| ModelError::UnsupportedArchitecture(config.model_type.clone()))?;

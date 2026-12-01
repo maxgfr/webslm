@@ -19,8 +19,8 @@ use core::arch::asm;
 
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK};
 
-use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, Q14_MAX, Q14_OFFSET};
-use super::{F32Tile, Kernels, f32_panel_tiled, scalar};
+use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, Q14_MAX, Q14_OFFSET, f16_to_f32};
+use super::{F32Tile, Kernels, TileRow, f32_panel_tiled, q8_0_f32_panel_tiled, scalar};
 use crate::isa::Isa;
 
 pub(super) fn table(isa: Isa, deterministic: bool) -> &'static Kernels {
@@ -44,6 +44,7 @@ macro_rules! tables {
             quantize8,
             quantize14,
             f32_panel: f32_panel::<true>,
+            q8_0_f32: q8_0_f32_panel::<true>,
             q8_0: $q8,
             q4_0: $q4,
             q4_1: $q41,
@@ -58,6 +59,7 @@ macro_rules! tables {
             quantize8,
             quantize14,
             f32_panel: f32_panel::<false>,
+            q8_0_f32: q8_0_f32_panel::<false>,
             q8_0: $q8,
             q4_0: $q4,
             q4_1: $q41,
@@ -186,22 +188,59 @@ fn axpy<const FMA: bool>(a: f32, x: &[f32], y: &mut [f32]) {
 /// NEON f32 tiles, fused (`FMA`) or not.
 struct NeonTile<const FMA: bool>;
 
-impl<const FMA: bool> F32Tile for NeonTile<FMA> {
+/// Weight rows NEON tiles read 16 values at a time.
+trait NeonRow<'a>: TileRow<'a> {
+    /// Values `i..i + 16`.
+    ///
+    /// # Safety
+    ///
+    /// `i + 16` values must exist.
+    unsafe fn load16(self, i: usize) -> [float32x4_t; 4];
+}
+
+impl<'a> NeonRow<'a> for &'a [f32] {
     #[inline(always)]
-    unsafe fn tile<const R: usize, const C: usize>(
-        w: [&[f32]; R],
-        x: [&[f32]; C],
-    ) -> [[f32; C]; R] {
-        let n = w[0].len();
+    unsafe fn load16(self, i: usize) -> [float32x4_t; 4] {
+        // SAFETY: the caller guarantees 16 values from `i`.
+        unsafe { load16(self.as_ptr().add(i)) }
+    }
+}
+
+impl<'a> NeonRow<'a> for &'a [BlockQ8_0] {
+    /// Dequantized in registers: `f32(q) · d` (exact).
+    #[inline(always)]
+    unsafe fn load16(self, i: usize) -> [float32x4_t; 4] {
+        // SAFETY: the caller guarantees 16 values from `i` (a multiple of
+        // 16, so within one block); NEON is baseline.
+        unsafe {
+            let b = self.get_unchecked(i / QK);
+            let d = vdupq_n_f32(f16_to_f32(b.d));
+            let q = vld1q_s8(b.qs.as_ptr().add(i % QK));
+            let lo = vmovl_s8(vget_low_s8(q));
+            let hi = vmovl_high_s8(q);
+            let f = |v: int32x4_t| vmulq_f32(vcvtq_f32_s32(v), d);
+            [
+                f(vmovl_s16(vget_low_s16(lo))),
+                f(vmovl_high_s16(lo)),
+                f(vmovl_s16(vget_low_s16(hi))),
+                f(vmovl_high_s16(hi)),
+            ]
+        }
+    }
+}
+
+impl<'a, W: NeonRow<'a>, const FMA: bool> F32Tile<W> for NeonTile<FMA> {
+    #[inline(always)]
+    unsafe fn tile<const R: usize, const C: usize>(w: [W; R], x: [&[f32]; C]) -> [[f32; C]; R] {
+        let n = w[0].values();
         let full = n - n % 16;
-        // SAFETY: every slice holds `n` floats (caller contract); loads
-        // stay below `full`. NEON is baseline.
+        // SAFETY: every row holds `n` values (caller contract); loads stay
+        // below `full`. NEON is baseline.
         let heads = unsafe {
             let mut acc = [[[vdupq_n_f32(0.0); 4]; C]; R];
             let mut i = 0;
             while i < full {
-                let wv: [[float32x4_t; 4]; R] =
-                    core::array::from_fn(|r| load16(w[r].as_ptr().add(i)));
+                let wv: [[float32x4_t; 4]; R] = core::array::from_fn(|r| w[r].load16(i));
                 let xv: [[float32x4_t; 4]; C] =
                     core::array::from_fn(|c| load16(x[c].as_ptr().add(i)));
                 for r in 0..R {
@@ -216,7 +255,9 @@ impl<const FMA: bool> F32Tile for NeonTile<FMA> {
             acc.map(|row| row.map(|a| reduce16(a)))
         };
         core::array::from_fn(|r| {
-            core::array::from_fn(|c| heads[r][c] + scalar::tail_dot(&x[c][full..n], &w[r][full..n]))
+            core::array::from_fn(|c| {
+                heads[r][c] + scalar::tail_dot(&x[c][full..n], w[r].tail(full))
+            })
         })
     }
 }
@@ -224,6 +265,11 @@ impl<const FMA: bool> F32Tile for NeonTile<FMA> {
 fn f32_panel<const FMA: bool>(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
     // SAFETY: NEON is baseline.
     unsafe { f32_panel_tiled::<NeonTile<FMA>>(w, x, k, out) }
+}
+
+fn q8_0_f32_panel<const FMA: bool>(w: &[BlockQ8_0], x: &[f32], k: usize, out: &mut [f32]) {
+    // SAFETY: NEON is baseline.
+    unsafe { q8_0_f32_panel_tiled::<NeonTile<FMA>>(w, x, k, out) }
 }
 
 // ---- Activation quantization -----------------------------------------

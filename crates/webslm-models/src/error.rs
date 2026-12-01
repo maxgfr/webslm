@@ -48,6 +48,15 @@ pub enum ModelError {
     /// Deterministic execution was requested on a backend without it.
     #[error("the `{0}` backend has no deterministic mode")]
     NoDeterministicMode(&'static str),
+
+    /// The backend cannot run the requested activation precision.
+    #[error("the `{backend}` backend cannot run {activations} activations for quantized weights")]
+    UnsupportedActivations {
+        /// The backend.
+        backend: &'static str,
+        /// The precision asked for.
+        activations: webslm_ops::Activations,
+    },
 }
 
 /// Wraps a backend error.

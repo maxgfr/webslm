@@ -32,6 +32,7 @@ fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResu
     let loaded = load(&LoadRequest {
         dir: located.dir.clone(),
         format: args.quant,
+        activations: args.activations,
         context_length: args.ctx,
         adapter: adapter.clone(),
         device: args.device,

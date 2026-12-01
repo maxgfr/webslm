@@ -477,6 +477,91 @@ fn matmul_cases(host: &HostWeight, format: WeightFormat, k: usize) {
     }
 }
 
+/// With f32 activations, every format gives exactly what the same table
+/// gives on f32 weights holding the dequantized values (so deterministic
+/// tables are bit-identical to the scalar one, fused tables close to it),
+/// for decode, prefill, odd row counts and rows long enough to tile.
+#[test]
+fn f32_activation_matmul_is_the_f32_matmul_of_the_dequantized_weights() {
+    for (n, k) in [(37, 96), (13, 512), (5, 32)] {
+        let w = random(n * k, 8, 0.5);
+        for format in WeightFormat::ALL {
+            let host = HostWeight::from_f32(n, k, &w, format).unwrap();
+            let f32_host =
+                HostWeight::from_f32(n, k, &host.dequantize(), WeightFormat::F32).unwrap();
+            for m in [1, 2, 5] {
+                let x = activations(m * k, 21 + m as u64);
+                let what = format!("{format} k={k} m={m}");
+                let scalar = matmul_with(&scalar::KERNELS, Activations::F32, &x, m, &host);
+                for t in tables() {
+                    let got = matmul_with(t, Activations::F32, &x, m, &host);
+                    let on_f32 = matmul(t, &x, m, &f32_host);
+                    assert_eq!(bits(&got), bits(&on_f32), "{} {what} against f32", t.isa);
+                    check_f32(t, &what, &got, &scalar);
+                }
+            }
+        }
+    }
+}
+
+/// The `Q8_0` panel against f32 activations (weights dequantized in
+/// registers) is the same table's f32 panel on the dequantized weights, bit
+/// for bit, for every tile shape.
+#[test]
+fn q8_0_f32_panels_are_the_f32_panel_on_dequantized_weights() {
+    for t in tables() {
+        for nb in [1, 2, 3, 18] {
+            let k = nb * QK;
+            for rows in [1, 2, 3, 5] {
+                let w = q8_0_blocks(rows, nb, (nb * 13 + rows) as u64);
+                let deq: Vec<f32> = w
+                    .iter()
+                    .flat_map(|b| {
+                        let mut out = [0f32; QK];
+                        b.dequantize(&mut out);
+                        out
+                    })
+                    .collect();
+                for m in [1, 2, 3, 4, 7] {
+                    let x = activations(m * k, (k * 7 + m) as u64);
+                    let mut got = vec![f32::NAN; rows * m];
+                    let mut expected = vec![f32::NAN; rows * m];
+                    (t.q8_0_f32)(&w, &x, k, &mut got);
+                    (t.f32_panel)(&deq, &x, k, &mut expected);
+                    let what = format!("{} q8_0_f32 k={k} rows={rows} m={m}", t.isa);
+                    assert_eq!(bits(&got), bits(&expected), "{what}");
+                    let mut reference = vec![f32::NAN; rows * m];
+                    scalar::q8_0_f32_panel(&w, &x, k, &mut reference);
+                    check_f32(t, &what, &got, &reference);
+                }
+            }
+        }
+    }
+}
+
+/// The quantized default is unchanged by the new entry point, and f32
+/// activations change the result of quantized formats only.
+#[test]
+fn activations_only_change_block_quantized_formats() {
+    let (n, k, m) = (9, 64, 3);
+    let w = random(n * k, 9, 0.5);
+    let x = random(m * k, 10, 1.0);
+    for t in tables() {
+        for format in WeightFormat::ALL {
+            let host = HostWeight::from_f32(n, k, &w, format).unwrap();
+            let quantized = matmul_with(t, Activations::Quantized, &x, m, &host);
+            assert_eq!(bits(&quantized), bits(&matmul(t, &x, m, &host)));
+            let f32 = matmul_with(t, Activations::F32, &x, m, &host);
+            assert_eq!(
+                bits(&quantized) == bits(&f32),
+                !format.is_block_quantized(),
+                "{} {format}",
+                t.isa
+            );
+        }
+    }
+}
+
 #[test]
 fn sum_squares_is_exact_on_small_integers() {
     let x: Vec<f32> = (0..37).map(|i| i as f32 - 18.0).collect();
@@ -495,21 +580,24 @@ fn matmul_is_bit_identical_for_any_thread_count() {
     for t in tables() {
         for format in WeightFormat::ALL {
             let host = HostWeight::from_f32(n, k, &w, format).unwrap();
-            for m in [1, 2, 7] {
+            for (m, activations) in [1, 2, 7]
+                .into_iter()
+                .flat_map(|m| [(m, Activations::Quantized), (m, Activations::F32)])
+            {
                 let x = random(m * k, 11 + m as u64, 1.0);
                 let run = |threads: usize| {
                     let pool = rayon::ThreadPoolBuilder::new()
                         .num_threads(threads)
                         .build()
                         .unwrap();
-                    bits(&pool.install(|| matmul(t, &x, m, &host)))
+                    bits(&pool.install(|| matmul_with(t, activations, &x, m, &host)))
                 };
                 let single = run(1);
                 for threads in [2, 3, 8] {
                     assert_eq!(
                         run(threads),
                         single,
-                        "{} {format}, m = {m}, {threads} threads",
+                        "{} {format} ({activations} activations), m = {m}, {threads} threads",
                         t.isa
                     );
                 }

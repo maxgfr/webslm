@@ -64,7 +64,7 @@ webslm run Qwen/Qwen3-0.6B "Hi" --device cpu   # auto (default), gpu or cpu
 webslm bench Qwen/Qwen3-0.6B --quant q4 --threads 4   # prefill / decode tokens/s, one JSON line
 ```
 
-`run` streams the answer to stdout and prints the memory estimate, the device, load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults come from the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `q8` (default), `q4` (4-bit blocks of 16 values; `q4_0`, `q4_1` and `q4_k` select ggml's formats), `f32`, `f16` or `bf16`. Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_5` (and `qwen3_5_text`), `lfm2`, `lfm3`. `--no-think` turns off the thinking phase of the reasoning models (Qwen3 and LFM3 think by default, Qwen3.5 only when asked: `--template-arg enable_thinking=true`).
+`run` streams the answer to stdout and prints the memory estimate, the device, load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults come from the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `q8` (default), `q4` (4-bit blocks of 16 values; `q4_0`, `q4_1` and `q4_k` select ggml's formats), `f32`, `f16` or `bf16`. `--activations f32` keeps activations in f32 against quantized weights (see [f32 activations](#cpu-backend); `run`, `chat`, `serve` and `bench`). Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_5` (and `qwen3_5_text`), `lfm2`, `lfm3`. `--no-think` turns off the thinking phase of the reasoning models (Qwen3 and LFM3 think by default, Qwen3.5 only when asked: `--template-arg enable_thinking=true`).
 
 ### Devices and GPU memory
 
@@ -88,7 +88,7 @@ The CPU backend runs on as many threads as the machine allows: the available cor
 
 ```sh
 webslm serve HuggingFaceTB/SmolLM2-360M-Instruct Qwen/Qwen3-0.6B \
-  [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--quant q8] [--threads N] [--device auto] \
+  [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--quant q8] [--activations f32] [--threads N] [--device auto] \
   [--max-concurrent 4] [--ctx 4096] [--cors] [--adapter <repo|dir> [--adapter-scale 1]]
 ```
 
@@ -320,6 +320,15 @@ WebGPU reports errors after the call that caused them, and an allocation that do
 
 The CPU kernels come in one set per instruction set, chosen once at startup: NEON (with `dotprod`, and `i8mm` for prompt processing) and AVX2 (with AVX-VNNI or AVX-512 VNNI) natively, detected at run time; SIMD128 and relaxed SIMD in WebAssembly; a portable scalar set that defines the results. Quantized weights are multiplied against activations quantized once per matmul (14-bit for Q8, 8-bit for every 4-bit format: `q4`, `q4_0`, `q4_1`, `q4_k`) with exact integer dot products, so Q8 keeps the accuracy of f32 activations.
 
+**f32 activations for quantized weights.** `loadModel(..., { quant: "q8", activations: "f32" })` (`--activations f32` in the CLI, `LoadOptions::activations = Activations::F32` in Rust) keeps the activations in f32: the weight blocks are dequantized (`d · q` in f32, as ggml's reference does; for decode, Q8_0 blocks are dequantized in registers inside the f32 tiles) and multiplied with the f32 kernels, in the f32 evaluation order (fixed 16-lane order without fused multiply-adds in deterministic mode, so bit-identical across kernel sets and targets there too). On a checkpoint whose matrices already hold exact Q8_0 values (a Q8_0 model dequantized to f32 safetensors), `q8` then gives the logits of `quant: "f32"` bit for bit, with a quarter of the memory, where quantized activations move them by a few 1e-2 (SmolLM2-135M made Q8_0-exact, every prompt position of its golden cases: max |Δlogit| 0 against up to 4.3e-2 natively, 0 against 2.4e-2 in Node; golden test `smollm2_q8_f32_activations_match_f32`, `test/activations-wasm.test.ts`). The 4-bit formats accept it too. It costs speed on the CPU, mostly in decode:
+
+| SmolLM2-135M, 1 thread, Apple M5 | q8 | q8, f32 activations | f32 |
+| --- | --- | --- | --- |
+| native (NEON i8mm), prefill / decode tok/s | 487 / 298 | 299 / 93 | 303 / 121 |
+| Node, relaxed SIMD build, prefill / decode tok/s | 263 / 165 | 272 / 89 | 280 / 116 |
+
+WebGPU always multiplies dequantized weights by f32 activations, so the option changes nothing there (`ModelInfo.activations` reports `"f32"`; on Q8_0-exact SmolLM2 its `q8` logits equal its `f32` ones).
+
 The `webslm` package ships three WebAssembly builds and picks one at run time (`model.info().cpu` reports it):
 
 | build | needs | threads |
@@ -338,6 +347,8 @@ Requirements: Rust (the toolchain in `rust-toolchain.toml` is installed automati
 cargo install --locked wasm-bindgen-cli --version 0.2.128
 pnpm install && pnpm build:wasm && pnpm dev
 ```
+
+The `threads` build needs a pinned nightly toolchain with `rust-src` (installed on first use). Without it, build the single-threaded ones only: `cargo xtask build-wasm --release --flavours simd,relaxed`, then `pnpm --filter webslm build`, which writes a placeholder module for each flavour that was not built (`simd` is required), so the package compiles and Vite, webpack and Turbopack bundle it as usual. At run time the automatic choice skips a missing build (`threads`, then `relaxed`, then `simd`) and says so in `ModelInfo.cpu.flavourNote`; asking for it (`wasmFlavour: "threads"`) fails with `UNSUPPORTED_DEVICE`, naming the command that builds it. Packing or publishing the package (`prepack`) checks that all three builds are real and fails otherwise.
 
 Other commands:
 
@@ -365,7 +376,7 @@ The earlier development syntax, `--model <dir> --prompt <text> [--format q8]`, s
 
 ```sh
 cargo xtask test-wasm   # ops, CPU kernels and golden tests built for wasm32-wasip1 (SIMD128, relaxed SIMD), run under Node
-cargo xtask parity      # deterministic logits of SmolLM2 (f32, q8, q4): every native kernel set and wasm build, bit for bit
+cargo xtask parity      # deterministic logits of SmolLM2 (f32, q8, q8 with f32 activations, q4): every native kernel set and wasm build, bit for bit
 cargo xtask bench       # prefill and decode tokens/s natively (1 and 4 threads) and in wasm under Node
 WEBSLM_CPU_KERNELS=scalar cargo test --release -p webslm-models --test golden   # force a kernel set natively
 ```
