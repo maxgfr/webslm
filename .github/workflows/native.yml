@@ -28,6 +28,15 @@ on:
         description: Git ref to build
         required: false
         type: string
+  # Every platform builds on pull requests that touch the addon, so a
+  # release never discovers a broken platform.
+  pull_request:
+    paths:
+      - crates/webslm-node/**
+      - crates/webslm-native/**
+      - crates/webslm-bindings/**
+      - .github/workflows/native.yml
+      - Cargo.lock
 
 permissions:
   contents: read
