@@ -277,7 +277,26 @@ pub struct State<B: Backend> {
     model_version: Arc<AtomicU64>,
     /// Positions run through the network since the state was created.
     computed: usize,
+    /// Copies of the layers that cannot rewind, at earlier positions,
+    /// shortest first (see [`TextModel::checkpoint_state`]).
+    checkpoints: Vec<StateCheckpoint<B>>,
 }
+
+/// The layers of a [`State`] that cannot rewind (convolution histories,
+/// Gated DeltaNet states, sliding-window ring buffers), copied at one
+/// position, so that the state can go back there without recomputing the
+/// sequence from its start.
+struct StateCheckpoint<B: Backend> {
+    /// Positions in the state when the copy was taken.
+    len: usize,
+    /// One entry per layer, `None` for layers that rewind on their own
+    /// (full attention).
+    layers: Vec<Option<LayerState<B>>>,
+}
+
+/// Most checkpoints a state keeps (the latest ones): two per chat turn
+/// (end of the history, end of the prompt) for the last two turns.
+pub const MAX_CHECKPOINTS: usize = 4;
 
 impl<B: Backend> State<B> {
     /// Whether the model's weights changed (an adapter was applied or
@@ -316,6 +335,15 @@ impl<B: Backend> State<B> {
     /// Carries a computation count over to a restored copy.
     pub(crate) fn set_computed(&mut self, computed: usize) {
         self.computed = computed;
+    }
+
+    /// Positions of the checkpoints held (see
+    /// [`TextModel::checkpoint_state`]), shortest first.
+    pub fn checkpoints(&self) -> Vec<usize> {
+        if self.is_stale() {
+            return Vec::new();
+        }
+        self.checkpoints.iter().map(|c| c.len).collect()
     }
 }
 
@@ -598,6 +626,7 @@ impl<B: Backend> TextModel<B> {
             version: self.weights_version.load(Ordering::Acquire),
             model_version: Arc::clone(&self.weights_version),
             computed: 0,
+            checkpoints: Vec::new(),
         })
     }
 
@@ -613,40 +642,10 @@ impl<B: Backend> TextModel<B> {
                 "the model's weights changed (adapter) since this state was computed; reset it instead of copying it".to_owned(),
             ));
         }
-        let unsupported = || {
-            ModelError::State(format!(
-                "the {} backend cannot copy sequence states",
-                self.backend.name()
-            ))
-        };
         let layers = state
             .layers
             .iter()
-            .map(|layer| match layer {
-                LayerState::Attention(cache) => self
-                    .backend
-                    .kv_copy(cache)
-                    .ok_or_else(unsupported)?
-                    .map(LayerState::Attention)
-                    .map_err(backend),
-                LayerState::Conv(conv) => self
-                    .backend
-                    .conv_copy(conv)
-                    .ok_or_else(unsupported)?
-                    .map(LayerState::Conv)
-                    .map_err(backend),
-                // The recurrent state is never modified in place (see
-                // `Backend::gated_delta_net`): the copy shares it.
-                LayerState::DeltaNet { conv, state } => self
-                    .backend
-                    .conv_copy(conv)
-                    .ok_or_else(unsupported)?
-                    .map(|conv| LayerState::DeltaNet {
-                        conv,
-                        state: state.clone(),
-                    })
-                    .map_err(backend),
-            })
+            .map(|layer| self.copy_layer(layer))
             .collect::<Result<_>>()?;
         Ok(State {
             layers,
@@ -655,7 +654,110 @@ impl<B: Backend> TextModel<B> {
             computed: state.computed,
             version: state.version,
             model_version: Arc::clone(&state.model_version),
+            checkpoints: Vec::new(),
         })
+    }
+
+    /// An independent copy of one layer's state.
+    fn copy_layer(&self, layer: &LayerState<B>) -> Result<LayerState<B>> {
+        let unsupported = || {
+            ModelError::State(format!(
+                "the {} backend cannot copy sequence states",
+                self.backend.name()
+            ))
+        };
+        match layer {
+            LayerState::Attention(cache) => self
+                .backend
+                .kv_copy(cache)
+                .ok_or_else(unsupported)?
+                .map(LayerState::Attention)
+                .map_err(backend),
+            LayerState::Conv(conv) => self
+                .backend
+                .conv_copy(conv)
+                .ok_or_else(unsupported)?
+                .map(LayerState::Conv)
+                .map_err(backend),
+            // The recurrent state is never modified in place (see
+            // `Backend::gated_delta_net`): the copy shares it.
+            LayerState::DeltaNet { conv, state } => self
+                .backend
+                .conv_copy(conv)
+                .ok_or_else(unsupported)?
+                .map(|conv| LayerState::DeltaNet {
+                    conv,
+                    state: state.clone(),
+                })
+                .map_err(backend),
+        }
+    }
+
+    /// Saves the layers of `state` that cannot rewind (see
+    /// [`TextModel::has_recurrent_state`]) at its current length, so that a
+    /// later [`TextModel::truncate_state`] to this length or beyond resumes
+    /// from here instead of recomputing the sequence from its start (a chat
+    /// whose next prompt differs from the cache after the history, as when
+    /// a template drops the reasoning of earlier answers). Only the last
+    /// [`MAX_CHECKPOINTS`] are kept. Costs a copy of those layers (no copy
+    /// of the full-attention caches). Returns `false`, keeping nothing, for
+    /// models that can rewind, for an empty or stale state, and on backends
+    /// that cannot copy states.
+    pub fn checkpoint_state(&self, state: &mut State<B>) -> bool {
+        if !self.has_recurrent_state() || state.is_stale() || state.is_empty() {
+            return false;
+        }
+        let len = state.len();
+        if state.checkpoints.last().is_some_and(|c| c.len == len) {
+            return true;
+        }
+        let layers: Result<Vec<_>> = self
+            .layers
+            .iter()
+            .zip(&state.layers)
+            .map(|(layer, layer_state)| {
+                if layer.mixer.is_recurrent() {
+                    self.copy_layer(layer_state).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect();
+        let Ok(layers) = layers else {
+            return false;
+        };
+        state.checkpoints.retain(|c| c.len < len);
+        state.checkpoints.push(StateCheckpoint { len, layers });
+        if state.checkpoints.len() > MAX_CHECKPOINTS {
+            state.checkpoints.remove(0);
+        }
+        true
+    }
+
+    /// Puts `state` back at `checkpoint`: restores its layers that cannot
+    /// rewind and rewinds the others. `false` (and the state unchanged)
+    /// when a copy fails.
+    fn restore_checkpoint(&self, state: &mut State<B>, checkpoint: &StateCheckpoint<B>) -> bool {
+        let mut restored = Vec::with_capacity(checkpoint.layers.len());
+        for saved in &checkpoint.layers {
+            match saved.as_ref().map(|layer| self.copy_layer(layer)) {
+                Some(Ok(layer)) => restored.push(Some(layer)),
+                Some(Err(_)) => return false,
+                None => restored.push(None),
+            }
+        }
+        for (layer, saved) in state.layers.iter_mut().zip(restored) {
+            match (layer, saved) {
+                (layer, Some(saved)) => *layer = saved,
+                (LayerState::Attention(cache), None) => {
+                    self.backend.kv_truncate(cache, checkpoint.len);
+                }
+                // Layers without a copy are full-attention ones.
+                (_, None) => {}
+            }
+        }
+        state.tokens.truncate(checkpoint.len);
+        true
     }
 
     /// Clears a state so it can start a new sequence.
@@ -671,6 +773,7 @@ impl<B: Backend> TextModel<B> {
             }
         }
         state.tokens.clear();
+        state.checkpoints.clear();
         state.version = self.weights_version.load(Ordering::Acquire);
     }
 
@@ -679,9 +782,11 @@ impl<B: Backend> TextModel<B> {
     /// Attention caches simply forget the later positions. States that
     /// cannot be rewound (see [`TextModel::has_recurrent_state`]: a
     /// convolution history or a DeltaNet state only reflects the latest
-    /// position, a ring buffer has dropped old ones) are recomputed: the
-    /// state is reset and the first `len` tokens run again, a prefill of
-    /// `len` tokens without logits. Returns `false` when that recomputation
+    /// position, a ring buffer has dropped old ones) are recomputed: from
+    /// the latest checkpoint at or before `len`
+    /// ([`TextModel::checkpoint_state`]), else from the start (the state is
+    /// reset and the first `len` tokens run again, a prefill of `len`
+    /// tokens without logits). Returns `false` when that recomputation
     /// fails (the state is then empty).
     pub fn truncate_state(&self, state: &mut State<B>, len: usize) -> bool {
         if state.is_stale() {
@@ -693,15 +798,30 @@ impl<B: Backend> TextModel<B> {
         }
         if self.has_recurrent_state() {
             let tokens = state.tokens[..len].to_vec();
-            self.reset_state(state);
-            if tokens.is_empty() {
+            state.checkpoints.retain(|c| c.len <= len);
+            let mut start = 0;
+            if let Some(checkpoint) = state.checkpoints.pop() {
+                if self.restore_checkpoint(state, &checkpoint) {
+                    start = checkpoint.len;
+                    // Kept: it still describes the first `start` positions.
+                    state.checkpoints.push(checkpoint);
+                } else {
+                    state.checkpoints.clear();
+                }
+            }
+            if start == 0 {
+                self.reset_state(state);
+            }
+            if tokens.len() == start {
                 return true;
             }
             let options = ForwardOptions {
                 logits: Logits::None,
                 hidden_states: Vec::new(),
             };
-            return self.forward_tensors(state, &tokens, 0, &options).is_ok();
+            return self
+                .forward_tensors(state, &tokens[start..], start, &options)
+                .is_ok();
         }
         for layer in &mut state.layers {
             if let LayerState::Attention(cache) = layer {

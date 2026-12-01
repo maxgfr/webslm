@@ -178,6 +178,14 @@ export interface LoadModelOptions {
    */
   readonly cacheDir?: string;
   /**
+   * Keep the converted (Q8_0 or 4-bit) weights of a hub model in the cache
+   * (OPFS in browsers, the cache directory in Node), so that the next load
+   * reads them instead of converting the checkpoint again; `info().weightCache`
+   * reports what the load did. Default `true`; `WEBSLM_QUANT_CACHE=0` turns
+   * it off in Node, as for the command-line tool.
+   */
+  readonly weightCache?: boolean;
+  /**
    * Run on CPU kernels whose results are bit-identical in every WebAssembly
    * build and natively (the `webslm` CLI and the Rust crates), at some cost
    * in speed for `f32`, `f16` and `bf16` weights. Same weights and prompt,
@@ -223,11 +231,16 @@ export interface ChatMessage {
   readonly content: string;
 }
 
-/** Options of a generation. Unset sampling options come from the checkpoint's `generation_config.json`. */
+/**
+ * Options of a generation. Unset sampling options come from the model card's
+ * recommendation for the curated models (`CURATED_MODELS`, see
+ * `recommendedSampling`), else from the checkpoint's `generation_config.json`
+ * (greedy decoding when it does not ask for sampling).
+ */
 export interface GenerateOptions {
   /** Largest number of new tokens (default 512). */
   readonly maxTokens?: number;
-  /** `0` is greedy decoding. */
+  /** `0` is greedy decoding (and turns the recommended sampling off). */
   readonly temperature?: number;
   readonly topK?: number;
   readonly topP?: number;
@@ -405,6 +418,20 @@ export interface GenerationConfig {
   readonly repetitionPenalty?: number;
 }
 
+/** What a load did with the converted-weight cache. */
+export interface WeightCacheInfo {
+  /**
+   * `"hit"`: the converted weights were read from the cache instead of
+   * converting the checkpoint; `"written"`: they were converted and stored
+   * for the next load; `"failed"`: storing them failed (nothing is kept);
+   * `"off"`: not used (turned off, a float format such as `"f32"`, a source
+   * other than the hub, or storage that cannot hold it).
+   */
+  readonly status: "hit" | "written" | "failed" | "off";
+  /** Bytes read from the cache, or stored in it. */
+  readonly bytes: number;
+}
+
 /** Description of a loaded model. */
 export interface ModelInfo {
   /** Hub repository id, when loaded from the hub. */
@@ -445,6 +472,8 @@ export interface ModelInfo {
   readonly files: readonly LoadedFile[];
   /** Whether every file came from the local cache (no download). */
   readonly fromCache: boolean;
+  /** What the load did with the converted-weight cache ({@link LoadModelOptions.weightCache}). */
+  readonly weightCache: WeightCacheInfo;
   /** Milliseconds spent downloading and loading. */
   readonly loadTimeMs: number;
 }

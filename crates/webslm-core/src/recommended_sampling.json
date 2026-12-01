@@ -1,0 +1,38 @@
+{
+  "sets": {
+    "smollm2": {
+      "answer": { "temperature": 0.2, "topP": 0.9 }
+    },
+    "lfm2": {
+      "answer": { "temperature": 0.1, "topK": 50, "repetitionPenalty": 1.05 }
+    },
+    "lfm3": {
+      "thinksByDefault": true,
+      "answer": { "temperature": 0.1, "topK": 50, "repetitionPenalty": 1.1 }
+    },
+    "qwen3": {
+      "thinksByDefault": true,
+      "answer": { "temperature": 0.7, "topK": 20, "topP": 0.8, "minP": 0 },
+      "thinking": { "temperature": 0.6, "topK": 20, "topP": 0.95, "minP": 0 }
+    },
+    "qwen3_5": {
+      "answer": { "temperature": 0.7, "topK": 20, "topP": 0.8, "minP": 0, "presencePenalty": 1.5 },
+      "thinking": { "temperature": 0.6, "topK": 20, "topP": 0.95, "minP": 0, "presencePenalty": 1.5 }
+    }
+  },
+  "repos": {
+    "HuggingFaceTB/SmolLM2-135M-Instruct": "smollm2",
+    "HuggingFaceTB/SmolLM2-360M-Instruct": "smollm2",
+    "LiquidAI/LFM2.5-350M": "lfm2",
+    "Qwen/Qwen3-0.6B": "qwen3",
+    "Qwen/Qwen3.5-0.8B": "qwen3_5",
+    "LiquidAI/LFM3-1.7B": "lfm3"
+  },
+  "modelTypes": {
+    "lfm2": "lfm2",
+    "lfm3": "lfm3",
+    "qwen3": "qwen3",
+    "qwen3_5": "qwen3_5",
+    "qwen3_5_text": "qwen3_5"
+  }
+}

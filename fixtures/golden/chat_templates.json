@@ -1,0 +1,743 @@
+{
+ "models": {
+  "smollm2": {
+   "dir": "HuggingFaceTB__SmolLM2-135M-Instruct",
+   "cases": [
+    {
+     "conversation": "name",
+     "messages": 4,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n<|im_start|>user\nWhat is my name, and where do I live?<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [1, 9690, 198, 2683, 359, 253, 5356, 11173, 30, 19842, 13099, 30, 2, 198, 1, 4093, 198, 5965, 1462, 314, 27699, 284, 339, 2330, 281, 42944, 30, 2, 198, 1, 520, 9531, 198, 62, 569, 288, 2220, 346, 28, 27699, 17, 42944, 314, 253, 3953, 2240, 30, 2, 198, 1, 4093, 198, 1780, 314, 957, 1462, 28, 284, 837, 536, 339, 2330, 47, 2, 198, 1, 520, 9531, 198]
+    },
+    {
+     "conversation": "name",
+     "messages": 3,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n",
+     "ids": [1, 9690, 198, 2683, 359, 253, 5356, 11173, 30, 19842, 13099, 30, 2, 198, 1, 4093, 198, 5965, 1462, 314, 27699, 284, 339, 2330, 281, 42944, 30, 2, 198, 1, 520, 9531, 198, 62, 569, 288, 2220, 346, 28, 27699, 17, 42944, 314, 253, 3953, 2240, 30, 2, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 5,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n<think>\n12 times 3 is 36.\n</think>\n\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n<|im_start|>user\nAnd divide it by 8?<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 198, 1780, 314, 216, 33, 34, 1711, 216, 35, 47, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 33, 34, 1711, 216, 35, 314, 216, 35, 38, 30, 198, 9617, 17400, 46, 1116, 33, 34, 15493, 216, 35, 446, 216, 35, 38, 30, 2, 198, 1, 4093, 198, 2696, 803, 216, 36, 288, 338, 30, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 35, 38, 8055, 216, 36, 314, 216, 36, 32, 30, 198, 9617, 17400, 46, 1116, 35, 38, 1232, 216, 36, 446, 216, 36, 32, 30, 2, 198, 1, 4093, 198, 3528, 10335, 357, 411, 216, 40, 47, 2, 198, 1, 520, 9531, 198],
+     "transformers_ids": [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 198, 1780, 314, 216, 33, 34, 1711, 216, 35, 47, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 33, 34, 1711, 216, 35, 314, 216, 35, 38, 30, 198, 9617, 17400, 46, 198, 198, 33, 34, 15493, 216, 35, 446, 216, 35, 38, 30, 2, 198, 1, 4093, 198, 2696, 803, 216, 36, 288, 338, 30, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 35, 38, 8055, 216, 36, 314, 216, 36, 32, 30, 198, 9617, 17400, 46, 198, 198, 35, 38, 1232, 216, 36, 446, 216, 36, 32, 30, 2, 198, 1, 4093, 198, 3528, 10335, 357, 411, 216, 40, 47, 2, 198, 1, 520, 9531, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 4,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n<think>\n12 times 3 is 36.\n</think>\n\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n",
+     "ids": [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 198, 1780, 314, 216, 33, 34, 1711, 216, 35, 47, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 33, 34, 1711, 216, 35, 314, 216, 35, 38, 30, 198, 9617, 17400, 46, 1116, 33, 34, 15493, 216, 35, 446, 216, 35, 38, 30, 2, 198, 1, 4093, 198, 2696, 803, 216, 36, 288, 338, 30, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 35, 38, 8055, 216, 36, 314, 216, 36, 32, 30, 198, 9617, 17400, 46, 1116, 35, 38, 1232, 216, 36, 446, 216, 36, 32, 30, 2, 198],
+     "transformers_ids": [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 198, 1780, 314, 216, 33, 34, 1711, 216, 35, 47, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 33, 34, 1711, 216, 35, 314, 216, 35, 38, 30, 198, 9617, 17400, 46, 198, 198, 33, 34, 15493, 216, 35, 446, 216, 35, 38, 30, 2, 198, 1, 4093, 198, 2696, 803, 216, 36, 288, 338, 30, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 35, 38, 8055, 216, 36, 314, 216, 36, 32, 30, 198, 9617, 17400, 46, 198, 198, 35, 38, 1232, 216, 36, 446, 216, 36, 32, 30, 2, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 3,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\nRed\nBlue\n\n<|im_end|>\n<|im_start|>user\nCafé? 日本語 🙂<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 3805, 5516, 827, 14797, 28, 582, 567, 1761, 30, 198, 2, 198, 1, 520, 9531, 198, 12869, 198, 23390, 1116, 2, 198, 1, 4093, 198, 51, 1939, 2756, 47, 17097, 241, 115, 40993, 179, 120, 248, 47526, 2, 198, 1, 520, 9531, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 2,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\nRed\nBlue\n\n<|im_end|>\n",
+     "ids": [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 3805, 5516, 827, 14797, 28, 582, 567, 1761, 30, 198, 2, 198, 1, 520, 9531, 198, 12869, 198, 23390, 1116, 2, 198]
+    }
+   ]
+  },
+  "smollm2_360m": {
+   "dir": "HuggingFaceTB__SmolLM2-360M-Instruct",
+   "cases": [
+    {
+     "conversation": "name",
+     "messages": 4,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n<|im_start|>user\nWhat is my name, and where do I live?<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [1, 9690, 198, 2683, 359, 253, 5356, 11173, 30, 19842, 13099, 30, 2, 198, 1, 4093, 198, 5965, 1462, 314, 27699, 284, 339, 2330, 281, 42944, 30, 2, 198, 1, 520, 9531, 198, 62, 569, 288, 2220, 346, 28, 27699, 17, 42944, 314, 253, 3953, 2240, 30, 2, 198, 1, 4093, 198, 1780, 314, 957, 1462, 28, 284, 837, 536, 339, 2330, 47, 2, 198, 1, 520, 9531, 198]
+    },
+    {
+     "conversation": "name",
+     "messages": 3,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n",
+     "ids": [1, 9690, 198, 2683, 359, 253, 5356, 11173, 30, 19842, 13099, 30, 2, 198, 1, 4093, 198, 5965, 1462, 314, 27699, 284, 339, 2330, 281, 42944, 30, 2, 198, 1, 520, 9531, 198, 62, 569, 288, 2220, 346, 28, 27699, 17, 42944, 314, 253, 3953, 2240, 30, 2, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 5,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n<think>\n12 times 3 is 36.\n</think>\n\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n<|im_start|>user\nAnd divide it by 8?<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 198, 1780, 314, 216, 33, 34, 1711, 216, 35, 47, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 33, 34, 1711, 216, 35, 314, 216, 35, 38, 30, 198, 9617, 17400, 46, 1116, 33, 34, 15493, 216, 35, 446, 216, 35, 38, 30, 2, 198, 1, 4093, 198, 2696, 803, 216, 36, 288, 338, 30, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 35, 38, 8055, 216, 36, 314, 216, 36, 32, 30, 198, 9617, 17400, 46, 1116, 35, 38, 1232, 216, 36, 446, 216, 36, 32, 30, 2, 198, 1, 4093, 198, 3528, 10335, 357, 411, 216, 40, 47, 2, 198, 1, 520, 9531, 198],
+     "transformers_ids": [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 198, 1780, 314, 216, 33, 34, 1711, 216, 35, 47, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 33, 34, 1711, 216, 35, 314, 216, 35, 38, 30, 198, 9617, 17400, 46, 198, 198, 33, 34, 15493, 216, 35, 446, 216, 35, 38, 30, 2, 198, 1, 4093, 198, 2696, 803, 216, 36, 288, 338, 30, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 35, 38, 8055, 216, 36, 314, 216, 36, 32, 30, 198, 9617, 17400, 46, 198, 198, 35, 38, 1232, 216, 36, 446, 216, 36, 32, 30, 2, 198, 1, 4093, 198, 3528, 10335, 357, 411, 216, 40, 47, 2, 198, 1, 520, 9531, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 4,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n<think>\n12 times 3 is 36.\n</think>\n\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n",
+     "ids": [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 198, 1780, 314, 216, 33, 34, 1711, 216, 35, 47, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 33, 34, 1711, 216, 35, 314, 216, 35, 38, 30, 198, 9617, 17400, 46, 1116, 33, 34, 15493, 216, 35, 446, 216, 35, 38, 30, 2, 198, 1, 4093, 198, 2696, 803, 216, 36, 288, 338, 30, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 35, 38, 8055, 216, 36, 314, 216, 36, 32, 30, 198, 9617, 17400, 46, 1116, 35, 38, 1232, 216, 36, 446, 216, 36, 32, 30, 2, 198],
+     "transformers_ids": [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 198, 1780, 314, 216, 33, 34, 1711, 216, 35, 47, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 33, 34, 1711, 216, 35, 314, 216, 35, 38, 30, 198, 9617, 17400, 46, 198, 198, 33, 34, 15493, 216, 35, 446, 216, 35, 38, 30, 2, 198, 1, 4093, 198, 2696, 803, 216, 36, 288, 338, 30, 2, 198, 1, 520, 9531, 198, 44, 17400, 46, 198, 35, 38, 8055, 216, 36, 314, 216, 36, 32, 30, 198, 9617, 17400, 46, 198, 198, 35, 38, 1232, 216, 36, 446, 216, 36, 32, 30, 2, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 3,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\nRed\nBlue\n\n<|im_end|>\n<|im_start|>user\nCafé? 日本語 🙂<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 3805, 5516, 827, 14797, 28, 582, 567, 1761, 30, 198, 2, 198, 1, 520, 9531, 198, 12869, 198, 23390, 1116, 2, 198, 1, 4093, 198, 51, 1939, 2756, 47, 17097, 241, 115, 40993, 179, 120, 248, 47526, 2, 198, 1, 520, 9531, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 2,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\nRed\nBlue\n\n<|im_end|>\n",
+     "ids": [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 3805, 5516, 827, 14797, 28, 582, 567, 1761, 30, 198, 2, 198, 1, 520, 9531, 198, 12869, 198, 23390, 1116, 2, 198]
+    }
+   ]
+  },
+  "lfm2": {
+   "dir": "LiquidAI__LFM2.5-350M",
+   "cases": [
+    {
+     "conversation": "name",
+     "messages": 4,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|startoftext|><|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n<|im_start|>user\nWhat is my name, and where do I live?<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [1, 6, 24131, 708, 4083, 938, 768, 11538, 16701, 523, 42275, 21923, 523, 7, 708, 6, 6423, 708, 8570, 2154, 856, 26118, 810, 859, 4238, 797, 20922, 4017, 523, 7, 708, 6, 64015, 708, 555, 1139, 811, 4159, 1010, 521, 26118, 510, 20922, 4017, 856, 768, 8654, 3771, 523, 7, 708, 6, 6423, 708, 3493, 856, 1727, 2154, 521, 810, 1695, 1112, 859, 4238, 540, 7, 708, 6, 64015, 708]
+    },
+    {
+     "conversation": "name",
+     "messages": 3,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|startoftext|><|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n",
+     "ids": [1, 6, 24131, 708, 4083, 938, 768, 11538, 16701, 523, 42275, 21923, 523, 7, 708, 6, 6423, 708, 8570, 2154, 856, 26118, 810, 859, 4238, 797, 20922, 4017, 523, 7, 708, 6, 64015, 708, 555, 1139, 811, 4159, 1010, 521, 26118, 510, 20922, 4017, 856, 768, 8654, 3771, 523, 7, 708]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 5,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|startoftext|><|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n<|im_start|>user\nAnd divide it by 8?<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [1, 6, 6423, 708, 3493, 856, 730, 1374, 3217, 730, 528, 540, 7, 708, 6, 64015, 708, 1374, 13469, 730, 528, 1051, 730, 3024, 523, 7, 708, 6, 6423, 708, 8676, 1614, 730, 529, 811, 896, 523, 7, 708, 6, 64015, 708, 64400, 708, 3024, 2729, 730, 529, 856, 730, 2108, 819, 64401, 509, 3024, 2011, 730, 529, 1051, 730, 2108, 523, 7, 708, 6, 6423, 708, 4483, 20791, 936, 968, 730, 533, 540, 7, 708, 6, 64015, 708]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 4,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|startoftext|><|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n",
+     "ids": [1, 6, 6423, 708, 3493, 856, 730, 1374, 3217, 730, 528, 540, 7, 708, 6, 64015, 708, 1374, 13469, 730, 528, 1051, 730, 3024, 523, 7, 708, 6, 6423, 708, 8676, 1614, 730, 529, 811, 896, 523, 7, 708, 6, 64015, 708, 64400, 708, 3024, 2729, 730, 529, 856, 730, 2108, 819, 64401, 509, 3024, 2011, 730, 529, 1051, 730, 2108, 523, 7, 708]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 3,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|startoftext|><|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\nRed\nBlue\n\n<|im_end|>\n<|im_start|>user\nCafé? 日本語 🙂<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [1, 6, 6423, 708, 730, 6659, 1547, 26489, 521, 1235, 1094, 2717, 819, 7, 708, 6, 64015, 708, 16185, 708, 31466, 509, 7, 708, 6, 6423, 708, 544, 2305, 860, 540, 37555, 13174, 57655, 7, 708, 6, 64015, 708]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 2,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|startoftext|><|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\nRed\nBlue\n\n<|im_end|>\n",
+     "ids": [1, 6, 6423, 708, 730, 6659, 1547, 26489, 521, 1235, 1094, 2717, 819, 7, 708, 6, 64015, 708, 16185, 708, 31466, 509, 7, 708]
+    }
+   ]
+  },
+  "qwen3": {
+   "dir": "Qwen__Qwen3-0.6B",
+   "cases": [
+    {
+     "conversation": "name",
+     "messages": 4,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n<|im_start|>user\nWhat is my name, and where do I live?<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 21806, 26753, 13, 151645, 198, 151644, 872, 198, 5050, 829, 374, 32138, 323, 358, 3887, 304, 80701, 13, 151645, 198, 151644, 77091, 198, 44978, 311, 3367, 498, 11, 32138, 0, 80701, 374, 264, 6233, 3283, 13, 151645, 198, 151644, 872, 198, 3838, 374, 847, 829, 11, 323, 1380, 653, 358, 3887, 30, 151645, 198, 151644, 77091, 198]
+    },
+    {
+     "conversation": "name",
+     "messages": 3,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n",
+     "ids": [151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 21806, 26753, 13, 151645, 198, 151644, 872, 198, 5050, 829, 374, 32138, 323, 358, 3887, 304, 80701, 13, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271, 44978, 311, 3367, 498, 11, 32138, 0, 80701, 374, 264, 6233, 3283, 13, 151645, 198]
+    },
+    {
+     "conversation": "name",
+     "messages": 4,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n<|im_start|>user\nWhat is my name, and where do I live?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+     "ids": [151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 21806, 26753, 13, 151645, 198, 151644, 872, 198, 5050, 829, 374, 32138, 323, 358, 3887, 304, 80701, 13, 151645, 198, 151644, 77091, 198, 44978, 311, 3367, 498, 11, 32138, 0, 80701, 374, 264, 6233, 3283, 13, 151645, 198, 151644, 872, 198, 3838, 374, 847, 829, 11, 323, 1380, 653, 358, 3887, 30, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271]
+    },
+    {
+     "conversation": "name",
+     "messages": 3,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n",
+     "ids": [151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 21806, 26753, 13, 151645, 198, 151644, 872, 198, 5050, 829, 374, 32138, 323, 358, 3887, 304, 80701, 13, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271, 44978, 311, 3367, 498, 11, 32138, 0, 80701, 374, 264, 6233, 3283, 13, 151645, 198]
+    },
+    {
+     "conversation": "name",
+     "messages": 4,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n<|im_start|>user\nWhat is my name, and where do I live?<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 21806, 26753, 13, 151645, 198, 151644, 872, 198, 5050, 829, 374, 32138, 323, 358, 3887, 304, 80701, 13, 151645, 198, 151644, 77091, 198, 44978, 311, 3367, 498, 11, 32138, 0, 80701, 374, 264, 6233, 3283, 13, 151645, 198, 151644, 872, 198, 3838, 374, 847, 829, 11, 323, 1380, 653, 358, 3887, 30, 151645, 198, 151644, 77091, 198]
+    },
+    {
+     "conversation": "name",
+     "messages": 3,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n",
+     "ids": [151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 21806, 26753, 13, 151645, 198, 151644, 872, 198, 5050, 829, 374, 32138, 323, 358, 3887, 304, 80701, 13, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271, 44978, 311, 3367, 498, 11, 32138, 0, 80701, 374, 264, 6233, 3283, 13, 151645, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 5,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n36 + 4 = 40.<|im_end|>\n<|im_start|>user\nAnd divide it by 8?<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [151644, 872, 198, 3838, 374, 220, 16, 17, 3039, 220, 18, 30, 151645, 198, 151644, 77091, 198, 16, 17, 24768, 220, 18, 284, 220, 18, 21, 13, 151645, 198, 151644, 872, 198, 7039, 912, 220, 19, 311, 429, 13, 151645, 198, 151644, 77091, 198, 18, 21, 488, 220, 19, 284, 220, 19, 15, 13, 151645, 198, 151644, 872, 198, 3036, 21749, 432, 553, 220, 23, 30, 151645, 198, 151644, 77091, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 4,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n",
+     "ids": [151644, 872, 198, 3838, 374, 220, 16, 17, 3039, 220, 18, 30, 151645, 198, 151644, 77091, 198, 16, 17, 24768, 220, 18, 284, 220, 18, 21, 13, 151645, 198, 151644, 872, 198, 7039, 912, 220, 19, 311, 429, 13, 151645, 198, 151644, 77091, 198, 151667, 198, 18, 21, 5519, 220, 19, 374, 220, 19, 15, 624, 151668, 271, 18, 21, 488, 220, 19, 284, 220, 19, 15, 13, 151645, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 5,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n36 + 4 = 40.<|im_end|>\n<|im_start|>user\nAnd divide it by 8?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+     "ids": [151644, 872, 198, 3838, 374, 220, 16, 17, 3039, 220, 18, 30, 151645, 198, 151644, 77091, 198, 16, 17, 24768, 220, 18, 284, 220, 18, 21, 13, 151645, 198, 151644, 872, 198, 7039, 912, 220, 19, 311, 429, 13, 151645, 198, 151644, 77091, 198, 18, 21, 488, 220, 19, 284, 220, 19, 15, 13, 151645, 198, 151644, 872, 198, 3036, 21749, 432, 553, 220, 23, 30, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 4,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n",
+     "ids": [151644, 872, 198, 3838, 374, 220, 16, 17, 3039, 220, 18, 30, 151645, 198, 151644, 77091, 198, 16, 17, 24768, 220, 18, 284, 220, 18, 21, 13, 151645, 198, 151644, 872, 198, 7039, 912, 220, 19, 311, 429, 13, 151645, 198, 151644, 77091, 198, 151667, 198, 18, 21, 5519, 220, 19, 374, 220, 19, 15, 624, 151668, 271, 18, 21, 488, 220, 19, 284, 220, 19, 15, 13, 151645, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 5,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n36 + 4 = 40.<|im_end|>\n<|im_start|>user\nAnd divide it by 8?<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [151644, 872, 198, 3838, 374, 220, 16, 17, 3039, 220, 18, 30, 151645, 198, 151644, 77091, 198, 16, 17, 24768, 220, 18, 284, 220, 18, 21, 13, 151645, 198, 151644, 872, 198, 7039, 912, 220, 19, 311, 429, 13, 151645, 198, 151644, 77091, 198, 18, 21, 488, 220, 19, 284, 220, 19, 15, 13, 151645, 198, 151644, 872, 198, 3036, 21749, 432, 553, 220, 23, 30, 151645, 198, 151644, 77091, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 4,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n",
+     "ids": [151644, 872, 198, 3838, 374, 220, 16, 17, 3039, 220, 18, 30, 151645, 198, 151644, 77091, 198, 16, 17, 24768, 220, 18, 284, 220, 18, 21, 13, 151645, 198, 151644, 872, 198, 7039, 912, 220, 19, 311, 429, 13, 151645, 198, 151644, 77091, 198, 151667, 198, 18, 21, 5519, 220, 19, 374, 220, 19, 15, 624, 151668, 271, 18, 21, 488, 220, 19, 284, 220, 19, 15, 13, 151645, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 3,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\nRed\nBlue\n\n<|im_end|>\n<|im_start|>user\nCafé? 日本語 🙂<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [151644, 872, 198, 220, 1759, 1378, 26138, 11, 825, 817, 1555, 624, 151645, 198, 151644, 77091, 198, 6033, 198, 10331, 271, 151645, 198, 151644, 872, 198, 34, 2577, 963, 30, 75402, 21894, 102819, 27484, 151645, 198, 151644, 77091, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 2,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nRed\nBlue\n\n<|im_end|>\n",
+     "ids": [151644, 872, 198, 220, 1759, 1378, 26138, 11, 825, 817, 1555, 624, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271, 6033, 198, 10331, 271, 151645, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 3,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\nRed\nBlue\n\n<|im_end|>\n<|im_start|>user\nCafé? 日本語 🙂<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+     "ids": [151644, 872, 198, 220, 1759, 1378, 26138, 11, 825, 817, 1555, 624, 151645, 198, 151644, 77091, 198, 6033, 198, 10331, 271, 151645, 198, 151644, 872, 198, 34, 2577, 963, 30, 75402, 21894, 102819, 27484, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 2,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nRed\nBlue\n\n<|im_end|>\n",
+     "ids": [151644, 872, 198, 220, 1759, 1378, 26138, 11, 825, 817, 1555, 624, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271, 6033, 198, 10331, 271, 151645, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 3,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\nRed\nBlue\n\n<|im_end|>\n<|im_start|>user\nCafé? 日本語 🙂<|im_end|>\n<|im_start|>assistant\n",
+     "ids": [151644, 872, 198, 220, 1759, 1378, 26138, 11, 825, 817, 1555, 624, 151645, 198, 151644, 77091, 198, 6033, 198, 10331, 271, 151645, 198, 151644, 872, 198, 34, 2577, 963, 30, 75402, 21894, 102819, 27484, 151645, 198, 151644, 77091, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 2,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nRed\nBlue\n\n<|im_end|>\n",
+     "ids": [151644, 872, 198, 220, 1759, 1378, 26138, 11, 825, 817, 1555, 624, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271, 6033, 198, 10331, 271, 151645, 198]
+    }
+   ]
+  },
+  "qwen35": {
+   "dir": "Qwen__Qwen3.5-0.8B",
+   "cases": [
+    {
+     "conversation": "name",
+     "messages": 4,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n<|im_start|>user\nWhat is my name, and where do I live?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+     "ids": [248045, 8678, 198, 2523, 513, 264, 10631, 17313, 13, 21134, 25899, 13, 248046, 198, 248045, 846, 198, 4888, 803, 369, 31079, 321, 353, 3756, 303, 77916, 13, 248046, 198, 248045, 74455, 198, 43478, 310, 3258, 488, 11, 31079, 0, 77916, 369, 264, 6037, 3177, 13, 248046, 198, 248045, 846, 198, 3710, 369, 821, 803, 11, 321, 1332, 635, 353, 3756, 30, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
+    },
+    {
+     "conversation": "name",
+     "messages": 3,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n",
+     "ids": [248045, 8678, 198, 2523, 513, 264, 10631, 17313, 13, 21134, 25899, 13, 248046, 198, 248045, 846, 198, 4888, 803, 369, 31079, 321, 353, 3756, 303, 77916, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271, 43478, 310, 3258, 488, 11, 31079, 0, 77916, 369, 264, 6037, 3177, 13, 248046, 198]
+    },
+    {
+     "conversation": "name",
+     "messages": 4,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n<|im_start|>user\nWhat is my name, and where do I live?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+     "ids": [248045, 8678, 198, 2523, 513, 264, 10631, 17313, 13, 21134, 25899, 13, 248046, 198, 248045, 846, 198, 4888, 803, 369, 31079, 321, 353, 3756, 303, 77916, 13, 248046, 198, 248045, 74455, 198, 43478, 310, 3258, 488, 11, 31079, 0, 77916, 369, 264, 6037, 3177, 13, 248046, 198, 248045, 846, 198, 3710, 369, 821, 803, 11, 321, 1332, 635, 353, 3756, 30, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
+    },
+    {
+     "conversation": "name",
+     "messages": 3,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n",
+     "ids": [248045, 8678, 198, 2523, 513, 264, 10631, 17313, 13, 21134, 25899, 13, 248046, 198, 248045, 846, 198, 4888, 803, 369, 31079, 321, 353, 3756, 303, 77916, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271, 43478, 310, 3258, 488, 11, 31079, 0, 77916, 369, 264, 6037, 3177, 13, 248046, 198]
+    },
+    {
+     "conversation": "name",
+     "messages": 4,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n<|im_start|>user\nWhat is my name, and where do I live?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+     "ids": [248045, 8678, 198, 2523, 513, 264, 10631, 17313, 13, 21134, 25899, 13, 248046, 198, 248045, 846, 198, 4888, 803, 369, 31079, 321, 353, 3756, 303, 77916, 13, 248046, 198, 248045, 74455, 198, 43478, 310, 3258, 488, 11, 31079, 0, 77916, 369, 264, 6037, 3177, 13, 248046, 198, 248045, 846, 198, 3710, 369, 821, 803, 11, 321, 1332, 635, 353, 3756, 30, 248046, 198, 248045, 74455, 198, 248068, 198]
+    },
+    {
+     "conversation": "name",
+     "messages": 3,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nNice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n",
+     "ids": [248045, 8678, 198, 2523, 513, 264, 10631, 17313, 13, 21134, 25899, 13, 248046, 198, 248045, 846, 198, 4888, 803, 369, 31079, 321, 353, 3756, 303, 77916, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271, 43478, 310, 3258, 488, 11, 31079, 0, 77916, 369, 264, 6037, 3177, 13, 248046, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 5,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n36 + 4 = 40.<|im_end|>\n<|im_start|>user\nAnd divide it by 8?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+     "ids": [248045, 846, 198, 3710, 369, 220, 16, 17, 2942, 220, 18, 30, 248046, 198, 248045, 74455, 198, 16, 17, 23985, 220, 18, 283, 220, 18, 21, 13, 248046, 198, 248045, 846, 198, 6820, 884, 220, 19, 310, 421, 13, 248046, 198, 248045, 74455, 198, 18, 21, 478, 220, 19, 283, 220, 19, 15, 13, 248046, 198, 248045, 846, 198, 2939, 21078, 424, 539, 220, 23, 30, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 4,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n",
+     "ids": [248045, 846, 198, 3710, 369, 220, 16, 17, 2942, 220, 18, 30, 248046, 198, 248045, 74455, 198, 16, 17, 23985, 220, 18, 283, 220, 18, 21, 13, 248046, 198, 248045, 846, 198, 6820, 884, 220, 19, 310, 421, 13, 248046, 198, 248045, 74455, 198, 248068, 198, 18, 21, 5346, 220, 19, 369, 220, 19, 15, 13, 198, 248069, 271, 18, 21, 478, 220, 19, 283, 220, 19, 15, 13, 248046, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 5,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n36 + 4 = 40.<|im_end|>\n<|im_start|>user\nAnd divide it by 8?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+     "ids": [248045, 846, 198, 3710, 369, 220, 16, 17, 2942, 220, 18, 30, 248046, 198, 248045, 74455, 198, 16, 17, 23985, 220, 18, 283, 220, 18, 21, 13, 248046, 198, 248045, 846, 198, 6820, 884, 220, 19, 310, 421, 13, 248046, 198, 248045, 74455, 198, 18, 21, 478, 220, 19, 283, 220, 19, 15, 13, 248046, 198, 248045, 846, 198, 2939, 21078, 424, 539, 220, 23, 30, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 4,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n",
+     "ids": [248045, 846, 198, 3710, 369, 220, 16, 17, 2942, 220, 18, 30, 248046, 198, 248045, 74455, 198, 16, 17, 23985, 220, 18, 283, 220, 18, 21, 13, 248046, 198, 248045, 846, 198, 6820, 884, 220, 19, 310, 421, 13, 248046, 198, 248045, 74455, 198, 248068, 198, 18, 21, 5346, 220, 19, 369, 220, 19, 15, 13, 198, 248069, 271, 18, 21, 478, 220, 19, 283, 220, 19, 15, 13, 248046, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 5,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n36 + 4 = 40.<|im_end|>\n<|im_start|>user\nAnd divide it by 8?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+     "ids": [248045, 846, 198, 3710, 369, 220, 16, 17, 2942, 220, 18, 30, 248046, 198, 248045, 74455, 198, 16, 17, 23985, 220, 18, 283, 220, 18, 21, 13, 248046, 198, 248045, 846, 198, 6820, 884, 220, 19, 310, 421, 13, 248046, 198, 248045, 74455, 198, 18, 21, 478, 220, 19, 283, 220, 19, 15, 13, 248046, 198, 248045, 846, 198, 2939, 21078, 424, 539, 220, 23, 30, 248046, 198, 248045, 74455, 198, 248068, 198]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 4,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n",
+     "ids": [248045, 846, 198, 3710, 369, 220, 16, 17, 2942, 220, 18, 30, 248046, 198, 248045, 74455, 198, 16, 17, 23985, 220, 18, 283, 220, 18, 21, 13, 248046, 198, 248045, 846, 198, 6820, 884, 220, 19, 310, 421, 13, 248046, 198, 248045, 74455, 198, 248068, 198, 18, 21, 5346, 220, 19, 369, 220, 19, 15, 13, 198, 248069, 271, 18, 21, 478, 220, 19, 283, 220, 19, 15, 13, 248046, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 3,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|im_start|>user\nList two colours, one per line.<|im_end|>\n<|im_start|>assistant\nRed\nBlue<|im_end|>\n<|im_start|>user\nCafé? 日本語 🙂<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+     "ids": [248045, 846, 198, 826, 1330, 25303, 11, 799, 791, 1500, 13, 248046, 198, 248045, 74455, 198, 5844, 198, 10025, 248046, 198, 248045, 846, 198, 34, 2492, 933, 30, 220, 247359, 26594, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 2,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|im_start|>user\nList two colours, one per line.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nRed\nBlue<|im_end|>\n",
+     "ids": [248045, 846, 198, 826, 1330, 25303, 11, 799, 791, 1500, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271, 5844, 198, 10025, 248046, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 3,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|im_start|>user\nList two colours, one per line.<|im_end|>\n<|im_start|>assistant\nRed\nBlue<|im_end|>\n<|im_start|>user\nCafé? 日本語 🙂<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+     "ids": [248045, 846, 198, 826, 1330, 25303, 11, 799, 791, 1500, 13, 248046, 198, 248045, 74455, 198, 5844, 198, 10025, 248046, 198, 248045, 846, 198, 34, 2492, 933, 30, 220, 247359, 26594, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 2,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|im_start|>user\nList two colours, one per line.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nRed\nBlue<|im_end|>\n",
+     "ids": [248045, 846, 198, 826, 1330, 25303, 11, 799, 791, 1500, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271, 5844, 198, 10025, 248046, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 3,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|im_start|>user\nList two colours, one per line.<|im_end|>\n<|im_start|>assistant\nRed\nBlue<|im_end|>\n<|im_start|>user\nCafé? 日本語 🙂<|im_end|>\n<|im_start|>assistant\n<think>\n",
+     "ids": [248045, 846, 198, 826, 1330, 25303, 11, 799, 791, 1500, 13, 248046, 198, 248045, 74455, 198, 5844, 198, 10025, 248046, 198, 248045, 846, 198, 34, 2492, 933, 30, 220, 247359, 26594, 248046, 198, 248045, 74455, 198, 248068, 198]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 2,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|im_start|>user\nList two colours, one per line.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nRed\nBlue<|im_end|>\n",
+     "ids": [248045, 846, 198, 826, 1330, 25303, 11, 799, 791, 1500, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271, 5844, 198, 10025, 248046, 198]
+    }
+   ]
+  },
+  "lfm3": {
+   "dir": "LiquidAI__LFM3-1.7B",
+   "cases": [
+    {
+     "conversation": "name",
+     "messages": 4,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|startoftext|><|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\n<think></think>Nice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n<|im_start|>user\nWhat is my name, and where do I live?<|im_end|>\n<|im_start|>assistant\n<think>",
+     "ids": [124894, 124899, 23630, 207, 3582, 437, 267, 11037, 16200, 22, 41774, 21422, 22, 124900, 207, 124899, 5922, 207, 8069, 1653, 355, 25617, 309, 358, 3737, 296, 20421, 3516, 22, 124900, 207, 124899, 63514, 207, 124901, 124902, 54, 638, 310, 3658, 509, 20, 25617, 9, 20421, 3516, 355, 267, 8153, 3270, 22, 124900, 207, 124899, 5922, 207, 2992, 355, 1226, 1653, 20, 309, 1194, 611, 358, 3737, 39, 124900, 207, 124899, 63514, 207, 124901]
+    },
+    {
+     "conversation": "name",
+     "messages": 3,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|startoftext|><|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\n<think></think>Nice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n",
+     "ids": [124894, 124899, 23630, 207, 3582, 437, 267, 11037, 16200, 22, 41774, 21422, 22, 124900, 207, 124899, 5922, 207, 8069, 1653, 355, 25617, 309, 358, 3737, 296, 20421, 3516, 22, 124900, 207, 124899, 63514, 207, 124901, 124902, 54, 638, 310, 3658, 509, 20, 25617, 9, 20421, 3516, 355, 267, 8153, 3270, 22, 124900, 207]
+    },
+    {
+     "conversation": "name",
+     "messages": 4,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|startoftext|><|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\n<think></think>Nice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n<|im_start|>user\nWhat is my name, and where do I live?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+     "ids": [124894, 124899, 23630, 207, 3582, 437, 267, 11037, 16200, 22, 41774, 21422, 22, 124900, 207, 124899, 5922, 207, 8069, 1653, 355, 25617, 309, 358, 3737, 296, 20421, 3516, 22, 124900, 207, 124899, 63514, 207, 124901, 124902, 54, 638, 310, 3658, 509, 20, 25617, 9, 20421, 3516, 355, 267, 8153, 3270, 22, 124900, 207, 124899, 5922, 207, 2992, 355, 1226, 1653, 20, 309, 1194, 611, 358, 3737, 39, 124900, 207, 124899, 63514, 207, 124901, 124902]
+    },
+    {
+     "conversation": "name",
+     "messages": 3,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|startoftext|><|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\n<think></think>Nice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n",
+     "ids": [124894, 124899, 23630, 207, 3582, 437, 267, 11037, 16200, 22, 41774, 21422, 22, 124900, 207, 124899, 5922, 207, 8069, 1653, 355, 25617, 309, 358, 3737, 296, 20421, 3516, 22, 124900, 207, 124899, 63514, 207, 124901, 124902, 54, 638, 310, 3658, 509, 20, 25617, 9, 20421, 3516, 355, 267, 8153, 3270, 22, 124900, 207]
+    },
+    {
+     "conversation": "name",
+     "messages": 4,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|startoftext|><|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\n<think></think>Nice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n<|im_start|>user\nWhat is my name, and where do I live?<|im_end|>\n<|im_start|>assistant\n<think>",
+     "ids": [124894, 124899, 23630, 207, 3582, 437, 267, 11037, 16200, 22, 41774, 21422, 22, 124900, 207, 124899, 5922, 207, 8069, 1653, 355, 25617, 309, 358, 3737, 296, 20421, 3516, 22, 124900, 207, 124899, 63514, 207, 124901, 124902, 54, 638, 310, 3658, 509, 20, 25617, 9, 20421, 3516, 355, 267, 8153, 3270, 22, 124900, 207, 124899, 5922, 207, 2992, 355, 1226, 1653, 20, 309, 1194, 611, 358, 3737, 39, 124900, 207, 124899, 63514, 207, 124901]
+    },
+    {
+     "conversation": "name",
+     "messages": 3,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|startoftext|><|im_start|>system\nYou are a helpful assistant. Answer briefly.<|im_end|>\n<|im_start|>user\nMy name is Ana and I live in Lisbon.<|im_end|>\n<|im_start|>assistant\n<think></think>Nice to meet you, Ana! Lisbon is a beautiful city.<|im_end|>\n",
+     "ids": [124894, 124899, 23630, 207, 3582, 437, 267, 11037, 16200, 22, 41774, 21422, 22, 124900, 207, 124899, 5922, 207, 8069, 1653, 355, 25617, 309, 358, 3737, 296, 20421, 3516, 22, 124900, 207, 124899, 63514, 207, 124901, 124902, 54, 638, 310, 3658, 509, 20, 25617, 9, 20421, 3516, 355, 267, 8153, 3270, 22, 124900, 207]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 5,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|startoftext|><|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n<think></think>12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think></think>36 + 4 = 40.<|im_end|>\n<|im_start|>user\nAnd divide it by 8?<|im_end|>\n<|im_start|>assistant\n<think>",
+     "ids": [124894, 124899, 5922, 207, 2992, 355, 229, 873, 2716, 229, 27, 39, 124900, 207, 124899, 63514, 207, 124901, 124902, 873, 12968, 229, 27, 550, 229, 2523, 22, 124900, 207, 124899, 5922, 207, 8175, 1113, 229, 28, 310, 395, 22, 124900, 207, 124899, 63514, 207, 124901, 124902, 2523, 1510, 229, 28, 550, 229, 1607, 22, 124900, 207, 124899, 5922, 207, 3982, 20290, 435, 467, 229, 32, 39, 124900, 207, 124899, 63514, 207, 124901]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 4,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|startoftext|><|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n<think></think>12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n",
+     "ids": [124894, 124899, 5922, 207, 2992, 355, 229, 873, 2716, 229, 27, 39, 124900, 207, 124899, 63514, 207, 124901, 124902, 873, 12968, 229, 27, 550, 229, 2523, 22, 124900, 207, 124899, 5922, 207, 8175, 1113, 229, 28, 310, 395, 22, 124900, 207, 124899, 63514, 207, 124901, 207, 2523, 2228, 229, 28, 355, 229, 1607, 318, 124902, 8, 2523, 1510, 229, 28, 550, 229, 1607, 22, 124900, 207]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 5,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|startoftext|><|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n<think></think>12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think></think>36 + 4 = 40.<|im_end|>\n<|im_start|>user\nAnd divide it by 8?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+     "ids": [124894, 124899, 5922, 207, 2992, 355, 229, 873, 2716, 229, 27, 39, 124900, 207, 124899, 63514, 207, 124901, 124902, 873, 12968, 229, 27, 550, 229, 2523, 22, 124900, 207, 124899, 5922, 207, 8175, 1113, 229, 28, 310, 395, 22, 124900, 207, 124899, 63514, 207, 124901, 124902, 2523, 1510, 229, 28, 550, 229, 1607, 22, 124900, 207, 124899, 5922, 207, 3982, 20290, 435, 467, 229, 32, 39, 124900, 207, 124899, 63514, 207, 124901, 124902]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 4,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|startoftext|><|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n<think></think>12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n",
+     "ids": [124894, 124899, 5922, 207, 2992, 355, 229, 873, 2716, 229, 27, 39, 124900, 207, 124899, 63514, 207, 124901, 124902, 873, 12968, 229, 27, 550, 229, 2523, 22, 124900, 207, 124899, 5922, 207, 8175, 1113, 229, 28, 310, 395, 22, 124900, 207, 124899, 63514, 207, 124901, 207, 2523, 2228, 229, 28, 355, 229, 1607, 318, 124902, 8, 2523, 1510, 229, 28, 550, 229, 1607, 22, 124900, 207]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 5,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|startoftext|><|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n<think></think>12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think></think>36 + 4 = 40.<|im_end|>\n<|im_start|>user\nAnd divide it by 8?<|im_end|>\n<|im_start|>assistant\n<think>",
+     "ids": [124894, 124899, 5922, 207, 2992, 355, 229, 873, 2716, 229, 27, 39, 124900, 207, 124899, 63514, 207, 124901, 124902, 873, 12968, 229, 27, 550, 229, 2523, 22, 124900, 207, 124899, 5922, 207, 8175, 1113, 229, 28, 310, 395, 22, 124900, 207, 124899, 63514, 207, 124901, 124902, 2523, 1510, 229, 28, 550, 229, 1607, 22, 124900, 207, 124899, 5922, 207, 3982, 20290, 435, 467, 229, 32, 39, 124900, 207, 124899, 63514, 207, 124901]
+    },
+    {
+     "conversation": "reasoning",
+     "messages": 4,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|startoftext|><|im_start|>user\nWhat is 12 times 3?<|im_end|>\n<|im_start|>assistant\n<think></think>12 × 3 = 36.<|im_end|>\n<|im_start|>user\nNow add 4 to that.<|im_end|>\n<|im_start|>assistant\n<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40.<|im_end|>\n",
+     "ids": [124894, 124899, 5922, 207, 2992, 355, 229, 873, 2716, 229, 27, 39, 124900, 207, 124899, 63514, 207, 124901, 124902, 873, 12968, 229, 27, 550, 229, 2523, 22, 124900, 207, 124899, 5922, 207, 8175, 1113, 229, 28, 310, 395, 22, 124900, 207, 124899, 63514, 207, 124901, 207, 2523, 2228, 229, 28, 355, 229, 1607, 318, 124902, 8, 2523, 1510, 229, 28, 550, 229, 1607, 22, 124900, 207]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 3,
+     "add_generation_prompt": true,
+     "template_kwargs": {},
+     "text": "<|startoftext|><|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\n<think></think>Red\nBlue\n\n<|im_end|>\n<|im_start|>user\nCafé? 日本語 🙂<|im_end|>\n<|im_start|>assistant\n<think>",
+     "ids": [124894, 124899, 5922, 207, 229, 6158, 1046, 25988, 20, 734, 593, 2216, 318, 124900, 207, 124899, 63514, 207, 124901, 124902, 15684, 207, 30965, 8, 124900, 207, 124899, 5922, 207, 43, 1804, 359, 39, 37054, 12673, 57154, 124900, 207, 124899, 63514, 207, 124901]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 2,
+     "add_generation_prompt": false,
+     "template_kwargs": {},
+     "text": "<|startoftext|><|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\n<think></think>Red\nBlue\n\n<|im_end|>\n",
+     "ids": [124894, 124899, 5922, 207, 229, 6158, 1046, 25988, 20, 734, 593, 2216, 318, 124900, 207, 124899, 63514, 207, 124901, 124902, 15684, 207, 30965, 8, 124900, 207]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 3,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|startoftext|><|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\n<think></think>Red\nBlue\n\n<|im_end|>\n<|im_start|>user\nCafé? 日本語 🙂<|im_end|>\n<|im_start|>assistant\n<think></think>",
+     "ids": [124894, 124899, 5922, 207, 229, 6158, 1046, 25988, 20, 734, 593, 2216, 318, 124900, 207, 124899, 63514, 207, 124901, 124902, 15684, 207, 30965, 8, 124900, 207, 124899, 5922, 207, 43, 1804, 359, 39, 37054, 12673, 57154, 124900, 207, 124899, 63514, 207, 124901, 124902]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 2,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": false
+     },
+     "text": "<|startoftext|><|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\n<think></think>Red\nBlue\n\n<|im_end|>\n",
+     "ids": [124894, 124899, 5922, 207, 229, 6158, 1046, 25988, 20, 734, 593, 2216, 318, 124900, 207, 124899, 63514, 207, 124901, 124902, 15684, 207, 30965, 8, 124900, 207]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 3,
+     "add_generation_prompt": true,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|startoftext|><|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\n<think></think>Red\nBlue\n\n<|im_end|>\n<|im_start|>user\nCafé? 日本語 🙂<|im_end|>\n<|im_start|>assistant\n<think>",
+     "ids": [124894, 124899, 5922, 207, 229, 6158, 1046, 25988, 20, 734, 593, 2216, 318, 124900, 207, 124899, 63514, 207, 124901, 124902, 15684, 207, 30965, 8, 124900, 207, 124899, 5922, 207, 43, 1804, 359, 39, 37054, 12673, 57154, 124900, 207, 124899, 63514, 207, 124901]
+    },
+    {
+     "conversation": "spacing",
+     "messages": 2,
+     "add_generation_prompt": false,
+     "template_kwargs": {
+      "enable_thinking": true
+     },
+     "text": "<|startoftext|><|im_start|>user\n  List two colours, one per line.\n<|im_end|>\n<|im_start|>assistant\n<think></think>Red\nBlue\n\n<|im_end|>\n",
+     "ids": [124894, 124899, 5922, 207, 229, 6158, 1046, 25988, 20, 734, 593, 2216, 318, 124900, 207, 124899, 63514, 207, 124901, 124902, 15684, 207, 30965, 8, 124900, 207]
+    }
+   ]
+  }
+ },
+ "transformers_version": "5.24.1",
+ "conversations": {
+  "name": [
+   {
+    "role": "system",
+    "content": "You are a helpful assistant. Answer briefly."
+   },
+   {
+    "role": "user",
+    "content": "My name is Ana and I live in Lisbon."
+   },
+   {
+    "role": "assistant",
+    "content": "Nice to meet you, Ana! Lisbon is a beautiful city."
+   },
+   {
+    "role": "user",
+    "content": "What is my name, and where do I live?"
+   }
+  ],
+  "reasoning": [
+   {
+    "role": "user",
+    "content": "What is 12 times 3?"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\n12 times 3 is 36.\n</think>\n\n12 × 3 = 36."
+   },
+   {
+    "role": "user",
+    "content": "Now add 4 to that."
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\n36 plus 4 is 40.\n</think>\n\n36 + 4 = 40."
+   },
+   {
+    "role": "user",
+    "content": "And divide it by 8?"
+   }
+  ],
+  "spacing": [
+   {
+    "role": "user",
+    "content": "  List two colours, one per line.\n"
+   },
+   {
+    "role": "assistant",
+    "content": "Red\nBlue\n\n"
+   },
+   {
+    "role": "user",
+    "content": "Café? 日本語 🙂"
+   }
+  ]
+ }
+}

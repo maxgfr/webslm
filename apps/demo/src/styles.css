@@ -823,6 +823,31 @@ fieldset {
   padding: 0.5rem 0.5rem 0.5rem 1rem;
 }
 
+.composer-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.25rem;
+  min-width: 0;
+}
+
+.temperature {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+}
+
+.temperature input[type="range"] {
+  width: 6.5rem;
+  margin: 0;
+}
+
+.temperature output {
+  min-width: 2.5rem;
+  color: var(--muted);
+}
+
 .switch {
   display: inline-flex;
   align-items: center;

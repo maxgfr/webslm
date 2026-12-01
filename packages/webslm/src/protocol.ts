@@ -32,6 +32,8 @@ export interface WireLoadOptions {
   readonly adapterScale?: number;
   readonly adapterMode?: AdapterMode;
   readonly cacheDir?: string;
+  /** `false` turns the converted-weight cache off. */
+  readonly weightCache?: boolean;
   readonly deterministic?: boolean;
   readonly activations?: Activations;
   readonly wasmFlavour?: WasmFlavour;

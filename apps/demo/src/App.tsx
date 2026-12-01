@@ -1,5 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
+  getWebGpuAdapterSummary,
+  recommendedSampling,
   splitReasoning,
   type GenerationResult,
   type HubModel,
@@ -33,6 +35,17 @@ function fromCatalog(model: CatalogModel): Choice {
   };
 }
 
+/**
+ * The model selected on arrival: LFM2.5 350M on the CPU (small, and it
+ * follows a conversation), Qwen3.5 0.8B where WebGPU runs it fast.
+ */
+const CPU_DEFAULT = "LiquidAI/LFM2.5-350M";
+const GPU_DEFAULT = "Qwen/Qwen3.5-0.8B";
+
+function catalogChoice(repo: string): Choice {
+  return fromCatalog(CATALOG.find((m) => m.repo === repo) ?? CATALOG[0]!);
+}
+
 const SUGGESTIONS = [
   "What is the capital of France? Answer in one sentence.",
   "Write a haiku about the sea.",
@@ -56,7 +69,12 @@ function engineOptionsFromUrl(): { wasmFlavour?: WasmFlavour; threads?: number }
 const ENGINE_OPTIONS = engineOptionsFromUrl();
 
 export function App() {
-  const [choice, setChoice] = useState<Choice>(() => fromCatalog(CATALOG[0]!));
+  const [choice, setChoice] = useState<Choice>(() => catalogChoice(CPU_DEFAULT));
+  const picked = useRef(false);
+  const choose = (next: Choice) => {
+    picked.current = true;
+    setChoice(next);
+  };
   const [quant, setQuant] = useState<Quant>("q8");
   const [request, setRequest] = useState<{ choice: Choice; quant: Quant } | null>(null);
   const [browsing, setBrowsing] = useState(false);
@@ -67,6 +85,18 @@ export function App() {
     quant: request?.quant ?? "q8",
     ...ENGINE_OPTIONS,
   });
+
+  // With a WebGPU adapter, start from the larger default, unless the
+  // visitor already picked a model.
+  useEffect(() => {
+    let live = true;
+    void getWebGpuAdapterSummary().then((adapter) => {
+      if (live && adapter !== null && !picked.current) setChoice(catalogChoice(GPU_DEFAULT));
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
 
   // Refresh the storage panel once a load finishes (it may have downloaded).
   useEffect(() => {
@@ -95,7 +125,7 @@ export function App() {
         <aside className="sidebar" aria-label="Model">
           <ModelPicker
             choice={choice}
-            onChoose={setChoice}
+            onChoose={choose}
             onBrowse={() => setBrowsing(true)}
             quant={quant}
             onQuant={setQuant}
@@ -143,12 +173,12 @@ export function App() {
       <BrowseDialog
         open={browsing}
         onClose={() => setBrowsing(false)}
-        onPick={(picked: HubModel) => {
-          setChoice({
-            repo: picked.repo,
-            name: picked.repo.split("/").pop() ?? picked.repo,
-            thinking: THINKING_MODEL_TYPES.includes(picked.modelType ?? ""),
-            ...(picked.sizeBytes === undefined ? {} : { sizeBytes: picked.sizeBytes }),
+        onPick={(hub: HubModel) => {
+          choose({
+            repo: hub.repo,
+            name: hub.repo.split("/").pop() ?? hub.repo,
+            thinking: THINKING_MODEL_TYPES.includes(hub.modelType ?? ""),
+            ...(hub.sizeBytes === undefined ? {} : { sizeBytes: hub.sizeBytes }),
           });
           setBrowsing(false);
         }}
@@ -233,6 +263,10 @@ function ModelPicker({
           </label>
         )}
       </fieldset>
+      <p className="muted small">
+        Bigger models answer better. The smallest lose track of a conversation after a turn or
+        two; LFM2.5 and the Qwen models remember what was said.
+      </p>
 
       <fieldset className="segmented">
         <legend>Weights</legend>
@@ -318,6 +352,18 @@ function ModelDetails({ info }: { readonly info: ModelInfo }) {
       : ([["CPU kernels", `${info.cpu.kernels} (${info.cpu.flavour} build)`]] as [string, string][])),
     ["Weights", `${info.quant.replace("_0", "").toUpperCase()} · ${info.numLayers} layers`],
     ["Source", info.fromCache ? "Browser storage (no download)" : "Downloaded from Hugging Face"],
+    ...(info.weightCache.status === "off"
+      ? []
+      : ([
+          [
+            "Conversion",
+            info.weightCache.status === "hit"
+              ? "Read from browser storage"
+              : info.weightCache.status === "written"
+                ? "Converted, stored for next time"
+                : "Converted (could not be stored)",
+          ],
+        ] as [string, string][])),
     ["Load time", formatMs(info.loadTimeMs)],
     ["Context", `${info.contextLength.toLocaleString()} tokens`],
   ];
@@ -413,8 +459,16 @@ function Chat({
   readonly loading: boolean;
 }) {
   const [results, setResults] = useState<readonly GenerationResult[]>([]);
+  // `undefined`: the model's recommended sampling.
+  const [temperature, setTemperature] = useState<number | undefined>();
+  const defaultTemperature =
+    model === undefined ? undefined : modelTemperature(model.info(), thinkingAvailable && thinking);
   const chat = useChat(model, {
     maxTokens: 1024,
+    // Long conversations drop their oldest turns (the system prompt stays)
+    // instead of stopping when the context is full.
+    contextShift: true,
+    ...(temperature === undefined ? {} : { temperature }),
     ...(thinkingAvailable ? { templateKwargs: { enable_thinking: thinking } } : {}),
     onFinish: (_message, result) => setResults((r) => [...r, result]),
   });
@@ -422,6 +476,22 @@ function Chat({
   const [draft, setDraft] = useState("");
   const log = useRef<HTMLDivElement>(null);
   const thinkingId = useId();
+  const temperatureId = useId();
+  // Whether the prompt opens the reasoning block itself (Qwen3.5 and LFM3
+  // with thinking on): the answer then streams from inside it.
+  const [opensReasoning, setOpensReasoning] = useState(false);
+  useEffect(() => {
+    setOpensReasoning(false);
+    if (model === undefined || !thinkingAvailable) return;
+    let live = true;
+    model
+      .renderChat([{ role: "user", content: "Hi" }], { enable_thinking: thinking })
+      .then((prompt) => live && setOpensReasoning(prompt.trimEnd().endsWith("<think>")))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [model, thinking, thinkingAvailable]);
 
   const turns: Turn[] = useMemo(() => {
     let answer = 0;
@@ -505,7 +575,9 @@ function Chat({
             {turns.map((turn, i) => (
               <Message key={i} role={turn.role} content={turn.content} result={turn.result} />
             ))}
-            {chat.isGenerating && <Message role="assistant" content={chat.streamingText} streaming />}
+            {chat.isGenerating && (
+              <Message role="assistant" content={chat.streamingText} opened={opensReasoning} streaming />
+            )}
           </ol>
         )}
         {chat.error !== undefined && (
@@ -529,22 +601,53 @@ function Chat({
           disabled={model === undefined}
         />
         <div className="composer-bar">
-          {thinkingAvailable ? (
-            <label className="switch" htmlFor={thinkingId}>
-              <input
-                id={thinkingId}
-                type="checkbox"
-                role="switch"
-                checked={thinking}
-                onChange={(e) => onThinking(e.target.checked)}
-                disabled={chat.isGenerating}
-              />
-              <span className="switch-track" aria-hidden="true" />
-              Think before answering
-            </label>
-          ) : (
-            <span className="muted small">Enter to send, Shift+Enter for a new line</span>
-          )}
+          <div className="composer-controls">
+            {thinkingAvailable ? (
+              <label className="switch" htmlFor={thinkingId}>
+                <input
+                  id={thinkingId}
+                  type="checkbox"
+                  role="switch"
+                  checked={thinking}
+                  onChange={(e) => onThinking(e.target.checked)}
+                  disabled={chat.isGenerating}
+                />
+                <span className="switch-track" aria-hidden="true" />
+                Think before answering
+              </label>
+            ) : (
+              <span className="muted small">Enter to send, Shift+Enter for a new line</span>
+            )}
+            {defaultTemperature !== undefined && (
+              <span className="temperature">
+                <label htmlFor={temperatureId}>Temperature</label>
+                <input
+                  id={temperatureId}
+                  type="range"
+                  min={0}
+                  max={1.5}
+                  step={0.05}
+                  value={temperature ?? defaultTemperature}
+                  onChange={(e) => setTemperature(Number(e.target.value))}
+                  disabled={chat.isGenerating}
+                />
+                <output className="tabular" htmlFor={temperatureId}>
+                  {(temperature ?? defaultTemperature).toFixed(2)}
+                  {temperature === undefined ? " recommended" : ""}
+                </output>
+                {temperature !== undefined && (
+                  <button
+                    type="button"
+                    className="link-button"
+                    onClick={() => setTemperature(undefined)}
+                    disabled={chat.isGenerating}
+                  >
+                    Reset
+                  </button>
+                )}
+              </span>
+            )}
+          </div>
           {chat.isGenerating ? (
             <button type="button" className="button button-primary" onClick={chat.stop}>
               <StopIcon />
@@ -564,6 +667,21 @@ function Chat({
       </form>
     </section>
   );
+}
+
+/**
+ * The temperature a generation of `info` uses when the call sets none: its
+ * model card's (curated models and their families), else its
+ * `generation_config.json`'s, else 0 (greedy decoding).
+ */
+function modelTemperature(info: ModelInfo, thinking: boolean): number {
+  const recommended = recommendedSampling(
+    { repo: info.repo, modelType: info.modelType, doSample: info.generationConfig.doSample },
+    thinking,
+  );
+  if (recommended !== undefined) return recommended.temperature;
+  const config = info.generationConfig;
+  return config.doSample === true ? (config.temperature ?? 1) : 0;
 }
 
 function Metrics({
@@ -607,11 +725,14 @@ function Message({
   role,
   content,
   result,
+  opened,
   streaming = false,
 }: {
   readonly role: string;
   readonly content: string;
   readonly result?: GenerationResult | undefined;
+  /** The prompt opened the reasoning block (inferred when left out). */
+  readonly opened?: boolean;
   readonly streaming?: boolean;
 }) {
   if (role === "user") {
@@ -621,7 +742,7 @@ function Message({
       </li>
     );
   }
-  const { text, reasoning, open } = splitReasoning(content);
+  const { text, reasoning, open } = splitReasoning(content, opened);
   return (
     <li className="turn turn-assistant">
       {(reasoning !== "" || open) && (

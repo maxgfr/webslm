@@ -37,6 +37,7 @@ use crate::options::{
     parse_messages,
 };
 use crate::source::{JsSource, await_value};
+use crate::weight_cache::{JsWeightCache, WeightCacheOutcome};
 
 /// Models with more parameters than this run on WebGPU under
 /// `device: "auto"` (when an adapter exists); smaller ones decode about as
@@ -73,6 +74,8 @@ pub struct WasmModel {
     /// remove a merged LoRA adapter.
     source: JsSource,
     default_session: WasmSession,
+    /// What the load did with the converted-weight cache.
+    weight_cache: WeightCacheOutcome,
 }
 
 /// Total number of values in the checkpoint's tensors.
@@ -106,13 +109,22 @@ impl WasmModel {
     /// (default 1), in `adapterMode` (default `"unmerged"`: its delta is
     /// added in f32 beside the weights; `"merged"` merges it into the
     /// weights as they load).
+    ///
+    /// `weightCache`, when given, keeps the converted (block-quantized)
+    /// weights: a valid stored file serves them instead of converting the
+    /// checkpoint, else they are written to it as they are converted;
+    /// `info().weightCache` says which (see [`WeightCacheOutcome`]).
     pub async fn load(
         source: JsSource,
         options_json: String,
         lora: Option<JsSource>,
+        weight_cache: Option<JsWeightCache>,
     ) -> Result<WasmModel, JsValue> {
         let parsed = LoadOptionsJs::parse(&options_json)?;
         let mut options = parsed.to_load_options()?;
+        if let Some(cache) = &weight_cache {
+            options.weight_cache = cache.open(options.weight_format).await;
+        }
         if let Some(lora) = &lora {
             let adapter = LoraAdapter::load(lora).await.map_err(BindingError::from)?;
             options.adapter =
@@ -182,6 +194,10 @@ impl WasmModel {
         } else {
             load_cpu().await?
         };
+        let weight_cache = match &weight_cache {
+            Some(cache) => cache.finish(options.weight_format).await,
+            None => WeightCacheOutcome::default(),
+        };
         let default_session = WasmSession::new(model.clone())?;
         Ok(WasmModel {
             model,
@@ -189,6 +205,7 @@ impl WasmModel {
             adapter,
             source,
             default_session,
+            weight_cache,
         })
     }
 
@@ -251,6 +268,7 @@ impl WasmModel {
         info.device_note = self.device_note.clone();
         info.adapter = self.adapter.clone();
         info.lora = with_lm!(&self.model, lm => lm.adapter()).map(LoraInfo::from);
+        info.weight_cache = self.weight_cache.clone();
         Ok(info.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
     }
 
@@ -359,6 +377,8 @@ pub struct ModelInfo {
     /// The LoRA adapter applied to the model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lora: Option<LoraInfo>,
+    /// What the load did with the converted-weight cache.
+    pub weight_cache: WeightCacheOutcome,
 }
 
 /// A LoRA adapter applied to a model.
@@ -486,6 +506,7 @@ impl ModelInfo {
                 })
                 .collect(),
             device_note: None,
+            weight_cache: WeightCacheOutcome::default(),
             adapter: None,
             lora: None,
         }

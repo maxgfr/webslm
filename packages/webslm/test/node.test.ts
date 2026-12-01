@@ -11,16 +11,15 @@
  */
 
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { serveCheckpoint, type HubServer } from "./hub-server.js";
 
 const root = new URL("../../../", import.meta.url);
 const REPO = "HuggingFaceTB/SmolLM2-135M-Instruct";
@@ -74,46 +73,6 @@ function runScript(args: string[], env: Record<string, string> = {}): Promise<Ou
   });
 }
 
-/** Serves the checkpoint the way huggingface.co does (revision API, resolve with Range). */
-function startHub(): Promise<Server> {
-  const names = readdirSync(checkpoint).filter((name) => statSync(checkpoint + name).isFile());
-  const revision = {
-    id: REPO,
-    sha: SHA,
-    gated: false,
-    siblings: names.map((name) => {
-      const size = statSync(checkpoint + name).size;
-      if (!name.endsWith(".safetensors")) return { rfilename: name, size };
-      const sha256 = createHash("sha256").update(readFileSync(checkpoint + name)).digest("hex");
-      return { rfilename: name, size, lfs: { sha256, size } };
-    }),
-  };
-  const server = createServer((request, response) => {
-    const path = new URL(request.url ?? "/", "http://hub").pathname;
-    if (path.startsWith(`/api/models/${REPO}/revision/`)) {
-      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(revision));
-      return;
-    }
-    const prefix = `/${REPO}/resolve/${SHA}/`;
-    const name = decodeURIComponent(path.slice(prefix.length));
-    if (!path.startsWith(prefix) || !names.includes(name)) {
-      response.writeHead(404).end();
-      return;
-    }
-    const size = statSync(checkpoint + name).size;
-    const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? "");
-    const start = range === null ? 0 : Number(range[1]);
-    const end = range === null || range[2] === "" ? size - 1 : Math.min(Number(range[2]), size - 1);
-    response.writeHead(range === null ? 200 : 206, {
-      "accept-ranges": "bytes",
-      "content-length": String(end - start + 1),
-      ...(range === null ? {} : { "content-range": `bytes ${start}-${end}/${size}` }),
-    });
-    createReadStream(checkpoint + name, { start, end }).pipe(response);
-  });
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server)));
-}
-
 describe.skipIf(missing.length > 0)("import { ask } from \"webslm\" in a plain Node script", () => {
   let fromFiles: Output;
 
@@ -127,22 +86,21 @@ describe.skipIf(missing.length > 0)("import { ask } from \"webslm\" in a plain N
   });
 
   describe("from the Hub", () => {
-    let hub: Server;
+    let hub: HubServer;
     let cacheDir: string;
 
     beforeAll(async () => {
-      hub = await startHub();
+      hub = await serveCheckpoint(checkpoint, REPO, SHA);
       cacheDir = await mkdtemp(join(tmpdir(), "webslm-node-test-"));
     });
 
     afterAll(async () => {
-      await new Promise((resolve) => hub?.close(resolve));
+      if (hub?.server.listening === true) await hub.close();
       if (cacheDir !== undefined) await rm(cacheDir, { recursive: true, force: true });
     });
 
     it("downloads into WEBSLM_CACHE_DIR and gives the same answer", async () => {
-      const { port } = hub.address() as AddressInfo;
-      const output = await runScript(["hub", REPO, `http://127.0.0.1:${port}`], {
+      const output = await runScript(["hub", REPO, hub.url], {
         WEBSLM_CACHE_DIR: cacheDir,
       });
       expect(output).toEqual(fromFiles);
@@ -150,9 +108,8 @@ describe.skipIf(missing.length > 0)("import { ask } from \"webslm\" in a plain N
     }, 180_000);
 
     it("loads the pulled model again with the network off (WEBSLM_OFFLINE)", async () => {
-      const { port } = hub.address() as AddressInfo;
-      await new Promise((resolve) => hub.close(resolve));
-      const output = await runScript(["hub", REPO, `http://127.0.0.1:${port}`], {
+      await hub.close();
+      const output = await runScript(["hub", REPO, hub.url], {
         WEBSLM_CACHE_DIR: cacheDir,
         WEBSLM_OFFLINE: "1",
       });

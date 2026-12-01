@@ -55,7 +55,7 @@ use webslm_ops::Backend;
 
 use crate::args::{Quant, ServeArgs};
 use crate::model::{
-    AdapterSpec, Device, LoadRequest, QuantizedRoot, default_sampling, describe_quantized, load,
+    AdapterSpec, CheckpointSampling, Device, LoadRequest, QuantizedRoot, describe_quantized, load,
     locate, locate_adapter,
 };
 use crate::{CliError, CliResult};
@@ -186,8 +186,8 @@ struct ModelHandle {
     id: String,
     created: u64,
     context_length: usize,
-    /// Sampling defaults from the checkpoint's `generation_config.json`.
-    defaults: SamplingParams,
+    /// Sampling defaults: the model card's, else `generation_config.json`'s.
+    defaults: CheckpointSampling,
     /// The adapter, as listed by `/v1/models`.
     adapter: Option<Value>,
     /// The device it runs on, e.g. `"cpu (avx2, 4 threads)"`.
@@ -198,7 +198,7 @@ struct ModelHandle {
 /// What a model thread reports once its model is loaded.
 struct ReadyModel {
     context_length: usize,
-    defaults: SamplingParams,
+    defaults: CheckpointSampling,
     adapter: Option<Value>,
     device: String,
 }
@@ -266,7 +266,11 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
             crate::with_engine!(loaded.engine, lm => {
                 let _ = ready_tx.send(Ok(ReadyModel {
                     context_length: lm.model.context_length(),
-                    defaults: default_sampling(&lm.generation_config),
+                    defaults: CheckpointSampling::new(
+                        Some(&id),
+                        &lm.config.model_type,
+                        &lm.generation_config,
+                    ),
                     adapter: adapter_json(adapter, &lm),
                     device,
                 }));
@@ -1135,7 +1139,11 @@ async fn respond(
     prompt: Prompt,
 ) -> Result<Response, ApiError> {
     let model = state.find(common.model.as_deref())?;
-    let options = common.options(kind, &model.defaults)?;
+    let defaults = model.defaults.resolve(
+        common.temperature,
+        common.chat_template_kwargs.as_ref().unwrap_or(&Map::new()),
+    );
+    let options = common.options(kind, &defaults)?;
     let want_logprobs = options.logprobs.is_some();
     let max_tokens = match (kind, common.max_tokens()) {
         (_, Some(n)) => Some(n),

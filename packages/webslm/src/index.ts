@@ -73,6 +73,7 @@ export type {
   GenerateOptions,
   GenerationConfig,
   GenerationResult,
+  WeightCacheInfo,
   LoadedFile,
   LoadModelOptions,
   LoadProgress,
@@ -85,7 +86,16 @@ export type {
   StepOptions,
 } from "./types.js";
 export { WebslmError, type WebslmErrorCode } from "./errors.js";
-export { CURATED_MODELS, type CuratedModel } from "./curated.js";
+export {
+  CURATED_MODELS,
+  curatedModel,
+  RECOMMENDED_SAMPLING,
+  recommendedSampling,
+  type CheckpointTraits,
+  type CuratedModel,
+  type SamplingDefaults,
+  type SamplingSet,
+} from "./curated.js";
 export {
   checkModel,
   DEFAULT_HUB_URL,

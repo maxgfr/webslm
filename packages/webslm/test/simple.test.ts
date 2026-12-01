@@ -138,6 +138,17 @@ describe("splitReasoning", () => {
       open: true,
     });
   });
+
+  it("handles outputs that start inside a block the prompt opened", () => {
+    // Qwen3.5 and LFM3 prompts end with `<think>` when thinking is on.
+    expect(splitReasoning("Step 1.\n</think>\n\nThe answer.")).toEqual({
+      text: "The answer.",
+      reasoning: "Step 1.",
+      open: false,
+    });
+    expect(splitReasoning("Still thinking", true)).toEqual({ text: "", reasoning: "Still thinking", open: true });
+    expect(splitReasoning("Plain answer", false)).toEqual({ text: "Plain answer", reasoning: "", open: false });
+  });
 });
 
 describe("load", () => {
@@ -178,6 +189,21 @@ describe("LLM.ask and LLM.stream", () => {
     await llm.ask("b", { temperature: 0, maxTokens: 8, seed: 3, stop: ["\n"] });
     expect(generations()[0]?.options).toMatchObject({ temperature: 0.6 });
     expect(generations()[1]?.options).toMatchObject({ temperature: 0, maxTokens: 8, seed: 3, stop: ["\n"] });
+  });
+
+  it("uses the model card's sampling for curated models", async () => {
+    const { model, generations } = fakeModel({
+      template: "qwen",
+      info: { repo: "Qwen/Qwen3-0.6B", generationConfig: { doSample: true, temperature: 0.6 } },
+    });
+    loadModel.mockResolvedValue(model);
+    const llm = await load();
+    await llm.ask("a", { think: false });
+    await llm.ask("b");
+    await llm.ask("c", { temperature: 0.2 });
+    expect(generations()[0]?.options).toMatchObject({ temperature: 0.7, topK: 20, topP: 0.8 });
+    expect(generations()[1]?.options).toMatchObject({ temperature: 0.6, topK: 20, topP: 0.95 });
+    expect(generations()[2]?.options).toMatchObject({ temperature: 0.2, topK: 20 });
   });
 
   it("sends the system prompt, and raw text to a checkpoint without a chat template", async () => {

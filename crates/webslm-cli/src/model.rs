@@ -6,11 +6,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressStyle};
+use serde_json::{Map, Value};
 use webslm_core::checkpoint::Checkpoint;
 use webslm_core::hub::{RepoRef, format_bytes, format_count};
 use webslm_core::lora::{ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE};
 use webslm_core::{
-    GenerationConfig, LocalDirSource, LoraAdapter, SamplingParams, WeightCache, WeightFormat,
+    GenerationConfig, LocalDirSource, LoraAdapter, SamplingParams, SamplingSet, SamplingTable,
+    WeightCache, WeightFormat,
 };
 use webslm_cpu::CpuBackend;
 use webslm_gpu::{GpuBackend, GpuOptions};
@@ -556,9 +558,100 @@ pub fn default_sampling(config: &GenerationConfig) -> SamplingParams {
     params
 }
 
+/// The sampling defaults of a loaded checkpoint: the settings its model
+/// card recommends when webslm's table lists it
+/// ([`webslm_core::recommended`]), else those of its
+/// `generation_config.json` ([`default_sampling`]).
+#[derive(Debug, Clone)]
+pub struct CheckpointSampling {
+    config: SamplingParams,
+    recommended: Option<SamplingSet>,
+}
+
+impl CheckpointSampling {
+    /// `repo` is the Hub repository the checkpoint comes from, if any.
+    pub fn new(repo: Option<&str>, model_type: &str, config: &GenerationConfig) -> Self {
+        Self {
+            config: default_sampling(config),
+            recommended: SamplingTable::get()
+                .and_then(|table| table.lookup(repo, model_type, config))
+                .cloned(),
+        }
+    }
+
+    /// The defaults of one generation, before the settings it asks for:
+    /// `temperature` is the temperature it asks for (`0`, greedy decoding,
+    /// leaves the recommendation out) and `kwargs` its template variables
+    /// (`enable_thinking` picks the thinking settings).
+    pub fn resolve(&self, temperature: Option<f32>, kwargs: &Map<String, Value>) -> SamplingParams {
+        match &self.recommended {
+            Some(set) if temperature != Some(0.0) => set.for_kwargs(kwargs).params(),
+            _ => self.config.clone(),
+        }
+    }
+}
+
+/// The Hub repository a command-line model argument names, `None` for a
+/// local checkpoint directory.
+pub fn repo_of(arg: &str) -> Option<&str> {
+    (!is_local(arg)).then(|| arg.split('@').next().unwrap_or(arg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recommended_sampling_comes_before_generation_config() {
+        let none = GenerationConfig::default();
+        let lfm = CheckpointSampling::new(Some("LiquidAI/LFM2.5-350M"), "lfm2", &none);
+        let p = lfm.resolve(None, &Map::new());
+        assert_eq!(
+            (p.temperature, p.top_k, p.repetition_penalty),
+            (0.1, 50, 1.05)
+        );
+        // `--temperature 0` stays greedy, without the recommended penalties.
+        let greedy = lfm.resolve(Some(0.0), &Map::new());
+        assert!(greedy.is_greedy());
+        assert_eq!(greedy.repetition_penalty, 1.0);
+        // Other temperatures keep the rest of the recommendation.
+        assert_eq!(lfm.resolve(Some(0.5), &Map::new()).top_k, 50);
+
+        // Qwen3: its card's non-thinking settings with `--no-think`.
+        let qwen_config = GenerationConfig {
+            do_sample: Some(true),
+            temperature: Some(0.6),
+            top_k: Some(20),
+            top_p: Some(0.95),
+            ..GenerationConfig::default()
+        };
+        let qwen = CheckpointSampling::new(Some("Qwen/Qwen3-0.6B@main"), "qwen3", &qwen_config);
+        let mut no_think = Map::new();
+        no_think.insert("enable_thinking".to_owned(), Value::Bool(false));
+        assert_eq!(qwen.resolve(None, &no_think).top_p, 0.8);
+        assert_eq!(qwen.resolve(None, &Map::new()).top_p, 0.95);
+
+        // An unlisted checkpoint keeps generation_config.json's settings.
+        let other = CheckpointSampling::new(Some("someone/llama"), "llama", &qwen_config);
+        assert_eq!(other.resolve(None, &Map::new()).temperature, 0.6);
+        let plain = CheckpointSampling::new(None, "llama", &none);
+        assert!(plain.resolve(None, &Map::new()).is_greedy());
+    }
+
+    #[test]
+    fn repositories_of_model_arguments() {
+        assert_eq!(
+            repo_of("LiquidAI/LFM2.5-350M"),
+            Some("LiquidAI/LFM2.5-350M")
+        );
+        assert_eq!(repo_of("Qwen/Qwen3-0.6B@main"), Some("Qwen/Qwen3-0.6B"));
+        // A local checkpoint directory has none.
+        let dir = std::env::temp_dir().join(format!("webslm-cli-repo-of-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), "{}").unwrap();
+        assert_eq!(repo_of(dir.to_str().unwrap()), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn sampling_follows_generation_config() {

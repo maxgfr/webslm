@@ -2,6 +2,7 @@
 
 import { AsyncQueue } from "./async-queue.js";
 import { EngineClient } from "./client.js";
+import { recommendedSampling, type CheckpointTraits, type SamplingDefaults } from "./curated.js";
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
 import { autoQuant, getBrowserResources, readCheckpointShapes, type CheckpointReader } from "./fit.js";
 import { checkModel } from "./hub.js";
@@ -263,6 +264,7 @@ export async function loadModel(
           ...(options.adapterMode === undefined ? {} : { adapterMode: options.adapterMode }),
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
           ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
+          ...(options.weightCache === false ? { weightCache: false } : {}),
           ...(options.deterministic === true ? { deterministic: true } : {}),
           ...(options.activations === undefined ? {} : { activations: options.activations }),
           ...(options.wasmFlavour === undefined ? {} : { wasmFlavour: options.wasmFlavour }),
@@ -369,6 +371,34 @@ function wireOptions(options: GenerateOptions & { addSpecialTokens?: boolean }):
   return out;
 }
 
+/**
+ * `options` with the sampling fields it leaves unset taken from the model
+ * card of a curated repository ({@link recommendedSampling}), for the
+ * thinking mode its `templateKwargs.enable_thinking` asks for. Unchanged for
+ * other repositories, and with `temperature: 0` (greedy decoding).
+ *
+ * @internal
+ */
+export function withRecommendedSampling<T extends GenerateOptions>(
+  options: T,
+  checkpoint: string | CheckpointTraits | undefined,
+): T {
+  if (options.temperature === 0) return options;
+  const think = options.templateKwargs?.["enable_thinking"];
+  const recommended = recommendedSampling(checkpoint, typeof think === "boolean" ? think : undefined);
+  if (recommended === undefined) return options;
+  const out: Record<string, unknown> = { ...(options as Record<string, unknown>) };
+  for (const key of Object.keys(recommended) as (keyof SamplingDefaults)[]) {
+    if (out[key] === undefined) out[key] = recommended[key];
+  }
+  return out as T;
+}
+
+/** What picks a loaded model's recommended sampling. */
+function checkpointTraits(info: ModelInfo): CheckpointTraits {
+  return { repo: info.repo, modelType: info.modelType, doSample: info.generationConfig.doSample };
+}
+
 /** A `delta` message as a {@link GeneratedToken}. */
 function generatedToken(delta: Extract<Response, { type: "delta" }>): GeneratedToken {
   return {
@@ -468,6 +498,8 @@ abstract class Conversation {
   protected readonly modelId: number;
   protected abstract readonly sessionId: number | undefined;
   protected abstract readonly hasChatTemplate: boolean;
+  /** What picks the model's recommended sampling. */
+  protected abstract readonly checkpoint: CheckpointTraits;
   protected abstract onLength(length: number): void;
 
   constructor(client: EngineClient, modelId: number) {
@@ -518,7 +550,7 @@ abstract class Conversation {
     body: { type: "chat"; messages: ChatMessage[] } | { type: "generate"; prompt: string },
     generateOptions: GenerateOptions & { addSpecialTokens?: boolean },
   ): ChatStream {
-    const options = wireOptions(generateOptions);
+    const options = wireOptions(withRecommendedSampling(generateOptions, this.checkpoint));
     const { onPrefill } = generateOptions;
     const session = this.sessionId === undefined ? {} : { session: this.sessionId };
     // Stopping aborts the request; the engine then ends the generation
@@ -614,6 +646,10 @@ export class Model extends Conversation {
 
   protected get hasChatTemplate(): boolean {
     return this.#info.hasChatTemplate;
+  }
+
+  protected get checkpoint(): CheckpointTraits {
+    return checkpointTraits(this.#info);
   }
 
   protected onLength(): void {}
@@ -743,6 +779,10 @@ export class Session extends Conversation {
 
   protected get hasChatTemplate(): boolean {
     return this.#info.hasChatTemplate;
+  }
+
+  protected get checkpoint(): CheckpointTraits {
+    return checkpointTraits(this.#info);
   }
 
   protected onLength(length: number): void {

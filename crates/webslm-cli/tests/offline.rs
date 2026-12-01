@@ -39,9 +39,14 @@ fn link(from: &Path, to: &Path) {
 
 /// A cache holding the checkpoint as `REPO@SHA`, with `main` pointing at it.
 fn cache_with_model(checkpoint: &Path) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("webslm-offline-test-{}", std::process::id()));
+    cache_with_model_as(checkpoint, REPO, "offline")
+}
+
+/// A cache (named after `test`) holding the checkpoint as `repo_id@SHA`.
+fn cache_with_model_as(checkpoint: &Path, repo_id: &str, test: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("webslm-{test}-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let repo = root.join(REPO);
+    let repo = root.join(repo_id);
     let snapshot = repo.join(SHA);
     std::fs::create_dir_all(&snapshot).unwrap();
     std::fs::create_dir_all(repo.join("refs")).unwrap();
@@ -61,7 +66,7 @@ fn cache_with_model(checkpoint: &Path) -> PathBuf {
         }));
     }
     let manifest = serde_json::json!({
-        "repo": REPO, "revision": "main", "sha": SHA, "files": files, "created_unix": 0,
+        "repo": repo_id, "revision": "main", "sha": SHA, "files": files, "created_unix": 0,
     });
     std::fs::write(
         snapshot.join(".webslm-manifest.json"),
@@ -157,4 +162,45 @@ fn cached_models_load_offline_and_reuse_converted_weights() {
     );
 
     let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// `run` and `chat` sample as the model card recommends for the models
+/// webslm lists (SmolLM2's generation_config.json has no sampling settings:
+/// greedy before), flags override it, and `--temperature 0` stays greedy.
+#[test]
+fn listed_models_sample_as_their_card_recommends() {
+    let Some(checkpoint) = checkpoint() else {
+        return;
+    };
+    let listed = "HuggingFaceTB/SmolLM2-135M-Instruct";
+    let cache = cache_with_model_as(&checkpoint, listed, "sampling");
+    let run = |cache: &Path, repo: &str, extra: &[&str]| {
+        let mut args = vec!["run", repo, "Hi", "--max-tokens", "4", "--device", "cpu"];
+        args.extend_from_slice(extra);
+        let output = webslm(cache, &args);
+        let stderr = text(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let line = stderr
+            .lines()
+            .find_map(|l| l.strip_prefix("sampling: "))
+            .unwrap_or_else(|| panic!("no sampling line: {stderr}"))
+            .to_owned();
+        (line, text(&output.stdout))
+    };
+    let (recommended, sampled) = run(&cache, listed, &["--seed", "3"]);
+    assert_eq!(recommended, "temperature 0.2, top-p 0.9");
+    let flags = ["--seed", "3", "--temperature", "0.2", "--top-p", "0.9"];
+    let (explicit, same) = run(&cache, listed, &flags);
+    assert_eq!(explicit, recommended);
+    assert_eq!(same, sampled);
+    let warmer = run(&cache, listed, &["--temperature", "0.7"]).0;
+    assert_eq!(warmer, "temperature 0.7, top-p 0.9");
+    assert_eq!(run(&cache, listed, &["--temperature", "0"]).0, "greedy");
+    // Another repository of the same architecture keeps its own (empty)
+    // generation_config.json: greedy.
+    let copy = "test-org/smollm2-copy";
+    let other = cache_with_model_as(&checkpoint, copy, "sampling-other");
+    assert_eq!(run(&other, copy, &[]).0, "greedy");
+    let _ = std::fs::remove_dir_all(&cache);
+    let _ = std::fs::remove_dir_all(&other);
 }
