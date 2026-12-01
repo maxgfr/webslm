@@ -16,6 +16,7 @@ import type {
 } from "./protocol.js";
 import { isNode } from "./runtime.js";
 import type {
+  AdapterMode,
   AdapterSource,
   ApplyAdapterOptions,
   ChatMessage,
@@ -37,6 +38,7 @@ import type {
 } from "./types.js";
 
 const QUANTS: readonly Quant[] = ["q8", "q4", "f32"];
+const ADAPTER_MODES: readonly AdapterMode[] = ["unmerged", "merged"];
 
 /**
  * An engine (a worker, or the calling thread) that several models can share
@@ -234,6 +236,9 @@ export async function loadModel(
   const normalized = normalizeSource(source, options.revision);
   const adapter = options.adapter === undefined ? undefined : normalizeAdapterSource(options.adapter);
   checkScale(options.adapterScale);
+  if (options.adapterMode !== undefined && !ADAPTER_MODES.includes(options.adapterMode)) {
+    throw new WebslmError("INVALID_ARGUMENT", `adapterMode must be one of ${ADAPTER_MODES.join(", ")}`);
+  }
   if (isAborted(options.signal)) throw abortError(options.signal);
   if (normalized.kind === "hub" && !isNode()) requestPersistentStorage();
   const { quant, note: quantNote } =
@@ -255,6 +260,7 @@ export async function loadModel(
           quant,
           device,
           ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
+          ...(options.adapterMode === undefined ? {} : { adapterMode: options.adapterMode }),
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
           ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
           ...(options.deterministic === true ? { deterministic: true } : {}),
@@ -623,11 +629,13 @@ export class Model extends Conversation {
   }
 
   /**
-   * Merges a PEFT LoRA adapter (`adapter_config.json` and
-   * `adapter_model.safetensors`, as published on the Hub) into the weights,
-   * replacing the adapter applied before, if any. The affected base
-   * matrices are read again from the model's source and merged in f32
-   * before quantization: decoding runs at the base model's speed.
+   * Applies a PEFT LoRA adapter (`adapter_config.json` and
+   * `adapter_model.safetensors`, as published on the Hub), replacing the
+   * adapter applied before, if any, in the model's `adapterMode` (see
+   * {@link AdapterMode}): unmerged (the default), its small f32 factors are
+   * uploaded beside the weights; merged, the affected base matrices are
+   * read again from the model's source and merged in f32 before
+   * quantization.
    *
    * Rejects with `INVALID_ADAPTER`, leaving the model unchanged, when the
    * adapter does not fit the model (a module it does not have, other

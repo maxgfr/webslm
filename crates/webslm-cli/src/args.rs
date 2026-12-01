@@ -3,7 +3,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value};
 use webslm_core::WeightFormat;
-use webslm_models::Activations;
+use webslm_models::{Activations, AdapterMode};
 
 /// Run small language models from Hugging Face checkpoints, on the CPU or
 /// the GPU.
@@ -241,10 +241,10 @@ impl GenerationArgs {
     }
 }
 
-/// A LoRA adapter merged into the model at load (`run`, `chat`).
+/// A LoRA adapter applied to the model at load (`run`, `chat`, `bench`).
 #[derive(Debug, Clone, Args)]
 pub struct AdapterArgs {
-    /// PEFT LoRA adapter to merge into the model: a repository
+    /// PEFT LoRA adapter to apply to the model: a repository
     /// (`org/name[@revision]`) or a local directory holding
     /// adapter_config.json and adapter_model.safetensors.
     #[arg(long, value_name = "REPO|DIR")]
@@ -259,6 +259,17 @@ pub struct AdapterArgs {
         allow_negative_numbers = true
     )]
     pub adapter_scale: f32,
+    /// How the adapter runs: unmerged (its delta added in f32 beside the
+    /// weights: the weight format and the adapter each keep their
+    /// precision) or merged into the weights (no decode cost, but rounded
+    /// to the weight format again).
+    #[arg(
+        long,
+        default_value = "unmerged",
+        value_parser = parse_adapter_mode,
+        requires = "adapter"
+    )]
+    pub adapter_mode: AdapterMode,
 }
 
 /// `webslm run`.
@@ -324,7 +335,7 @@ pub struct ServeArgs {
     /// Allow cross-origin requests from any origin (browser clients).
     #[arg(long)]
     pub cors: bool,
-    /// PEFT LoRA adapter merged into every served model: a repository
+    /// PEFT LoRA adapter applied to every served model: a repository
     /// (`org/name[@revision]`) or a local directory.
     #[arg(long, env = "WEBSLM_ADAPTER", value_name = "REPO|DIR")]
     pub adapter: Option<String>,
@@ -338,6 +349,15 @@ pub struct ServeArgs {
         allow_negative_numbers = true
     )]
     pub adapter_scale: f32,
+    /// How the adapter runs: unmerged or merged (see `run --help`).
+    #[arg(
+        long,
+        default_value = "unmerged",
+        env = "WEBSLM_ADAPTER_MODE",
+        value_parser = parse_adapter_mode,
+        requires = "adapter"
+    )]
+    pub adapter_mode: AdapterMode,
 }
 
 /// `webslm bench`.
@@ -367,6 +387,8 @@ pub struct BenchArgs {
     /// directory name).
     #[arg(long)]
     pub label: Option<String>,
+    #[command(flatten)]
+    pub adapter: AdapterArgs,
 }
 
 /// `webslm fit`.
@@ -397,6 +419,10 @@ fn parse_format(s: &str) -> Result<WeightFormat, String> {
 }
 
 fn parse_activations(s: &str) -> Result<Activations, String> {
+    s.parse()
+}
+
+fn parse_adapter_mode(s: &str) -> Result<AdapterMode, String> {
     s.parse()
 }
 
@@ -610,6 +636,57 @@ mod tests {
             panic!("not serve")
         };
         assert_eq!(serve.activations, Activations::F32);
+    }
+
+    #[test]
+    fn parses_adapter_modes() {
+        let parse = |extra: &[&str]| {
+            let mut list = vec!["webslm", "run", "dir", "hi"];
+            list.extend_from_slice(extra);
+            Cli::try_parse_from(argv(&list))
+        };
+        let Command::Run(run) = parse(&["--adapter", "dir"]).unwrap().command else {
+            panic!("not run")
+        };
+        assert_eq!(run.adapter.adapter_mode, AdapterMode::Unmerged);
+        let Command::Run(run) = parse(&["--adapter", "dir", "--adapter-mode", "merged"])
+            .unwrap()
+            .command
+        else {
+            panic!("not run")
+        };
+        assert_eq!(run.adapter.adapter_mode, AdapterMode::Merged);
+        // Only with an adapter, and only the three modes.
+        assert!(parse(&["--adapter-mode", "merged"]).is_err());
+        assert!(parse(&["--adapter", "dir", "--adapter-mode", "fused"]).is_err());
+        let bench = Cli::try_parse_from(argv(&[
+            "webslm",
+            "bench",
+            "dir",
+            "--adapter",
+            "lora",
+            "--adapter-mode",
+            "merged",
+        ]))
+        .unwrap();
+        let Command::Bench(bench) = bench.command else {
+            panic!("not bench")
+        };
+        assert_eq!(bench.adapter.adapter_mode, AdapterMode::Merged);
+        let serve = Cli::try_parse_from(argv(&[
+            "webslm",
+            "serve",
+            "dir",
+            "--adapter",
+            "lora",
+            "--adapter-mode",
+            "unmerged",
+        ]))
+        .unwrap();
+        let Command::Serve(serve) = serve.command else {
+            panic!("not serve")
+        };
+        assert_eq!(serve.adapter_mode, AdapterMode::Unmerged);
     }
 
     #[test]

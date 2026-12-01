@@ -2,8 +2,10 @@
  * `activations: "f32"` through the WebAssembly engine in Node: SmolLM2-135M
  * from `fixtures/cache/` with every matrix quantized and dequantized in
  * Q8_0 blocks (the f32 checkpoint of a Q8_0 model), loaded as `q8` with f32
- * activations, gives the logits of `quant: "f32"` (issue #40). Skipped when
- * the wasm build or the checkpoint is missing, like `smoke.test.ts`.
+ * activations, gives the logits of `quant: "f32"` (issue #40), and still
+ * does with a LoRA adapter, which runs unmerged by default (issue #44).
+ * Skipped when the wasm build or the checkpoint is missing, like
+ * `smoke.test.ts`.
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -11,12 +13,15 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import type { Activations, Quant } from "../src/index.js";
+import type { Activations, AdapterMode, LoraInfo, Quant } from "../src/index.js";
 
 const root = new URL("../../../", import.meta.url);
 const wasmFile = fileURLToPath(new URL("packages/webslm/wasm/simd/webslm_wasm_bg.wasm", root));
 const checkpoint = fileURLToPath(new URL("fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct/", root));
 const FILES = ["config.json", "tokenizer.json", "model.safetensors"];
+const adapterDir = fileURLToPath(new URL("fixtures/cache/adapters/smollm2-lora-upper/", root));
+const ADAPTER_FILES = ["adapter_config.json", "adapter_model.safetensors"];
+const adapterReady = ADAPTER_FILES.every((f) => existsSync(adapterDir + f));
 
 const f16round = (Math as { f16round?: (x: number) => number }).f16round;
 const ready = existsSync(wasmFile) && FILES.every((f) => existsSync(checkpoint + f)) && f16round !== undefined;
@@ -98,15 +103,31 @@ describe.skipIf(!ready)("f32 activations in wasm (SmolLM2-135M, Q8_0-exact weigh
     quant: Quant,
     activations: Activations,
     deterministic: boolean,
-  ): Promise<{ logits: Float32Array; activations: Activations; backend: string }> {
+    lora?: { files: Record<string, Uint8Array>; mode?: AdapterMode },
+  ): Promise<{ logits: Float32Array; activations: Activations; backend: string; lora?: LoraInfo }> {
     const { loadModel } = await import("../src/index.js");
     const model = await loadModel(
       { files },
-      { worker: false, device: "cpu", quant, activations, deterministic, contextLength: 64 },
+      {
+        worker: false,
+        device: "cpu",
+        quant,
+        activations,
+        deterministic,
+        contextLength: 64,
+        ...(lora === undefined ? {} : { adapter: { files: lora.files } }),
+        ...(lora?.mode === undefined ? {} : { adapterMode: lora.mode }),
+      },
     );
     try {
       const out = await (await model.session()).score(ids, { logits: "all" });
-      return { logits: out.logits!, activations: model.info().activations, backend: model.info().backend };
+      const info = model.info();
+      return {
+        logits: out.logits!,
+        activations: info.activations,
+        backend: info.backend,
+        ...(info.lora === undefined ? {} : { lora: info.lora }),
+      };
     } finally {
       await model.unload();
     }
@@ -142,6 +163,33 @@ describe.skipIf(!ready)("f32 activations in wasm (SmolLM2-135M, Q8_0-exact weigh
         expect(exact).toBe(0);
         expect(quantized).toBeGreaterThan(1e-4);
       }
+    },
+    600_000,
+  );
+
+  it.skipIf(!adapterReady)(
+    "and with a LoRA adapter, unmerged by default (issue #44)",
+    async () => {
+      const files: Record<string, Uint8Array> = {};
+      for (const f of FILES) files[f] = new Uint8Array(readFileSync(checkpoint + f));
+      files["model.safetensors"] = q8ExactSafetensors(files["model.safetensors"]!);
+      const adapter: Record<string, Uint8Array> = {};
+      for (const f of ADAPTER_FILES) adapter[f] = new Uint8Array(readFileSync(adapterDir + f));
+      const f32 = await logits(files, "f32", "quantized", true, { files: adapter });
+      const q8f32 = await logits(files, "q8", "f32", true, { files: adapter });
+      const merged = await logits(files, "q8", "f32", true, { files: adapter, mode: "merged" });
+      expect(f32.lora?.mode).toBe("unmerged");
+      expect(q8f32.lora?.mode).toBe("unmerged");
+      expect(merged.lora?.mode).toBe("merged");
+      const exact = maxDiff(q8f32.logits, f32.logits);
+      const requantized = maxDiff(merged.logits, f32.logits);
+      console.log(
+        `LoRA (unmerged): max |q8 f32-activations - f32| = ${exact}; ` +
+          `merged into the Q8_0 weights: ${requantized}`,
+      );
+      // The same f32 kernels on the same values, then the same f32 delta.
+      expect(Buffer.from(q8f32.logits.buffer).equals(Buffer.from(f32.logits.buffer))).toBe(true);
+      expect(requantized).toBeGreaterThan(1e-3);
     },
     600_000,
   );

@@ -14,6 +14,9 @@ describe("loadModel", () => {
       code: "INVALID_ARGUMENT",
     });
     await expect(loadModel({ files: {} })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await expect(loadModel("org/m", { adapterMode: "fused" as "merged" })).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+    });
     const controller = new AbortController();
     controller.abort();
     await expect(loadModel("org/m", { signal: controller.signal })).rejects.toMatchObject({

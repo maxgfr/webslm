@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use webslm_core::{ChatMessage, GenerationConfig, JsonGrammar, SamplingParams, WeightFormat};
 use webslm_models::{
-    Activations, ContextShift, ForwardOptions, GenerateOptions, LoadOptions, Logits, LoopDetection,
-    ThinkingBudget,
+    Activations, AdapterMode, ContextShift, ForwardOptions, GenerateOptions, LoadOptions, Logits,
+    LoopDetection, ThinkingBudget,
 };
 
 use crate::error::BindingError;
@@ -34,6 +34,9 @@ pub struct LoadOptionsJs {
     pub device: Option<String>,
     /// Scale of the LoRA adapter passed to `WasmModel.load` (default 1).
     pub adapter_scale: Option<f32>,
+    /// How LoRA adapters run on the model, at load and later: `"unmerged"`
+    /// (default) or `"merged"` (see `webslm_models::AdapterMode`).
+    pub adapter_mode: Option<String>,
 }
 
 /// Where a model runs.
@@ -85,11 +88,18 @@ impl LoadOptionsJs {
                 .map_err(BindingError::invalid_argument)?,
             None => Activations::Quantized,
         };
+        let adapter_mode = match &self.adapter_mode {
+            Some(mode) => mode
+                .parse::<AdapterMode>()
+                .map_err(BindingError::invalid_argument)?,
+            None => AdapterMode::default(),
+        };
         Ok(LoadOptions {
             weight_format,
             context_length: self.context_length,
             deterministic: self.deterministic,
             activations,
+            adapter_mode,
             ..LoadOptions::default()
         })
     }
@@ -411,6 +421,22 @@ mod tests {
                 .to_load_options()
                 .is_err()
         );
+        let mode = |json: &str| {
+            LoadOptionsJs::parse(json)
+                .unwrap()
+                .to_load_options()
+                .map(|o| o.adapter_mode)
+        };
+        assert_eq!(mode("{}").unwrap(), AdapterMode::Unmerged);
+        assert_eq!(
+            mode(r#"{"adapterMode":"merged"}"#).unwrap(),
+            AdapterMode::Merged
+        );
+        assert_eq!(
+            mode(r#"{"adapterMode":"unmerged"}"#).unwrap(),
+            AdapterMode::Unmerged
+        );
+        assert!(mode(r#"{"adapterMode":"fused"}"#).is_err());
         let device = |json: &str| LoadOptionsJs::parse(json).unwrap().device();
         assert_eq!(device("{}").unwrap(), Device::Cpu);
         assert_eq!(device(r#"{"device":"webgpu"}"#).unwrap(), Device::WebGpu);

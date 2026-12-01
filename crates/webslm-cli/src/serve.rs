@@ -21,8 +21,9 @@
 //! A client that disconnects (or drops a stream) cancels its generation
 //! before the next token, and a request still waiting is skipped.
 //!
-//! A model can be served with a PEFT LoRA adapter merged into its weights
-//! at load (`--adapter`); `/v1/models` reports it.
+//! A model can be served with a PEFT LoRA adapter applied at load
+//! (`--adapter`, unmerged unless `--adapter-mode merged`); `/v1/models`
+//! reports it.
 
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
@@ -87,7 +88,7 @@ pub struct ModelSpec {
     pub id: String,
     /// Checkpoint directory.
     pub dir: PathBuf,
-    /// LoRA adapter merged into the weights at load.
+    /// LoRA adapter applied at load.
     pub adapter: Option<AdapterSpec>,
     /// Converted-weight cache (Hub snapshots).
     pub quantized_dir: Option<QuantizedRoot>,
@@ -187,7 +188,7 @@ struct ModelHandle {
     context_length: usize,
     /// Sampling defaults from the checkpoint's `generation_config.json`.
     defaults: SamplingParams,
-    /// The merged adapter, as listed by `/v1/models`.
+    /// The adapter, as listed by `/v1/models`.
     adapter: Option<Value>,
     /// The device it runs on, e.g. `"cpu (avx2, 4 threads)"`.
     device: String,
@@ -202,7 +203,7 @@ struct ReadyModel {
     device: String,
 }
 
-/// The `/v1/models` description of a merged adapter.
+/// The `/v1/models` description of an adapter.
 fn adapter_json<B: Backend>(spec: Option<&AdapterSpec>, lm: &LanguageModel<B>) -> Option<Value> {
     spec.zip(lm.adapter()).map(|(spec, report)| {
         json!({
@@ -210,6 +211,7 @@ fn adapter_json<B: Backend>(spec: Option<&AdapterSpec>, lm: &LanguageModel<B>) -
             "scale": report.scale,
             "rank": report.rank,
             "modules": report.modules.len(),
+            "mode": report.mode.as_str(),
         })
     })
 }
@@ -1505,7 +1507,7 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
     let adapter = args
         .adapter
         .as_deref()
-        .map(|a| locate_adapter(a, args.adapter_scale))
+        .map(|a| locate_adapter(a, args.adapter_scale, args.adapter_mode))
         .transpose()?;
     let mut specs = Vec::new();
     for repo in &args.repos {

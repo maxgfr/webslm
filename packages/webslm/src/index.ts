@@ -58,6 +58,7 @@ export {
 } from "./models.js";
 export type {
   Activations,
+  AdapterMode,
   AdapterSource,
   ApplyAdapterOptions,
   ChatMessage,
