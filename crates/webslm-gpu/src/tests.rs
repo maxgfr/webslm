@@ -120,7 +120,9 @@ fn chunked_weights_match_whole_weights() {
             .unwrap();
         }
         let ids = [0u32, 99, 37, 64, 1];
-        let expected = cpu.embedding(&host, &ids).unwrap();
+        let expected = cpu
+            .embedding(&cpu.upload_weight(host.clone()).unwrap(), &ids)
+            .unwrap();
         let got = small.embedding(&gw, &ids).unwrap();
         assert_close(
             &format!("chunked embedding {format}"),
@@ -153,7 +155,10 @@ fn matches_the_cpu_backend_op_by_op() {
     let weight = |rows: usize, cols: usize, seed: u64, format: WeightFormat| {
         let host =
             HostWeight::from_f32(rows, cols, &random(rows * cols, seed, 0.2), format).unwrap();
-        (g.upload_weight(host.clone()).unwrap(), host)
+        (
+            g.upload_weight(host.clone()).unwrap(),
+            c.upload_weight(host).unwrap(),
+        )
     };
     for format in [WeightFormat::F32, WeightFormat::F16, WeightFormat::BF16] {
         let (wq, cq) = weight(heads * head_dim, dim, 30, format);

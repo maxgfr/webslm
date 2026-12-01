@@ -42,9 +42,9 @@ struct Params {
 @group(0) @binding(5) var<uniform> P: Params;
 
 const WG: u32 = 256u;
-const ROWS: u32 = 8u;
+const ROWS: u32 = 16u;
 // Threads per output row.
-const TPR: u32 = 64u;
+const TPR: u32 = 32u;
 const NORM: bool = {{NORM}};
 // SwiGLU input: x holds the gate and `norm` the up projection; the
 // activations are `silu(gate) * up`.

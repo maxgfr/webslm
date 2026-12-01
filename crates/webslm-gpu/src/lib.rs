@@ -238,7 +238,7 @@ fn format_source(format: WeightFormat) -> String {
 }
 
 /// Rows per workgroup of the matrix-vector kernel.
-const MATVEC_ROWS: u32 = 8;
+const MATVEC_ROWS: u32 = 16;
 
 use Kind::{ArenaRead, Read, Uniform, Write};
 
@@ -1482,7 +1482,7 @@ impl Backend for GpuBackend {
         // Decode: split the keys so that about 256 workgroups share the
         // work, past 256 keys (below, one pass is cheaper than a second
         // dispatch); prefill already has one workgroup per query and head.
-        let keys_per_split = if m == 1 && total > 256 {
+        let keys_per_split = if m == 1 && total > 64 {
             let target = 256usize.div_ceil(h).max(1);
             total.div_ceil(target).next_multiple_of(64).max(64)
         } else {
