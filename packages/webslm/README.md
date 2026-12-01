@@ -273,19 +273,25 @@ type ModelSource =
 PEFT LoRA adapters, as published on the Hub (`adapter_config.json` and `adapter_model.safetensors`), from the same kinds of sources as models (a repo id, `{ hub }`, `{ files }` or `{ fetch }`):
 
 ```ts
-// Merged as the model loads (also with the simple API: `load(model, { adapter })`).
+// Applied as the model loads (also with the simple API: `load(model, { adapter })`).
 const model = await loadModel("HuggingFaceTB/SmolLM2-135M-Instruct", {
   adapter: "user/my-lora",
   adapterScale: 1, // default
+  adapterMode: "unmerged", // default; or "merged"
 });
-model.info().lora; // { modules: ["model.layers.20.self_attn.q_proj", ...], scale, rank, baseModel, repo, revision }
+model.info().lora; // { modules: ["model.layers.20.self_attn.q_proj", ...], scale, rank, mode, baseModel, repo, revision }
 
 // Later: swap to another adapter, then back to the base model.
 await model.applyAdapter({ files: { "adapter_config.json": config, "adapter_model.safetensors": weights } }, { scale: 0.5 });
 await model.removeAdapter();
 ```
 
-The adapter is merged into the matrices it targets, `W' = W + (lora_alpha / r) · scale · B·A` (`lora_alpha / sqrt(r)` with `use_rslora`), in f32 before quantization, so decoding runs at the base model's speed. `target_modules` (names, a regular expression or `"all-linear"`), `exclude_modules`, `layers_to_transform`, `layers_pattern`, `rank_pattern` and `alpha_pattern` are honoured. `applyAdapter` reads the affected base matrices again from the model's source (the cache for Hub models; a `fetch` source is called again) and replaces the previous adapter; `removeAdapter` restores the base weights exactly (bit-identical logits). An adapter that does not fit the model rejects with `INVALID_ADAPTER` and leaves the model unchanged; DoRA, LoRA biases and `modules_to_save` are refused. Every session starts over at its next call after a change.
+With `s = (lora_alpha / r) · scale` (`lora_alpha / sqrt(r)` with `use_rslora`), `adapterMode` (set at load, for every adapter of the model) chooses how an adapter runs:
+
+- `"unmerged"` (the default): every adapted layer adds the delta in f32 beside the weights, `y = W·x + s·B(A·x)`, as `peft` computes it. The weights and the adapter each keep their precision: `quant: "q8"` with `activations: "f32"` on a checkpoint whose matrices hold exact Q8_0 values gives the logits of `quant: "f32"` with the same adapter, bit for bit on the CPU. `applyAdapter` and `removeAdapter` only upload or drop the adapter's small f32 factors. Decoding pays two small matmuls per adapted layer (on SmolLM2-135M with one thread, 3 to 5% of the decode speed of Q8_0 and Q4 weights, under 1.5% with f32 weights or f32 activations).
+- `"merged"`: `W' = W + s·B·A` is merged into the matrices it targets in f32 before quantization, so decoding runs at the base model's speed, but quantization rounds the adapter's delta with the weights. `applyAdapter` reads the affected base matrices again from the model's source (the cache for Hub models; a `fetch` source is called again).
+
+`target_modules` (names, a regular expression or `"all-linear"`), `exclude_modules`, `layers_to_transform`, `layers_pattern`, `rank_pattern` and `alpha_pattern` are honoured. `applyAdapter` replaces the previous adapter; `removeAdapter` restores the base model exactly (bit-identical logits). An adapter that does not fit the model rejects with `INVALID_ADAPTER` and leaves the model unchanged; DoRA, LoRA biases and `modules_to_save` are refused. Every session starts over at its next call after a change.
 
 ## Low-level sessions
 

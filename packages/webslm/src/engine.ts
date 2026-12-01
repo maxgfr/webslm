@@ -491,6 +491,7 @@ export class Engine {
         ...(options.deterministic === true ? { deterministic: true } : {}),
         ...(options.activations === undefined ? {} : { activations: options.activations }),
         ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
+        ...(options.adapterMode === undefined ? {} : { adapterMode: options.adapterMode }),
       }),
       adapter === undefined ? undefined : this.#jsSource(adapter, active, () => {}, engine.bindings).source,
     );

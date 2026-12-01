@@ -28,14 +28,17 @@
 //! LoRA goldens (`smollm2_lora`, `smollm2_lora_b`) hold the outputs of
 //! `peft`'s `PeftModel` with a random adapter the fixture script saves under
 //! `fixtures/cache/adapters/`; they run through the same tests with the
-//! adapter merged at load, and `lora_swap_and_remove` applies, swaps and
-//! removes adapters on a loaded model (removal must give the base logits
-//! bit for bit).
+//! adapter applied at load (unmerged, the default), and
+//! `lora_swap_and_remove` applies, swaps and removes adapters on a loaded
+//! model, unmerged and merged (removal must give the base logits bit for
+//! bit).
 //!
 //! `smollm2_q8_f32_activations*` cover `Activations::F32`: against the
 //! goldens with the Q8_0 bars, and, on SmolLM2's matrices made `Q8_0`-exact
 //! (quantized and dequantized as they load), Q8_0 with f32 activations
 //! against f32 weights: the same logits bit for bit on the CPU.
+//! `smollm2_lora_q8_f32_activations*` do the same with the LoRA adapters
+//! (issue #44): unmerged, the identity holds with the adapter too.
 //!
 //! Run with `cargo test --release -p webslm-models --test golden -- --nocapture`
 //! to see the per-model report.
@@ -54,7 +57,7 @@ use webslm_cpu::CpuBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use webslm_gpu::GpuBackend;
 use webslm_models::{
-    Activations, AdapterOptions, ForwardOptions, LanguageModel, LoadOptions, Logits,
+    Activations, AdapterMode, AdapterOptions, ForwardOptions, LanguageModel, LoadOptions, Logits,
 };
 use webslm_ops::Backend;
 
@@ -751,12 +754,23 @@ fn assert_swap_and_remove<B: Backend>(on: On, backend: impl Fn() -> Option<B>) {
     let adapter_a = Arc::clone(&golden_adapter(&golden_a).expect("adapter").adapter);
     let adapter_b = Arc::clone(&golden_adapter(&golden_b).expect("adapter").adapter);
     let source = || LocalDirSource::new(&dir);
-    for format in [WeightFormat::F32, WeightFormat::Q8_0, WeightFormat::Q4] {
+    let modes = [AdapterMode::Unmerged, AdapterMode::Merged];
+    for (mode, format) in modes
+        .into_iter()
+        .flat_map(|m| [WeightFormat::F32, WeightFormat::Q8_0, WeightFormat::Q4].map(|f| (m, f)))
+    {
         let Some(b) = backend() else { return };
-        let lm = load(&dir, b, format, None);
+        let options = LoadOptions {
+            weight_format: format,
+            context_length: Some(2048),
+            adapter_mode: mode,
+            ..LoadOptions::default()
+        };
+        let lm = Rc::new(block_on(LanguageModel::load(source(), b, &options)).expect("load model"));
         let plain = prompt_logit_bits(&base, &lm);
 
         let report = block_on(lm.apply_adapter(source(), &adapter_a, 1.0)).expect("apply");
+        assert_eq!(report.mode, mode);
         assert_eq!(
             report.modules.len(),
             50,
@@ -780,10 +794,10 @@ fn assert_swap_and_remove<B: Backend>(on: On, backend: impl Fn() -> Option<B>) {
         assert!(lm.adapter().is_none());
         assert!(
             prompt_logit_bits(&base, &lm) == plain,
-            "{on:?} {format}: logits after removal differ from the base"
+            "{on:?} {mode} {format}: logits after removal differ from the base"
         );
         eprintln!(
-            "REPORT lora swap/remove {on:?} {format}: removal restores the base logits bit for bit"
+            "REPORT lora swap/remove {on:?} {mode} {format}: removal restores the base logits bit for bit"
         );
     }
 }
@@ -982,4 +996,192 @@ fn smollm2_q8_f32_activations() {
         "smollm2 (f32 activations)",
         compare_on("smollm2", WeightFormat::Q8_0, &golden, lm),
     );
+}
+
+/// [`Q8Exact`], then, with an adapter, its delta merged into the
+/// `Q8_0`-exact values in f32: the weights a merged adapter gives on a
+/// `Q8_0`-exact checkpoint, before they are converted to the load format.
+struct Q8ExactMerged(Arc<LoraAdapter>, f32);
+
+impl TensorTransform for Q8ExactMerged {
+    fn applies_to(&self, _name: &str) -> bool {
+        true
+    }
+
+    fn apply(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        values: &mut [f32],
+    ) -> webslm_core::Result<()> {
+        Q8Exact.apply(name, rows, cols, values)?;
+        let module = name.strip_suffix(".weight").and_then(|m| self.0.module(m));
+        if let Some(module) = module {
+            module.merge_into(values, self.1);
+        }
+        Ok(())
+    }
+}
+
+/// Logits of every prompt position of SmolLM2's golden cases, its matrices
+/// made `Q8_0`-exact, with the adapter `lora` applied in `mode` (for
+/// [`AdapterMode::Merged`], merged into the `Q8_0`-exact values in f32,
+/// then converted to `format`), loaded in `format` with `activations`.
+fn q8_exact_lora_logits<B: Backend>(
+    backend: B,
+    dir: &PathBuf,
+    golden: &Golden,
+    lora: &AdapterOptions,
+    (format, activations, mode): (WeightFormat, Activations, AdapterMode),
+    deterministic: bool,
+) -> Vec<f32> {
+    let (transform, adapter): (Rc<dyn TensorTransform>, _) = match mode {
+        AdapterMode::Unmerged => (Rc::new(Q8Exact), Some(lora.clone())),
+        AdapterMode::Merged => (
+            Rc::new(Q8ExactMerged(Arc::clone(&lora.adapter), lora.scale)),
+            None,
+        ),
+    };
+    let options = LoadOptions {
+        weight_format: format,
+        activations,
+        deterministic,
+        context_length: Some(2048),
+        transform: Some(transform),
+        adapter,
+        adapter_mode: mode,
+        ..LoadOptions::default()
+    };
+    let lm = block_on(LanguageModel::load(
+        LocalDirSource::new(dir),
+        backend,
+        &options,
+    ))
+    .expect("load model");
+    prompt_logit_bits(golden, &lm)
+        .into_iter()
+        .map(f32::from_bits)
+        .collect()
+}
+
+/// Issue #44: with a LoRA adapter, `Q8_0` with f32 activations on
+/// `Q8_0`-exact weights gives the logits of f32 weights with the same
+/// adapter bit for bit, as long as the adapter runs unmerged (both sides
+/// then compute `W·x` with the same f32 kernels on the same values, then
+/// the same f32 delta `s·B(A·x)`). The merged adapter, quantized again
+/// with the weights, leaves the f32 reference; merged and unmerged f32
+/// differ by f32 rounding only (`W + s·B·A` rounded once, against two
+/// sums). With the fast kernels for the adapters of both LoRA goldens, with
+/// the deterministic ones for the first.
+fn assert_lora_q8_f32_activations_match_f32(deterministic: bool, names: &[&str]) {
+    let base = golden("smollm2");
+    for &name in names {
+        let lora_golden = golden(name);
+        let Some(dir) = checkpoint(name, &lora_golden) else {
+            return;
+        };
+        let lora = golden_adapter(&lora_golden).expect("adapter");
+        // One model in memory at a time.
+        let run = |format, activations, mode| {
+            q8_exact_lora_logits(
+                CpuBackend,
+                &dir,
+                &base,
+                &lora,
+                (format, activations, mode),
+                deterministic,
+            )
+        };
+        let f32 = run(
+            WeightFormat::F32,
+            Activations::Quantized,
+            AdapterMode::Unmerged,
+        );
+        let q8 = run(WeightFormat::Q8_0, Activations::F32, AdapterMode::Unmerged);
+        let f32_merged = run(
+            WeightFormat::F32,
+            Activations::Quantized,
+            AdapterMode::Merged,
+        );
+        let q8_merged = run(WeightFormat::Q8_0, Activations::F32, AdapterMode::Merged);
+        let identical = q8.iter().zip(&f32).all(|(a, b)| a.to_bits() == b.to_bits());
+        let (unmerged, rounding) = (max_abs_diff(&q8, &f32), max_abs_diff(&f32, &f32_merged));
+        let (merged, against_merged) = (
+            max_abs_diff(&q8_merged, &f32_merged),
+            max_abs_diff(&q8, &f32_merged),
+        );
+        eprintln!(
+            "REPORT {name} on Q8_0-exact weights (deterministic={deterministic}, {} logits): \
+             unmerged max |q8 f32-activations - f32| = {unmerged:e} (bit-identical: {identical}); \
+             merged max |q8 f32-activations - f32| = {merged:e}; \
+             max |f32 unmerged - f32 merged| = {rounding:e}; \
+             max |q8 unmerged - f32 merged| = {against_merged:e}",
+            f32.len()
+        );
+        assert!(
+            identical,
+            "{name}: unmerged, Q8_0 with f32 activations differs from f32 by up to {unmerged}"
+        );
+        assert!(
+            rounding < 1e-3,
+            "{name}: merged and unmerged f32 differ by {rounding}"
+        );
+        assert!(
+            merged > 100.0 * rounding,
+            "{name}: merged Q8_0 should leave the f32 reference ({merged})"
+        );
+    }
+}
+
+#[test]
+fn smollm2_lora_q8_f32_activations_match_f32() {
+    assert_lora_q8_f32_activations_match_f32(false, &["smollm2_lora", "smollm2_lora_b"]);
+}
+
+#[test]
+fn smollm2_lora_q8_f32_activations_match_f32_deterministic() {
+    assert_lora_q8_f32_activations_match_f32(true, &["smollm2_lora"]);
+}
+
+/// The same on WebGPU, whose `Q8_0` and f32 kernels sum in other orders:
+/// unmerged, `Q8_0` stays within f32 rounding of f32 with the adapter, as
+/// without one; merged, it moves further.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn smollm2_lora_q8_f32_activations_match_f32_gpu() {
+    let base = golden("smollm2");
+    for name in ["smollm2_lora", "smollm2_lora_b"] {
+        let lora_golden = golden(name);
+        let Some(dir) = checkpoint(name, &lora_golden) else {
+            return;
+        };
+        let lora = golden_adapter(&lora_golden).expect("adapter");
+        let run = |format, mode| {
+            Some(q8_exact_lora_logits(
+                gpu_backend()?,
+                &dir,
+                &base,
+                &lora,
+                (format, Activations::F32, mode),
+                false,
+            ))
+        };
+        let Some(f32) = run(WeightFormat::F32, AdapterMode::Unmerged) else {
+            return;
+        };
+        let q8 = run(WeightFormat::Q8_0, AdapterMode::Unmerged).expect("GPU");
+        let f32_merged = run(WeightFormat::F32, AdapterMode::Merged).expect("GPU");
+        let q8_merged = run(WeightFormat::Q8_0, AdapterMode::Merged).expect("GPU");
+        let (unmerged, merged) = (
+            max_abs_diff(&q8, &f32),
+            max_abs_diff(&q8_merged, &f32_merged),
+        );
+        eprintln!(
+            "REPORT {name} on Q8_0-exact weights on WebGPU: unmerged max |q8 - f32| = {unmerged:e}, \
+             merged max |q8 - f32| = {merged:e}"
+        );
+        assert!(unmerged <= 1e-3, "{name}: {unmerged}");
+        assert!(merged > 10.0 * unmerged, "{name}: merged {merged}");
+    }
 }

@@ -22,7 +22,7 @@ use webslm_models::LanguageModel;
 use webslm_ops::Backend;
 
 use crate::args::BenchArgs;
-use crate::model::{Engine, LoadRequest, load, locate};
+use crate::model::{Engine, LoadRequest, load, locate, locate_adapter};
 use crate::{CliResult, with_engine};
 
 /// The text the prompt is made of.
@@ -86,13 +86,19 @@ pub fn run(args: BenchArgs) -> CliResult {
     let located = locate(&args.repo)?;
     let prompt_tokens = args.prompt_tokens as usize;
     let tokens = args.tokens as usize;
+    let adapter = args
+        .adapter
+        .adapter
+        .as_deref()
+        .map(|a| locate_adapter(a, args.adapter.adapter_scale, args.adapter.adapter_mode))
+        .transpose()?;
     let started = Instant::now();
     let loaded = load(&LoadRequest {
         dir: located.dir.clone(),
         format: args.quant,
         activations: args.activations,
         context_length: Some(prompt_tokens + tokens + 1),
-        adapter: None,
+        adapter: adapter.clone(),
         device: args.device,
         quantized_dir: located.quantized_root(),
     })?;
@@ -101,9 +107,13 @@ pub fn run(args: BenchArgs) -> CliResult {
         Engine::Cpu(_) => "cpu",
         Engine::Gpu(_) => "gpu",
     };
-    let (speeds, format) = with_engine!(&loaded.engine, lm => {
+    let (speeds, format, report) = with_engine!(&loaded.engine, lm => {
         let prompt = prompt_ids(&lm.tokenizer, prompt_tokens)?;
-        (measure(lm, &prompt, tokens, args.runs as usize)?, lm.model.weight_format())
+        (
+            measure(lm, &prompt, tokens, args.runs as usize)?,
+            lm.model.weight_format(),
+            lm.adapter(),
+        )
     });
     let line = json!({
         "model": args.label.as_deref().unwrap_or(&located.id),
@@ -119,6 +129,15 @@ pub fn run(args: BenchArgs) -> CliResult {
         "runs": args.runs,
         "version": env!("CARGO_PKG_VERSION"),
     });
+    let mut line = line;
+    if let (Some(spec), Some(report)) = (&adapter, report) {
+        line["adapter"] = json!({
+            "id": spec.id,
+            "mode": report.mode.as_str(),
+            "rank": report.rank,
+            "modules": report.modules.len(),
+        });
+    }
     println!("{line}");
     Ok(())
 }

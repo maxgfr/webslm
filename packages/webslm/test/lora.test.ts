@@ -12,11 +12,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { WebslmError } from "../src/errors.js";
 import type { Model as ModelType } from "../src/index.js";
-import { Model, normalizeAdapterSource } from "../src/models.js";
+import { EngineHandle, loadModel as loadScripted, Model, normalizeAdapterSource } from "../src/models.js";
 import type { LoraInfo } from "../src/types.js";
 import { fakeEngine, INFO } from "./fake-engine.js";
 
-const LORA: LoraInfo = { modules: ["model.layers.0.self_attn.q_proj"], scale: 0.5, rank: 8 };
+const LORA: LoraInfo = { modules: ["model.layers.0.self_attn.q_proj"], scale: 0.5, rank: 8, mode: "unmerged" };
 
 describe("applyAdapter and removeAdapter", () => {
   it("sends the adapter, routes reads to the adapter or the model, and updates info", async () => {
@@ -54,6 +54,23 @@ describe("applyAdapter and removeAdapter", () => {
 
     expect(await model.removeAdapter()).toEqual(LORA);
     expect(model.info().lora).toBeUndefined();
+  });
+
+  it("sends adapterMode with the load options", async () => {
+    const { client, sent } = fakeEngine((request, send) => {
+      if (request.type === "load") send({ type: "result", id: request.id, value: { model: 1, info: INFO } });
+    });
+    const files = { "adapter_config.json": new Uint8Array(1), "adapter_model.safetensors": new Uint8Array(1) };
+    await loadScripted(
+      { files: { "config.json": new Uint8Array(1) } },
+      { engine: new EngineHandle(client), adapter: { files }, adapterMode: "merged" },
+    );
+    await loadScripted({ files: { "config.json": new Uint8Array(1) } }, { engine: new EngineHandle(client) });
+    const loads = sent.flatMap((m) => (m.type === "load" ? [m] : []));
+    expect(loads).toHaveLength(2);
+    expect(loads[0]!.options.adapterMode).toBe("merged");
+    // Unset: the engine's default ("unmerged").
+    expect("adapterMode" in loads[1]!.options).toBe(false);
   });
 
   it("passes hub adapters with their revision and token", async () => {
@@ -153,6 +170,7 @@ describe.skipIf(!ready)("SmolLM2-135M with a LoRA adapter in wasm (Node)", () =>
     const lora = await model.applyAdapter({ files: bytes(adapterDir, ADAPTER_FILES) });
     expect(lora.modules).toHaveLength(50);
     expect(lora.rank).toBe(8);
+    expect(lora.mode).toBe("unmerged");
     expect(lora.baseModel).toBe("HuggingFaceTB/SmolLM2-135M-Instruct");
     expect(model.info().lora?.modules).toHaveLength(50);
     const stream = model.chat(chat.messages ?? [], { maxTokens: 32, temperature: 0, ignoreStopTokens: true });
@@ -180,10 +198,17 @@ describe.skipIf(!ready)("SmolLM2-135M with a LoRA adapter in wasm (Node)", () =>
     const { loadModel } = await import("../src/index.js");
     const q8 = await loadModel(
       { files: bytes(checkpoint, MODEL_FILES) },
-      { quant: "q8", worker: false, device: "cpu", adapter: { files: bytes(adapterDir, ADAPTER_FILES) }, adapterScale: 2 },
+      {
+        quant: "q8",
+        worker: false,
+        device: "cpu",
+        adapter: { files: bytes(adapterDir, ADAPTER_FILES) },
+        adapterScale: 2,
+        adapterMode: "merged",
+      },
     );
     try {
-      expect(q8.info().lora).toMatchObject({ scale: 2, rank: 8 });
+      expect(q8.info().lora).toMatchObject({ scale: 2, rank: 8, mode: "merged" });
       expect(q8.info().lora?.modules).toHaveLength(50);
       expect((await q8.removeAdapter())?.scale).toBe(2);
       expect(q8.info().lora).toBeUndefined();

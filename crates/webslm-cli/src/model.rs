@@ -15,7 +15,9 @@ use webslm_core::{
 use webslm_cpu::CpuBackend;
 use webslm_gpu::{GpuBackend, GpuOptions};
 use webslm_hub::{Cache, HubClient, PullEvent, QuantizedOutcome, QuantizedWeights, Snapshot};
-use webslm_models::{Activations, AdapterOptions, LanguageModel, LoadOptions, ModelError};
+use webslm_models::{
+    Activations, AdapterMode, AdapterOptions, LanguageModel, LoadOptions, ModelError,
+};
 
 use crate::CliResult;
 pub use crate::args::{Device, Quant};
@@ -105,7 +107,7 @@ pub fn locate(arg: &str) -> CliResult<Located> {
     locate_repo(arg)
 }
 
-/// A LoRA adapter to merge at load.
+/// A LoRA adapter to apply at load.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdapterSpec {
     /// Repository, or directory name for a local adapter.
@@ -115,6 +117,8 @@ pub struct AdapterSpec {
     pub dir: PathBuf,
     /// Multiplies the adapter's delta.
     pub scale: f32,
+    /// Merged into the weights or kept unmerged (`--adapter-mode`).
+    pub mode: AdapterMode,
 }
 
 /// Whether `arg` names a local PEFT adapter directory.
@@ -126,7 +130,7 @@ pub fn is_local_adapter(arg: &str) -> bool {
 /// Resolves an `--adapter` argument like [`locate`]: a local directory, or
 /// a repository from the cache or the Hub (only the adapter files are
 /// downloaded).
-pub fn locate_adapter(arg: &str, scale: f32) -> CliResult<AdapterSpec> {
+pub fn locate_adapter(arg: &str, scale: f32, mode: AdapterMode) -> CliResult<AdapterSpec> {
     if !scale.is_finite() {
         return Err(format!("--adapter-scale must be a finite number, got {scale}").into());
     }
@@ -152,6 +156,7 @@ pub fn locate_adapter(arg: &str, scale: f32) -> CliResult<AdapterSpec> {
         id: located.id,
         dir: located.dir,
         scale,
+        mode,
     })
 }
 
@@ -278,7 +283,7 @@ pub struct LoadRequest {
     pub activations: Activations,
     /// Context length (`None`: the model's default).
     pub context_length: Option<usize>,
-    /// LoRA adapter merged at load.
+    /// LoRA adapter applied at load.
     pub adapter: Option<AdapterSpec>,
     /// Device to run on.
     pub device: Device,
@@ -465,6 +470,10 @@ pub fn load(request: &LoadRequest) -> CliResult<Loaded> {
         activations: request.activations,
         context_length: request.context_length,
         adapter,
+        adapter_mode: request
+            .adapter
+            .as_ref()
+            .map_or(AdapterMode::default(), |spec| spec.mode),
         weight_cache: cache.clone().map(|c| c as Rc<dyn WeightCache>),
         ..LoadOptions::default()
     };
@@ -583,12 +592,12 @@ mod tests {
         std::fs::write(dir.join(ADAPTER_CONFIG_FILE), "{}").unwrap();
         assert!(is_local_adapter(arg));
         // The weights are missing.
-        assert!(locate_adapter(arg, 1.0).is_err());
+        assert!(locate_adapter(arg, 1.0, AdapterMode::Unmerged).is_err());
         std::fs::write(dir.join(ADAPTER_WEIGHTS_FILE), "").unwrap();
-        let spec = locate_adapter(arg, 0.5).unwrap();
+        let spec = locate_adapter(arg, 0.5, AdapterMode::Unmerged).unwrap();
         assert_eq!(spec.scale, 0.5);
         assert!(spec.id.starts_with("webslm-cli-adapter-"));
-        assert!(locate_adapter(arg, f32::NAN).is_err());
+        assert!(locate_adapter(arg, f32::NAN, AdapterMode::Unmerged).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

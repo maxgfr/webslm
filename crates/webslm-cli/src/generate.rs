@@ -26,7 +26,7 @@ fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResu
     let adapter = adapter
         .adapter
         .as_deref()
-        .map(|a| locate_adapter(a, adapter.adapter_scale))
+        .map(|a| locate_adapter(a, adapter.adapter_scale, adapter.adapter_mode))
         .transpose()?;
     let started = Instant::now();
     let loaded = load(&LoadRequest {
@@ -61,12 +61,13 @@ fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResu
     Ok(loaded)
 }
 
-/// Prints what an adapter merged into, on stderr.
+/// Prints what an adapter applies to, on stderr.
 pub fn report_adapter<B: Backend>(spec: &AdapterSpec, lm: &LanguageModel<B>) {
     if let Some(report) = lm.adapter() {
         eprintln!(
-            "merged adapter {} (rank {}, scale {}) into {} modules",
+            "applied adapter {} ({}, rank {}, scale {}) to {} modules",
             spec.id,
+            report.mode,
             report.rank,
             report.scale,
             report.modules.len()

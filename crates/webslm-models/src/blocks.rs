@@ -244,14 +244,29 @@ impl Part {
     }
 }
 
-/// `y = x·Wᵀ + b`.
+/// The low-rank factors of an unmerged LoRA adapter on one [`Linear`]
+/// (see [`AdapterMode::Unmerged`](crate::AdapterMode::Unmerged)), as f32
+/// weights: the layer computes `y = x·Wᵀ + b + (x·Aᵀ)·Bᵀ`.
+pub(crate) struct LoraFactors<B: Backend> {
+    /// `lora_A` of every adapted module of the layer, stacked: `[R, in]`,
+    /// `R` the sum of their ranks.
+    pub a: B::Weight,
+    /// `[out, R]`: each output row holds `scale · scaling · lora_B` of its
+    /// module in that module's columns, zeros elsewhere (the rows of parts
+    /// the adapter leaves alone are all zeros).
+    pub b: B::Weight,
+}
+
+/// `y = x·Wᵀ + b`, plus the delta of an unmerged LoRA adapter when one is
+/// applied.
 ///
-/// The weight sits in a `RefCell` so a LoRA adapter can be merged or
-/// removed while sessions share the model (see
-/// [`TextModel::apply_adapter`](crate::TextModel::apply_adapter)); it is
+/// The weight and the LoRA factors sit in `RefCell`s so an adapter can be
+/// merged, applied or removed while sessions share the model (see
+/// [`TextModel::apply_adapter`](crate::TextModel::apply_adapter)); they are
 /// only borrowed for the duration of one op.
 pub struct Linear<B: Backend> {
     weight: RefCell<B::Weight>,
+    lora: RefCell<Option<LoraFactors<B>>>,
     bias: Option<B::Tensor>,
     out_features: usize,
     in_features: usize,
@@ -276,6 +291,7 @@ impl<B: Backend> Linear<B> {
         };
         Ok(Self {
             weight: RefCell::new(loader.weight(&name).await?),
+            lora: RefCell::new(None),
             bias: loader.optional_vector(&format!("{prefix}.bias")).await?,
             out_features,
             in_features,
@@ -315,13 +331,48 @@ impl<B: Backend> Linear<B> {
 
     /// Replaces the weight, returning the previous one.
     pub(crate) fn replace_weight(&self, weight: B::Weight) -> Result<B::Weight> {
-        let mut slot = self.weight.try_borrow_mut().map_err(|_| {
-            ModelError::State(format!(
-                "`{}` is in use and cannot be replaced",
-                self.parts[0].name
-            ))
-        })?;
+        let mut slot = self.weight.try_borrow_mut().map_err(|_| self.in_use())?;
         Ok(std::mem::replace(&mut *slot, weight))
+    }
+
+    /// Whether an unmerged LoRA adapter adds its delta to this layer.
+    pub fn has_lora(&self) -> bool {
+        self.lora.borrow().is_some()
+    }
+
+    /// Replaces the unmerged LoRA factors (`None` drops them), returning
+    /// the previous ones.
+    pub(crate) fn replace_lora(
+        &self,
+        lora: Option<LoraFactors<B>>,
+    ) -> Result<Option<LoraFactors<B>>> {
+        let mut slot = self.lora.try_borrow_mut().map_err(|_| self.in_use())?;
+        Ok(std::mem::replace(&mut *slot, lora))
+    }
+
+    fn in_use(&self) -> ModelError {
+        ModelError::State(format!(
+            "`{}` is in use and cannot be replaced",
+            self.parts[0].name
+        ))
+    }
+
+    /// `y + (x·Aᵀ)·Bᵀ` with an unmerged adapter, else `y` unchanged. `u`
+    /// computes `x·Aᵀ` from `A`, so that callers fuse the norm preceding
+    /// the layer into it as they do into the weight.
+    fn with_lora(
+        &self,
+        b: &B,
+        y: B::Tensor,
+        u: impl FnOnce(&B::Weight) -> std::result::Result<B::Tensor, B::Error>,
+    ) -> Result<B::Tensor> {
+        match &*self.lora.borrow() {
+            Some(lora) => {
+                let u = u(&lora.a).map_err(backend)?;
+                b.matmul_add(&u, &lora.b, &y).map_err(backend)
+            }
+            None => Ok(y),
+        }
     }
 
     /// Loads the matrices `{prefix}.weight` of every prefix, which must
@@ -379,6 +430,7 @@ impl<B: Backend> Linear<B> {
         Ok((
             Self {
                 weight: RefCell::new(b.upload_weight(host).map_err(backend)?),
+                lora: RefCell::new(None),
                 bias,
                 out_features,
                 in_features,
@@ -396,9 +448,12 @@ impl<B: Backend> Linear<B> {
         }
     }
 
+    /// `x·Wᵀ + b`, then `+ (x·Aᵀ)·Bᵀ` with an unmerged adapter (PEFT's
+    /// order: the base layer, then the LoRA delta).
     pub(crate) fn forward(&self, b: &B, x: &B::Tensor) -> Result<B::Tensor> {
         let y = b.matmul(x, &self.weight.borrow()).map_err(backend)?;
-        self.with_bias(b, y)
+        let y = self.with_bias(b, y)?;
+        self.with_lora(b, y, |a| b.matmul(x, a))
     }
 
     /// `self(norm(x))`.
@@ -408,20 +463,17 @@ impl<B: Backend> Linear<B> {
         x: &B::Tensor,
         norm: &RmsNorm<B>,
     ) -> Result<B::Tensor> {
-        let y = b
-            .rms_norm_matmul(
-                x,
-                &norm.weight,
-                norm.eps,
-                norm.unit_offset,
-                &self.weight.borrow(),
-            )
-            .map_err(backend)?;
-        self.with_bias(b, y)
+        let normed_matmul =
+            |w: &B::Weight| b.rms_norm_matmul(x, &norm.weight, norm.eps, norm.unit_offset, w);
+        let y = normed_matmul(&self.weight.borrow()).map_err(backend)?;
+        let y = self.with_bias(b, y)?;
+        self.with_lora(b, y, normed_matmul)
     }
 
     /// `residual + self(x)`, or `residual + post_norm(self(x))` with a
-    /// sandwich norm (LFM3).
+    /// sandwich norm (LFM3). Without bias and norm, an unmerged adapter's
+    /// delta is added last, `(residual + x·Wᵀ) + (x·Aᵀ)·Bᵀ`, which keeps
+    /// the projection fused with its residual add.
     pub(crate) fn forward_residual(
         &self,
         b: &B,
@@ -430,9 +482,12 @@ impl<B: Backend> Linear<B> {
         post_norm: Option<&RmsNorm<B>>,
     ) -> Result<B::Tensor> {
         match (&self.bias, post_norm) {
-            (None, None) => b
-                .matmul_add(x, &self.weight.borrow(), residual)
-                .map_err(backend),
+            (None, None) => {
+                let y = b
+                    .matmul_add(x, &self.weight.borrow(), residual)
+                    .map_err(backend)?;
+                self.with_lora(b, y, |a| b.matmul(x, a))
+            }
             (_, None) => {
                 let y = self.forward(b, x)?;
                 b.add(residual, &y).map_err(backend)
@@ -1122,7 +1177,7 @@ impl<B: Backend> Mlp<B> {
             .map_err(backend)?;
         let [gate, up] = <[_; 2]>::try_from(parts)
             .map_err(|_| ModelError::Weights("split did not yield two parts".to_owned()))?;
-        if self.down.bias.is_none() && post_norm.is_none() {
+        if self.down.bias.is_none() && post_norm.is_none() && !self.down.has_lora() {
             return b
                 .swiglu_matmul_add(&gate, &up, &self.down.weight.borrow(), x)
                 .map_err(backend);

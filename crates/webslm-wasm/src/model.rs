@@ -9,9 +9,10 @@
 //! rest of the bindings are the same code for both, generic over the
 //! backend.
 //!
-//! A PEFT LoRA adapter can be merged at load, applied later, swapped or
-//! removed (`applyAdapter`, `removeAdapter`). The model keeps its base
-//! source: merging and removing read the affected base matrices again.
+//! A PEFT LoRA adapter can be applied at load or later, swapped or removed
+//! (`applyAdapter`, `removeAdapter`), unmerged (the default) or merged
+//! (`adapterMode`). The model keeps its base source: merging an adapter and
+//! removing a merged one read the affected base matrices again.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -69,7 +70,7 @@ pub struct WasmModel {
     /// The GPU adapter, when running on WebGPU.
     adapter: Option<String>,
     /// The checkpoint the model was loaded from, read again to merge or
-    /// remove a LoRA adapter.
+    /// remove a merged LoRA adapter.
     source: JsSource,
     default_session: WasmSession,
 }
@@ -90,7 +91,8 @@ impl WasmModel {
     /// Loads a checkpoint from `source`. `options_json` is a JSON object:
     /// `{ format?: "q8" | "q4" | "q4_0" | "f32" | "f16" | "bf16",
     /// contextLength?: number, deterministic?: boolean,
-    /// activations?: "quantized" | "f32", device?: "cpu" | "webgpu" | "auto" }`.
+    /// activations?: "quantized" | "f32", device?: "cpu" | "webgpu" | "auto",
+    /// adapterScale?: number, adapterMode?: "unmerged" | "merged" }`.
     ///
     /// `device` defaults to `"cpu"`. `"auto"` picks WebGPU when an adapter
     /// is available and the model has more than
@@ -100,8 +102,10 @@ impl WasmModel {
     /// results depend on the adapter.
     ///
     /// `lora`, when given, serves a PEFT LoRA adapter (`adapter_config.json`
-    /// and `adapter_model.safetensors`) merged into the weights as they
-    /// load, at `adapterScale` (default 1).
+    /// and `adapter_model.safetensors`) applied at load, at `adapterScale`
+    /// (default 1), in `adapterMode` (default `"unmerged"`: its delta is
+    /// added in f32 beside the weights; `"merged"` merges it into the
+    /// weights as they load).
     pub async fn load(
         source: JsSource,
         options_json: String,
@@ -188,8 +192,8 @@ impl WasmModel {
         })
     }
 
-    /// Merges a PEFT LoRA adapter served by `lora` into the weights,
-    /// replacing the adapter applied before (if any). `options_json`:
+    /// Applies a PEFT LoRA adapter served by `lora` (in the model's
+    /// `adapterMode`), replacing the adapter applied before (if any). `options_json`:
     /// `{ scale?: number }` (default 1). Resolves to the adapter's
     /// description (see [`LoraInfo`]); rejects with `INVALID_ADAPTER`,
     /// leaving the model unchanged, when the adapter does not fit the
@@ -352,12 +356,12 @@ pub struct ModelInfo {
     /// The GPU adapter (vendor, architecture, name), on WebGPU.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
-    /// The LoRA adapter merged into the weights.
+    /// The LoRA adapter applied to the model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lora: Option<LoraInfo>,
 }
 
-/// A LoRA adapter merged into a model.
+/// A LoRA adapter applied to a model.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoraInfo {
@@ -369,6 +373,8 @@ pub struct LoraInfo {
     /// `base_model_name_or_path` from `adapter_config.json`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_model: Option<String>,
+    /// `"unmerged"` or `"merged"`.
+    pub mode: &'static str,
 }
 
 impl From<AdapterReport> for LoraInfo {
@@ -378,6 +384,7 @@ impl From<AdapterReport> for LoraInfo {
             scale: report.scale,
             rank: report.rank,
             base_model: report.base_model,
+            mode: report.mode.as_str(),
         }
     }
 }

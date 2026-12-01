@@ -18,7 +18,7 @@ use webslm_cli::serve::{ModelSpec, RunningServer, ServerOptions, start};
 use webslm_core::{ChatMessage, LocalDirSource, LoraAdapter, WeightFormat};
 use webslm_cpu::CpuBackend;
 use webslm_models::{
-    AdapterOptions, FinishReason, GenerateOptions, LanguageModel, LoadOptions, Session,
+    AdapterMode, AdapterOptions, FinishReason, GenerateOptions, LanguageModel, LoadOptions, Session,
 };
 
 const KEY: &str = "test-key";
@@ -66,6 +66,9 @@ struct Expected {
 
 fn engine_output(dir: PathBuf, chat: bool, adapter: Option<AdapterSpec>) -> Expected {
     std::thread::spawn(move || {
+        let adapter_mode = adapter
+            .as_ref()
+            .map_or(AdapterMode::default(), |spec| spec.mode);
         let adapter = adapter.map(|spec| {
             let lora =
                 pollster::block_on(LoraAdapter::load(LocalDirSource::new(&spec.dir))).unwrap();
@@ -74,6 +77,7 @@ fn engine_output(dir: PathBuf, chat: bool, adapter: Option<AdapterSpec>) -> Expe
         let options = LoadOptions {
             weight_format: WeightFormat::Q8_0,
             adapter,
+            adapter_mode,
             ..LoadOptions::default()
         };
         let lm = pollster::block_on(LanguageModel::load(
@@ -450,6 +454,7 @@ async fn serves_a_model_with_an_adapter() {
         id: "smollm2-lora-upper".to_owned(),
         dir: adapter_dir,
         scale: 4.0,
+        mode: AdapterMode::Unmerged,
     };
     let base_answer = engine_output(dir.clone(), false, None);
     let expected = engine_output(dir.clone(), false, Some(adapter.clone()));
@@ -472,6 +477,8 @@ async fn serves_a_model_with_an_adapter() {
     assert_eq!(listed["rank"], 8);
     // q, v, gate, up and down of ten layers.
     assert_eq!(listed["modules"], 50);
+    // Adapters run unmerged by default.
+    assert_eq!(listed["mode"], "unmerged");
 
     let body: Value = client
         .post(format!("{base}/v1/completions"))

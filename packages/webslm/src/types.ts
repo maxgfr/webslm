@@ -20,6 +20,20 @@ export type Quant = "q8" | "q4" | "f32";
  */
 export type Activations = "quantized" | "f32";
 
+/**
+ * How LoRA adapters run on a model. `"unmerged"` (the default) keeps the
+ * adapter beside the weights and adds its delta in f32 (`y = W·x + s·B(A·x)`,
+ * PEFT's definition): the weights and the adapter each keep their precision,
+ * so `quant: "q8"` with `activations: "f32"` on Q8_0-exact weights gives the
+ * logits of `quant: "f32"` with the same adapter bit for bit on the CPU, and
+ * applying, swapping or removing an adapter reads no base weights. It costs
+ * two small matmuls per adapted layer (a few percent of decode speed on
+ * quantized weights). `"merged"` merges the adapter into the weights before
+ * they are quantized: no decode cost, but `W + s·B·A` is quantized again,
+ * which loses part of the adapter.
+ */
+export type AdapterMode = "unmerged" | "merged";
+
 /** Checkpoint files held by the page: bytes from OPFS, IndexedDB, an upload, a training job... */
 export type FileData = Blob | ArrayBuffer | Uint8Array;
 
@@ -63,15 +77,17 @@ export interface ApplyAdapterOptions {
   readonly signal?: AbortSignal;
 }
 
-/** A LoRA adapter merged into a model's weights. */
+/** A LoRA adapter applied to a model. */
 export interface LoraInfo {
-  /** Modules whose weights changed, e.g. `"model.layers.0.self_attn.q_proj"`. */
+  /** Adapted modules, e.g. `"model.layers.0.self_attn.q_proj"`. */
   readonly modules: readonly string[];
   readonly scale: number;
   /** Largest rank over the modules. */
   readonly rank: number;
   /** `base_model_name_or_path` from `adapter_config.json`. */
   readonly baseModel?: string;
+  /** How the adapter runs (see {@link AdapterMode}). */
+  readonly mode: AdapterMode;
   /** Hub repository id, when the adapter came from the hub. */
   readonly repo?: string;
   /** Commit sha of the hub revision, when the adapter came from the hub. */
@@ -131,13 +147,18 @@ export interface LoadModelOptions {
   /** Largest number of positions a session holds. Defaults to min(4096, model maximum). */
   readonly contextLength?: number;
   /**
-   * A PEFT LoRA adapter merged into the weights as they load (in f32,
-   * before quantization). It can be swapped or removed later with
-   * {@link Model.applyAdapter} and {@link Model.removeAdapter}.
+   * A PEFT LoRA adapter applied at load, in {@link LoadModelOptions.adapterMode}.
+   * It can be swapped or removed later with {@link Model.applyAdapter} and
+   * {@link Model.removeAdapter}.
    */
   readonly adapter?: AdapterSource;
   /** Scale of {@link LoadModelOptions.adapter} (default `1`). */
   readonly adapterScale?: number;
+  /**
+   * How LoRA adapters run on this model, the one given at load and those
+   * applied later (default `"unmerged"`; see {@link AdapterMode}).
+   */
+  readonly adapterMode?: AdapterMode;
   readonly onProgress?: (progress: LoadProgress) => void;
   readonly signal?: AbortSignal;
   /**

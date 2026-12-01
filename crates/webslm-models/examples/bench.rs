@@ -2,12 +2,13 @@
 //! `wasm32-wasip1` module under Node (see `cargo xtask bench`).
 //!
 //! ```text
-//! bench speed  <checkpoint dir> [--format f32|q8|q4] [--activations quantized|f32] [--threads N] [--prefill N] [--decode N] [--runs N] [--kernels ISA] [--deterministic]
-//! bench logits <checkpoint dir> <golden.json> [--format f32|q8|q4] [--activations quantized|f32] [--steps N] [--kernels ISA] [--deterministic]
+//! bench speed  <checkpoint dir> [--format f32|q8|q4] [--activations quantized|f32] [--adapter DIR] [--adapter-mode unmerged|merged] [--threads N] [--prefill N] [--decode N] [--runs N] [--kernels ISA] [--deterministic]
+//! bench logits <checkpoint dir> <golden.json> [--format f32|q8|q4] [--activations quantized|f32] [--adapter DIR] [--adapter-mode unmerged|merged] [--steps N] [--kernels ISA] [--deterministic]
 //! ```
 //!
 //! `speed` prefills `--prefill` tokens then decodes `--decode` tokens greedily, and prints one JSON
 //! line with prefill and decode tokens per second (best of `--runs`).
+//! `--adapter` applies a PEFT LoRA adapter at load, in `--adapter-mode`.
 //!
 //! `logits` runs every golden prompt, then `--steps` greedy decode steps, and
 //! prints one JSON line per case with an FNV-1a hash of the logit bits (to
@@ -19,9 +20,11 @@ use std::time::Instant;
 
 use pollster::block_on;
 use webslm_core::sampling::argmax;
-use webslm_core::{Checkpoint, LocalDirSource, ModelConfig, WeightFormat, WeightSource};
+use webslm_core::{
+    Checkpoint, LocalDirSource, LoraAdapter, ModelConfig, WeightFormat, WeightSource,
+};
 use webslm_cpu::{CpuBackend, CpuOptions, Isa};
-use webslm_models::{Activations, LoadOptions, TextModel};
+use webslm_models::{Activations, AdapterMode, AdapterOptions, LoadOptions, TextModel};
 
 /// Prompt token ids for throughput runs: arbitrary ids below every
 /// supported vocabulary size (speed does not depend on which tokens run).
@@ -35,6 +38,8 @@ struct Args {
     golden: Option<PathBuf>,
     format: WeightFormat,
     activations: Activations,
+    adapter: Option<PathBuf>,
+    adapter_mode: AdapterMode,
     threads: Option<usize>,
     prefill: usize,
     decode: usize,
@@ -52,6 +57,8 @@ fn parse() -> Result<Args, String> {
         golden: None,
         format: WeightFormat::Q8_0,
         activations: Activations::Quantized,
+        adapter: None,
+        adapter_mode: AdapterMode::Unmerged,
         threads: None,
         prefill: 128,
         decode: 64,
@@ -75,6 +82,12 @@ fn parse() -> Result<Args, String> {
                 args.activations = value()?
                     .parse()
                     .map_err(|e| format!("--activations: {e}"))?
+            }
+            "--adapter" => args.adapter = Some(PathBuf::from(value()?)),
+            "--adapter-mode" => {
+                args.adapter_mode = value()?
+                    .parse()
+                    .map_err(|e| format!("--adapter-mode: {e}"))?
             }
             "--threads" => args.threads = Some(number(value()?)?),
             "--prefill" => args.prefill = number(value()?)?,
@@ -101,6 +114,12 @@ fn load(args: &Args, context: usize) -> TextModel<CpuBackend> {
         context_length: Some(context),
         deterministic: args.deterministic,
         activations: args.activations,
+        adapter: args.adapter.as_ref().map(|dir| {
+            AdapterOptions::new(
+                block_on(LoraAdapter::load(LocalDirSource::new(dir))).expect("load adapter"),
+            )
+        }),
+        adapter_mode: args.adapter_mode,
         ..LoadOptions::default()
     };
     let backend = CpuBackend::new(CpuOptions {
@@ -139,9 +158,15 @@ fn speed(args: &Args) {
         best_decode = best_decode.max(args.decode as f64 / decode);
     }
     println!(
-        "{{\"model\":\"{}\",\"format\":\"{}\",\"threads\":{},\"kernels\":\"{}\",\"deterministic\":{},\"prefill_tokens\":{},\"prefill_tok_s\":{:.2},\"decode_tokens\":{},\"decode_tok_s\":{:.2}}}",
+        "{{\"model\":\"{}\",\"format\":\"{}\",\"activations\":\"{}\",\"adapter\":{:?},\"adapter_mode\":\"{}\",\"threads\":{},\"kernels\":\"{}\",\"deterministic\":{},\"prefill_tokens\":{},\"prefill_tok_s\":{:.2},\"decode_tokens\":{},\"decode_tok_s\":{:.2}}}",
         model_name(&args.dir),
         args.format,
+        args.activations,
+        args.adapter
+            .as_ref()
+            .map(|dir| model_name(dir))
+            .unwrap_or_default(),
+        model.adapter_mode(),
         webslm_cpu::num_threads(),
         model.backend().isa(),
         model.backend().is_deterministic(),

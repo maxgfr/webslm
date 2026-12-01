@@ -21,7 +21,9 @@
 //! Full-attention caches grow with the sequence; sliding-window caches,
 //! convolution histories and DeltaNet states have a fixed size.
 //!
-//! A LoRA adapter can be merged at load ([`LoadOptions::adapter`]) or later
+//! A LoRA adapter, merged into the weights or kept unmerged beside them
+//! ([`LoadOptions::adapter_mode`]), can be applied at load
+//! ([`LoadOptions::adapter`]) or later
 //! ([`TextModel::apply_adapter`], see [`crate::adapter`]). Changing the
 //! weights invalidates every state: a state filled before the change reads
 //! as empty afterwards and is cleared by its next forward pass.
@@ -42,7 +44,7 @@ use webslm_core::{
 use webslm_ops::{Activations, Backend};
 
 use crate::Architecture;
-use crate::adapter::{AdapterOptions, AdapterReport, ChainTransform};
+use crate::adapter::{AdapterMode, AdapterOptions, AdapterReport, ChainTransform};
 use crate::blocks::{
     Attention, AttentionConfig, AttentionNames, DecoderLayer, DeltaNet, LayerState, Linear, Loader,
     Mixer, Mlp, RmsNorm, ShortConv,
@@ -69,10 +71,14 @@ pub struct LoadOptions {
     /// [`TextModel::apply_adapter`] or [`TextModel::remove_adapter`] read
     /// again later do not go through it.
     pub transform: Option<Rc<dyn TensorTransform>>,
-    /// A LoRA adapter merged into the weights as they load, in f32 before
-    /// quantization (see [`crate::adapter`]). It can be removed or swapped
-    /// later like one applied with [`TextModel::apply_adapter`].
+    /// A LoRA adapter applied at load, in [`LoadOptions::adapter_mode`]
+    /// (see [`crate::adapter`]). It can be removed or swapped later like
+    /// one applied with [`TextModel::apply_adapter`].
     pub adapter: Option<AdapterOptions>,
+    /// How LoRA adapters run on this model, the one given at load and those
+    /// applied later: kept unmerged beside the weights (the default) or
+    /// merged into them (see [`AdapterMode`]).
+    pub adapter_mode: AdapterMode,
     /// Run on kernels whose results are bit-identical on every target the
     /// backend supports (see [`Backend::set_deterministic`]; on the CPU,
     /// native and wasm32 builds produce the same logits). Loading fails on
@@ -99,6 +105,7 @@ impl Default for LoadOptions {
             context_length: None,
             transform: None,
             adapter: None,
+            adapter_mode: AdapterMode::Unmerged,
             deterministic: false,
             activations: Activations::Quantized,
             weight_cache: None,
@@ -114,6 +121,7 @@ impl fmt::Debug for LoadOptions {
             .field("context_length", &self.context_length)
             .field("transform", &self.transform.as_ref().map(|_| "..."))
             .field("adapter", &self.adapter)
+            .field("adapter_mode", &self.adapter_mode)
             .field("deterministic", &self.deterministic)
             .field("activations", &self.activations)
             .field("weight_cache", &self.weight_cache.as_ref().map(|_| "..."))
@@ -326,7 +334,9 @@ pub struct TextModel<B: Backend> {
     weight_format: WeightFormat,
     /// Bumped every time an adapter changes the weights.
     pub(crate) weights_version: Arc<AtomicU64>,
-    /// The adapter merged into the weights.
+    /// How adapters run.
+    adapter_mode: AdapterMode,
+    /// The adapter applied to the model.
     pub(crate) adapter: RefCell<Option<AdapterReport>>,
 }
 
@@ -365,7 +375,13 @@ impl<B: Backend> TextModel<B> {
         // Fail before uploading anything when the model cannot fit.
         crate::memory::estimate_memory(config, checkpoint, options)?
             .check(&backend.memory_limits(), backend.name())?;
-        let merge = options.adapter.as_ref().map(AdapterOptions::merge);
+        let adapter_mode = options.adapter_mode;
+        // An unmerged adapter is applied once the layers are loaded.
+        let merge = options
+            .adapter
+            .as_ref()
+            .filter(|_| adapter_mode == AdapterMode::Merged)
+            .map(AdapterOptions::merge);
         let chain;
         let transform: Option<&dyn TensorTransform> =
             match (merge.as_ref(), options.transform.as_deref()) {
@@ -474,11 +490,18 @@ impl<B: Backend> TextModel<B> {
             context_length,
             weight_format,
             weights_version: Arc::new(AtomicU64::new(0)),
+            adapter_mode,
             adapter: RefCell::new(None),
         };
-        if let (Some(adapter), Some(merge)) = (&options.adapter, &merge) {
-            let report = model.check_merged_adapter(adapter, merge)?;
-            *model.adapter.borrow_mut() = Some(report);
+        match (&options.adapter, &merge) {
+            (Some(adapter), Some(merge)) => {
+                let report = model.check_merged_adapter(adapter, merge)?;
+                *model.adapter.borrow_mut() = Some(report);
+            }
+            (Some(adapter), None) => {
+                model.set_unmerged_adapter(&adapter.adapter, adapter.scale)?;
+            }
+            (None, _) => {}
         }
         // A GPU reports failed uploads (out of memory) asynchronously.
         model
@@ -533,7 +556,12 @@ impl<B: Backend> TextModel<B> {
         linears
     }
 
-    /// The adapter merged into the weights, if any.
+    /// How LoRA adapters run on this model ([`LoadOptions::adapter_mode`]).
+    pub fn adapter_mode(&self) -> AdapterMode {
+        self.adapter_mode
+    }
+
+    /// The adapter applied to the model, if any.
     pub fn adapter(&self) -> Option<AdapterReport> {
         self.adapter.borrow().clone()
     }

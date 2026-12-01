@@ -7,7 +7,7 @@
  */
 
 import type { SerializedError } from "./errors.js";
-import type { Activations, FileData, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
+import type { Activations, AdapterMode, FileData, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
 import type { WasmFlavour } from "./wasm-flavour.js";
 
 /** A model source in a form that can be posted to a worker. */
@@ -30,6 +30,7 @@ export interface WireLoadOptions {
   readonly contextLength?: number;
   /** Scale of the adapter of a `load` request. */
   readonly adapterScale?: number;
+  readonly adapterMode?: AdapterMode;
   readonly cacheDir?: string;
   readonly deterministic?: boolean;
   readonly activations?: Activations;
@@ -73,7 +74,7 @@ export type Request = WithId<
   | {
       readonly type: "load";
       readonly source: WireSource;
-      /** A LoRA adapter merged at load. */
+      /** A LoRA adapter applied at load. */
       readonly adapter?: WireSource;
       readonly options: WireLoadOptions;
     }

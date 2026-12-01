@@ -27,7 +27,7 @@ pub mod memory;
 pub mod session;
 pub mod text;
 
-pub use adapter::{AdapterOptions, AdapterReport};
+pub use adapter::{AdapterMode, AdapterOptions, AdapterReport};
 pub use controls::{ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget};
 pub use error::{ModelError, Result};
 pub use fit::FitLevel;
