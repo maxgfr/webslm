@@ -156,8 +156,9 @@ pub struct GenerationArgs {
     /// Largest number of generated tokens.
     #[arg(long, default_value_t = 1024)]
     pub max_tokens: usize,
-    /// Sampling temperature; 0 is greedy (default: the checkpoint's
-    /// generation_config.json, else greedy).
+    /// Sampling temperature; 0 is greedy, without the recommended settings
+    /// (default: the model card's recommendation for the models webslm lists,
+    /// else the checkpoint's generation_config.json, else greedy).
     #[arg(long)]
     pub temperature: Option<f32>,
     /// Keep only the k most likely tokens (0 disables).

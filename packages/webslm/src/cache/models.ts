@@ -74,6 +74,19 @@ export function filePath(repo: string, sha: string, file: string): string {
   return joinPath(repo, sha, file);
 }
 
+/** Directory names of the weight formats, as the command-line tool names them. */
+const FORMAT_DIRS: Readonly<Record<string, string>> = { q8: "q8_0", q4: "q4_0_16" };
+
+/**
+ * The converted weights of a snapshot in load format `quant`:
+ * `{repo}/{sha}/quantized/{format}/weights.webslmq`, the command-line tool's
+ * layout (and file format).
+ */
+export function weightCachePath(repo: string, sha: string, quant: string): string {
+  const format = FORMAT_DIRS[quant] ?? quant;
+  return joinPath(repo, sha, "quantized", encodeURIComponent(format), "weights.webslmq");
+}
+
 export function manifestPath(repo: string, sha: string): string {
   return joinPath(repo, sha, MANIFEST_FILE);
 }

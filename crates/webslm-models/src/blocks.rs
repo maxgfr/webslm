@@ -93,7 +93,9 @@ impl<S: WeightSource, B: Backend> Loader<'_, S, B> {
         let cache = self
             .cache
             .filter(|_| self.transform.is_none_or(|t| !t.applies_to(name)));
-        if let Some(weight) = cache.and_then(|c| c.get(name, format)) {
+        if let Some(cache) = cache
+            && let Some(weight) = cache.get_async(name, format).await
+        {
             return Ok(weight);
         }
         let weight = self
@@ -101,7 +103,7 @@ impl<S: WeightSource, B: Backend> Loader<'_, S, B> {
             .read_weight_with(name, format, self.transform)
             .await?;
         if let Some(cache) = cache {
-            cache.put(name, format, &weight);
+            cache.put_async(name, format, &weight).await;
         }
         Ok(weight)
     }

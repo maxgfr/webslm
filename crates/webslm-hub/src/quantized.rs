@@ -11,74 +11,25 @@
 //! memory-map it (or read it, where mapping fails) and decode each weight
 //! from it after checking its CRC-32.
 //!
-//! # File format (little-endian)
-//!
-//! ```text
-//! 0    "WEBSLMQW"                 magic
-//! 8    u32 file format version    FORMAT_VERSION
-//! 12   u32 quantizer version      webslm_core::quant::QUANT_VERSION
-//! 16   weights, each 8-byte aligned, in the order they were converted
-//! ...  index: JSON {"key", "entries": [{name, format, stored, rows, cols,
-//!      offset, len, crc32}]}
-//! end-24  u64 index offset, u64 index length, "WSQINDEX"
-//! ```
-//!
-//! `format` is the format the loader asked for, `stored` the one the data
-//! is in (they differ for rows that are not whole blocks). A weight's
-//! bytes are its blocks field by field: Q8_0 is `d` (f16 bits) then 32
-//! `i8`, Q4_K `d`, `dmin`, 12 scale bytes and 128 nibble bytes, and so on.
-//! A file whose versions or key (repository, commit, format) differ, or
-//! that fails a check, is ignored and written again.
+//! The file format is [`webslm_core::weight_file`]'s, shared with the npm
+//! package's cache. A file whose versions or key (repository, commit,
+//! format) differ, or that fails a check, is ignored and written again.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-use webslm_core::quant::{
-    BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, K_SCALE_SIZE, QK, QK_K, QK16,
-    QUANT_VERSION,
-};
-use webslm_core::{HostWeight, WeightCache, WeightData, WeightFormat};
+use webslm_core::weight_file::{self, Entries, WeightFileWriter};
+use webslm_core::{HostWeight, WeightCache, WeightFormat};
 
 use crate::{Result, io_error};
 
 /// Name of the cache file in its directory.
-pub const QUANTIZED_FILE: &str = "weights.webslmq";
+pub const QUANTIZED_FILE: &str = weight_file::FILE_NAME;
 
 /// Version of the file layout; files of another version are rebuilt.
-pub const FORMAT_VERSION: u32 = 1;
-
-const MAGIC: &[u8; 8] = b"WEBSLMQW";
-const INDEX_MAGIC: &[u8; 8] = b"WSQINDEX";
-const HEADER_LEN: u64 = 16;
-const FOOTER_LEN: u64 = 24;
-
-/// One weight in the file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Entry {
-    name: String,
-    /// Format asked for.
-    format: String,
-    /// Format of the data.
-    stored: String,
-    rows: usize,
-    cols: usize,
-    offset: u64,
-    len: u64,
-    crc32: u32,
-}
-
-/// Entries by `(name, format asked for)`.
-type Entries = HashMap<(String, String), Entry>;
-
-#[derive(Debug, Serialize, Deserialize)]
-struct Index {
-    key: String,
-    entries: Vec<Entry>,
-}
+pub const FORMAT_VERSION: u32 = weight_file::FORMAT_VERSION;
 
 /// The bytes of a cache file.
 enum Bytes {
@@ -107,8 +58,7 @@ enum State {
     Writing {
         out: BufWriter<File>,
         tmp: PathBuf,
-        offset: u64,
-        entries: Vec<Entry>,
+        writer: WeightFileWriter,
         error: Option<std::io::Error>,
     },
     /// Nothing to do (the directory is not writable, or finished).
@@ -209,22 +159,21 @@ impl QuantizedWeights {
             State::Writing {
                 out,
                 tmp,
-                offset,
-                entries,
+                writer,
                 error,
             } => {
-                let written = finish_writing(out, offset, &entries, &self.key, error)
+                let written = finish_writing(out, &writer, &self.key, error)
                     .and_then(|()| fs::rename(&tmp, &self.path));
                 if let Err(e) = written {
                     let _ = fs::remove_file(&tmp);
                     return Err(io_error(&self.path, e));
                 }
-                if entries.is_empty() {
+                if writer.is_empty() {
                     let _ = fs::remove_file(&self.path);
                     return Ok(QuantizedOutcome::Unused);
                 }
                 Ok(QuantizedOutcome::Written {
-                    weights: entries.len(),
+                    weights: writer.len(),
                     bytes: fs::metadata(&self.path).map_or(0, |m| m.len()),
                     path: self.path.clone(),
                 })
@@ -256,17 +205,13 @@ impl WeightCache for QuantizedWeights {
         else {
             return None;
         };
-        let weight = entries
-            .get(&(name.to_owned(), format.as_str().to_owned()))
-            .and_then(|entry| {
-                let data = bytes
-                    .as_slice()
-                    .get(entry.offset as usize..(entry.offset + entry.len) as usize)?;
-                if crc32fast::hash(data) != entry.crc32 {
-                    return None;
-                }
-                decode(entry, data)
-            });
+        let weight = entries.get(name, format).and_then(|entry| {
+            let range = entry.range();
+            let data = bytes
+                .as_slice()
+                .get(range.start as usize..range.end as usize)?;
+            entry.decode(data)
+        });
         match weight {
             Some(_) => *hits += 1,
             None => *misses += 1,
@@ -277,11 +222,7 @@ impl WeightCache for QuantizedWeights {
     fn put(&self, name: &str, format: WeightFormat, weight: &HostWeight) {
         let mut state = self.state.borrow_mut();
         let State::Writing {
-            out,
-            offset,
-            entries,
-            error,
-            ..
+            out, writer, error, ..
         } = &mut *state
         else {
             return;
@@ -289,26 +230,9 @@ impl WeightCache for QuantizedWeights {
         if error.is_some() {
             return;
         }
-        let data = encode(&weight.data);
-        let padding = (data.len() as u64).next_multiple_of(8) - data.len() as u64;
-        let result = out
-            .write_all(&data)
-            .and_then(|()| out.write_all(&vec![0u8; padding as usize]));
-        if let Err(e) = result {
+        if let Err(e) = out.write_all(&writer.add(name, format, weight)) {
             *error = Some(e);
-            return;
         }
-        entries.push(Entry {
-            name: name.to_owned(),
-            format: format.as_str().to_owned(),
-            stored: weight.format().as_str().to_owned(),
-            rows: weight.rows,
-            cols: weight.cols,
-            offset: *offset,
-            len: data.len() as u64,
-            crc32: crc32fast::hash(&data),
-        });
-        *offset += data.len() as u64 + padding;
     }
 }
 
@@ -316,42 +240,28 @@ fn start_writing(dir: &Path, path: &Path) -> Option<State> {
     fs::create_dir_all(dir).ok()?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut out = BufWriter::with_capacity(1 << 20, File::create(&tmp).ok()?);
-    let mut header = Vec::with_capacity(HEADER_LEN as usize);
-    header.extend_from_slice(MAGIC);
-    header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    header.extend_from_slice(&QUANT_VERSION.to_le_bytes());
-    if out.write_all(&header).is_err() {
+    if out.write_all(&weight_file::header()).is_err() {
         let _ = fs::remove_file(&tmp);
         return None;
     }
     Some(State::Writing {
         out,
         tmp,
-        offset: HEADER_LEN,
-        entries: Vec::new(),
+        writer: WeightFileWriter::new(),
         error: None,
     })
 }
 
 fn finish_writing(
     mut out: BufWriter<File>,
-    offset: u64,
-    entries: &[Entry],
+    writer: &WeightFileWriter,
     key: &str,
     error: Option<std::io::Error>,
 ) -> std::io::Result<()> {
     if let Some(e) = error {
         return Err(e);
     }
-    let index = serde_json::to_vec(&Index {
-        key: key.to_owned(),
-        entries: entries.to_vec(),
-    })
-    .map_err(std::io::Error::other)?;
-    out.write_all(&index)?;
-    out.write_all(&offset.to_le_bytes())?;
-    out.write_all(&(index.len() as u64).to_le_bytes())?;
-    out.write_all(INDEX_MAGIC)?;
+    out.write_all(&writer.finish(key))?;
     let file = out.into_inner().map_err(|e| e.into_error())?;
     file.sync_all()
 }
@@ -367,168 +277,15 @@ fn read_file(path: &Path, key: &str) -> Option<(Bytes, Entries)> {
         Ok(map) => Bytes::Mapped(map),
         Err(_) => Bytes::Read(fs::read(path).ok()?),
     };
-    let entries = parse(bytes.as_slice(), key)?;
+    let entries = weight_file::parse(bytes.as_slice(), key)?;
     Some((bytes, entries))
-}
-
-/// Checks the header, footer and index of a cache file.
-fn parse(data: &[u8], key: &str) -> Option<Entries> {
-    let len = data.len() as u64;
-    if len < HEADER_LEN + FOOTER_LEN
-        || &data[..8] != MAGIC
-        || &data[data.len() - 8..] != INDEX_MAGIC
-    {
-        return None;
-    }
-    let u32_at = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap_or([0; 4]));
-    let u64_at = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or([0; 8]));
-    if u32_at(8) != FORMAT_VERSION || u32_at(12) != QUANT_VERSION {
-        return None;
-    }
-    let footer = (len - FOOTER_LEN) as usize;
-    let (index_offset, index_len) = (u64_at(footer), u64_at(footer + 8));
-    if index_offset < HEADER_LEN || index_offset.checked_add(index_len)? != len - FOOTER_LEN {
-        return None;
-    }
-    let index: Index = serde_json::from_slice(
-        data.get(index_offset as usize..(index_offset + index_len) as usize)?,
-    )
-    .ok()?;
-    if index.key != key {
-        return None;
-    }
-    let mut entries = HashMap::with_capacity(index.entries.len());
-    for entry in index.entries {
-        if entry.offset < HEADER_LEN || entry.offset.checked_add(entry.len)? > index_offset {
-            return None;
-        }
-        entries.insert((entry.name.clone(), entry.format.clone()), entry);
-    }
-    Some(entries)
-}
-
-/// The bytes of a weight's data (see the module docs).
-fn encode(data: &WeightData) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.byte_len());
-    match data {
-        WeightData::F32(v) => v
-            .iter()
-            .for_each(|x| out.extend_from_slice(&x.to_le_bytes())),
-        WeightData::F16(v) | WeightData::BF16(v) => {
-            v.iter()
-                .for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
-        }
-        WeightData::Q8_0(blocks) => {
-            for b in blocks {
-                out.extend_from_slice(&b.d.to_le_bytes());
-                out.extend(b.qs.iter().map(|&q| q as u8));
-            }
-        }
-        WeightData::Q4_0(blocks) => {
-            for b in blocks {
-                out.extend_from_slice(&b.d.to_le_bytes());
-                out.extend_from_slice(&b.qs);
-            }
-        }
-        WeightData::Q4_1(blocks) => {
-            for b in blocks {
-                out.extend_from_slice(&b.d.to_le_bytes());
-                out.extend_from_slice(&b.m.to_le_bytes());
-                out.extend_from_slice(&b.qs);
-            }
-        }
-        WeightData::Q4_K(blocks) => {
-            for b in blocks {
-                out.extend_from_slice(&b.d.to_le_bytes());
-                out.extend_from_slice(&b.dmin.to_le_bytes());
-                out.extend_from_slice(&b.scales);
-                out.extend_from_slice(&b.qs);
-            }
-        }
-        WeightData::Q4_0_16(blocks) => {
-            for b in blocks {
-                out.extend_from_slice(&b.d.to_le_bytes());
-                out.extend_from_slice(&b.qs);
-            }
-        }
-    }
-    out
-}
-
-fn u16_at(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
-}
-
-/// Decodes `count` fixed-size records of `N` bytes.
-fn records<const N: usize, T>(data: &[u8], f: impl Fn(&[u8; N]) -> T) -> Option<Vec<T>> {
-    let (chunks, rest) = data.as_chunks::<N>();
-    rest.is_empty().then(|| chunks.iter().map(f).collect())
-}
-
-/// Rebuilds a weight from its entry and bytes; `None` when they disagree.
-fn decode(entry: &Entry, data: &[u8]) -> Option<HostWeight> {
-    let stored: WeightFormat = entry.stored.parse().ok()?;
-    let values = entry.rows.checked_mul(entry.cols)?;
-    let data = match stored {
-        WeightFormat::F32 => WeightData::F32(records::<4, f32>(data, |b| f32::from_le_bytes(*b))?),
-        WeightFormat::F16 => WeightData::F16(records::<2, u16>(data, |b| u16::from_le_bytes(*b))?),
-        WeightFormat::BF16 => {
-            WeightData::BF16(records::<2, u16>(data, |b| u16::from_le_bytes(*b))?)
-        }
-        WeightFormat::Q8_0 => WeightData::Q8_0(records::<{ 2 + QK }, _>(data, |b| BlockQ8_0 {
-            d: u16_at(b, 0),
-            qs: std::array::from_fn(|i| b[2 + i] as i8),
-        })?),
-        WeightFormat::Q4_0 => {
-            WeightData::Q4_0(records::<{ 2 + QK / 2 }, _>(data, |b| BlockQ4_0 {
-                d: u16_at(b, 0),
-                qs: std::array::from_fn(|i| b[2 + i]),
-            })?)
-        }
-        WeightFormat::Q4_1 => {
-            WeightData::Q4_1(records::<{ 4 + QK / 2 }, _>(data, |b| BlockQ4_1 {
-                d: u16_at(b, 0),
-                m: u16_at(b, 2),
-                qs: std::array::from_fn(|i| b[4 + i]),
-            })?)
-        }
-        WeightFormat::Q4_K => {
-            WeightData::Q4_K(records::<{ 4 + K_SCALE_SIZE + QK_K / 2 }, _>(data, |b| {
-                BlockQ4K {
-                    d: u16_at(b, 0),
-                    dmin: u16_at(b, 2),
-                    scales: std::array::from_fn(|i| b[4 + i]),
-                    qs: std::array::from_fn(|i| b[4 + K_SCALE_SIZE + i]),
-                }
-            })?)
-        }
-        WeightFormat::Q4_0_16 => {
-            WeightData::Q4_0_16(records::<{ 2 + QK16 / 2 }, _>(data, |b| BlockQ4_0x16 {
-                d: u16_at(b, 0),
-                qs: std::array::from_fn(|i| b[2 + i]),
-            })?)
-        }
-        _ => return None,
-    };
-    let block = stored.block_size();
-    let count = match &data {
-        WeightData::F32(v) => v.len(),
-        WeightData::F16(v) | WeightData::BF16(v) => v.len(),
-        WeightData::Q8_0(v) => v.len() * block,
-        WeightData::Q4_0(v) => v.len() * block,
-        WeightData::Q4_1(v) => v.len() * block,
-        WeightData::Q4_K(v) => v.len() * block,
-        WeightData::Q4_0_16(v) => v.len() * block,
-    };
-    (count == values).then_some(HostWeight {
-        rows: entry.rows,
-        cols: entry.cols,
-        data,
-    })
 }
 
 #[cfg(test)]
 mod tests {
+    use webslm_core::quant::QUANT_VERSION;
+    use webslm_core::weight_file::HEADER_LEN;
+
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {

@@ -76,9 +76,15 @@ test("downloads SmolLM2, chats, and loads it again from OPFS", async ({ context,
   await page.getByRole("button", { name: "Load SmolLM2 135M" }).click();
   await expect(page.getByRole("button", { name: "Loaded" })).toBeVisible({ timeout: 180_000 });
   await expect(page.getByText("Downloaded from Hugging Face")).toBeVisible();
+  // The Q8_0 weights converted from the BF16 checkpoint are kept in OPFS...
+  await expect(page.getByText("Converted, stored for next time")).toBeVisible();
   await expect(page.getByText(/CPU \(wasm, /).first()).toBeVisible();
   expect(requests.some((url) => url.includes("/resolve/"))).toBe(true);
 
+  // The recommended sampling, then greedy decoding for a reproducible answer.
+  const temperature = page.getByLabel("Temperature");
+  await expect(temperature).toHaveValue("0.2");
+  await temperature.fill("0");
   await page.getByRole("button", { name: "What is the capital of France? Answer in one sentence." }).click();
   const speed = page.getByTestId("tokens-per-second");
   await expect(speed).toBeVisible({ timeout: 120_000 });
@@ -93,9 +99,12 @@ test("downloads SmolLM2, chats, and loads it again from OPFS", async ({ context,
   // Second visit: everything comes from OPFS, no Hub request at all.
   requests.length = 0;
   await page.reload();
+  await page.getByRole("radio", { name: /SmolLM2 135M/ }).check();
   await page.getByRole("button", { name: "Load SmolLM2 135M" }).click();
   await expect(page.getByRole("button", { name: "Loaded" })).toBeVisible({ timeout: 120_000 });
   await expect(page.getByText("Browser storage (no download)")).toBeVisible();
+  // ... and read back instead of converting again.
+  await expect(page.getByText("Read from browser storage")).toBeVisible();
   expect(requests).toEqual([]);
 
   // Deleting empties the cache panel.

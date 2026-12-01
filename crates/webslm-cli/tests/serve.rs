@@ -15,7 +15,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use webslm_cli::model::{AdapterSpec, Device, Quant};
 use webslm_cli::serve::{ModelSpec, RunningServer, ServerOptions, start};
-use webslm_core::{ChatMessage, LocalDirSource, LoraAdapter, WeightFormat};
+use webslm_core::{ChatMessage, LocalDirSource, LoraAdapter, SamplingParams, WeightFormat};
 use webslm_cpu::CpuBackend;
 use webslm_models::{
     AdapterMode, AdapterOptions, FinishReason, GenerateOptions, LanguageModel, LoadOptions, Session,
@@ -65,6 +65,16 @@ struct Expected {
 }
 
 fn engine_output(dir: PathBuf, chat: bool, adapter: Option<AdapterSpec>) -> Expected {
+    engine_output_with(dir, chat, adapter, SamplingParams::greedy())
+}
+
+/// [`engine_output`] with other sampling settings.
+fn engine_output_with(
+    dir: PathBuf,
+    chat: bool,
+    adapter: Option<AdapterSpec>,
+    sampling: SamplingParams,
+) -> Expected {
     std::thread::spawn(move || {
         let adapter_mode = adapter
             .as_ref()
@@ -89,6 +99,7 @@ fn engine_output(dir: PathBuf, chat: bool, adapter: Option<AdapterSpec>) -> Expe
         let mut session = Session::new(Rc::new(lm)).unwrap();
         let options = GenerateOptions {
             max_new_tokens: MAX_TOKENS,
+            sampling,
             ..GenerateOptions::default()
         };
         let mut generation = if chat {
@@ -490,6 +501,43 @@ async fn serves_a_model_with_an_adapter() {
         .await
         .unwrap();
     assert_eq!(body["choices"][0]["text"], expected.text);
+    server.shutdown().await.unwrap();
+}
+
+/// A request that sets no sampling gets the settings SmolLM2's model card
+/// recommends (its generation_config.json has none: greedy before);
+/// `temperature: 0` stays greedy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recommended_sampling_by_default() {
+    let Some(dir) = model_dir() else { return };
+    let mut recommended = SamplingParams::greedy();
+    recommended.temperature = 0.2;
+    recommended.top_p = 0.9;
+    recommended.seed = Some(3);
+    let sampled = engine_output_with(dir.clone(), true, None, recommended);
+    let greedy = engine_output(dir.clone(), true, None);
+    let server = start_server(dir, None, None).await;
+    let base = format!("http://{}", server.addr);
+    let client = reqwest::Client::new();
+    let ask = |extra: Value| {
+        let mut body = chat_body(false);
+        body.as_object_mut().unwrap().remove("temperature");
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&body);
+        async move {
+            let body: Value = request.send().await.unwrap().json().await.unwrap();
+            body["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    assert_eq!(ask(json!({"seed": 3})).await, sampled.text);
+    assert_eq!(ask(json!({"temperature": 0})).await, greedy.text);
     server.shutdown().await.unwrap();
 }
 

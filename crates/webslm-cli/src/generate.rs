@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use webslm_core::{ChatMessage, JsonGrammar};
+use webslm_core::{ChatMessage, JsonGrammar, SamplingParams};
 use webslm_models::{
     ContextShift, GenerateOptions, Generation, LanguageModel, LoopDetection, Session,
     ThinkingBudget,
@@ -14,8 +14,8 @@ use webslm_ops::Backend;
 
 use crate::args::{AdapterArgs, ChatArgs, GenerationArgs, RunArgs};
 use crate::model::{
-    AdapterSpec, LoadRequest, Loaded, default_sampling, describe_quantized, load, locate,
-    locate_adapter,
+    AdapterSpec, CheckpointSampling, LoadRequest, Loaded, describe_quantized, load, locate,
+    locate_adapter, repo_of,
 };
 use crate::{CliResult, with_engine};
 
@@ -75,12 +75,48 @@ pub fn report_adapter<B: Backend>(spec: &AdapterSpec, lm: &LanguageModel<B>) {
     }
 }
 
-/// Generation options from the flags, on top of the checkpoint's defaults.
+/// The sampling settings that differ from greedy decoding's, e.g.
+/// `temperature 0.2, top-p 0.9`, or `greedy`.
+pub fn describe_sampling(p: &SamplingParams) -> String {
+    let mut parts = Vec::new();
+    if p.is_greedy() {
+        parts.push("greedy".to_owned());
+    } else {
+        parts.push(format!("temperature {}", p.temperature));
+        if p.top_k != 0 {
+            parts.push(format!("top-k {}", p.top_k));
+        }
+        if p.top_p != 1.0 {
+            parts.push(format!("top-p {}", p.top_p));
+        }
+        if p.min_p != 0.0 {
+            parts.push(format!("min-p {}", p.min_p));
+        }
+    }
+    for (name, value, neutral) in [
+        ("repetition penalty", p.repetition_penalty, 1.0),
+        ("presence penalty", p.presence_penalty, 0.0),
+        ("frequency penalty", p.frequency_penalty, 0.0),
+    ] {
+        if value != neutral {
+            parts.push(format!("{name} {value}"));
+        }
+    }
+    parts.join(", ")
+}
+
+/// Generation options from the flags, on top of the checkpoint's defaults
+/// (the sampling its model card recommends, else its
+/// `generation_config.json`'s: see [`CheckpointSampling`]). `repo` is the
+/// Hub repository of the checkpoint, if any.
 pub fn generate_options<B: Backend>(
     lm: &LanguageModel<B>,
+    repo: Option<&str>,
     args: &GenerationArgs,
 ) -> CliResult<GenerateOptions> {
-    let mut sampling = default_sampling(&lm.generation_config);
+    let template_kwargs = args.template_kwargs();
+    let mut sampling = CheckpointSampling::new(repo, &lm.config.model_type, &lm.generation_config)
+        .resolve(args.temperature, &template_kwargs);
     if let Some(t) = args.temperature {
         sampling.temperature = t;
     }
@@ -103,6 +139,7 @@ pub fn generate_options<B: Backend>(
         sampling.frequency_penalty = p;
     }
     sampling.seed = args.seed;
+    eprintln!("sampling: {}", describe_sampling(&sampling));
     let json = if let Some(path) = &args.json_schema {
         let schema: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -121,7 +158,7 @@ pub fn generate_options<B: Backend>(
             .filter(|s| !s.is_empty())
             .cloned()
             .collect(),
-        template_kwargs: args.template_kwargs(),
+        template_kwargs,
         json,
         thinking_budget: args.thinking_budget.map(ThinkingBudget::new),
         loop_detection: args.loop_detection.then(LoopDetection::default),
@@ -195,7 +232,7 @@ pub fn run(args: RunArgs) -> CliResult {
 }
 
 fn run_with<B: Backend>(lm: Rc<LanguageModel<B>>, args: &RunArgs) -> CliResult {
-    let options = generate_options(&lm, &args.generation)?;
+    let options = generate_options(&lm, repo_of(&args.repo), &args.generation)?;
     let mut session = Session::new(Rc::clone(&lm))?;
     let mut generation = if args.raw {
         session.complete(&args.prompt, true, options)?
@@ -240,7 +277,7 @@ pub fn chat(args: ChatArgs) -> CliResult {
 }
 
 fn chat_with<B: Backend>(lm: Rc<LanguageModel<B>>, args: &ChatArgs) -> CliResult {
-    let options = generate_options(&lm, &args.generation)?;
+    let options = generate_options(&lm, repo_of(&args.repo), &args.generation)?;
     let mut session = Session::new(Rc::clone(&lm))?;
     let mut history = Vec::new();
     let system = args.generation.system.as_ref().map(ChatMessage::system);

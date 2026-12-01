@@ -12,7 +12,8 @@
  */
 
 import type { WasmModel, WasmSession } from "../wasm/simd/webslm_wasm.js";
-import { openStore } from "./cache/index.js";
+import { openStore, type CacheStore, type CacheWriter } from "./cache/index.js";
+import { weightCachePath } from "./cache/models.js";
 import { prepareHubCheckpoint } from "./download.js";
 import { WebslmError, abortError, deserializeError, serializeError } from "./errors.js";
 import { SAFETENSORS_INDEX } from "./hub.js";
@@ -30,7 +31,16 @@ import { scoreTransferables } from "./protocol.js";
 import { installNodeWebWorker, nodePoolAvailable } from "./node-web-worker.js";
 import { installPoolWorkerFactory } from "./pool.js";
 import { isNode, now, yieldToEventLoop } from "./runtime.js";
-import type { Activations, CpuInfo, FileData, LoadedFile, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
+import type {
+  Activations,
+  CpuInfo,
+  FileData,
+  LoadedFile,
+  LoadProgress,
+  LoraInfo,
+  ModelInfo,
+  WeightCacheInfo,
+} from "./types.js";
 import {
   defaultThreadCount,
   type FlavourBindings,
@@ -79,6 +89,31 @@ interface OpenedSource {
   readonly repo?: string;
   readonly revision?: string;
   readonly fromCache: boolean;
+  /** The store a hub checkpoint was downloaded to. */
+  readonly store?: CacheStore;
+}
+
+/** What the engine reports about the converted-weight cache. */
+interface WasmWeightCacheOutcome {
+  readonly status: "hit" | "written" | "failed" | "unused";
+  readonly weights: number;
+  readonly bytes: number;
+  readonly misses: number;
+}
+
+/** The converted-weight cache of one load, on the JavaScript side. */
+interface OpenedWeightCache {
+  readonly handle: InstanceType<EngineWasm["bindings"]["JsWeightCache"]>;
+  /** Commits or discards the file, from what the load reports. */
+  settle(outcome: WasmWeightCacheOutcome): Promise<WeightCacheInfo>;
+  /** Discards a file being written (the load failed). */
+  abort(): Promise<void>;
+}
+
+/** Whether `WEBSLM_QUANT_CACHE=0` turns the converted-weight cache off (Node). */
+function weightCacheDisabledByEnv(): boolean {
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  return env?.["WEBSLM_QUANT_CACHE"]?.trim() === "0";
 }
 
 /** The instantiated engine: its bindings and how it runs. */
@@ -392,6 +427,7 @@ export class Engine {
           repo: checkpoint.repo,
           revision: checkpoint.sha,
           fromCache: checkpoint.fromCache,
+          store,
         };
       }
       case "files": {
@@ -460,6 +496,87 @@ export class Engine {
     return { source: new bindings.JsSource(read, list === undefined ? undefined : () => list), weightTotal };
   }
 
+  /**
+   * The converted-weight cache of a hub checkpoint in `quant`, in the store
+   * it was downloaded to: `<repo>/<sha>/quantized/<format>/weights.webslmq`,
+   * the command-line tool's layout. Only OPFS and the Node cache directory
+   * hold it (the Cache API keeps a file in memory until it is complete).
+   */
+  async #openWeightCache(
+    opened: OpenedSource,
+    options: WireLoadOptions,
+    progress: (p: LoadProgress) => void,
+    bindings: EngineWasm["bindings"],
+  ): Promise<OpenedWeightCache | undefined> {
+    const { store, repo, revision } = opened;
+    if (
+      options.weightCache === false ||
+      weightCacheDisabledByEnv() ||
+      store === undefined ||
+      repo === undefined ||
+      revision === undefined ||
+      (store.kind !== "opfs" && store.kind !== "fs")
+    ) {
+      return undefined;
+    }
+    const path = weightCachePath(repo, revision, options.quant);
+    const size = (await store.size(path).catch(() => undefined)) ?? 0;
+    let writer: CacheWriter | undefined;
+    let read = 0;
+    let lastReport = 0;
+    const handle = new bindings.JsWeightCache(
+      `${repo}@${revision}`,
+      size,
+      async (start: number, end: number) => {
+        const bytes = await store.read(path, start, end);
+        read += bytes.length;
+        const t = now();
+        if (t - lastReport > 50) {
+          lastReport = t;
+          progress({
+            phase: "load",
+            file: path.split("/").pop() ?? path,
+            loadedBytes: read,
+            totalBytes: size,
+            overallLoadedBytes: read,
+            overallTotalBytes: size,
+          });
+        }
+        return bytes;
+      },
+      async (chunk: Uint8Array) => {
+        writer ??= await store.openWriter(path, 0);
+        await writer.write(chunk);
+      },
+    );
+    const discard = async () => {
+      await writer?.abort().catch(() => {});
+      await store.remove(path).catch(() => {});
+    };
+    return {
+      handle,
+      settle: async (outcome) => {
+        if (outcome.status === "written" && writer !== undefined) {
+          try {
+            await writer.close();
+            return { status: "written", bytes: outcome.bytes };
+          } catch {
+            await discard();
+            return { status: "failed", bytes: 0 };
+          }
+        }
+        // A stale file (weights it lacks were converted again) or a
+        // partial one is removed, to be written again by the next load.
+        if (writer !== undefined || (outcome.status === "hit" && outcome.misses > 0)) await discard();
+        if (outcome.status === "hit") return { status: "hit", bytes: outcome.bytes };
+        return { status: outcome.status === "failed" ? "failed" : "off", bytes: 0 };
+      },
+      abort: async () => {
+        if (writer !== undefined) await discard();
+      },
+    };
+  }
+
   async #load(
     requestId: number,
     source: WireSource,
@@ -482,19 +599,30 @@ export class Engine {
         ? undefined
         : await this.#openSource(active, adapterSource, options.cacheDir, progress, engine.bindings, "adapter");
     const { source: jsSource, weightTotal } = this.#jsSource(opened, active, progress, engine.bindings);
-    const wasm = await WasmModel.load(
-      jsSource,
-      JSON.stringify({
-        format: options.quant,
-        device: options.device ?? "auto",
-        ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
-        ...(options.deterministic === true ? { deterministic: true } : {}),
-        ...(options.activations === undefined ? {} : { activations: options.activations }),
-        ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
-        ...(options.adapterMode === undefined ? {} : { adapterMode: options.adapterMode }),
-      }),
-      adapter === undefined ? undefined : this.#jsSource(adapter, active, () => {}, engine.bindings).source,
-    );
+    const weightCache = await this.#openWeightCache(opened, options, progress, engine.bindings);
+    let wasm: WasmModel;
+    try {
+      wasm = await WasmModel.load(
+        jsSource,
+        JSON.stringify({
+          format: options.quant,
+          device: options.device ?? "auto",
+          ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
+          ...(options.deterministic === true ? { deterministic: true } : {}),
+          ...(options.activations === undefined ? {} : { activations: options.activations }),
+          ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
+          ...(options.adapterMode === undefined ? {} : { adapterMode: options.adapterMode }),
+        }),
+        adapter === undefined ? undefined : this.#jsSource(adapter, active, () => {}, engine.bindings).source,
+        weightCache?.handle,
+      );
+    } catch (error) {
+      await weightCache?.abort();
+      throw error;
+    }
+    const cacheOutcome = (wasm.info() as { weightCache: WasmWeightCacheOutcome }).weightCache;
+    const weightCacheInfo: WeightCacheInfo =
+      weightCache === undefined ? { status: "off", bytes: 0 } : await weightCache.settle(cacheOutcome);
     if (signal.aborted) {
       wasm.free();
       throw abortError(signal);
@@ -512,7 +640,9 @@ export class Engine {
       | "files"
       | "cpu"
       | "lora"
+      | "weightCache"
     > & {
+      weightCache?: unknown;
       backend: string;
       weightFormat: string;
       kernels: string;
@@ -543,9 +673,11 @@ export class Engine {
       adapter: gpuAdapter,
       lora,
       files: _files,
+      weightCache: _weightCache,
       ...rest
     } = raw;
     void _files;
+    void _weightCache;
     const cpu: CpuInfo = {
       flavour: engine.flavour,
       kernels,
@@ -569,6 +701,7 @@ export class Engine {
       quant: weightFormat,
       files,
       fromCache: opened.fromCache,
+      weightCache: weightCacheInfo,
       loadTimeMs: now() - started,
     };
     const id = this.#nextModel++;

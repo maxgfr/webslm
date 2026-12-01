@@ -12,7 +12,7 @@ import { ask } from "webslm";
 console.log(await ask("Write a haiku about the sea"));
 ```
 
-The first call downloads the default model ([SmolLM2 360M Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct), about 720 MB) into a local cache; later runs load it offline. The same code runs in browsers, Node 20+ and Bun, with no bundler or setup in Node.
+The first call downloads the default model ([LFM2.5 350M](https://huggingface.co/LiquidAI/LFM2.5-350M), about 710 MB) into a local cache; later runs load it offline. The same code runs in browsers, Node 20+ and Bun, with no bundler or setup in Node.
 
 - Runs in a dedicated module Worker in browsers (`worker_threads` in Node), so the page stays responsive.
 - Downloads a checkpoint once into the Origin Private File System (a directory in Node), resumes interrupted downloads, checks the Hub's SHA-256 and loads offline afterwards.
@@ -38,7 +38,7 @@ Options, all optional:
 | --- | --- | --- |
 | `model` | `DEFAULT_MODEL` | Hub repository id or a [source](#sources) (module-level calls only) |
 | `maxTokens` | `512` | Largest number of new tokens (reasoning included) |
-| `temperature` | the checkpoint's `generation_config.json`, else `0.7` | `0` is greedy, deterministic decoding |
+| `temperature` | the model card's for the [curated models](#sampling-defaults), else the checkpoint's `generation_config.json`, else `0.7` | `0` is greedy, deterministic decoding |
 | `system` | | System prompt |
 | `think` | the template's default | `enable_thinking` for models that reason first (Qwen3, LFM3, and Qwen3.5 when asked); ignored by the others |
 | `stop` | | Strings that end the answer (never emitted, not even in part) |
@@ -64,7 +64,7 @@ Models such as Qwen3 and LFM3 write their reasoning in a `<think>…</think>` bl
 const { text, reasoning } = await ask("Is 97 prime?", { model: "Qwen/Qwen3-0.6B", withReasoning: true });
 ```
 
-The split is generic: a `<think>` block at the start of the output (or one the chat template opens in the prompt) is reasoning, whatever the model. `splitReasoning(output)` applies it to text you already have. A reasoning model can spend its `maxTokens` thinking, leaving an empty answer: raise `maxTokens` or pass `think: false`.
+The split is generic: a `<think>` block at the start of the output (or one the chat template opens in the prompt) is reasoning, whatever the model. `splitReasoning(output, opened?)` applies it to text you already have (`opened`: the prompt opened the block, as Qwen3.5's and LFM3's do when thinking; inferred when left out). A reasoning model can spend its `maxTokens` thinking, leaving an empty answer: raise `maxTokens` or pass `think: false`.
 
 ## Stream
 
@@ -99,7 +99,7 @@ chat.reset();
 await llm.unload();
 ```
 
-`load(model?, options?)` takes what `loadModel` takes: a repository id (default `DEFAULT_MODEL`) or a [source](#sources), and options that are all optional: `device` (`"auto"` (default), `"webgpu"` or `"cpu"`; `"webgpu"` falls back to the CPU when no GPU device can be created, and `"auto"` also when the model does not fit in GPU memory or the device fails while loading; `ModelInfo.deviceNote` says why), `quant` (default `"q8"`; `"q4"`, 4-bit blocks of 16 values, is smaller and less accurate, `"f32"` unquantized, `"auto"` picks `"q8"` unless the model does not fit this environment's memory, then `"q4"`, see [`fitModel`](#hub-helpers-and-cache); `ModelInfo.quantNote` says why), `revision`, `token` (gated or private repositories), `contextLength`, `onProgress`, `signal`, `worker` (default `true`), `cacheDir` (Node), `deterministic` (CPU only), and the advanced `wasmFlavour` and `threads` (see [CPU builds](#cpu-builds-and-deterministic-mode)).
+`load(model?, options?)` takes what `loadModel` takes: a repository id (default `DEFAULT_MODEL`) or a [source](#sources), and options that are all optional: `device` (`"auto"` (default), `"webgpu"` or `"cpu"`; `"webgpu"` falls back to the CPU when no GPU device can be created, and `"auto"` also when the model does not fit in GPU memory or the device fails while loading; `ModelInfo.deviceNote` says why), `quant` (default `"q8"`; `"q4"`, 4-bit blocks of 16 values, is smaller and less accurate, `"f32"` unquantized, `"auto"` picks `"q8"` unless the model does not fit this environment's memory, then `"q4"`, see [`fitModel`](#hub-helpers-and-cache); `ModelInfo.quantNote` says why), `revision`, `token` (gated or private repositories), `contextLength`, `onProgress`, `signal`, `worker` (default `true`), `cacheDir` (Node), `weightCache` (default `true`, see [the converted-weight cache](#converted-weight-cache)), `deterministic` (CPU only), and the advanced `wasmFlavour` and `threads` (see [CPU builds](#cpu-builds-and-deterministic-mode)).
 
 Each chat keeps its own cache in the engine, so a turn only processes the new message; `chat.dispose()` frees it. Calls on one model, and turns of one chat, run one after the other. `llm.model` is the underlying `Model`, for the advanced API.
 
@@ -150,7 +150,7 @@ await model.unload(); // or webslm.unloadAll()
 
 | AI SDK | webslm |
 | ------ | ------ |
-| `maxOutputTokens`, `temperature`, `topP`, `topK`, `presencePenalty`, `frequencyPenalty`, `seed`, `stopSequences`, `abortSignal` | passed to the engine; unset `temperature` is the checkpoint's, else 0.7 |
+| `maxOutputTokens`, `temperature`, `topP`, `topK`, `presencePenalty`, `frequencyPenalty`, `seed`, `stopSequences`, `abortSignal` | passed to the engine; unset sampling options are the model card's for the [curated models](#sampling-defaults), else the checkpoint's (`temperature` else 0.7) |
 | `reasoning` | `"none"` turns thinking off (`enable_thinking: false`), any other level on, with a `thinkingBudget` of 128 (`minimal`), 512 (`low`) or 2048 (`medium`) tokens; reasoning comes back as reasoning parts |
 | `providerOptions.webslm` | `think`, `maxTokens`, `temperature`, `topK`, `topP`, `minP`, `repetitionPenalty`, `thinkingBudget`, `templateKwargs` for one call |
 | `usage` | prompt tokens (`cacheRead`: tokens served from the KV cache of earlier turns) and generated tokens |
@@ -162,7 +162,7 @@ await model.unload(); // or webslm.unloadAll()
 
 Prompts are text: user and assistant text parts, and text documents (`file` parts whose data is text). Other files are refused. Tool calls and results of earlier turns are sent as plain text. Consecutive messages of one role are merged. A multi-turn conversation reuses the KV cache, so each call only processes the new messages.
 
-`CURATED_MODELS` (also exported by `webslm`) lists checkpoints known to run well, for a model picker; `searchModels` finds others on the Hub. `ai` and `@ai-sdk/provider` are optional peer dependencies: the main `webslm` entry does not need them. The demo's [AI SDK page](https://maxgfr.github.io/webslm/ai-sdk.html) (`apps/demo/src/ai-sdk.ts`) is a complete example.
+`CURATED_MODELS` (also exported by `webslm`) lists checkpoints known to run well, with the sampling their model cards recommend, for a model picker; `searchModels` finds others on the Hub. `ai` and `@ai-sdk/provider` are optional peer dependencies: the main `webslm` entry does not need them. The demo's [AI SDK page](https://maxgfr.github.io/webslm/ai-sdk.html) (`apps/demo/src/ai-sdk.ts`) is a complete example.
 
 ## Advanced API
 
@@ -188,7 +188,23 @@ const text = await model.generate("What is the capital of France?"); // whole an
 await model.unload();
 ```
 
-`chat` reuses the session's cache across turns, so a follow-up only processes the new message. Stop a stream with `stream.stop()`, by breaking out of the loop, or with `signal`. Sampling options left unset come from the checkpoint's `generation_config.json` (`model.info().generationConfig`) when it enables sampling, else decoding is greedy; `temperature: 0` is greedy. Chat template variables go through `templateKwargs`, e.g. `{ enable_thinking: false }` for Qwen3. Output is returned as generated, `<think>` blocks included.
+`chat` reuses the session's cache across turns, so a follow-up only processes the new message. Stop a stream with `stream.stop()`, by breaking out of the loop, or with `signal`. Sampling options left unset come from the model card for the [curated models](#sampling-defaults), else from the checkpoint's `generation_config.json` (`model.info().generationConfig`) when it enables sampling, else decoding is greedy; `temperature: 0` is greedy. Chat template variables go through `templateKwargs`, e.g. `{ enable_thinking: false }` for Qwen3. Output is returned as generated, `<think>` blocks included.
+
+### Sampling defaults
+
+The checkpoints of SmolLM2, LFM2.5 and Qwen3.5 ship no sampling settings, and Qwen3's are those of its thinking mode, so the curated models (`CURATED_MODELS`) start every generation from what their model cards recommend instead; options a call sets override the matching fields, and `temperature: 0` turns them off (greedy decoding):
+
+| Model | Answering directly | Thinking |
+| --- | --- | --- |
+| SmolLM2 135M, 360M | temperature 0.2, top-p 0.9 | |
+| LFM2.5 350M | temperature 0.1, top-k 50, repetition penalty 1.05 | |
+| Qwen3 0.6B | temperature 0.7, top-p 0.8, top-k 20 | temperature 0.6, top-p 0.95, top-k 20 |
+| Qwen3.5 0.8B | temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5 | temperature 0.6, top-p 0.95, top-k 20, presence penalty 1.5 |
+| LFM3 1.7B | temperature 0.1, top-k 50, repetition penalty 1.1 | |
+
+The thinking column applies when `templateKwargs.enable_thinking` (the simple API's `think`) is `true`, or unset for the models that think by default (Qwen3, LFM3). Other checkpoints of these families (`model_type` `qwen3`, `qwen3_5`, `lfm2`, `lfm3`) get their family's settings when their `generation_config.json` does not ask for sampling; any other checkpoint uses its `generation_config.json`. `recommendedSampling(repoOrCheckpoint, think?)` returns the settings (`undefined` when there are none) and `RECOMMENDED_SAMPLING` is the table: the Rust engine's (`crates/webslm-core/src/recommended_sampling.json`), so `webslm run`, `webslm chat` and `webslm serve` pick the same settings.
+
+Bigger models use the conversation better: on a three-turn chat ("My name is Ana and I live in Lisbon.", "What is my name?", "Which city do I live in?") decoded greedily, the SmolLM2 checkpoints repeat their first answer, LFM2.5 350M answers "Ana" and "Lisbon", Qwen3.5 0.8B recalls the name; `transformers` gives the same answers, token for token (`test/chat-wasm.test.ts`).
 
 ## Generation controls
 
@@ -308,7 +324,7 @@ await session.reset();
 
 Hidden state `i` is the residual stream after layer `i` counted from 1 (`0` is the embedding output), before the final norm: the indexing of `transformers`' `output_hidden_states`. Buffers are transferred from the worker without copies.
 
-Attention caches rewind for free. Models with recurrent layers (LFM2 and LFM3 short convolutions, Qwen3.5 Gated DeltaNet, LFM3's sliding-window ring buffers) cannot rewind their state, so `truncate(n)` recomputes it from the first `n` tokens (a prefill of `n` tokens); chats that diverge inside the cache do the same.
+Attention caches rewind for free. Models with recurrent layers (LFM2 and LFM3 short convolutions, Qwen3.5 Gated DeltaNet, LFM3's sliding-window ring buffers) cannot rewind their state, so `truncate(n)` recomputes it from the latest checkpoint before `n`, or from the start. `chat` checkpoints those layers where the history ends and at the end of the prompt, so the next turn of a conversation resumes there even when the template renders the last answer differently (Qwen3.5 drops reasoning blocks): it only computes the new turn.
 
 ## Hub helpers and cache
 
@@ -331,6 +347,19 @@ await cacheUsage(); // { usedBytes, originUsageBytes, quotaBytes, persisted }
 ```
 
 `fitModel` estimates the memory of each weight format from `config.json` and the safetensors headers (no weights are downloaded): the weights in their load format, the KV cache layer by layer at `contextLength` (full attention grows with the context, sliding-window layers keep a ring of `2 × window - 1` positions, convolution and Gated DeltaNet layers a fixed state) and the activations of a prefill, the same numbers as the Rust engine's estimate (`estimateModelMemory` gives them for any config and tensor shapes). It compares them with what the environment reports: `navigator.deviceMemory` less a reserve for the browser and the OS, the 4 GiB a WebAssembly memory can address (the CPU engine), the largest buffer of the WebGPU adapter, and `navigator.storage.estimate()` for the download (`getBrowserResources()` reads them, `fitParams(params, resources)` gives a quick verdict from a parameter count, as search results carry no config). A model fits below 80% of the usable memory and is tight up to 100%. Browsers round `deviceMemory` down and cap it (8 GiB in Chromium), and do not report GPU memory, so the verdict is conservative.
+
+### Converted-weight cache
+
+Loading a hub model in `"q8"` or a 4-bit format converts its BF16 checkpoint as it loads. The converted weights are stored next to the download (`<repo>/<sha>/quantized/<format>/weights.webslmq`, in OPFS or the Node cache directory, in the command-line tool's file format), and later loads read them instead of converting again. In Node (WebAssembly, one thread, Apple M5), from the cache:
+
+| Model, Q8_0 | Converting | From the converted weights |
+| --- | --- | --- |
+| SmolLM2 135M | 0.6 to 0.8 s | 0.11 s |
+| LFM2.5 350M | 1.4 to 1.6 s | 0.26 s |
+| Qwen3 0.6B | 2.4 to 2.7 s | 0.51 to 0.54 s |
+| Qwen3.5 0.8B | 3.2 to 3.5 s | 0.62 to 0.77 s |
+
+The first load writes the file as it converts (0.1 to 1.8 s more, once). Each weight carries a CRC-32 and the file a versioned header and the repository, commit and format it was converted from: a file that does not match, or that fails a check, is converted again and rewritten. `info().weightCache` says what a load did (`{ status: "hit" | "written" | "failed" | "off", bytes }`); `weightCache: false` in the load options, or `WEBSLM_QUANT_CACHE=0` in Node, turns it off. Float formats (`"f32"`), sources other than the hub and the Cache API (which keeps a file in memory until it is complete) are not cached. `deleteCachedModel` removes the converted weights with the model, and `listCachedModels` counts them in its sizes.
 
 ## Node, Bun and Deno
 

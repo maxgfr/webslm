@@ -43,6 +43,9 @@ Options:
   --models a,b      subset of models to process (default: all)
   --download-only   only download the checkpoints and create the adapters,
                     keep the committed goldens
+  --tokenizers-only only download the tokenizer and chat template files (no
+                    config.json, no weights: model tests stay skipped), for
+                    the chat template test (crates/webslm-core/tests/)
 """
 
 from __future__ import annotations
@@ -150,11 +153,21 @@ def cache_path(repo: str) -> Path:
     return CACHE_DIR / repo.replace("/", "__")
 
 
-def download(repo: str, revision: str) -> Path:
+# What the chat template test reads.
+TOKENIZER_PATTERNS = [
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "chat_template.jinja",
+    "chat_template.json",
+]
+
+
+def download(repo: str, revision: str, patterns: list[str] = ALLOW_PATTERNS) -> Path:
     from huggingface_hub import snapshot_download
 
     target = cache_path(repo)
-    snapshot_download(repo, revision=revision, local_dir=target, allow_patterns=ALLOW_PATTERNS)
+    snapshot_download(repo, revision=revision, local_dir=target, allow_patterns=patterns)
     return target
 
 
@@ -394,6 +407,7 @@ def main() -> int:
     everything = [*MODELS, *ADAPTERS]
     parser.add_argument("--models", default=",".join(everything), help="comma-separated subset of: " + ", ".join(everything))
     parser.add_argument("--download-only", action="store_true", help="only download checkpoints and create adapters")
+    parser.add_argument("--tokenizers-only", action="store_true", help="only download tokenizers and chat templates")
     args = parser.parse_args()
 
     keys = [k.strip() for k in args.models.split(",") if k.strip()]
@@ -406,6 +420,10 @@ def main() -> int:
         base = ADAPTERS[key]["base"] if key in ADAPTERS else key
         repo, revision = MODELS[base]
         print(f"{key}: downloading {repo}@{revision[:8]}")
+        if args.tokenizers_only:
+            if key not in ADAPTERS:
+                download(repo, revision, TOKENIZER_PATTERNS)
+            continue
         path = download(repo, revision)
         adapter = make_adapter(key, repo, path) if key in ADAPTERS else None
         if args.download_only:

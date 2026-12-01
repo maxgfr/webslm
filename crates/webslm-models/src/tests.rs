@@ -513,6 +513,64 @@ fn recurrent_states_rewind_by_recomputing() {
     }
 }
 
+/// A checkpoint lets a recurrent state rewind by recomputing only the
+/// positions after it, with the same result as a state that never went
+/// further.
+#[test]
+fn recurrent_states_rewind_from_checkpoints() {
+    let tokens = [5u32, 77, 200, 13, 42, 9, 101, 3, 250];
+    for source in [lfm2_checkpoint(), lfm3_checkpoint(), qwen3_5_checkpoint()] {
+        let model = load_text(&source, WeightFormat::F32);
+        let mut state = model.new_state().unwrap();
+        assert!(!model.checkpoint_state(&mut state), "empty state");
+        block_on(model.forward(&mut state, &tokens[..4], 0)).unwrap();
+        assert!(model.checkpoint_state(&mut state));
+        block_on(model.forward(&mut state, &tokens[4..], 4)).unwrap();
+        assert_eq!(state.checkpoints(), [4]);
+
+        // Back to 6: positions 4 and 5 run again, not 0 to 5.
+        let before = state.computed();
+        assert!(model.truncate_state(&mut state, 6));
+        assert_eq!(state.computed() - before, 2);
+        assert_eq!(state.tokens(), &tokens[..6]);
+        let rewound = block_on(model.forward(&mut state, &[7], 6)).unwrap();
+        let mut fresh = model.new_state().unwrap();
+        block_on(model.forward(&mut fresh, &tokens[..6], 0)).unwrap();
+        let expected = block_on(model.forward(&mut fresh, &[7], 6)).unwrap();
+        assert_eq!(rewound, expected);
+        // The checkpoint survives a rewind past it, and serves again.
+        assert_eq!(state.checkpoints(), [4]);
+        let before = state.computed();
+        assert!(model.truncate_state(&mut state, 4));
+        assert_eq!(state.computed(), before);
+        let again = block_on(model.forward(&mut state, &tokens[4..6], 4)).unwrap();
+        let mut fresh = model.new_state().unwrap();
+        let expected = block_on(model.forward(&mut fresh, &tokens[..6], 0)).unwrap();
+        assert_eq!(again, expected);
+
+        // Before the checkpoint: dropped, recomputed from the start.
+        let before = state.computed();
+        assert!(model.truncate_state(&mut state, 2));
+        assert_eq!(state.computed() - before, 2);
+        assert!(state.checkpoints().is_empty());
+
+        // Only the latest few are kept; a reset drops them.
+        for (i, &t) in tokens[2..].iter().enumerate() {
+            block_on(model.forward(&mut state, &[t], 2 + i)).unwrap();
+            assert!(model.checkpoint_state(&mut state));
+        }
+        assert_eq!(state.checkpoints(), [6, 7, 8, 9]);
+        assert_eq!(state.checkpoints().len(), crate::text::MAX_CHECKPOINTS);
+        model.reset_state(&mut state);
+        assert!(state.checkpoints().is_empty());
+    }
+    // Models that rewind on their own keep none.
+    let model = load_text(&llama_checkpoint(), WeightFormat::F32);
+    let mut state = model.new_state().unwrap();
+    block_on(model.forward(&mut state, &tokens, 0)).unwrap();
+    assert!(!model.checkpoint_state(&mut state));
+}
+
 #[test]
 fn quantized_models_stay_close_to_f32() {
     for source in all_checkpoints() {
@@ -592,19 +650,28 @@ fn sessions_reuse_the_cached_prefix() {
         let mut second = first.clone();
         second.push(ChatMessage::assistant(answer.text.clone()));
         second.push(ChatMessage::user("More"));
+        let before = session.state().computed();
         let cached = generate(&mut session, &second);
+        let computed = session.state().computed() - before;
         let first_prompt = model.render_chat(&first, &serde_json::Map::new()).unwrap();
         let first_len = model.tokenizer.encode(&first_prompt, false).unwrap().len();
+        assert!(
+            cached.stats.reused_tokens >= first_len,
+            "{:?}",
+            cached.stats
+        );
+        // Models that cannot rewind resume from a checkpoint (random weights
+        // may emit bytes that do not survive a decode and re-encode round
+        // trip, so the answer may diverge from the cache): the first prompt
+        // never runs again.
+        let decoded = cached.tokens.len().saturating_sub(1);
+        assert!(
+            computed - decoded <= cached.stats.prompt_tokens - first_len + 1,
+            "{computed} positions computed, {:?}",
+            cached.stats
+        );
         if model.model.has_recurrent_state() {
-            // Random weights may emit bytes that do not survive a decode and
-            // re-encode round trip; convolution states then start over.
-            assert!(cached.stats.reused_tokens >= first_len || cached.stats.reused_tokens == 0);
-        } else {
-            assert!(
-                cached.stats.reused_tokens >= first_len,
-                "{:?}",
-                cached.stats
-            );
+            assert!(!session.state().checkpoints().is_empty());
         }
 
         // Same answer as a fresh session.

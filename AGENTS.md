@@ -21,7 +21,7 @@ Conventions for everyone working on this repository, human or automated.
 | `crates/webslm-cli`      | The `webslm` binary: search, pull, ls, rm, info, fit, run, chat, bench, and the OpenAI-compatible `serve` (axum), on the CPU or the GPU (`--device`); measures the machine with `sift-core` (maxgfr/sift) (not built for wasm32) |
 | `xtask`                  | Build automation: `cargo xtask build-wasm [--release]` (wasm flavours `simd`, `relaxed`, `threads`), `cargo xtask fixtures`, `test-wasm`, `parity`, `bench` |
 | `scripts/wasi`           | Node runner for `wasm32-wasip1` builds (CPU tests, parity checks and benchmarks in wasm) |
-| `scripts/fixtures`       | `uv` script producing golden outputs with `transformers`                |
+| `scripts/fixtures`       | `uv` scripts producing golden outputs with `transformers`: per-model goldens (`make_fixtures.py`), chat templates and multi-turn conversations (`make_chat_fixtures.py`) |
 | `scripts/release`        | semantic-release tooling: the version bump, npm publishing and their tests (see [Releases](#releases)) |
 | `fixtures/golden`        | Committed golden outputs; checkpoints go to the gitignored `fixtures/cache` |
 | `packages/webslm`        | npm package: TypeScript API around the wasm engine                      |
@@ -54,6 +54,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --target wasm32-unknown-unknown -p webslm-core -p webslm-ops -p webslm-gpu -p webslm-cpu -p webslm-models -p webslm-wasm -- -D warnings
 cargo test --workspace
 cargo test --release -p webslm-models --test golden   # after `cargo xtask fixtures --download-only`
+cargo test --release -p webslm-models --test chat     # multi-turn greedy answers and cache reuse (same fixtures)
 cargo test --release -p webslm-cli --test serve       # OpenAI server against SmolLM2-135M (same fixtures)
 cargo xtask test-wasm                                  # ops, CPU kernels and golden tests in wasm32 under Node
 cargo xtask parity                                     # deterministic logits: native = wasm32, bit for bit

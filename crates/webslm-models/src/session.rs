@@ -7,8 +7,13 @@
 //! recurrent layers (LFM2 and LFM3 convolutions, Qwen3.5 Gated DeltaNet,
 //! LFM3's sliding-window ring buffers) cannot rewind: when the new prompt
 //! diverges inside the cached tokens, their state is recomputed from the
-//! shared prefix (see [`TextModel::truncate_state`]), which costs as much as
-//! prefilling the whole prompt.
+//! latest checkpoint before the divergence (see
+//! [`TextModel::truncate_state`]). [`Session::chat`] checkpoints those
+//! layers where the history ends (before the generation prompt) and at the
+//! end of the prompt, so the next turn resumes there even when the template
+//! renders the last answer differently from what was generated (Qwen3 and
+//! Qwen3.5 drop the reasoning block, and the empty one their non-thinking
+//! prompt ends with).
 //!
 //! Generation is pull-based: [`Generation::next`] yields one token and the
 //! text it completes. Timing is left to the caller (`std::time::Instant`
@@ -182,6 +187,28 @@ impl<B: Backend> LanguageModel<B> {
     pub fn token_table(&self) -> &TokenTable {
         self.token_table
             .get_or_init(|| TokenTable::new(self.tokenizer.vocabulary_bytes()))
+    }
+
+    /// Length of the conversation rendered without the generation prompt,
+    /// when it is a strict prefix of `prompt`: the part the next turn of a
+    /// chat re-sends unchanged (the generation prompt, and the answer as
+    /// generated, may be rendered differently in the history).
+    fn history_len(
+        &self,
+        messages: &[ChatMessage],
+        kwargs: &Map<String, Value>,
+        prompt: &[u32],
+    ) -> Option<usize> {
+        let template = self.chat_template.as_ref()?;
+        let options = RenderOptions {
+            add_generation_prompt: false,
+            kwargs: kwargs.clone(),
+            now_unix_secs: None,
+        };
+        let text = template.render(messages, &options).ok()?;
+        let ids = self.tokenizer.encode(&text, false).ok()?;
+        (!ids.is_empty() && ids.len() < prompt.len() && prompt.starts_with(&ids))
+            .then_some(ids.len())
     }
 
     /// Number of leading prompt tokens taken by the system message of
@@ -560,6 +587,14 @@ impl<B: Backend> Session<B> {
     ) -> Result<Generation<'_, B>> {
         let prompt = self.model.render_chat(messages, &options.template_kwargs)?;
         let ids = self.model.tokenizer.encode(&prompt, false)?;
+        let checkpoints = if self.model.model.has_recurrent_state() {
+            self.model
+                .history_len(messages, &options.template_kwargs, &ids)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let keep = match options.context_shift {
             Some(ContextShift { keep: Some(keep) }) => keep,
             Some(ContextShift { keep: None }) => {
@@ -568,7 +603,7 @@ impl<B: Backend> Session<B> {
             }
             None => 0,
         };
-        self.start(ids, options, keep)
+        self.start(ids, options, keep, checkpoints)
     }
 
     /// Starts a plain completion of `text`.
@@ -585,7 +620,7 @@ impl<B: Backend> Session<B> {
     /// Starts generating after the prompt `ids`.
     pub fn tokens(&mut self, ids: Vec<u32>, options: GenerateOptions) -> Result<Generation<'_, B>> {
         let keep = options.context_shift.and_then(|s| s.keep).unwrap_or(0);
-        self.start(ids, options, keep)
+        self.start(ids, options, keep, Vec::new())
     }
 
     fn start(
@@ -593,6 +628,7 @@ impl<B: Backend> Session<B> {
         ids: Vec<u32>,
         options: GenerateOptions,
         shift_keep: usize,
+        checkpoints: Vec<usize>,
     ) -> Result<Generation<'_, B>> {
         if ids.is_empty() {
             return Err(ModelError::State("empty prompt".to_owned()));
@@ -657,6 +693,7 @@ impl<B: Backend> Session<B> {
             thinking,
             think_open,
             shift_keep,
+            checkpoints,
         })
     }
 
@@ -759,6 +796,10 @@ pub struct Generation<'s, B: Backend> {
     think_open: Option<u32>,
     /// Leading positions context shifting keeps.
     shift_keep: usize,
+    /// Prompt positions where layers that cannot rewind are checkpointed
+    /// ([`TextModel::checkpoint_state`]), ascending; the end of the prompt
+    /// is checkpointed too.
+    checkpoints: Vec<usize>,
 }
 
 impl<B: Backend> Generation<'_, B> {
@@ -829,6 +870,7 @@ impl<B: Backend> Generation<'_, B> {
             let dropped = prompt.len() - target;
             prompt.drain(keep..keep + dropped);
             self.stats.dropped_tokens += dropped;
+            self.checkpoints.retain(|&c| c <= keep);
         }
         let start = reuse_prefix(&self.session.model.model, state, prompt);
         self.stats.reused_tokens = start;
@@ -850,20 +892,41 @@ impl<B: Backend> Generation<'_, B> {
         let Some(prompt) = &self.prompt else {
             return Ok((done, done));
         };
-        let end = (done + max_tokens).min(prompt.len() - 1);
+        let (end, len) = ((done + max_tokens).min(prompt.len() - 1), prompt.len());
         if end > done {
-            let options = ForwardOptions {
-                logits: Logits::None,
-                hidden_states: Vec::new(),
-            };
-            let model = Rc::clone(&self.session.model);
-            model
-                .model
-                .forward_with(&mut self.session.state, &prompt[done..end], done, &options)
-                .await?;
+            self.run_prompt(done, end).await?;
             self.prefilled = Some(end);
         }
-        Ok((end.max(done), prompt.len()))
+        Ok((end.max(done), len))
+    }
+
+    /// Runs prompt positions `done..end` without logits, stopping at the
+    /// planned checkpoints on the way to take them.
+    async fn run_prompt(&mut self, done: usize, end: usize) -> Result<()> {
+        let Some(prompt) = &self.prompt else {
+            return Ok(());
+        };
+        let options = ForwardOptions {
+            logits: Logits::None,
+            hidden_states: Vec::new(),
+        };
+        let model = Rc::clone(&self.session.model);
+        let mut at = done;
+        for &stop in self.checkpoints.iter().filter(|&&c| c > done && c <= end) {
+            model
+                .model
+                .forward_with(&mut self.session.state, &prompt[at..stop], at, &options)
+                .await?;
+            model.model.checkpoint_state(&mut self.session.state);
+            at = stop;
+        }
+        if end > at {
+            model
+                .model
+                .forward_with(&mut self.session.state, &prompt[at..end], at, &options)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Runs the model once and picks the next token. Returns `None` after
@@ -875,14 +938,25 @@ impl<B: Backend> Generation<'_, B> {
         }
         let model = Rc::clone(&self.session.model);
         let logits = if self.prompt.is_some() {
-            let Some(done) = self.prepare()? else {
+            let Some(mut done) = self.prepare()? else {
                 self.finish = Some(FinishReason::ContextFull);
                 return Ok(None);
             };
+            let last = self
+                .prompt
+                .as_ref()
+                .map_or(0, |p| p.len().saturating_sub(1));
+            if let Some(&stop) = self.checkpoints.iter().rfind(|&&c| c > done && c <= last) {
+                self.run_prompt(done, stop).await?;
+                done = stop;
+            }
             let prompt = self.prompt.take().unwrap_or_default();
-            model
-                .model
-                .forward_tensor(&mut self.session.state, &prompt[done..], done)?
+            let logits =
+                model
+                    .model
+                    .forward_tensor(&mut self.session.state, &prompt[done..], done)?;
+            model.model.checkpoint_state(&mut self.session.state);
+            logits
         } else {
             let token = self
                 .last

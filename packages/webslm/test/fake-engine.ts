@@ -54,6 +54,7 @@ export const INFO: ModelInfo = {
   generationConfig: {},
   files: [],
   fromCache: true,
+  weightCache: { status: "off", bytes: 0 },
   loadTimeMs: 1,
 };
 

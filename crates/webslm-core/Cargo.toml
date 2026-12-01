@@ -20,6 +20,7 @@ minijinja-contrib.workspace = true
 sha2.workspace = true
 libm.workspace = true
 fancy-regex.workspace = true
+crc32fast.workspace = true
 
 [dev-dependencies]
 pollster.workspace = true

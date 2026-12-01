@@ -32,7 +32,16 @@ import {
   type WebslmLoadOptions,
 } from "./loader.js";
 
-export { CURATED_MODELS, type CuratedModel } from "../curated.js";
+export {
+  CURATED_MODELS,
+  curatedModel,
+  RECOMMENDED_SAMPLING,
+  recommendedSampling,
+  type CheckpointTraits,
+  type CuratedModel,
+  type SamplingDefaults,
+  type SamplingSet,
+} from "../curated.js";
 export { searchModels, type HubModel, type SearchModelsOptions } from "../hub.js";
 export { DEFAULT_MODEL } from "../simple.js";
 export type { LoadModelOptions, LoadProgress, ModelInfo } from "../types.js";

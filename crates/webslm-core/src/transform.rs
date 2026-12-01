@@ -37,13 +37,42 @@ pub trait TensorTransform {
 ///
 /// Loaders only use it for matrices no [`TensorTransform`] claims: an
 /// edited matrix depends on more than the checkpoint.
+///
+/// Loaders call [`WeightCache::get_async`] and [`WeightCache::put_async`],
+/// which default to the synchronous methods; a cache whose storage is
+/// asynchronous (the browser's) implements those instead and leaves `get`
+/// and `put` empty.
 pub trait WeightCache {
     /// The weight `name` converted to `format`, if the cache has it.
     fn get(&self, name: &str, format: crate::WeightFormat) -> Option<crate::HostWeight>;
 
     /// Offers a weight just converted to `format` from the checkpoint.
     fn put(&self, name: &str, format: crate::WeightFormat, weight: &crate::HostWeight);
+
+    /// [`WeightCache::get`], for storage that answers asynchronously.
+    fn get_async<'a>(
+        &'a self,
+        name: &'a str,
+        format: crate::WeightFormat,
+    ) -> LocalFuture<'a, Option<crate::HostWeight>> {
+        Box::pin(std::future::ready(self.get(name, format)))
+    }
+
+    /// [`WeightCache::put`], for storage that answers asynchronously.
+    fn put_async<'a>(
+        &'a self,
+        name: &'a str,
+        format: crate::WeightFormat,
+        weight: &'a crate::HostWeight,
+    ) -> LocalFuture<'a, ()> {
+        self.put(name, format, weight);
+        Box::pin(std::future::ready(()))
+    }
 }
+
+/// A boxed future that need not be `Send` (wasm32 is single-threaded and
+/// JavaScript promises are not `Send`).
+pub type LocalFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
 
 #[cfg(test)]
 mod tests {

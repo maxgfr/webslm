@@ -5,18 +5,24 @@
  */
 
 import { AsyncQueue } from "./async-queue.js";
+import { recommendedSampling } from "./curated.js";
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
 import { loadModel, type Model, type Session } from "./models.js";
 import type { ChatMessage, CompletionOptions, LoadModelOptions, ModelInfo, ModelSource } from "./types.js";
 
 /**
  * The model {@link load}, {@link ask} and {@link stream} use when none is
- * given: SmolLM2 360M Instruct, small (about 720 MB to download once),
- * ungated and quick on the CPU.
+ * given: LFM2.5 350M, small (about 710 MB to download once), ungated, quick
+ * on the CPU, and able to follow a conversation (the SmolLM2 checkpoints of
+ * the same size lose track of it after a turn or two).
  */
-export const DEFAULT_MODEL = "HuggingFaceTB/SmolLM2-360M-Instruct";
+export const DEFAULT_MODEL = "LiquidAI/LFM2.5-350M";
 
-/** Sampling temperature used when neither the call nor the checkpoint's `generation_config.json` sets one. */
+/**
+ * Sampling temperature used when neither the call, the model card of a
+ * curated model (`recommendedSampling`) nor the checkpoint's
+ * `generation_config.json` sets one.
+ */
 export const DEFAULT_TEMPERATURE = 0.7;
 
 /** Largest number of new tokens of an answer, unless `maxTokens` says otherwise. */
@@ -31,7 +37,9 @@ export interface PromptOptions {
   readonly maxTokens?: number;
   /**
    * Sampling temperature; `0` is greedy (deterministic) decoding. Defaults to
-   * the checkpoint's `generation_config.json` value, else 0.7.
+   * the model card's recommended sampling for the curated models
+   * (`recommendedSampling`), else the checkpoint's `generation_config.json`
+   * value, else 0.7.
    */
   readonly temperature?: number;
   /** System prompt sent before the user message. */
@@ -329,20 +337,29 @@ export class ReasoningSplitter {
  * Text without such a block is all answer. `open` is `true` while the block
  * is not closed yet (a stream still thinking, or an answer cut by `maxTokens`).
  *
+ * `opened` says that the prompt already opened the block (templates such as
+ * Qwen3.5's and LFM3's end with `<think>` when thinking is on), so the output
+ * starts inside it. Left out, it is inferred: an output that closes a block
+ * it never opened started inside one.
+ *
  * ```ts
  * splitReasoning("<think>\nThe user greets me.\n</think>\n\nHello!");
  * // { text: "Hello!", reasoning: "The user greets me.", open: false }
+ * splitReasoning("The user greets me.\n</think>\n\nHello!");
+ * // the same
  * ```
  */
-export function splitReasoning(output: string): Answer & { readonly open: boolean } {
+export function splitReasoning(output: string, opened?: boolean): Answer & { readonly open: boolean } {
   let text = "";
   let reasoning = "";
+  const close = output.indexOf(CLOSE);
+  const startsInside = opened ?? (close !== -1 && !output.slice(0, close).includes(OPEN));
   const splitter = new ReasoningSplitter(
     {
       text: (t) => (text += t),
       reasoning: (t) => (reasoning += t),
     },
-    false,
+    startsInside,
   );
   splitter.push(output);
   const open = splitter.inReasoning;
@@ -557,8 +574,14 @@ class LLMImpl implements LLM {
       );
       const generation: CompletionOptions = {
         maxTokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
-        temperature:
-          options.temperature ?? this.model.info().generationConfig.temperature ?? DEFAULT_TEMPERATURE,
+        // Curated models get their model card's sampling from the model
+        // itself (`recommendedSampling`).
+        ...(options.temperature === undefined && hasRecommendedSampling(this.model.info())
+          ? {}
+          : {
+              temperature:
+                options.temperature ?? this.model.info().generationConfig.temperature ?? DEFAULT_TEMPERATURE,
+            }),
         ...(options.seed === undefined ? {} : { seed: options.seed }),
         ...(options.stop === undefined ? {} : { stop: options.stop }),
         ...passThrough(options),
@@ -582,6 +605,12 @@ class LLMImpl implements LLM {
     this.#traits ??= probeTemplateTraits(this.model);
     return this.#traits;
   }
+}
+
+/** Whether the model card's sampling applies to `info` (`recommendedSampling`). */
+function hasRecommendedSampling(info: ModelInfo): boolean {
+  const traits = { repo: info.repo, modelType: info.modelType, doSample: info.generationConfig.doSample };
+  return recommendedSampling(traits) !== undefined;
 }
 
 /** Generation options the simple API passes through unchanged. */

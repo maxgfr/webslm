@@ -2496,6 +2496,7 @@ dependencies = [
 name = "webslm-core"
 version = "0.3.1"
 dependencies = [
+ "crc32fast",
  "fancy-regex",
  "half",
  "libm",
@@ -2539,7 +2540,6 @@ dependencies = [
 name = "webslm-hub"
 version = "0.3.1"
 dependencies = [
- "crc32fast",
  "memmap2",
  "serde",
  "serde_json",

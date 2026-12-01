@@ -26,9 +26,11 @@ pub mod error;
 pub mod model;
 pub mod options;
 pub mod source;
+pub mod weight_cache;
 
 pub use model::{WasmModel, WasmSession};
 pub use source::JsSource;
+pub use weight_cache::JsWeightCache;
 
 /// `model_type` values of the text architectures this build runs.
 pub const SUPPORTED_MODEL_TYPES: &[&str] = &[

@@ -119,6 +119,8 @@ async function run(context: BrowserContext, repo: string, name: string) {
     await expect(page.getByRole("button", { name: "Loaded" })).toBeVisible({ timeout: 600_000 });
     await expect(page.getByText(/^WebGPU/).first()).toBeVisible();
 
+    // Greedy decoding, for a reproducible answer.
+    await page.getByLabel("Temperature").fill("0");
     await page.getByRole("button", { name: "What is the capital of France? Answer in one sentence." }).click();
     const speed = page.getByTestId("tokens-per-second");
     await expect(speed).toBeVisible({ timeout: 300_000 });
