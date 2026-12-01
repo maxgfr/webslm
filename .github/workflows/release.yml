@@ -2,8 +2,9 @@ name: Release
 
 # For a `v*` tag (matching the workspace version): builds the `webslm`
 # binary for macOS and Linux, adds them with SHA256SUMS to the tag's GitHub
-# Release (creating it if needed), and pushes the Docker image to
-# ghcr.io/maxgfr/webslm.
+# Release (creating it if needed), and pushes the Docker images to
+# ghcr.io/maxgfr/webslm: `<version>` (static, CPU) and `<version>-vulkan`
+# (glibc with the Vulkan loader and Mesa, for GPUs).
 #
 # semantic-release.yml calls it with the tag it just released: a tag pushed
 # with GITHUB_TOKEN starts no workflow, so the `push` trigger only fires for a
@@ -195,6 +196,60 @@ jobs:
       - uses: docker/build-push-action@v7
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: BINARY_SOURCE=prebuilt
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  # The GPU image: the Linux gnu binaries on Ubuntu 24.04 (the release
+  # runners' glibc) with the Vulkan loader and Mesa's drivers (RADV, ANV,
+  # lavapipe); NVIDIA's ICD comes from the container toolkit (`--gpus all`).
+  docker-vulkan:
+    name: Docker image (Vulkan)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: webslm-*-unknown-linux-gnu
+          path: dist
+          merge-multiple: true
+
+      - name: Stage binaries per platform
+        run: |
+          mkdir -p docker-bin/amd64 docker-bin/arm64
+          cp dist/webslm-x86_64-unknown-linux-gnu docker-bin/amd64/webslm
+          cp dist/webslm-aarch64-unknown-linux-gnu docker-bin/arm64/webslm
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ env.TAG }},suffix=-vulkan
+            type=raw,value=vulkan,enable=${{ !contains(env.TAG, '-') }}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.vulkan
           platforms: linux/amd64,linux/arm64
           build-args: BINARY_SOURCE=prebuilt
           push: true

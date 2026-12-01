@@ -3,6 +3,12 @@
 // provenance. Run by semantic-release (publish step) after the prepare step
 // set the version and built the WebAssembly and both packages.
 //
+// The published webslm lists the platform packages of the native engine
+// (`@webslm/native-<platform>`, same version) as optional dependencies: they
+// are added to its package.json for the pack only. The platform packages are
+// published by a later job of the release workflow (publish-native.mjs);
+// until they are, installing webslm skips them and it runs on WebAssembly.
+//
 // pnpm packs each package: it runs `prepack` (webslm checks that the three
 // wasm flavours are there) and rewrites `workspace:` ranges. npm publishes the
 // tarball, so its trusted publishing (OIDC, npm >= 11.5.1) signs in from
@@ -10,12 +16,12 @@
 // release that failed half-way can be finished by running this again.
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { PACKAGES } from "./bump-version.mjs";
+import { PACKAGES, withNativeOptionalDependencies } from "./bump-version.mjs";
 
 const ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
@@ -45,8 +51,12 @@ for (const dir of PACKAGES) {
     continue;
   }
   const out = mkdtempSync(join(tmpdir(), `${name}-`));
+  const manifest = join(pkgDir, "package.json");
+  const original = readFileSync(manifest, "utf8");
   try {
+    if (name === "webslm") writeFileSync(manifest, withNativeOptionalDependencies(original, version));
     execFileSync("pnpm", ["pack", "--pack-destination", out], { cwd: pkgDir, stdio: "inherit" });
+    writeFileSync(manifest, original);
     const tarballs = readdirSync(out).filter((file) => file.endsWith(".tgz"));
     if (tarballs.length !== 1) throw new Error(`pnpm pack wrote ${tarballs.length} tarballs for ${name}`);
     execFileSync("npm", ["publish", join(out, tarballs[0]), "--provenance", "--access", "public"], {
@@ -55,6 +65,7 @@ for (const dir of PACKAGES) {
     });
     console.log(`published ${name}@${version}`);
   } finally {
+    writeFileSync(manifest, original);
     rmSync(out, { recursive: true, force: true });
   }
 }

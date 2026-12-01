@@ -1,0 +1,30 @@
+{
+  "name": "@webslm/native-darwin-arm64",
+  "version": "0.3.1",
+  "description": "The native engine of webslm for macOS on Apple silicon (Metal): a Node-API addon, installed by the webslm package as an optional dependency.",
+  "license": "MIT",
+  "author": "Maxime Golfier",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/maxgfr/webslm.git",
+    "directory": "packages/native/darwin-arm64"
+  },
+  "homepage": "https://github.com/maxgfr/webslm/tree/main/packages/webslm#native-engine-in-node",
+  "bugs": "https://github.com/maxgfr/webslm/issues",
+  "main": "webslm.darwin-arm64.node",
+  "files": [
+    "webslm.darwin-arm64.node"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

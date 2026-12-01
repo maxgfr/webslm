@@ -1,0 +1,33 @@
+[package]
+name = "webslm-native"
+description = "Native loading for webslm, shared by the command-line tool and the Node addon: device and weight-format choice, GPU fallback, converted-weight cache, thread count."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+webslm-core.workspace = true
+webslm-cpu.workspace = true
+webslm-gpu.workspace = true
+webslm-hub.workspace = true
+webslm-models.workspace = true
+webslm-ops.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+pollster.workspace = true
+sift-core.workspace = true
+clap = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[features]
+# `clap::ValueEnum` for `Device` (the command-line tool's `--device`).
+clap = ["dep:clap"]
+
+[lints]
+workspace = true

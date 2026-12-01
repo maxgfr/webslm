@@ -70,6 +70,8 @@ Render it from any page (a server component). The hooks load the model in an eff
 
 ## On the server: a route handler
 
+Route handlers run in Node, so webslm runs there on its native engine when the platform package is installed (it is an optional dependency of webslm), else on WebAssembly; `serverExternalPackages: ["webslm"]` lets Node load it, and its addon, from `node_modules`. Client components always run WebAssembly or WebGPU in the browser: the platform packages never reach a browser bundle.
+
 ```ts
 // app/api/stream/route.ts
 import { stream } from "webslm";

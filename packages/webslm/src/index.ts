@@ -61,6 +61,7 @@ export type {
   AdapterMode,
   AdapterSource,
   ApplyAdapterOptions,
+  Backend,
   ChatMessage,
   ChatStream,
   GeneratedToken,

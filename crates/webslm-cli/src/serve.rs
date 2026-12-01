@@ -229,6 +229,7 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
         adapter: spec.adapter.clone(),
         device: options.device,
         quantized_dir: spec.quantized_dir.clone(),
+        deterministic: false,
     };
     let max_concurrent = options.max_concurrent.max(1);
     let id = spec.id.clone();

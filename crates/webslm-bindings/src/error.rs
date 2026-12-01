@@ -1,11 +1,10 @@
 //! Errors crossing the JavaScript boundary.
 //!
-//! Every error thrown by the bindings is a JavaScript `Error` whose `name` is
-//! `"WebslmError"` and whose `code` is one of the stable strings below, so
+//! Every error thrown by the bindings (WebAssembly and Node-API alike) is a
+//! JavaScript `Error` whose `code` is one of the stable strings below, so
 //! the TypeScript layer can rebuild a typed `WebslmError` without parsing
 //! messages.
 
-use wasm_bindgen::JsValue;
 use webslm_models::ModelError;
 
 /// A file the engine asked for does not exist in the source.
@@ -35,6 +34,12 @@ pub const GPU_OUT_OF_MEMORY: &str = "GPU_OUT_OF_MEMORY";
 pub const GPU_DEVICE_LOST: &str = "GPU_DEVICE_LOST";
 /// Any other error the GPU device reported (validation, internal).
 pub const GPU_ERROR: &str = "GPU_ERROR";
+/// The requested device or backend cannot run here.
+pub const UNSUPPORTED_DEVICE: &str = "UNSUPPORTED_DEVICE";
+/// The call was cancelled (an `AbortSignal` fired).
+pub const ABORTED: &str = "ABORTED";
+/// The model or session was unloaded or disposed.
+pub const DISPOSED: &str = "DISPOSED";
 /// Anything else raised by the engine.
 pub const ENGINE: &str = "ENGINE";
 
@@ -77,7 +82,16 @@ impl From<webslm_core::Error> for BindingError {
     }
 }
 
-impl From<BindingError> for JsValue {
+impl std::fmt::Display for BindingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for BindingError {}
+
+#[cfg(feature = "wasm-bindgen")]
+impl From<BindingError> for wasm_bindgen::JsValue {
     fn from(error: BindingError) -> Self {
         let js = js_sys::Error::new(&error.message);
         js.set_name("WebslmError");

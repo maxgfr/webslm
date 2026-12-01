@@ -9,10 +9,12 @@ import { fileURLToPath } from "node:url";
 
 import {
   bumpVersion,
+  NATIVE_PACKAGES,
   setLockVersions,
   setPinnedVersions,
   setWorkspaceVersion,
   VERSIONED_FILES,
+  withNativeOptionalDependencies,
   workspaceCrates,
 } from "./bump-version.mjs";
 
@@ -75,6 +77,9 @@ test("bumps Cargo, npm, the peer range and the pinned docs, then back without a 
     assert.equal(webslm.version, "7.8.9");
     assert.equal(react.version, "7.8.9");
     assert.equal(react.peerDependencies.webslm, "^7.8.9");
+    for (const dir of NATIVE_PACKAGES) {
+      assert.equal(JSON.parse(read(root, `${dir}/package.json`)).version, "7.8.9", dir);
+    }
     assert.equal(react.devDependencies.webslm, "workspace:^");
 
     assert.match(read(root, "examples/deno/main.ts"), /"npm:webslm@\^7\.8\.9"/);
@@ -139,4 +144,31 @@ test("pinned references keep their form", () => {
 
 test("rejects a version that is not semver", () => {
   assert.throws(() => bumpVersion(ROOT, "v1.2.3"), /not a semantic version/);
+});
+
+test("the native platform packages match the engine's targets", () => {
+  const platforms = NATIVE_PACKAGES.map((dir) => dir.split("/").pop());
+  const xtask = read(ROOT, "xtask/src/native.rs");
+  const loader = read(ROOT, "packages/webslm/src/native.ts");
+  for (const platform of platforms) {
+    const pkg = JSON.parse(read(ROOT, `packages/native/${platform}/package.json`));
+    assert.equal(pkg.name, `@webslm/native-${platform}`);
+    assert.equal(pkg.main, `webslm.${platform}.node`);
+    assert.deepEqual(pkg.files, [pkg.main]);
+    assert.equal(pkg.version, currentVersion());
+    assert.ok(xtask.includes(`"${platform}"`), `xtask build-native knows ${platform}`);
+    assert.ok(loader.includes(`"${platform}"`), `the loader knows ${platform}`);
+  }
+});
+
+test("the published webslm lists every platform package at its own version", () => {
+  const text = read(ROOT, "packages/webslm/package.json");
+  const pkg = JSON.parse(withNativeOptionalDependencies(text, "7.8.9", ROOT));
+  assert.equal(Object.keys(pkg.optionalDependencies).length, NATIVE_PACKAGES.length);
+  for (const [name, version] of Object.entries(pkg.optionalDependencies)) {
+    assert.match(name, /^@webslm\/native-/);
+    assert.equal(version, "7.8.9");
+  }
+  // The repository's package.json has none: they are added to the tarball only.
+  assert.equal(JSON.parse(text).optionalDependencies, undefined);
 });

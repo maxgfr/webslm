@@ -32,7 +32,9 @@ pub mod fit;
 pub mod generate;
 pub mod model;
 pub mod serve;
-pub mod threads;
+
+/// The CPU thread count (shared with the Node addon).
+pub use webslm_native::{threads, with_engine};
 
 /// Errors surfaced to the user (printed as `error: ...`).
 pub type CliError = Box<dyn std::error::Error + Send + Sync>;

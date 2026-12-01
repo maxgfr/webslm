@@ -19,6 +19,7 @@ import { isNode } from "./runtime.js";
 import type {
   AdapterMode,
   AdapterSource,
+  Backend,
   ApplyAdapterOptions,
   ChatMessage,
   ChatStream,
@@ -81,9 +82,9 @@ export async function createEngine(options: { readonly worker?: boolean } = {}):
 
 /**
  * Validates `device` (default `"auto"`). The engine decides what actually
- * runs: `"auto"` is WebGPU for models above ~100M parameters when an adapter
- * is available, the CPU otherwise; `"webgpu"` falls back to the CPU (with
- * {@link ModelInfo.deviceNote} saying why) when no GPU device can be created.
+ * runs: `"auto"` is the GPU for models above ~100M parameters when an adapter
+ * is available, the CPU otherwise; `"gpu"` (or `"webgpu"`) asks for the GPU
+ * (see {@link LoadModelOptions.device}).
  */
 export function resolveDevice(device: Device | undefined): Device {
   switch (device ?? "auto") {
@@ -91,11 +92,34 @@ export function resolveDevice(device: Device | undefined): Device {
       return "auto";
     case "cpu":
       return "cpu";
+    case "gpu":
+      return "gpu";
     case "webgpu":
       return "webgpu";
     default:
       throw new WebslmError("INVALID_ARGUMENT", `unknown device "${String(device)}"`);
   }
+}
+
+const BACKENDS: readonly Backend[] = ["auto", "native", "wasm"];
+
+/**
+ * Validates `backend`. Its default is `WEBSLM_BACKEND` in Node (to pin a
+ * deployment to one engine without changing code), else `"auto"`.
+ */
+export function resolveBackend(
+  backend: Backend | undefined,
+  env: Readonly<Record<string, string | undefined>> | undefined = (
+    globalThis as { process?: { env?: Record<string, string | undefined> } }
+  ).process?.env,
+): Backend {
+  const fromEnv = env?.["WEBSLM_BACKEND"]?.trim();
+  const value = backend ?? (fromEnv === undefined || fromEnv === "" ? "auto" : (fromEnv as Backend));
+  if (!BACKENDS.includes(value)) {
+    const where = backend === undefined ? `WEBSLM_BACKEND (${String(fromEnv)})` : "backend";
+    throw new WebslmError("INVALID_ARGUMENT", `${where} must be one of ${BACKENDS.join(", ")}`);
+  }
+  return value;
 }
 
 /** Normalized form of a {@link ModelSource}. */
@@ -230,6 +254,7 @@ export async function loadModel(
   options: LoadModelOptions = {},
 ): Promise<Model> {
   const device = resolveDevice(options.device);
+  const backend = resolveBackend(options.backend);
   const requested = options.quant ?? "q8";
   if (requested !== "auto" && !QUANTS.includes(requested)) {
     throw new WebslmError("INVALID_ARGUMENT", `quant must be one of ${QUANTS.join(", ")} or auto`);
@@ -259,7 +284,9 @@ export async function loadModel(
         ...(adapter === undefined ? {} : { adapter: toWire(adapter, options.token) }),
         options: {
           quant,
+          ...(requested === "auto" ? { autoQuant: true } : {}),
           device,
+          ...(backend === "auto" ? {} : { backend }),
           ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
           ...(options.adapterMode === undefined ? {} : { adapterMode: options.adapterMode }),
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
@@ -278,7 +305,10 @@ export async function loadModel(
         ...(adapter?.kind === "fetch" ? { onAdapterRead: adapter.fetch } : {}),
       },
     );
-    const info = quantNote === undefined ? result.info : { ...result.info, quantNote };
+    // The native engine chose the format again, from the machine's memory
+    // (its own note says why when it did not load q8).
+    const info =
+      quantNote === undefined || result.info.runtime === "native" ? result.info : { ...result.info, quantNote };
     return new Model(client, result.model, info, {
       ...(normalized.kind === "fetch" ? { fetch: normalized.fetch } : {}),
       ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),

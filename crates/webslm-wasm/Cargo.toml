@@ -13,6 +13,7 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+webslm-bindings = { workspace = true, features = ["wasm-bindgen"] }
 webslm-core.workspace = true
 webslm-ops.workspace = true
 webslm-models.workspace = true

@@ -15,8 +15,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use js_sys::{Function, Uint8Array};
-use serde::Serialize;
 use wasm_bindgen::prelude::*;
+pub use webslm_bindings::WeightCacheOutcome;
 use webslm_core::weight_file::{self, Entries, FOOTER_LEN, HEADER_LEN, WeightFileWriter};
 use webslm_core::{HostWeight, LocalFuture, WeightCache, WeightFormat};
 
@@ -53,35 +53,6 @@ enum State {
         writer: WeightFileWriter,
         failed: bool,
     },
-}
-
-/// What a load did with the cache, in `info().weightCache`.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct WeightCacheOutcome {
-    /// `"hit"`: the weights came from the stored file (`misses` of them
-    /// were converted again: the file is stale and should be removed);
-    /// `"written"`: they were converted and the new file is complete;
-    /// `"failed"`: writing failed (the partial file should be removed);
-    /// `"unused"`: nothing was read or written (formats that are not
-    /// block-quantized are not cached).
-    pub status: &'static str,
-    /// Weights read or written.
-    pub weights: usize,
-    /// Bytes read from the file, or its size once written.
-    pub bytes: u64,
-    pub misses: usize,
-}
-
-impl Default for WeightCacheOutcome {
-    fn default() -> Self {
-        Self {
-            status: "unused",
-            weights: 0,
-            bytes: 0,
-            misses: 0,
-        }
-    }
 }
 
 #[wasm_bindgen]

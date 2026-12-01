@@ -37,6 +37,7 @@ fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResu
         adapter: adapter.clone(),
         device: args.device,
         quantized_dir: located.quantized_root(),
+        deterministic: false,
     })?;
     let elapsed = started.elapsed().as_secs_f64();
     if let Some(line) = loaded.quantized.as_ref().and_then(describe_quantized) {

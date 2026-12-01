@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Sets one version everywhere a release needs it: the Cargo workspace
 // (`[workspace.package]` in Cargo.toml and the workspace crates in
-// Cargo.lock), both npm packages, webslm-react's peer range on webslm, and the
+// Cargo.lock), both npm packages, the platform packages of the native engine
+// (`@webslm/native-<platform>`), webslm-react's peer range on webslm, and the
 // versions the docs and examples pin. Plain text edits, no build.
 //
 // semantic-release runs it in its prepare step (.releaserc.json):
@@ -16,6 +17,23 @@ const ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
 /** npm packages, in publishing order. */
 export const PACKAGES = ["packages/webslm", "packages/webslm-react"];
+
+/**
+ * The platform packages of the native engine (`@webslm/native-<platform>`),
+ * published by `publish-native.mjs` with the same version. `webslm` lists
+ * them as optional dependencies in the tarball it publishes (see
+ * `publish-npm.mjs`), not in the repository, whose lockfile could not
+ * resolve versions that are not on npm yet.
+ */
+export const NATIVE_PACKAGES = [
+  "packages/native/darwin-arm64",
+  "packages/native/darwin-x64",
+  "packages/native/linux-x64-gnu",
+  "packages/native/linux-arm64-gnu",
+  "packages/native/linux-x64-musl",
+  "packages/native/linux-arm64-musl",
+  "packages/native/win32-x64-msvc",
+];
 
 /** Docs and examples that pin a webslm version (`webslm@^1.2.3`, `webslm@1.2/`). */
 export const PINNED_FILES = [
@@ -32,6 +50,7 @@ export const VERSIONED_FILES = [
   "Cargo.toml",
   "Cargo.lock",
   ...PACKAGES.map((dir) => `${dir}/package.json`),
+  ...NATIVE_PACKAGES.map((dir) => `${dir}/package.json`),
   ...PINNED_FILES,
 ];
 
@@ -59,7 +78,7 @@ export function bumpVersion(root, version) {
   edit("Cargo.toml", (text) => setWorkspaceVersion(text, version));
   const crates = workspaceCrates(root);
   edit("Cargo.lock", (text) => setLockVersions(text, crates, version));
-  for (const dir of PACKAGES) {
+  for (const dir of [...PACKAGES, ...NATIVE_PACKAGES]) {
     edit(`${dir}/package.json`, (text) => setPackageVersion(text, version));
   }
   for (const file of PINNED_FILES) {
@@ -133,6 +152,18 @@ export function setPinnedVersions(text, version) {
   return text
     .replace(/(webslm@\^?)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?![\w.-])/g, `$1${version}`)
     .replace(/(webslm@)\d+\.\d+(?=\/)/g, `$1${major}.${minor}`);
+}
+
+/**
+ * `webslm`'s package.json text with the platform packages as optional
+ * dependencies at `version` (what `publish-npm.mjs` packs).
+ */
+export function withNativeOptionalDependencies(text, version, root = ROOT) {
+  const pkg = JSON.parse(text);
+  pkg.optionalDependencies = Object.fromEntries(
+    NATIVE_PACKAGES.map((dir) => [JSON.parse(readFileSync(join(root, dir, "package.json"), "utf8")).name, version]),
+  );
+  return `${JSON.stringify(pkg, null, 2)}\n`;
 }
 
 function escape(text) {

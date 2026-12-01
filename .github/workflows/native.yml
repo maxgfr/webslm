@@ -1,0 +1,137 @@
+name: Native addon
+
+# Builds the Node-API addon of webslm (crates/webslm-node) for every
+# platform package `@webslm/native-<platform>` and uploads each as the
+# artifact `webslm-native-<platform>` (the `.node` file, to put in
+# packages/native/<platform>/). semantic-release.yml calls it for a release
+# and then publishes the packages (scripts/release/publish-native.mjs); run
+# it by hand to check that every platform still builds.
+#
+# - macOS: both architectures on one Apple silicon runner (x86_64 is
+#   cross-compiled).
+# - Linux glibc: cargo-zigbuild against glibc 2.28 (Debian 10, RHEL 8,
+#   Ubuntu 20.04 and later), on a runner of each architecture.
+# - Linux musl: in an Alpine container of each architecture, with a dynamic
+#   C runtime (Node on Alpine cannot load a static one).
+# - Windows: MSVC.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to build (a tag for a release)
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to build
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # glibc the Linux gnu builds link against (cargo-zigbuild).
+  GLIBC_BASELINE: "2.28"
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            target: aarch64-apple-darwin
+            os: macos-latest
+            builder: cargo
+          - platform: darwin-x64
+            target: x86_64-apple-darwin
+            os: macos-latest
+            builder: cargo
+          - platform: linux-x64-gnu
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            builder: zig
+          - platform: linux-arm64-gnu
+            target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            builder: zig
+          - platform: linux-x64-musl
+            target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            builder: alpine
+          - platform: linux-arm64-musl
+            target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            builder: alpine
+          - platform: win32-x64-msvc
+            target: x86_64-pc-windows-msvc
+            os: windows-latest
+            builder: cargo
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Install Rust toolchain
+        if: matrix.builder != 'alpine'
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup target add "${{ matrix.target }}"
+
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.builder != 'alpine'
+        with:
+          key: native-${{ matrix.target }}
+
+      - uses: mlugg/setup-zig@v2
+        if: matrix.builder == 'zig'
+
+      - name: Install cargo-zigbuild
+        if: matrix.builder == 'zig'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Build
+        if: matrix.builder != 'alpine'
+        shell: bash
+        run: |
+          if [ "${{ matrix.builder }}" = zig ]; then
+            cargo xtask build-native --release --target "${{ matrix.target }}" --zig "$GLIBC_BASELINE"
+          else
+            cargo xtask build-native --release --target "${{ matrix.target }}"
+          fi
+
+      # rustup installs the toolchain of rust-toolchain.toml in the container.
+      - name: Build in Alpine
+        if: matrix.builder == 'alpine'
+        run: |
+          docker run --rm -v "$PWD":/src -w /src rust:1-alpine sh -euc '
+            apk add --no-cache musl-dev
+            cargo xtask build-native --release --target "${{ matrix.target }}"
+          '
+          sudo chown -R "$(id -u):$(id -g)" target packages/native
+
+      - name: Check the addon loads
+        if: matrix.platform != 'darwin-x64'
+        shell: bash
+        run: |
+          file="packages/native/${{ matrix.platform }}/webslm.${{ matrix.platform }}.node"
+          if [ "${{ matrix.builder }}" = alpine ]; then
+            docker run --rm -v "$PWD":/src -w /src node:24-alpine \
+              node -e "const a = require('./$file'); console.log(a.version(), a.buildInfo())"
+          else
+            node -e "const a = require('./$file'); console.log(a.version(), a.buildInfo())"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: webslm-native-${{ matrix.platform }}
+          path: packages/native/${{ matrix.platform }}/webslm.${{ matrix.platform }}.node
+          if-no-files-found: error

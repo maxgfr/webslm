@@ -12,7 +12,13 @@ name: Semantic release
 # 3. publishes webslm and webslm-react to npm with provenance
 #    (scripts/release/publish-npm.mjs) and writes the GitHub Release notes;
 # 4. calls release.yml, which adds the CLI binaries, SHA256SUMS and the Docker
-#    image to that release.
+#    images to that release;
+# 5. calls native.yml, which builds the Node-API addon for every platform, and
+#    publishes the platform packages `@webslm/native-<platform>` with the same
+#    version (scripts/release/publish-native.mjs). The published webslm lists
+#    them as optional dependencies and runs on WebAssembly until they are on
+#    npm; a platform package that is not set up for trusted publishing yet
+#    fails this job with the commands that fix it (see AGENTS.md).
 #
 # npm trusted publishing (OIDC, no token) is bound to this file name:
 # renaming it breaks publishing until the packages trust the new name.
@@ -112,3 +118,52 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       tag: ${{ needs.release.outputs.tag }}
+
+  # The Node-API addon of every platform package, built at the tag.
+  native:
+    name: Native addons
+    needs: release
+    if: needs.release.outputs.tag != ''
+    uses: ./.github/workflows/native.yml
+    with:
+      ref: refs/tags/${{ needs.release.outputs.tag }}
+
+  # A separate job, so that webslm and the binaries are released whatever
+  # happens here: it fails, naming the packages and the one-time commands,
+  # when a platform package does not trust this workflow yet.
+  npm-native:
+    name: Publish the native platform packages
+    needs: [release, native]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.release.outputs.tag }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: webslm-native-*
+          path: native-artifacts
+
+      - name: Put the addons in their packages
+        run: |
+          for dir in native-artifacts/webslm-native-*; do
+            platform="${dir#native-artifacts/webslm-native-}"
+            cp "$dir/webslm.$platform.node" "packages/native/$platform/"
+          done
+          ls -l packages/native/*/
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing needs npm >= 11.5.1.
+      - name: Update npm
+        run: npm install -g npm@^11.5.1
+
+      - name: Publish
+        run: node scripts/release/publish-native.mjs

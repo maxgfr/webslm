@@ -1,0 +1,33 @@
+{
+  "name": "@webslm/native-linux-x64-gnu",
+  "version": "0.3.1",
+  "description": "The native engine of webslm for Linux x64 with glibc (Vulkan): a Node-API addon, installed by the webslm package as an optional dependency.",
+  "license": "MIT",
+  "author": "Maxime Golfier",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/maxgfr/webslm.git",
+    "directory": "packages/native/linux-x64-gnu"
+  },
+  "homepage": "https://github.com/maxgfr/webslm/tree/main/packages/webslm#native-engine-in-node",
+  "bugs": "https://github.com/maxgfr/webslm/issues",
+  "main": "webslm.linux-x64-gnu.node",
+  "files": [
+    "webslm.linux-x64-gnu.node"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

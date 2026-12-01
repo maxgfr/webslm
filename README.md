@@ -12,7 +12,7 @@ import { ask } from "webslm";
 console.log(await ask("Write a haiku about the sea"));
 ```
 
-This runs as is in a browser bundle, a plain Node 20+ script, Bun or Deno (guides for [Next.js, Vite, webpack, Node servers, Bun, Deno and CDNs](#frameworks-bundlers-and-runtimes)). The first call downloads the default model (LFM2.5 350M, about 710 MB) into a local cache (OPFS in browsers, `~/.cache/webslm` in Node); later runs load it offline. Pick another model with `ask(prompt, { model: "Qwen/Qwen3-0.6B" })`.
+This runs as is in a browser bundle, a plain Node 20+ script, Bun or Deno (in Node and Bun on the [native engine](#node-on-a-server-or-the-native-server) when its platform package is installed: native SIMD kernels, Metal, Vulkan or DX12) (guides for [Next.js, Vite, webpack, Node servers, Bun, Deno and CDNs](#frameworks-bundlers-and-runtimes)). The first call downloads the default model (LFM2.5 350M, about 710 MB) into a local cache (OPFS in browsers, `~/.cache/webslm` in Node); later runs load it offline. Pick another model with `ask(prompt, { model: "Qwen/Qwen3-0.6B" })`.
 
 No conversion step, no custom format: webslm reads `config.json`, `tokenizer.json` and `*.safetensors` from the Hub, streaming weights with HTTP Range requests.
 
@@ -20,7 +20,7 @@ No conversion step, no custom format: webslm reads `config.json`, `tokenizer.jso
 
 ## Command-line tool
 
-`webslm` downloads models from Hugging Face by repository id, caches them, and runs them on the GPU (Metal, Vulkan or DX12) or the CPU (see [devices](#devices-and-gpu-memory)). It is a single binary: no Python, no OpenSSL; the GPU is optional and found at run time (the static Linux builds and the Docker image run on the CPU).
+`webslm` downloads models from Hugging Face by repository id, caches them, and runs them on the GPU (Metal, Vulkan or DX12) or the CPU (see [devices](#devices-and-gpu-memory)). It is a single binary: no Python, no OpenSSL; the GPU is optional and found at run time (the static Linux builds and the default Docker image run on the CPU; the `-vulkan` image adds the Vulkan loader and Mesa's drivers).
 
 ### Install
 
@@ -36,6 +36,13 @@ chmod +x webslm
 # Docker (linux/amd64 and linux/arm64), serving the models listed in WEBSLM_MODELS
 docker run --rm -p 8080:8080 -v webslm-cache:/cache \
   -e WEBSLM_MODELS=HuggingFaceTB/SmolLM2-360M-Instruct ghcr.io/maxgfr/webslm
+
+# Docker with the GPU (Vulkan): NVIDIA through the NVIDIA Container Toolkit...
+docker run --rm --gpus all -p 8080:8080 -v webslm-cache:/cache \
+  -e WEBSLM_MODELS=Qwen/Qwen3-0.6B ghcr.io/maxgfr/webslm:vulkan
+# ... AMD and Intel through Mesa (RADV, ANV) and the render node
+docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" -p 8080:8080 \
+  -v webslm-cache:/cache -e WEBSLM_MODELS=Qwen/Qwen3-0.6B ghcr.io/maxgfr/webslm:vulkan
 
 # From source (Rust toolchain from rust-toolchain.toml)
 cargo install --locked --path crates/webslm-cli
@@ -69,7 +76,7 @@ webslm bench Qwen/Qwen3-0.6B --quant q4 --threads 4   # prefill / decode tokens/
 
 ### Devices and GPU memory
 
-`--device` (on `run`, `chat`, `serve` and `bench`, or `WEBSLM_DEVICE`) picks where a model runs:
+`--device` (on `run`, `chat`, `serve` and `bench`, or `WEBSLM_DEVICE`) picks where a model runs (the npm package's native engine in Node follows the same rules for `device: "auto" | "gpu" | "cpu"`):
 
 - `auto` (the default; `bench` defaults to `cpu`): the GPU for models above 100M parameters when a hardware adapter exists (software rasterizers such as llvmpipe are skipped), the CPU otherwise, and the CPU again when the memory estimate does not fit the GPU (decided before uploading anything, see [`webslm fit`](#will-it-fit-webslm-fit)) or the device fails while loading. The line `loaded ... on gpu (Apple M5, Metal)` or `on cpu (avx2, 4 threads)` says which, and the reason when `auto` chose the CPU.
 - `gpu`: the GPU, or an error (no adapter, model too large).
@@ -165,7 +172,7 @@ Only the files a model needs are downloaded (configs, tokenizer, chat template, 
 Both run the same engine and answer the same models.
 
 - **`webslm serve`** (native binary or Docker image): native CPU kernels (NEON with dotprod and i8mm, AVX2 with VNNI) instead of WebAssembly SIMD, every core rather than at most 8 Web Worker threads, a GPU when there is one, converted weights cached on disk, an OpenAI-compatible HTTP API with concurrent requests, and a thread count that follows the container's CPU quota. The choice for an API server, a sidecar next to any language, or a container with a CPU limit.
-- **`webslm` in Node** (`npm install webslm`): wasm with relaxed SIMD and `worker_threads` (up to 8 threads), no native dependency to install, no separate process, the TypeScript API (sessions, scoring, LoRA swapping, the AI SDK provider) in the application itself. The choice for a Node application that wants a model in-process, for scripts, and where only npm packages can be deployed (serverless functions).
+- **`webslm` in Node** (`npm install webslm`): the same native engine in-process, through a Node-API addon (the platform package `@webslm/native-<platform>`, an optional dependency installed with webslm for macOS, Linux gnu and musl on x64 and arm64, and Windows x64): native CPU kernels on every core, the GPU (Metal, Vulkan, DX12) with the same `auto | gpu | cpu` rules, the converted-weight cache, and the TypeScript API (sessions, scoring, LoRA swapping, the AI SDK provider) in the application itself. Without the platform package it runs on WebAssembly (relaxed SIMD on up to 8 `worker_threads`). The choice for a Node application that wants a model in-process, for scripts, and where only npm packages can be deployed (serverless functions). See [Node: native and WebAssembly](#node-native-and-webassembly) for the speeds.
 
 Gated or private repositories need a Hugging Face token: `HF_TOKEN`, or the file `hf auth login` writes (`~/.cache/huggingface/token`, or `$HF_HOME/token`). The token is only sent to `huggingface.co`, never to the CDN downloads are redirected to.
 
@@ -402,6 +409,18 @@ Where webslm is behind: `q8` prefill where the matrices are large (LFM2.5-1.2B o
 
 Tokens per second, best of 3 runs of `webslm bench` (128-token prompt, 64 decoded tokens), before (main at `622a326`) and after this pass, the two builds alternating on each line on a machine with other load (so the absolute numbers are low, and a few lines are noisy). On the GPU (Metal), decode attention runs in one pass for caches up to 512 keys (one workgroup of 256 threads per head, instead of a split pass and a merge pass) and matrix-vector workgroups compute 16 rows; `cargo run --release -p webslm-gpu --example dispatch` measures the cost of one dispatch, the bandwidth of the matrix-vector kernels and decode attention.
 
+### Node: native and WebAssembly
+
+| Apple M5, Q8_0, prefill / decode tok/s | SmolLM2-135M | SmolLM2-360M |
+| --- | ---: | ---: |
+| WebAssembly (relaxed SIMD, 1 thread) | 286 / 176 | 103 / 70 |
+| native CPU, 1 thread | 677 / 366 | 251 / 155 |
+| native CPU, 4 threads | 2,183 / 430 | 807 / 180 |
+| native CPU, 10 threads (the default) | 2,596 / 474 | 1,147 / 220 |
+| native GPU (Metal) | 3,254 / 357 | 1,392 / 167 |
+
+The `webslm` package in Node 24, `loadModel(repo, { backend, device, quant: "q8", threads })` from the converted-weight cache: a 151-token chat prompt then 64 greedy tokens, best of 3 runs after a warm-up, on a machine with other load. Prefill is the prompt over the time to the first token, decode the tokens after the first one per second, as `GenerationResult` reports them, so they include the hop from the engine's thread to the calling one. `webslm bench` on SmolLM2-360M right after, on the same machine (128-token prompt): decode 120 / 183 / 164 tok/s on 1 / 4 / 10 threads and 193 on Metal, so the native engine in Node decodes as fast as the command-line tool on the CPU (runs vary by about 20% on this loaded machine) and about 15% slower on Metal, where each token also crosses to JavaScript. On one thread the native kernels (NEON with i8mm, packed panels) decode 2.1 to 2.2 times faster than the relaxed SIMD build; on the GPU, decode of these small models is bound by the per-step latency, so the CPU decodes them faster and `device: "auto"` only moves models above 100M parameters to the GPU, where prefill gains most. The WebAssembly `threads` build (up to 8 Web Worker threads, the default in Node without the native engine) was not measured here.
+
 ### Browser
 
 | SmolLM2-360M, 1 thread, Node | SIMD128 prefill / decode | relaxed SIMD prefill / decode |
@@ -418,7 +437,11 @@ Tokens per second under Node 24 on the same M5 (`cargo xtask bench`: the `wasm32
 apps/demo            Vite + React demo, deployed to GitHub Pages
 packages/webslm      npm package: engine in a Web Worker, typed TS API
 packages/webslm-react  npm package: React hooks
+packages/native      npm platform packages @webslm/native-<platform> (the Node addon)
 crates/webslm-wasm   wasm-bindgen entry point, built into packages/webslm/wasm/
+crates/webslm-node   Node-API addon (napi-rs), built into packages/native/<platform>/
+crates/webslm-bindings  what both JavaScript bindings share: options, error codes, info, generation loop
+crates/webslm-native native loading shared by the CLI and the addon: device rules, memory fit, weight cache
 crates/webslm-models model architectures, written once against the Backend trait
 crates/webslm-gpu    WebGPU backend (wgpu + WGSL kernels)
 crates/webslm-cpu    CPU backend: scalar, NEON, AVX2, wasm SIMD128 / relaxed SIMD kernels, its own thread pool
@@ -511,12 +534,13 @@ WEBSLM_CPU_KERNELS=scalar cargo test --release -p webslm-models --test golden   
 Releases are cut by [semantic-release](https://github.com/semantic-release/semantic-release) on every push to `main` (`.github/workflows/semantic-release.yml`, configured in `.releaserc.json`). Pull requests are squash-merged and their titles are [conventional commits](https://www.conventionalcommits.org/) (checked by `.github/workflows/pr-title.yml`); the commits since the last `v*` tag decide the version: `fix:` and `perf:` a patch, `feat:` a minor, `feat!:` or a `BREAKING CHANGE:` footer a major, anything else no release. The Rust crates, both npm packages and the CLI share one version. A release:
 
 - sets it in `Cargo.toml`, `Cargo.lock`, `packages/webslm`, `packages/webslm-react` (and its peer range on `webslm`) and the docs that pin it (`scripts/release/bump-version.mjs`), commits that as `chore(release): x.y.z` and tags `vx.y.z`;
-- **npm**: builds the three WebAssembly flavours and both packages, and publishes [`webslm`](https://www.npmjs.com/package/webslm) and [`webslm-react`](https://www.npmjs.com/package/webslm-react) with provenance, through npm trusted publishing (no token);
+- **npm**: builds the three WebAssembly flavours and both packages, and publishes [`webslm`](https://www.npmjs.com/package/webslm) and [`webslm-react`](https://www.npmjs.com/package/webslm-react) with provenance, through npm trusted publishing (no token); `webslm` lists the native platform packages as optional dependencies;
+- **native addon**: `.github/workflows/native.yml` builds the Node-API addon for `darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu` (glibc 2.28 and later), `linux-x64-musl`, `linux-arm64-musl` and `win32-x64-msvc`, and a separate job publishes `@webslm/native-<platform>` with the same version (until it has, `webslm` installs without them and runs on WebAssembly; see [AGENTS.md](AGENTS.md#releases) for the one-time setup of each package);
 - **GitHub Release**: writes the release notes from the commits;
-- **binaries and Docker**: calls `.github/workflows/release.yml`, which builds `webslm` for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, adds the binaries (named `webslm-<target>`) and `SHA256SUMS` to the release, and pushes `ghcr.io/maxgfr/webslm:<version>` and `:latest` for linux/amd64 and linux/arm64;
+- **binaries and Docker**: calls `.github/workflows/release.yml`, which builds `webslm` for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, adds the binaries (named `webslm-<target>`) and `SHA256SUMS` to the release, and pushes `ghcr.io/maxgfr/webslm:<version>` and `:latest` (static, CPU) and `:<version>-vulkan` and `:vulkan` (Ubuntu 24.04 with the Vulkan loader and Mesa, `Dockerfile.vulkan`) for linux/amd64 and linux/arm64;
 - **Homebrew**: the formula in [maxgfr/homebrew-tap](https://github.com/maxgfr/homebrew-tap) follows the latest release with a daily workflow (`update-webslm`, which can also be run by hand).
 
-`docker build .` compiles the image from source.
+`docker build .` compiles the image from source (`docker build -f Dockerfile.vulkan .` the GPU one).
 
 ## License
 

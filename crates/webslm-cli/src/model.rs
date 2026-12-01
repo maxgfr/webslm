@@ -2,28 +2,23 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::{Map, Value};
-use webslm_core::checkpoint::Checkpoint;
-use webslm_core::hub::{RepoRef, format_bytes, format_count};
+use webslm_core::hub::{RepoRef, format_bytes};
 use webslm_core::lora::{ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE};
-use webslm_core::{
-    GenerationConfig, LocalDirSource, LoraAdapter, SamplingParams, SamplingSet, SamplingTable,
-    WeightCache, WeightFormat,
-};
-use webslm_cpu::CpuBackend;
-use webslm_gpu::{GpuBackend, GpuOptions};
-use webslm_hub::{Cache, HubClient, PullEvent, QuantizedOutcome, QuantizedWeights, Snapshot};
-use webslm_models::{
-    Activations, AdapterMode, AdapterOptions, LanguageModel, LoadOptions, ModelError,
+use webslm_core::{GenerationConfig, SamplingParams, SamplingSet, SamplingTable, WeightFormat};
+use webslm_hub::{Cache, HubClient, PullEvent, Snapshot};
+use webslm_models::AdapterMode;
+
+pub use webslm_models::fit::AUTO_GPU_MIN_PARAMETERS;
+pub use webslm_native::load::{
+    AdapterSpec, Device, Engine, LoadRequest, Loaded, Quant, QuantizedRoot, cpu_label,
+    describe_quantized, gpu_options, open_gpu,
 };
 
 use crate::CliResult;
-pub use crate::args::{Device, Quant};
-use crate::fit::{Target, auto_gpu_refusal, load_plan};
 
 /// Where a model's files are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,26 +30,6 @@ pub struct Located {
     pub dir: PathBuf,
     /// The cache snapshot, for Hub models.
     pub snapshot: Option<Snapshot>,
-}
-
-/// Where the converted weights of a Hub snapshot are cached, one
-/// directory per format.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuantizedRoot {
-    /// `<snapshot>/quantized`.
-    pub dir: PathBuf,
-    /// `repo@sha`.
-    pub key: String,
-}
-
-impl QuantizedRoot {
-    /// The cache directory and key of `format`.
-    pub fn for_format(&self, format: WeightFormat) -> (PathBuf, String) {
-        (
-            self.dir.join(format.as_str()),
-            format!("{} {}", self.key, format.as_str()),
-        )
-    }
 }
 
 impl Located {
@@ -107,20 +82,6 @@ pub fn locate(arg: &str) -> CliResult<Located> {
         });
     }
     locate_repo(arg)
-}
-
-/// A LoRA adapter to apply at load.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AdapterSpec {
-    /// Repository, or directory name for a local adapter.
-    pub id: String,
-    /// Directory holding `adapter_config.json` and
-    /// `adapter_model.safetensors`.
-    pub dir: PathBuf,
-    /// Multiplies the adapter's delta.
-    pub scale: f32,
-    /// Merged into the weights or kept unmerged (`--adapter-mode`).
-    pub mode: AdapterMode,
 }
 
 /// Whether `arg` names a local PEFT adapter directory.
@@ -251,295 +212,20 @@ pub fn pull_with_progress(cache: &Cache, reference: &RepoRef) -> CliResult<Snaps
     Ok(snapshot)
 }
 
-/// Models with more parameters than this run on the GPU under
-/// `--device auto` (when an adapter exists); smaller ones decode about as
-/// fast on the CPU, without the GPU's per-step latency. The same threshold
-/// as the browser's `device: "auto"`.
-pub const AUTO_GPU_MIN_PARAMETERS: u64 = 100_000_000;
-
-/// A loaded model, on the backend it runs on.
-pub enum Engine {
-    Cpu(LanguageModel<CpuBackend>),
-    Gpu(LanguageModel<GpuBackend>),
-}
-
-/// Runs `$body` with `$lm` bound to the model, whatever its backend.
-#[macro_export]
-macro_rules! with_engine {
-    ($engine:expr, $lm:ident => $body:expr) => {
-        match $engine {
-            $crate::model::Engine::Cpu($lm) => $body,
-            $crate::model::Engine::Gpu($lm) => $body,
-        }
-    };
-}
-
-/// What to load and where.
-#[derive(Debug, Clone)]
-pub struct LoadRequest {
-    /// Checkpoint directory.
-    pub dir: PathBuf,
-    /// Weight format, or `auto` (Q8_0 unless it does not fit in memory).
-    pub format: Quant,
-    /// Activations against quantized weights.
-    pub activations: Activations,
-    /// Context length (`None`: the model's default).
-    pub context_length: Option<usize>,
-    /// LoRA adapter applied at load.
-    pub adapter: Option<AdapterSpec>,
-    /// Device to run on.
-    pub device: Device,
-    /// The converted-weight cache (Hub snapshots only; `None` converts
-    /// every time).
-    pub quantized_dir: Option<QuantizedRoot>,
-}
-
-/// A model loaded by [`load`].
-pub struct Loaded {
-    pub engine: Engine,
-    /// The device it runs on, e.g. `"cpu (neon-dotprod, 10 threads)"` or
-    /// `"gpu (Apple M5, Metal)"`.
-    pub device: String,
-    /// Why `auto` picked another device or format, if it did.
-    pub note: Option<String>,
-    /// The weight format it was loaded in.
-    pub format: WeightFormat,
-    /// What the converted-weight cache did.
-    pub quantized: Option<QuantizedOutcome>,
-}
-
-/// GPU settings from the environment: `WEBSLM_GPU_MEMORY_BUDGET` (bytes,
-/// `K`/`M`/`G` suffixes) replaces the device's own budget estimate.
-pub fn gpu_options() -> CliResult<GpuOptions> {
-    let memory_budget = match std::env::var("WEBSLM_GPU_MEMORY_BUDGET") {
-        Ok(v) if !v.trim().is_empty() => Some(
-            webslm_core::hub::parse_count(&v)
-                .map_err(|_| format!("WEBSLM_GPU_MEMORY_BUDGET `{v}` (e.g. 6G or 512M)"))?,
-        ),
-        _ => None,
-    };
-    Ok(GpuOptions {
-        memory_budget,
-        ..GpuOptions::default()
-    })
-}
-
-/// Opens the GPU, or says why not.
-pub fn open_gpu() -> Result<GpuBackend, String> {
-    let options = gpu_options().map_err(|e| e.to_string())?;
-    pollster::block_on(GpuBackend::with_options(&options)).map_err(|e| e.to_string())
-}
-
-/// `"gpu (name, backend)"`.
-fn gpu_label(gpu: &GpuBackend) -> String {
-    let info = gpu.adapter_info();
-    format!("gpu ({}, {:?})", info.name, info.backend)
-}
-
-/// `"cpu (kernels, N threads)"`.
-pub fn cpu_label() -> String {
-    format!(
-        "cpu ({}, {} threads)",
-        CpuBackend.isa(),
-        webslm_cpu::num_threads()
-    )
+/// The `webslm_native` load (see [`webslm_native::load()`]), printing the
+/// memory estimate to stderr before the weights are read and a warning
+/// when the converted weights could not be cached.
+pub fn load(request: &LoadRequest) -> CliResult<Loaded> {
+    let loaded = webslm_native::load(request, &mut |line| eprintln!("{line}"))?;
+    if let Some(error) = &loaded.quantized_error {
+        eprintln!("warning: could not cache the converted weights: {error}");
+    }
+    Ok(loaded)
 }
 
 /// Total number of values in the checkpoint's tensors, from their headers.
 pub fn checkpoint_parameters(dir: &Path) -> CliResult<u64> {
-    let checkpoint = pollster::block_on(Checkpoint::open(LocalDirSource::new(dir)))?;
-    Ok(checkpoint
-        .shards()
-        .iter()
-        .flat_map(|s| s.header.tensors.values())
-        .map(|t| t.shape.iter().product::<usize>() as u64)
-        .sum())
-}
-
-/// The largest tensor of the checkpoint in bytes, as stored: what loading
-/// holds in memory next to the converted weights.
-fn largest_tensor_bytes(dir: &Path) -> u64 {
-    pollster::block_on(Checkpoint::open(LocalDirSource::new(dir)))
-        .map(|c| {
-            c.shards()
-                .iter()
-                .flat_map(|s| s.header.tensors.values())
-                .map(|t| t.data_offsets[1] - t.data_offsets[0])
-                .max()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
-}
-
-/// Where `--device auto` may run a model of `parameters` parameters: `Ok`
-/// with the GPU (the memory estimate decides next), or `Err` with the
-/// reason for the CPU.
-fn auto_gpu(parameters: u64) -> Result<GpuBackend, String> {
-    if parameters <= AUTO_GPU_MIN_PARAMETERS {
-        return Err(format!(
-            "auto: {} parameters, at most {} run on the CPU",
-            format_count(parameters),
-            format_count(AUTO_GPU_MIN_PARAMETERS)
-        ));
-    }
-    let gpu = open_gpu().map_err(|e| format!("auto: no GPU ({e})"))?;
-    match auto_gpu_refusal(parameters, &gpu) {
-        Some(reason) => Err(reason),
-        None => Ok(gpu),
-    }
-}
-
-/// Whether a failed GPU load should be retried on the CPU under `auto`.
-fn is_gpu_failure(error: &ModelError) -> bool {
-    match error {
-        ModelError::InsufficientMemory { .. } => true,
-        ModelError::Backend(source) => {
-            source
-                .downcast_ref::<webslm_gpu::GpuError>()
-                .is_some_and(|e| {
-                    e.is_out_of_memory()
-                        || e.is_device_lost()
-                        || matches!(
-                            e,
-                            webslm_gpu::GpuError::Validation(_) | webslm_gpu::GpuError::Internal(_)
-                        )
-                })
-        }
-        _ => false,
-    }
-}
-
-/// Loads a checkpoint on the device `request` asks for (see
-/// [`Device`]), in the format it asks for (see [`Quant`]), merging the
-/// adapter when given and reading or writing the converted-weight cache.
-/// `auto` picks from the memory estimate of each option against the
-/// machine (see [`crate::fit`]). Prints the estimate on stderr first.
-pub fn load(request: &LoadRequest) -> CliResult<Loaded> {
-    let adapter = match &request.adapter {
-        Some(spec) => {
-            let lora = pollster::block_on(LoraAdapter::load(LocalDirSource::new(&spec.dir)))
-                .map_err(|e| format!("adapter {}: {e}", spec.id))?;
-            Some(AdapterOptions::new(lora).with_scale(spec.scale))
-        }
-        None => None,
-    };
-    let mut note = None;
-    let mut gpu = match request.device {
-        Device::Cpu => None,
-        Device::Gpu => Some(open_gpu().map_err(|e| format!("--device gpu: {e}"))?),
-        Device::Auto => match auto_gpu(checkpoint_parameters(&request.dir)?) {
-            Ok(gpu) => Some(gpu),
-            Err(reason) => {
-                note = Some(reason);
-                None
-            }
-        },
-    };
-    let plan = load_plan(
-        &request.dir,
-        request.format,
-        request.context_length,
-        request.device,
-        gpu.as_ref(),
-    );
-    let format = match (&plan, request.format) {
-        (Some(plan), _) => plan.format,
-        (None, Quant::Format(format)) => format,
-        (None, Quant::Auto) => WeightFormat::Q8_0,
-    };
-    if let Some(plan) = &plan {
-        if plan.target == Target::Cpu && gpu.is_some() {
-            // `auto`: the GPU cannot hold the model, the CPU can.
-            gpu = None;
-        }
-        if plan.note.is_some() {
-            note = plan.note.clone();
-        }
-        let transient = largest_tensor_bytes(&request.dir);
-        eprintln!(
-            "memory (est.): {}; peak RAM about {} with the largest tensor being converted",
-            plan.estimate.describe(),
-            format_bytes(plan.estimate.total() + transient)
-        );
-    }
-    let cache = request
-        .quantized_dir
-        .as_ref()
-        .map(|root| root.for_format(format))
-        .map(|(dir, key)| Rc::new(QuantizedWeights::open(&dir, &key)));
-    let options = LoadOptions {
-        weight_format: format,
-        activations: request.activations,
-        context_length: request.context_length,
-        adapter,
-        adapter_mode: request
-            .adapter
-            .as_ref()
-            .map_or(AdapterMode::default(), |spec| spec.mode),
-        weight_cache: cache.clone().map(|c| c as Rc<dyn WeightCache>),
-        ..LoadOptions::default()
-    };
-    let source = || LocalDirSource::new(&request.dir);
-    let load_cpu = || -> CliResult<Engine> {
-        Ok(Engine::Cpu(pollster::block_on(LanguageModel::load(
-            source(),
-            CpuBackend,
-            &options,
-        ))?))
-    };
-    let (engine, device) = match gpu {
-        None => (load_cpu()?, cpu_label()),
-        Some(gpu) => {
-            let label = gpu_label(&gpu);
-            match pollster::block_on(LanguageModel::load(source(), gpu, &options)) {
-                Ok(lm) => (Engine::Gpu(lm), label),
-                Err(e) if request.device == Device::Auto && is_gpu_failure(&e) => {
-                    note = Some(format!("auto: the GPU could not hold the model ({e})"));
-                    (load_cpu()?, cpu_label())
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-    };
-    let device = match (&engine, request.activations) {
-        (Engine::Cpu(_), Activations::F32) => format!("{device} with f32 activations"),
-        _ => device,
-    };
-    let quantized = match &cache {
-        Some(cache) => match cache.finish() {
-            Ok(outcome) => Some(outcome),
-            Err(e) => {
-                eprintln!("warning: could not cache the converted weights: {e}");
-                None
-            }
-        },
-        None => None,
-    };
-    Ok(Loaded {
-        engine,
-        device,
-        note,
-        format,
-        quantized,
-    })
-}
-
-/// One line about the converted-weight cache, for stderr.
-pub fn describe_quantized(outcome: &QuantizedOutcome) -> Option<String> {
-    match outcome {
-        QuantizedOutcome::Reused {
-            weights, misses, ..
-        } if *misses > 0 => Some(format!(
-            "{weights} converted weights read from the cache, {misses} converted again (the cache will be rebuilt)"
-        )),
-        QuantizedOutcome::Reused { .. } => None,
-        QuantizedOutcome::Written { bytes, path, .. } => Some(format!(
-            "cached the converted weights ({}) in {}",
-            format_bytes(*bytes),
-            path.display()
-        )),
-        QuantizedOutcome::Unused => None,
-    }
+    Ok(webslm_native::load::checkpoint_parameters(dir)?)
 }
 
 /// Sampling settings from `generation_config.json`, like `transformers`:

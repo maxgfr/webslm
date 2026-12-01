@@ -4,10 +4,25 @@ import type { EngineHandle } from "./models.js";
 import type { WasmFlavour } from "./wasm-flavour.js";
 
 /**
- * Where the model runs. `"auto"` (the default) picks WebGPU for models above
- * ~100M parameters when an adapter is available, the CPU otherwise.
+ * Where the model runs. `"auto"` (the default) picks the GPU for models above
+ * ~100M parameters when an adapter is available, the CPU otherwise. `"gpu"`
+ * is the GPU of the engine that runs: WebGPU in browsers, Metal, Vulkan or
+ * DX12 with the native engine in Node; `"webgpu"` is a synonym kept for
+ * existing code. A loaded model reports `"webgpu"` (WebAssembly engine),
+ * `"gpu"` (native engine) or `"cpu"`.
  */
-export type Device = "auto" | "cpu" | "webgpu";
+export type Device = "auto" | "cpu" | "gpu" | "webgpu";
+
+/**
+ * Which build of the engine runs a model in Node (see
+ * {@link LoadModelOptions.backend}): `"native"` is the Node-API addon of the
+ * platform package `@webslm/native-<platform>` (native SIMD kernels on every
+ * core, the GPU through Metal, Vulkan or DX12), `"wasm"` the WebAssembly
+ * build (the only one in browsers). `"auto"` (the default) picks `"native"`
+ * when its platform package is installed and the source is a hub model, else
+ * `"wasm"`.
+ */
+export type Backend = "auto" | "native" | "wasm";
 
 /** How weight matrices are stored once loaded. */
 export type Quant = "q8" | "q4" | "f32";
@@ -117,11 +132,22 @@ export interface LoadProgress {
 
 export interface LoadModelOptions {
   /**
-   * Defaults to `"auto"`: WebGPU for models above ~100M parameters when an
-   * adapter is available, the CPU otherwise. `"webgpu"` falls back to the CPU
-   * when no GPU device can be created; {@link ModelInfo.deviceNote} says why.
+   * Defaults to `"auto"`: the GPU for models above ~100M parameters when an
+   * adapter is available (a hardware one with the native engine, which skips
+   * software rasterizers and checks the model fits the GPU's memory first),
+   * the CPU otherwise. With the WebAssembly engine, `"gpu"` (or `"webgpu"`)
+   * falls back to the CPU when no GPU device can be created; with the native
+   * engine it fails with `UNSUPPORTED_DEVICE` instead, as `webslm run --device
+   * gpu` does. {@link ModelInfo.deviceNote} says why a device was not used.
    */
   readonly device?: Device;
+  /**
+   * The engine build in Node (see {@link Backend}). `"native"` fails with
+   * `UNSUPPORTED_DEVICE` when the platform package is missing (or in a
+   * browser); `"wasm"` keeps the WebAssembly build even when the native one
+   * is installed. {@link ModelInfo.runtime} reports which one runs.
+   */
+  readonly backend?: Backend;
   /**
    * Weight format. Defaults to `"q8"`; `"q4"` (4-bit, 16-value blocks) is
    * smaller and less accurate. `"auto"` estimates the memory of the model
@@ -198,20 +224,23 @@ export interface LoadModelOptions {
    * isolated or in Node, `"relaxed"` with relaxed SIMD, else `"simd"`). Each
    * worker instantiates one build: the first model loaded in it decides.
    * A build missing from a package built from source (see the README)
-   * fails with `UNSUPPORTED_DEVICE`; the automatic choice skips it.
+   * fails with `UNSUPPORTED_DEVICE`; the automatic choice skips it. Under
+   * `backend: "auto"`, naming a build runs WebAssembly.
    */
   readonly wasmFlavour?: WasmFlavour;
   /**
    * Size of the thread pool of the `"threads"` build. Defaults to the number
-   * of logical cores, at most 8.
+   * of logical cores, at most 8. On the native engine, the size of its CPU
+   * thread pool (default: the available cores, capped by the cgroup CPU
+   * quota), set by the first native load of the process.
    */
   readonly threads?: number;
 }
 
 /** How the CPU backend runs a model. */
 export interface CpuInfo {
-  /** The WebAssembly build. */
-  readonly flavour: WasmFlavour;
+  /** The WebAssembly build, or `"native"` for the native engine. */
+  readonly flavour: WasmFlavour | "native";
   /** CPU kernel set, e.g. `"relaxed-simd"`. */
   readonly kernels: string;
   /** Threads the kernels use. */
@@ -440,11 +469,19 @@ export interface ModelInfo {
   readonly revision?: string;
   readonly modelType: string;
   readonly architecture: string;
-  /** Backend actually used, e.g. `"cpu"`. */
-  readonly device: Exclude<Device, "auto">;
   /**
-   * Human-readable backend, e.g. `"CPU (wasm, relaxed SIMD, 8 threads)"` or
-   * `"WebGPU (Apple M3)"`.
+   * Device actually used: `"cpu"`, `"webgpu"` (the WebAssembly engine on
+   * WebGPU) or `"gpu"` (the native engine on Metal, Vulkan or DX12).
+   */
+  readonly device: Exclude<Device, "auto">;
+  /** The engine build that runs the model (see {@link LoadModelOptions.backend}). */
+  readonly runtime: Exclude<Backend, "auto">;
+  /** Why `backend: "auto"` did not pick the native engine, in Node. */
+  readonly runtimeNote?: string;
+  /**
+   * Human-readable backend, e.g. `"CPU (wasm, relaxed SIMD, 8 threads)"`,
+   * `"WebGPU (Apple M3)"`, `"CPU (native, neon-i8mm, 10 threads)"` or
+   * `"GPU (native, Apple M5, Metal)"`.
    */
   readonly backend: string;
   /** How the CPU backend runs, when the model runs on it. */

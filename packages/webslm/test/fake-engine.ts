@@ -39,6 +39,7 @@ export const INFO: ModelInfo = {
   modelType: "llama",
   architecture: "llama",
   device: "cpu",
+  runtime: "wasm",
   backend: "CPU (wasm)",
   quant: "q8_0",
   activations: "quantized",
