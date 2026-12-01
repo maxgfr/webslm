@@ -176,12 +176,13 @@ fn matches_the_cpu_backend_op_by_op() {
                 .map(|i| 1.0 / 10_000f32.powf(2.0 * i as f32 / head_dim as f32))
                 .collect(),
         );
-        let mut gcache = g.kv_cache(kv_heads, head_dim, 400).unwrap();
-        let mut ccache = c.kv_cache(kv_heads, head_dim, 400).unwrap();
+        let mut gcache = g.kv_cache(kv_heads, head_dim, 700).unwrap();
+        let mut ccache = c.kv_cache(kv_heads, head_dim, 700).unwrap();
         // Prefill 70 tokens (crosses the 64-key blocks), then 230 more
-        // after them, then decode 2 over 300+ keys (split attention).
+        // after them, then decode 2 over 300+ keys (one-pass decode attention),
+        // then 300 more and decode 1 over 600+ keys (split attention).
         let mut start = 0;
-        for len in [70, 230, 1, 1] {
+        for len in [70, 230, 1, 1, 300, 1] {
             let x = random(len * dim, 40 + start as u64, 1.0);
             let (gx, cx) = (
                 g.tensor(&x, [len, dim]).unwrap(),
