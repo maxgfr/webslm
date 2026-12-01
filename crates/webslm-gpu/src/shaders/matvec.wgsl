@@ -2,12 +2,14 @@
 // optionally fused with the RMSNorm of x before it and a residual add
 // after it.
 //
-// One workgroup computes ROWS = 8 consecutive output rows, a group of 64
-// threads per pair of rows. Threads stride over the row in units of 8
-// values: each loads 8 activations once, decodes the matching 8 weights of
-// its two rows in registers (`deq8`) and accumulates in f32; partial sums
-// are then reduced in workgroup memory. Structure after ggml's WebGPU `mul_mat_vec.wgsl`
-// (workgroup reduction variant), MIT, see THIRD_PARTY.md.
+// One workgroup computes ROWS = 16 consecutive output rows, a group of 32
+// threads per pair of rows (fewer reduction steps and more work per thread
+// than 64, which suits the short rows of small models). Threads stride
+// over the row in units of 8 values: each loads 8 activations once,
+// decodes the matching 8 weights of its two rows in registers (`deq8`) and
+// accumulates in f32; partial sums are then reduced in workgroup memory.
+// Structure after ggml's WebGPU `mul_mat_vec.wgsl` (workgroup reduction
+// variant), MIT, see THIRD_PARTY.md.
 //
 // With GLU, the activations are `silu(gate) * up` of two inputs (the
 // SwiGLU of a feed-forward block, fused into its down projection).
@@ -106,10 +108,10 @@ fn main(
         inv = 1.0 / sqrt(part[0] / f32(P.k) + P.eps);
         workgroupBarrier();
     }
-    // Four groups of 64 threads; group g computes rows r0 + 2g and
+    // Eight groups of 32 threads; group g computes rows r0 + 2g and
     // r0 + 2g + 1, sharing each activation load between its two rows. A
     // group (rather than the whole workgroup) per row keeps every thread
-    // busy for rows of 512 values and more.
+    // busy for rows of 256 values and more.
     let g = tid / TPR;
     let lane = tid % TPR;
     let ra = r0 + 2u * g;
