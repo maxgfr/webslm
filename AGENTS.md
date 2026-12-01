@@ -22,6 +22,7 @@ Conventions for everyone working on this repository, human or automated.
 | `xtask`                  | Build automation: `cargo xtask build-wasm [--release]` (wasm flavours `simd`, `relaxed`, `threads`), `cargo xtask fixtures`, `test-wasm`, `parity`, `bench` |
 | `scripts/wasi`           | Node runner for `wasm32-wasip1` builds (CPU tests, parity checks and benchmarks in wasm) |
 | `scripts/fixtures`       | `uv` script producing golden outputs with `transformers`                |
+| `scripts/release`        | semantic-release tooling: the version bump, npm publishing and their tests (see [Releases](#releases)) |
 | `fixtures/golden`        | Committed golden outputs; checkpoints go to the gitignored `fixtures/cache` |
 | `packages/webslm`        | npm package: TypeScript API around the wasm engine                      |
 | `packages/webslm-react`  | npm package: React hooks                                                |
@@ -58,6 +59,7 @@ cargo xtask test-wasm                                  # ops, CPU kernels and go
 cargo xtask parity                                     # deterministic logits: native = wasm32, bit for bit
 cargo xtask build-wasm --release                       # the `threads` flavour installs a pinned nightly on first use
 pnpm install && pnpm -r build && pnpm -r typecheck && pnpm test
+node --test scripts/release/*.test.mjs                 # the release version bump
 pnpm --filter demo test:e2e                           # Playwright, after `pnpm -r build`
 node examples/scripts/pack.mjs && pnpm --dir examples install && pnpm --dir examples test   # examples, after the wasm and package builds
 ```
@@ -72,4 +74,9 @@ The `wasm-bindgen` CLI version must match the `wasm-bindgen` crate pinned in the
 
 ## Releases
 
-Bump `version` in the root `Cargo.toml` (`[workspace.package]`), then push a `v<version>` tag: `.github/workflows/release.yml` checks that the tag matches, builds the six target binaries, publishes them with `SHA256SUMS` on a GitHub Release and pushes the Docker image to `ghcr.io/maxgfr/webslm`. Then run the `update-webslm` workflow in maxgfr/homebrew-tap (it also runs daily).
+Releases are automated: never bump a version or push a tag by hand.
+
+- **Pull request titles are conventional commits**, because pull requests are squash-merged and the title becomes the commit message on `main`: `type(optional scope): summary`, e.g. `feat: stream tool calls`, `fix(cli): resume interrupted downloads`, `docs: Deno guide`. `.github/workflows/pr-title.yml` checks the title (and the commit of a single-commit pull request, which GitHub may suggest instead of the title). `fix:` and `perf:` release a patch, `feat:` a minor, `feat!:` (or a `BREAKING CHANGE:` footer) a major; `docs:`, `test:`, `refactor:`, `ci:`, `build:`, `chore:` and `style:` release nothing.
+- **On every push to `main`**, `.github/workflows/semantic-release.yml` runs semantic-release (`.releaserc.json`; its dependencies live in `scripts/release/package.json`, outside the pnpm workspace). On a release it sets one version everywhere with `scripts/release/bump-version.mjs` (Cargo workspace, `Cargo.lock`, both npm packages, webslm-react's peer range on `webslm`, the versions pinned in `docs/` and `examples/`), builds the WebAssembly and the packages, commits `chore(release): x.y.z [skip ci]`, tags `vx.y.z`, publishes both packages to npm (`scripts/release/publish-npm.mjs`: trusted publishing, provenance) and writes the GitHub Release. It then calls `.github/workflows/release.yml` with the tag, which checks that the tag matches the workspace version, builds the six target binaries, adds them with `SHA256SUMS` to the release and pushes the Docker image to `ghcr.io/maxgfr/webslm`. The Homebrew formula in maxgfr/homebrew-tap follows the latest release daily (`update-webslm`, which can be run by hand).
+- When a file starts pinning a webslm version, add it to `PINNED_FILES` in `scripts/release/bump-version.mjs` and to the `@semantic-release/git` assets in `.releaserc.json` (`node --test scripts/release/*.test.mjs` checks that both lists match).
+- A release that failed after its tag was pushed is finished by hand: `node scripts/release/publish-npm.mjs` (after the wasm and package builds; it skips versions already on npm) and running `release.yml` for the tag.

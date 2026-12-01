@@ -1,0 +1,26 @@
+name: PR title
+
+# Pull requests are squash-merged and their title becomes the commit message
+# that semantic-release reads on main: it must be a conventional commit
+# (`feat: ...`, `fix(cli): ...`, `feat!: ...`). See "Releases" in AGENTS.md.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  conventional:
+    name: Conventional PR title
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          # With a single commit, GitHub may suggest the commit message
+          # instead of the title when squashing: check it too.
+          validateSingleCommit: true

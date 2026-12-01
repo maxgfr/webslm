@@ -387,7 +387,15 @@ WEBSLM_CPU_KERNELS=scalar cargo test --release -p webslm-models --test golden   
 
 ### Releases
 
-Pushing a `v*` tag matching the workspace version runs `.github/workflows/release.yml`: it builds `webslm` for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, publishes the binaries (named `webslm-<target>`) and `SHA256SUMS` on a GitHub Release, and pushes `ghcr.io/maxgfr/webslm:<version>` and `:latest` for linux/amd64 and linux/arm64. The Homebrew formula lives in [maxgfr/homebrew-tap](https://github.com/maxgfr/homebrew-tap). `docker build .` compiles the image from source.
+Releases are cut by [semantic-release](https://github.com/semantic-release/semantic-release) on every push to `main` (`.github/workflows/semantic-release.yml`, configured in `.releaserc.json`). Pull requests are squash-merged and their titles are [conventional commits](https://www.conventionalcommits.org/) (checked by `.github/workflows/pr-title.yml`); the commits since the last `v*` tag decide the version: `fix:` and `perf:` a patch, `feat:` a minor, `feat!:` or a `BREAKING CHANGE:` footer a major, anything else no release. The Rust crates, both npm packages and the CLI share one version. A release:
+
+- sets it in `Cargo.toml`, `Cargo.lock`, `packages/webslm`, `packages/webslm-react` (and its peer range on `webslm`) and the docs that pin it (`scripts/release/bump-version.mjs`), commits that as `chore(release): x.y.z` and tags `vx.y.z`;
+- **npm**: builds the three WebAssembly flavours and both packages, and publishes [`webslm`](https://www.npmjs.com/package/webslm) and [`webslm-react`](https://www.npmjs.com/package/webslm-react) with provenance, through npm trusted publishing (no token);
+- **GitHub Release**: writes the release notes from the commits;
+- **binaries and Docker**: calls `.github/workflows/release.yml`, which builds `webslm` for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, adds the binaries (named `webslm-<target>`) and `SHA256SUMS` to the release, and pushes `ghcr.io/maxgfr/webslm:<version>` and `:latest` for linux/amd64 and linux/arm64;
+- **Homebrew**: the formula in [maxgfr/homebrew-tap](https://github.com/maxgfr/homebrew-tap) follows the latest release with a daily workflow (`update-webslm`, which can also be run by hand).
+
+`docker build .` compiles the image from source.
 
 ## License
 
