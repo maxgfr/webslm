@@ -15,7 +15,7 @@ import { expect, test, type BrowserContext } from "@playwright/test";
 import { chatOnPlainPage } from "../../shared/browser-test.mjs";
 
 const PACKAGE = fileURLToPath(new URL("../../.tarballs/webslm/", import.meta.url));
-const CDN_PREFIX = "https://cdn.jsdelivr.net/npm/webslm@0.1/";
+const CDN_PREFIX = "https://cdn.jsdelivr.net/npm/webslm@0.2/";
 
 const TYPES: Record<string, string> = {
   ".js": "text/javascript; charset=utf-8",
