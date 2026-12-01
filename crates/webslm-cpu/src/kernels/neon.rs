@@ -1715,7 +1715,7 @@ unsafe fn isum_q8x4_mmla(w: &[(int8x16_t, int8x16_t); 4], x: &PackedPair14) -> [
             lo[0] = smmla(lo[0], *w01, xl);
             lo[1] = smmla(lo[1], *w23, xl);
         }
-        [0, 1].map(|k| [vaddq_s32(vshlq_n_s32::<7>(hi[k]), lo[k])])
+        [0, 1].map(|k| [vmlaq_n_s32(lo[k], hi[k], 128)])
     }
 }
 
