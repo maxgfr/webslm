@@ -22,6 +22,10 @@ const MAX_REDIRECTS: usize = 10;
 /// of files).
 const MAX_JSON_BYTES: u64 = 64 << 20;
 
+/// Largest range [`HubClient::read_range`] reads (safetensors headers are
+/// at most a few MiB).
+pub const MAX_RANGE_BYTES: u64 = 100 << 20;
+
 /// A Hugging Face access token. `Debug` never prints it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Token(String);
@@ -162,7 +166,7 @@ impl HubClient {
     fn get(
         &self,
         url: &str,
-        range_from: Option<u64>,
+        range: Option<(u64, Option<u64>)>,
     ) -> Result<(ureq::http::Response<ureq::Body>, FileHeaders)> {
         if crate::offline_mode() {
             return Err(HubError::Offline(url.to_owned()));
@@ -176,8 +180,14 @@ impl HubClient {
             {
                 request = request.header("Authorization", token.header());
             }
-            if let Some(from) = range_from {
-                request = request.header("Range", format!("bytes={from}-"));
+            match range {
+                Some((from, Some(end))) => {
+                    request = request.header("Range", format!("bytes={from}-{}", end - 1));
+                }
+                Some((from, None)) => {
+                    request = request.header("Range", format!("bytes={from}-"));
+                }
+                None => {}
             }
             let response = request.call().map_err(|e| HubError::Network {
                 url: url.clone(),
@@ -319,6 +329,68 @@ impl HubClient {
             })
     }
 
+    /// Reads bytes `start..end` of `file` with a `Range` request (e.g. a
+    /// safetensors header, without the weights). A server that ignores the
+    /// range and sends the whole file is handled; at most
+    /// [`MAX_RANGE_BYTES`] are read.
+    pub fn read_range(
+        &self,
+        repo: &str,
+        revision: &str,
+        file: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>> {
+        let url = format!(
+            "{}{}",
+            self.endpoint,
+            hub::resolve_path(repo, revision, file)
+        );
+        if end <= start || end - start > MAX_RANGE_BYTES {
+            return Err(HubError::Http {
+                url,
+                status: 416,
+                message: Some(format!("range {start}..{end} is empty or too large")),
+            });
+        }
+        let (mut response, _) = self.get(&url, Some((start, Some(end))))?;
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            return Err(self.status_error(&url, repo, &mut response));
+        }
+        let network = |e: ureq::Error| HubError::Network {
+            url: url.clone(),
+            reason: e.to_string(),
+        };
+        let want = (end - start) as usize;
+        if status == 206 {
+            let bytes = response
+                .body_mut()
+                .with_config()
+                .limit(MAX_RANGE_BYTES)
+                .read_to_vec()
+                .map_err(network)?;
+            return Ok(bytes.into_iter().take(want).collect());
+        }
+        // The whole file: skip to `start`.
+        let mut reader = response.into_body().into_reader();
+        std::io::copy(&mut (&mut reader).take(start), &mut std::io::sink()).map_err(|e| {
+            HubError::Network {
+                url: url.clone(),
+                reason: e.to_string(),
+            }
+        })?;
+        let mut bytes = Vec::with_capacity(want);
+        reader
+            .take(want as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| HubError::Network {
+                url: url.clone(),
+                reason: e.to_string(),
+            })?;
+        Ok(bytes)
+    }
+
     /// Downloads `file` of `repo` at commit `sha` into `partial`, resuming
     /// from its current length with a `Range` request. `on_progress` gets
     /// `(bytes on disk, total size)`. Returns the Hub's headers (ETag and
@@ -337,7 +409,7 @@ impl HubClient {
         if expected_size.is_some_and(|size| have > size) {
             have = 0;
         }
-        let (mut response, headers) = self.get(&url, (have > 0).then_some(have))?;
+        let (mut response, headers) = self.get(&url, (have > 0).then_some((have, None)))?;
         let status = response.status().as_u16();
         let total = expected_size.or(headers.size);
         let append = match status {

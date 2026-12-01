@@ -48,8 +48,9 @@ webslm search qwen                     # compatible models: parameters, size, es
 webslm search llama --max-params 1B --all   # --all also lists unsupported repos, with the reason
 webslm info Qwen/Qwen3-0.6B            # config summary, size, supported or why not (no weights downloaded), devices
 webslm info                            # the CPU (kernels, threads) and the GPU (adapter, memory budget)
+webslm fit Qwen/Qwen3-0.6B --context 8192   # memory per format on the CPU and the GPU, tok/s ceiling, what auto picks
 webslm pull Qwen/Qwen3-0.6B            # download into the cache (resumable, verified)
-webslm pull Qwen/Qwen3-0.6B --quant q4 # ... and convert the weights once, so the first run does not
+webslm pull Qwen/Qwen3-0.6B --quant q4 # ... and convert the weights once, so the first run does not (or --quant auto)
 webslm pull HuggingFaceTB/SmolLM2-360M-Instruct@main
 webslm ls                              # cached models
 webslm rm Qwen/Qwen3-0.6B
@@ -64,17 +65,26 @@ webslm run Qwen/Qwen3-0.6B "Hi" --device cpu   # auto (default), gpu or cpu
 webslm bench Qwen/Qwen3-0.6B --quant q4 --threads 4   # prefill / decode tokens/s, one JSON line
 ```
 
-`run` streams the answer to stdout and prints the memory estimate, the device, load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults come from the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `q8` (default), `q4` (4-bit blocks of 16 values; `q4_0`, `q4_1` and `q4_k` select ggml's formats), `f32`, `f16` or `bf16`. `--activations f32` keeps activations in f32 against quantized weights (see [f32 activations](#cpu-backend); `run`, `chat`, `serve` and `bench`). Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_5` (and `qwen3_5_text`), `lfm2`, `lfm3`. `--no-think` turns off the thinking phase of the reasoning models (Qwen3 and LFM3 think by default, Qwen3.5 only when asked: `--template-arg enable_thinking=true`).
+`run` streams the answer to stdout and prints the memory estimate, the device, load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults come from the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `auto` (default: `q8`, or `q4` when `q8` does not fit in memory, see [`webslm fit`](#will-it-fit-webslm-fit)), `q8`, `q4` (4-bit blocks of 16 values; `q4_0`, `q4_1` and `q4_k` select ggml's formats), `f32`, `f16` or `bf16` (`bench` defaults to `q8`). `--activations f32` keeps activations in f32 against quantized weights (see [f32 activations](#cpu-backend); `run`, `chat`, `serve` and `bench`). Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_5` (and `qwen3_5_text`), `lfm2`, `lfm3`. `--no-think` turns off the thinking phase of the reasoning models (Qwen3 and LFM3 think by default, Qwen3.5 only when asked: `--template-arg enable_thinking=true`).
 
 ### Devices and GPU memory
 
 `--device` (on `run`, `chat`, `serve` and `bench`, or `WEBSLM_DEVICE`) picks where a model runs:
 
-- `auto` (the default; `bench` defaults to `cpu`): the GPU for models above 100M parameters when a hardware adapter exists (software rasterizers such as llvmpipe are skipped), the CPU otherwise, and the CPU again when the model does not fit in GPU memory or the device fails while loading. The line `loaded ... on gpu (Apple M5, Metal)` or `on cpu (avx2, 4 threads)` says which, and the reason when `auto` chose the CPU.
+- `auto` (the default; `bench` defaults to `cpu`): the GPU for models above 100M parameters when a hardware adapter exists (software rasterizers such as llvmpipe are skipped), the CPU otherwise, and the CPU again when the memory estimate does not fit the GPU (decided before uploading anything, see [`webslm fit`](#will-it-fit-webslm-fit)) or the device fails while loading. The line `loaded ... on gpu (Apple M5, Metal)` or `on cpu (avx2, 4 threads)` says which, and the reason when `auto` chose the CPU.
 - `gpu`: the GPU, or an error (no adapter, model too large).
 - `cpu`: the CPU backend.
 
-Before loading, webslm estimates the memory a model needs from `config.json` and the safetensors headers (weights in their load format, the KV cache of one sequence at the context length, activations of a prefill batch) and prints it with the peak while loading. On the GPU the estimate is checked against the device first: its largest buffer (`maxBufferSize`, `maxStorageBufferBindingSize`) and its memory budget, which is Metal's `recommendedMaxWorkingSetSize` on Apple GPUs, three quarters of physical memory for other integrated GPUs, and unknown for discrete Vulkan or DX12 GPUs (wgpu does not report video memory). `WEBSLM_GPU_MEMORY_BUDGET` (e.g. `6G`) sets the budget by hand. Every GPU allocation, upload and submission also runs inside WebGPU error scopes, with the device's uncaptured-error handler and lost callback installed, so an allocation the device refuses fails the load or the request (`the GPU ran out of memory`, `the GPU device was lost`) instead of computing with zeros.
+Before loading, webslm estimates the memory a model needs from `config.json` and the safetensors headers (weights in their load format, the KV cache of one sequence at the context length, activations of a prefill batch) and prints it with the peak while loading. On the GPU the estimate is checked against the device first: its largest buffer (`maxBufferSize`, `maxStorageBufferBindingSize`) and its memory budget, which is Metal's `recommendedMaxWorkingSetSize` on Apple GPUs, three quarters of physical memory for other integrated GPUs, and for discrete Vulkan or DX12 GPUs (wgpu does not report video memory) the VRAM the driver reports (`nvidia-smi`, sysfs, the Windows registry, read by [sift](https://github.com/maxgfr/sift)), unknown when it reports none. `WEBSLM_GPU_MEMORY_BUDGET` (e.g. `6G`) sets the budget by hand. Every GPU allocation, upload and submission also runs inside WebGPU error scopes, with the device's uncaptured-error handler and lost callback installed, so an allocation the device refuses fails the load or the request (`the GPU ran out of memory`, `the GPU device was lost`) instead of computing with zeros.
+
+### Will it fit? `webslm fit`
+
+```sh
+webslm fit LiquidAI/LFM3-1.7B --context 32768
+webslm fit ./my-checkpoint --json --no-measure
+```
+
+`fit` reads `config.json` and the safetensors headers (by HTTP range requests for a model that is not in the cache: no weights are downloaded) and prints, for `f32`, `f16`, `q8` and `q4`, the memory of the weights, the KV cache at the context length (default 4096) and the activations, whether it fits the CPU and the GPU, and a ceiling on decode speed from the measured memory bandwidth (decoding reads every weight once per token). The KV cache is sized layer by layer: full-attention layers grow with the context, sliding-window layers keep a ring of `2 × window - 1` positions, convolution (LFM2, LFM3) and Gated DeltaNet (Qwen3.5) layers a fixed state. A model fits below 80% of the usable memory and is tight up to 100%. The CPU may use the RAM less a reserve for the OS (a quarter, between 1 and 4 GiB), and no more than what the OS reports available (cgroup limits included); the GPU its budget (see above). The last line is what `--quant auto --device auto` (the defaults of `run`, `chat` and `serve`) load: `q8` unless it does not fit, then `q4`, trying the GPU then the CPU for each format before the next, with the longest context that fits. `--json` prints the same as one document. The machine is measured with [sift](https://github.com/maxgfr/sift)'s `sift-core` (memory, accelerator memory, read bandwidth: `--no-measure` skips the one-second bandwidth probe).
 
 ### Threads
 
@@ -240,7 +250,7 @@ In short: bundlers need no plugin (the worker and the `.wasm` files are found th
 
 ## Advanced API
 
-`load`, `ask`, `stream` and `chat` are built on `loadModel`, `Model` and `Session`, which expose every sampling option, raw completions, `model.session()` for teacher-forced `score`, `step`, logits and hidden states, and sources other than the Hub (`{ files }` held by the page, a custom `{ fetch }` store). `searchModels`, `checkModel`, `listCachedModels`, `deleteCachedModel` and `cacheUsage` cover the Hub and the cache.
+`load`, `ask`, `stream` and `chat` are built on `loadModel`, `Model` and `Session`, which expose every sampling option, raw completions, `model.session()` for teacher-forced `score`, `step`, logits and hidden states, and sources other than the Hub (`{ files }` held by the page, a custom `{ fetch }` store). `searchModels`, `checkModel`, `fitModel`, `listCachedModels`, `deleteCachedModel` and `cacheUsage` cover the Hub and the cache: `fitModel(repo, { contextLength })` estimates the memory per weight format before downloading (the engine's own estimate, ported to TypeScript) and compares it with `navigator.deviceMemory`, the WebGPU adapter limits, the 4 GiB of WebAssembly and `navigator.storage.estimate()`; `quant: "auto"` loads `q8` unless it does not fit, then `q4`.
 
 ```ts
 import { loadModel } from "webslm";

@@ -25,7 +25,7 @@ pub mod quantized;
 pub use cache::{
     Cache, CachedModel, CachedSnapshot, MANIFEST_FILE, Manifest, Snapshot, default_root,
 };
-pub use client::{DEFAULT_ENDPOINT, HubClient, Token, read_token};
+pub use client::{DEFAULT_ENDPOINT, HubClient, MAX_RANGE_BYTES, Token, read_token};
 pub use pull::{PullEvent, pull, resolve_offline};
 pub use quantized::{QUANTIZED_FILE, QuantizedOutcome, QuantizedWeights};
 

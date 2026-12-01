@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use webslm_cli::model::{AdapterSpec, Device};
+use webslm_cli::model::{AdapterSpec, Device, Quant};
 use webslm_cli::serve::{ModelSpec, RunningServer, ServerOptions, start};
 use webslm_core::{ChatMessage, LocalDirSource, LoraAdapter, WeightFormat};
 use webslm_cpu::CpuBackend;
@@ -123,7 +123,7 @@ async fn start_server(
     let options = ServerOptions {
         addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         api_key: api_key.map(str::to_owned),
-        weight_format: WeightFormat::Q8_0,
+        weight_format: Quant::Format(WeightFormat::Q8_0),
         activations: webslm_models::Activations::Quantized,
         max_concurrent: 2,
         context_length: Some(1024),

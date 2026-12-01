@@ -46,16 +46,16 @@ use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use webslm_core::{ChatMessage, JsonGrammar, SamplingParams, Tokenizer, WeightFormat};
+use webslm_core::{ChatMessage, JsonGrammar, SamplingParams, Tokenizer};
 use webslm_models::{
     FinishReason, GenerateOptions, LanguageModel, LoopDetection, Session, ThinkingBudget,
 };
 use webslm_ops::Backend;
 
-use crate::args::ServeArgs;
+use crate::args::{Quant, ServeArgs};
 use crate::model::{
-    AdapterSpec, Device, LoadRequest, default_sampling, describe_quantized, load, locate,
-    locate_adapter,
+    AdapterSpec, Device, LoadRequest, QuantizedRoot, default_sampling, describe_quantized, load,
+    locate, locate_adapter,
 };
 use crate::{CliError, CliResult};
 
@@ -66,8 +66,8 @@ pub struct ServerOptions {
     pub addr: SocketAddr,
     /// Bearer key required on `/v1` routes.
     pub api_key: Option<String>,
-    /// Weight format of every model.
-    pub weight_format: WeightFormat,
+    /// Weight format of every model (`auto` decides per model).
+    pub weight_format: Quant,
     /// Activations against quantized weights, for every model.
     pub activations: webslm_models::Activations,
     /// Generations interleaved per model.
@@ -89,8 +89,8 @@ pub struct ModelSpec {
     pub dir: PathBuf,
     /// LoRA adapter merged into the weights at load.
     pub adapter: Option<AdapterSpec>,
-    /// Converted-weight cache directory and key (Hub snapshots).
-    pub quantized_dir: Option<(PathBuf, String)>,
+    /// Converted-weight cache (Hub snapshots).
+    pub quantized_dir: Option<QuantizedRoot>,
 }
 
 /// A running server; dropping it does not stop it, call
@@ -1513,7 +1513,7 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
         if specs.iter().any(|s: &ModelSpec| s.id == located.id) {
             return Err(format!("{} is listed twice", located.id).into());
         }
-        let quantized_dir = located.quantized_dir(args.quant);
+        let quantized_dir = located.quantized_root();
         specs.push(ModelSpec {
             id: located.id,
             dir: located.dir,

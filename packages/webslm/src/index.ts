@@ -88,6 +88,8 @@ export { CURATED_MODELS, type CuratedModel } from "./curated.js";
 export {
   checkModel,
   DEFAULT_HUB_URL,
+  EMBEDDING_REASON,
+  isEmbeddingModel,
   formatParams,
   searchModels,
   SUPPORTED_MODEL_TYPES,
@@ -115,6 +117,28 @@ export {
   type WasmFlavour,
 } from "./wasm-flavour.js";
 export { loadWasm, type WasmExports, type WasmSource } from "./wasm.js";
+export {
+  classifyFit,
+  fitModel,
+  fitParams,
+  getBrowserResources,
+  AUTO_QUANTS,
+  WASM_MEMORY_LIMIT,
+  type BrowserResources,
+  type DeviceFit,
+  type DeviceLimits,
+  type FitChoice,
+  type FitLevel,
+  type FitModelOptions,
+  type ModelFit,
+} from "./fit.js";
+export {
+  estimateModelMemory,
+  type EstimateFormat,
+  type EstimateOptions,
+  type KvLayers,
+  type MemoryEstimate,
+} from "./memory.js";
 
 /** Version of the Rust engine, read from the WebAssembly module. */
 export async function version(): Promise<string> {

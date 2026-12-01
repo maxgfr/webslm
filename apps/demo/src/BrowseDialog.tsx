@@ -1,9 +1,63 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { formatParams, type HubModel } from "webslm";
+import {
+  fitParams,
+  formatParams,
+  getBrowserResources,
+  type BrowserResources,
+  type HubModel,
+} from "webslm";
 import { useModelSearch } from "webslm-react";
 
 import { formatBytes } from "./catalog";
 import { CloseIcon, ExternalIcon, LockIcon, SearchIcon } from "./icons";
+
+/** This browser's memory, storage and WebGPU limits, read once the dialog opens. */
+function useBrowserResources(open: boolean): BrowserResources | undefined {
+  const [resources, setResources] = useState<BrowserResources>();
+  useEffect(() => {
+    if (!open || resources !== undefined) return;
+    let live = true;
+    getBrowserResources().then(
+      (r) => live && setResources(r),
+      () => live && setResources({}),
+    );
+    return () => {
+      live = false;
+    };
+  }, [open, resources]);
+  return resources;
+}
+
+/** Whether a model fits this browser: fits, tight or too big (from its parameter count). */
+function FitBadge({ params, resources }: { readonly params: number; readonly resources: BrowserResources }) {
+  const fit = fitParams(params, resources);
+  const label = {
+    fits: "Fits",
+    tight: "Tight",
+    "too-big": "Too big",
+    unknown: "Fit unknown",
+  }[fit.level];
+  const tone = {
+    fits: "badge-ok",
+    tight: "badge-gated",
+    "too-big": "badge-no",
+    unknown: "badge-quiet",
+  }[fit.level];
+  const usable =
+    fit.usableBytes === undefined
+      ? "this browser does not report its memory"
+      : `this browser can use about ${formatBytes(fit.usableBytes)}`;
+  return (
+    <span
+      className={`badge ${tone}`}
+      title={`About ${formatBytes(fit.neededBytes)} in ${fit.quant}; ${usable}`}
+      data-fit={fit.level}
+    >
+      {label}
+      {fit.quant === "q4" && fit.level !== "too-big" ? " in q4" : ""}
+    </span>
+  );
+}
 
 /** Search the Hub and pick any compatible model. */
 export function BrowseDialog({
@@ -24,6 +78,7 @@ export function BrowseDialog({
     supportedOnly,
   });
   const titleId = useId();
+  const resources = useBrowserResources(open);
 
   useEffect(() => {
     const element = dialog.current;
@@ -118,6 +173,9 @@ export function BrowseDialog({
                       )}
                       {model.sizeBytes !== undefined && (
                         <span className="badge">{formatBytes(model.sizeBytes)}</span>
+                      )}
+                      {model.supported && model.params !== undefined && resources !== undefined && (
+                        <FitBadge params={model.params} resources={resources} />
                       )}
                       {model.modelType !== undefined && (
                         <span className="badge badge-quiet">{model.modelType}</span>

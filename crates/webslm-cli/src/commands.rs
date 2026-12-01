@@ -8,10 +8,10 @@ use webslm_core::hub::{
 };
 use webslm_core::{LocalDirSource, ModelConfig, WeightFormat};
 use webslm_hub::{Cache, HubClient};
-use webslm_models::{Activations, LoadOptions, supported_model_types};
+use webslm_models::{Activations, FitLevel, LoadOptions, supported_model_types};
 use webslm_ops::Backend;
 
-use crate::args::{Cli, Command, InfoArgs, PullArgs, RmArgs, SearchArgs};
+use crate::args::{Cli, Command, InfoArgs, PullArgs, Quant, RmArgs, SearchArgs};
 use crate::model::{
     AUTO_GPU_MIN_PARAMETERS, Device, LoadRequest, Located, checkpoint_parameters,
     describe_quantized, is_local, load, open_gpu, pull_with_progress,
@@ -52,6 +52,7 @@ pub fn dispatch(cli: Cli) -> CliResult {
             configure_threads(cli.threads)?;
             bench::run(args)
         }
+        Command::Fit(args) => crate::fit::run(args),
     }
 }
 
@@ -79,8 +80,17 @@ fn search(args: SearchArgs) -> CliResult {
         limit: args.limit,
     };
     let hits = hub::filter_search(models, supported_model_types(), &filter);
+    // Whether each model fits this machine's RAM, from its parameter count.
+    let usable = crate::fit::cpu_usable(&sift_core::platform::MachineFacts::collect());
+    let fits: Vec<String> = hits.iter().map(|hit| search_fit(hit, usable)).collect();
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&hits)?);
+        let mut json = serde_json::to_value(&hits)?;
+        if let Some(list) = json.as_array_mut() {
+            for (hit, fit) in list.iter_mut().zip(&fits) {
+                hit["fit"] = serde_json::Value::from(fit.as_str());
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&json)?);
         return Ok(());
     }
     if hits.is_empty() {
@@ -98,11 +108,11 @@ fn search(args: SearchArgs) -> CliResult {
         .unwrap_or(10)
         .max(10);
     println!(
-        "{:width$}  {:>7}  {:>10}  {:>10}  {:>10}  {:>9}  NOTES",
-        "MODEL", "PARAMS", "SIZE", "RAM Q8", "RAM Q4", "DOWNLOADS"
+        "{:width$}  {:>7}  {:>10}  {:>10}  {:>10}  {:>8}  {:>9}  NOTES",
+        "MODEL", "PARAMS", "SIZE", "RAM Q8", "RAM Q4", "FIT", "DOWNLOADS"
     );
     let opt = |v: Option<u64>, f: fn(u64) -> String| v.map_or_else(|| "-".to_owned(), f);
-    for hit in &hits {
+    for (hit, fit) in hits.iter().zip(&fits) {
         let mut notes = Vec::new();
         if !gated_label(&hit.info).is_empty() {
             notes.push(gated_label(&hit.info).to_owned());
@@ -121,17 +131,40 @@ fn search(args: SearchArgs) -> CliResult {
             notes.insert(0, t.clone());
         }
         println!(
-            "{:width$}  {:>7}  {:>10}  {:>10}  {:>10}  {:>9}  {}",
+            "{:width$}  {:>7}  {:>10}  {:>10}  {:>10}  {:>8}  {:>9}  {}",
             hit.info.id,
             opt(hit.info.parameters, format_count),
             opt(hit.weights_bytes, format_bytes),
             opt(hit.memory_q8, format_bytes),
             opt(hit.memory_q4, format_bytes),
+            fit,
             opt(hit.info.downloads, format_count),
             notes.join("; ")
         );
     }
+    if usable.is_some() {
+        eprintln!(
+            "FIT: the estimate against this machine's RAM (`webslm fit <repo>` for the KV cache, the GPU and decode speed)"
+        );
+    }
     Ok(())
+}
+
+/// `fits`, `tight`, `q4 fits`, `q4 tight`, `too big` (or `-`) for a search
+/// hit against `usable` bytes of RAM.
+fn search_fit(hit: &hub::SearchHit, usable: Option<u64>) -> String {
+    let (Some(usable), Some(q8)) = (usable, hit.memory_q8) else {
+        return "-".to_owned();
+    };
+    let q8 = FitLevel::classify(q8, Some(usable));
+    let q4 = hit.memory_q4.map(|q4| FitLevel::classify(q4, Some(usable)));
+    match (q8, q4) {
+        (FitLevel::Fits, _) => "fits".to_owned(),
+        (_, Some(FitLevel::Fits)) => "q4 fits".to_owned(),
+        (FitLevel::Tight, _) => "tight".to_owned(),
+        (_, Some(FitLevel::Tight)) => "q4 tight".to_owned(),
+        _ => "too big".to_owned(),
+    }
 }
 
 /// `webslm pull`: downloads the files, and with `--quant` converts the
@@ -141,7 +174,10 @@ fn pull(args: PullArgs) -> CliResult {
     let reference: RepoRef = args.repo.parse()?;
     let cache = Cache::from_env()?;
     let snapshot = pull_with_progress(&cache, &reference)?;
-    let format = args.quant.unwrap_or(WeightFormat::Q8_0);
+    let format = match args.quant {
+        Some(Quant::Format(format)) => format,
+        _ => WeightFormat::Q8_0,
+    };
     let parameters = checkpoint_parameters(&snapshot.dir).ok();
     if let Some(n) = parameters {
         println!(
@@ -152,27 +188,30 @@ fn pull(args: PullArgs) -> CliResult {
             format
         );
     }
-    if let Some(format) = args.quant {
+    if let Some(quant) = args.quant {
         let located = Located {
             id: reference.repo.clone(),
             dir: snapshot.dir.clone(),
             snapshot: Some(snapshot),
         };
-        let Some(quantized_dir) = located.quantized_dir(format) else {
+        let Some(quantized_dir) = located.quantized_root() else {
             return Ok(());
         };
         let loaded = load(&LoadRequest {
             dir: located.dir.clone(),
-            format,
+            format: quant,
             activations: Activations::Quantized,
             context_length: Some(16),
             adapter: None,
             device: Device::Cpu,
             quantized_dir: Some(quantized_dir),
         })?;
+        if let Some(note) = &loaded.note {
+            println!("{note}");
+        }
         match loaded.quantized.as_ref().and_then(describe_quantized) {
             Some(line) => println!("{line}"),
-            None => println!("{} weights already cached", format),
+            None => println!("{} weights already cached", loaded.format),
         }
     }
     Ok(())

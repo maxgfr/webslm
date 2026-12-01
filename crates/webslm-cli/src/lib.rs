@@ -8,6 +8,7 @@
 //! webslm chat <repo>               interactive conversation
 //! webslm serve <repo>...           OpenAI-compatible HTTP server
 //! webslm bench <repo>              prefill and decode speed, as JSON
+//! webslm fit <repo>                memory per format, CPU and GPU fit, decode speed
 //! ```
 //!
 //! A `<repo>` is a Hugging Face repository (`org/name`, optionally
@@ -27,6 +28,7 @@ use std::process::ExitCode;
 pub mod args;
 pub mod bench;
 pub mod commands;
+pub mod fit;
 pub mod generate;
 pub mod model;
 pub mod serve;
