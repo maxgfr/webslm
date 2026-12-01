@@ -10,7 +10,8 @@ import type { WasmFlavour } from "./wasm-flavour.js";
 export type Device = "auto" | "cpu" | "webgpu";
 
 /** How weight matrices are stored once loaded. */
-export type Quant = "q8" 
+export type Quant = "q8" | "q4" | "f32";
+
 /**
  * Precision of the activations multiplied against quantized weights (`"q8"`,
  * `"q4"`). `"quantized"` (the default) quantizes them once per matmul on the
@@ -18,7 +19,6 @@ export type Quant = "q8"
  * dequantizes the weights instead. WebGPU always uses f32 activations.
  */
 export type Activations = "quantized" | "f32";
-| "q4" | "f32";
 
 /** Checkpoint files held by the page: bytes from OPFS, IndexedDB, an upload, a training job... */
 export type FileData = Blob | ArrayBuffer | Uint8Array;

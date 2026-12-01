@@ -158,12 +158,18 @@ pub fn build_wasm(options: BuildWasm) -> Result {
     }
     let absent: Vec<&str> = Flavour::ALL
         .into_iter()
-        .filter(|f| !root.join(OUT_ROOT).join(f.name()).join(WASM_MODULE).exists())
+        .filter(|f| {
+            !root
+                .join(OUT_ROOT)
+                .join(f.name())
+                .join(WASM_MODULE)
+                .exists()
+        })
         .map(Flavour::name)
         .collect();
     if !absent.is_empty() {
         println!(
-            "note: not built: {}. `pnpm --filter webslm build` writes placeholders for them \
+            "note: not built: {}. `pnpm --filter webslm build` writes a placeholder for each \
              (the package compiles and bundles; the automatic choice skips them, asking for \
              one fails with UNSUPPORTED_DEVICE); packing or publishing the package needs all three.",
             absent.join(", ")

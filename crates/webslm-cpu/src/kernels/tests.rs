@@ -487,7 +487,8 @@ fn f32_activation_matmul_is_the_f32_matmul_of_the_dequantized_weights() {
         let w = random(n * k, 8, 0.5);
         for format in WeightFormat::ALL {
             let host = HostWeight::from_f32(n, k, &w, format).unwrap();
-            let f32_host = HostWeight::from_f32(n, k, &host.dequantize(), WeightFormat::F32).unwrap();
+            let f32_host =
+                HostWeight::from_f32(n, k, &host.dequantize(), WeightFormat::F32).unwrap();
             for m in [1, 2, 5] {
                 let x = activations(m * k, 21 + m as u64);
                 let what = format!("{format} k={k} m={m}");
@@ -497,6 +498,41 @@ fn f32_activation_matmul_is_the_f32_matmul_of_the_dequantized_weights() {
                     let on_f32 = matmul(t, &x, m, &f32_host);
                     assert_eq!(bits(&got), bits(&on_f32), "{} {what} against f32", t.isa);
                     check_f32(t, &what, &got, &scalar);
+                }
+            }
+        }
+    }
+}
+
+/// The `Q8_0` panel against f32 activations (weights dequantized in
+/// registers) is the same table's f32 panel on the dequantized weights, bit
+/// for bit, for every tile shape.
+#[test]
+fn q8_0_f32_panels_are_the_f32_panel_on_dequantized_weights() {
+    for t in tables() {
+        for nb in [1, 2, 3, 18] {
+            let k = nb * QK;
+            for rows in [1, 2, 3, 5] {
+                let w = q8_0_blocks(rows, nb, (nb * 13 + rows) as u64);
+                let deq: Vec<f32> = w
+                    .iter()
+                    .flat_map(|b| {
+                        let mut out = [0f32; QK];
+                        b.dequantize(&mut out);
+                        out
+                    })
+                    .collect();
+                for m in [1, 2, 3, 4, 7] {
+                    let x = activations(m * k, (k * 7 + m) as u64);
+                    let mut got = vec![f32::NAN; rows * m];
+                    let mut expected = vec![f32::NAN; rows * m];
+                    (t.q8_0_f32)(&w, &x, k, &mut got);
+                    (t.f32_panel)(&deq, &x, k, &mut expected);
+                    let what = format!("{} q8_0_f32 k={k} rows={rows} m={m}", t.isa);
+                    assert_eq!(bits(&got), bits(&expected), "{what}");
+                    let mut reference = vec![f32::NAN; rows * m];
+                    scalar::q8_0_f32_panel(&w, &x, k, &mut reference);
+                    check_f32(t, &what, &got, &reference);
                 }
             }
         }

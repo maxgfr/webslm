@@ -15,8 +15,8 @@ use core::arch::x86_64::*;
 
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK};
 
-use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET};
-use super::{F32Tile, Kernels, f32_panel_tiled, scalar};
+use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET, f16_to_f32};
+use super::{F32Tile, Kernels, TileRow, f32_panel_tiled, q8_0_f32_panel_tiled, scalar};
 use crate::isa::Isa;
 
 pub(super) fn table(isa: Isa, deterministic: bool) -> &'static Kernels {
@@ -40,6 +40,7 @@ macro_rules! tables {
             quantize8,
             quantize14,
             f32_panel: f32_panel_fma,
+            q8_0_f32: q8_0_f32_panel_fma,
             q8_0: q8_0_avx2,
             q4_0: $q4,
             q4_1: $q41,
@@ -54,6 +55,7 @@ macro_rules! tables {
             quantize8,
             quantize14,
             f32_panel: f32_panel_det,
+            q8_0_f32: q8_0_f32_panel_det,
             q8_0: q8_0_avx2,
             q4_0: $q4,
             q4_1: $q41,
@@ -171,21 +173,53 @@ unsafe fn axpy_avx<const FMA: bool>(a: f32, x: &[f32], y: &mut [f32]) {
 /// AVX2 f32 tiles, fused (`FMA`) or not.
 struct AvxTile<const FMA: bool>;
 
-impl<const FMA: bool> F32Tile for AvxTile<FMA> {
+/// Weight rows AVX2 tiles read 16 values at a time.
+trait AvxRow<'a>: TileRow<'a> {
+    /// Values `i..i + 16`.
+    ///
+    /// # Safety
+    ///
+    /// `i + 16` values must exist, and the CPU must support AVX2.
+    unsafe fn load16(self, i: usize) -> [__m256; 2];
+}
+
+impl<'a> AvxRow<'a> for &'a [f32] {
     #[inline(always)]
-    unsafe fn tile<const R: usize, const C: usize>(
-        w: [&[f32]; R],
-        x: [&[f32]; C],
-    ) -> [[f32; C]; R] {
-        let n = w[0].len();
+    unsafe fn load16(self, i: usize) -> [__m256; 2] {
+        // SAFETY: the caller guarantees 16 values from `i` and AVX.
+        unsafe { load16(self.as_ptr().add(i)) }
+    }
+}
+
+impl<'a> AvxRow<'a> for &'a [BlockQ8_0] {
+    /// Dequantized in registers: `f32(q) · d` (exact).
+    #[inline(always)]
+    unsafe fn load16(self, i: usize) -> [__m256; 2] {
+        // SAFETY: the caller guarantees 16 values from `i` (a multiple of
+        // 16, so within one block) and AVX2.
+        unsafe {
+            let b = self.get_unchecked(i / QK);
+            let d = _mm256_set1_ps(f16_to_f32(b.d));
+            let q = _mm_loadu_si128(b.qs.as_ptr().add(i % QK).cast());
+            let lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+            let hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(q)));
+            [_mm256_mul_ps(lo, d), _mm256_mul_ps(hi, d)]
+        }
+    }
+}
+
+impl<'a, W: AvxRow<'a>, const FMA: bool> F32Tile<W> for AvxTile<FMA> {
+    #[inline(always)]
+    unsafe fn tile<const R: usize, const C: usize>(w: [W; R], x: [&[f32]; C]) -> [[f32; C]; R] {
+        let n = w[0].values();
         let full = n - n % 16;
-        // SAFETY: every slice holds `n` floats (caller contract); loads
-        // stay below `full`; the caller guarantees AVX2 and FMA.
+        // SAFETY: every row holds `n` values (caller contract); loads stay
+        // below `full`; the caller guarantees AVX2 and FMA.
         let heads = unsafe {
             let mut acc = [[[_mm256_setzero_ps(); 2]; C]; R];
             let mut i = 0;
             while i < full {
-                let wv: [[__m256; 2]; R] = core::array::from_fn(|r| load16(w[r].as_ptr().add(i)));
+                let wv: [[__m256; 2]; R] = core::array::from_fn(|r| w[r].load16(i));
                 let xv: [[__m256; 2]; C] = core::array::from_fn(|c| load16(x[c].as_ptr().add(i)));
                 for r in 0..R {
                     for c in 0..C {
@@ -205,7 +239,9 @@ impl<const FMA: bool> F32Tile for AvxTile<FMA> {
             heads
         };
         core::array::from_fn(|r| {
-            core::array::from_fn(|c| heads[r][c] + scalar::tail_dot(&x[c][full..n], &w[r][full..n]))
+            core::array::from_fn(|c| {
+                heads[r][c] + scalar::tail_dot(&x[c][full..n], w[r].tail(full))
+            })
         })
     }
 }
@@ -214,6 +250,17 @@ impl<const FMA: bool> F32Tile for AvxTile<FMA> {
 unsafe fn f32_panel_avx<const FMA: bool>(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
     // SAFETY: AVX2 and FMA are enabled in this function.
     unsafe { f32_panel_tiled::<AvxTile<FMA>>(w, x, k, out) }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q8_0_f32_panel_avx<const FMA: bool>(
+    w: &[BlockQ8_0],
+    x: &[f32],
+    k: usize,
+    out: &mut [f32],
+) {
+    // SAFETY: AVX2 and FMA are enabled in this function.
+    unsafe { q8_0_f32_panel_tiled::<AvxTile<FMA>>(w, x, k, out) }
 }
 
 // ---- Activation quantization -----------------------------------------
@@ -933,6 +980,16 @@ fn f32_panel_fma(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
 fn f32_panel_det(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
     // SAFETY: see above.
     unsafe { f32_panel_avx::<false>(w, x, k, out) }
+}
+
+fn q8_0_f32_panel_fma(w: &[BlockQ8_0], x: &[f32], k: usize, out: &mut [f32]) {
+    // SAFETY: see above.
+    unsafe { q8_0_f32_panel_avx::<true>(w, x, k, out) }
+}
+
+fn q8_0_f32_panel_det(w: &[BlockQ8_0], x: &[f32], k: usize, out: &mut [f32]) {
+    // SAFETY: see above.
+    unsafe { q8_0_f32_panel_avx::<false>(w, x, k, out) }
 }
 
 fn quantize8(x: &[f32], out: &mut [BlockQ8x]) {

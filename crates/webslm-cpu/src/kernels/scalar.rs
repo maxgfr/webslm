@@ -23,6 +23,7 @@ pub(crate) static KERNELS: Kernels = Kernels {
     quantize14,
     f32_panel,
     q8_0: q8_0_panel,
+    q8_0_f32: q8_0_f32_panel,
     q4_0: q4_0_panel,
     q4_1: q4_1_panel,
     q4_k: q4_k_panel,
@@ -80,6 +81,34 @@ pub fn f32_panel(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
     for (wrow, o) in w.chunks_exact(k).zip(out.chunks_exact_mut(m)) {
         for (xrow, y) in x.chunks_exact(k).zip(o) {
             *y = dot(xrow, wrow);
+        }
+    }
+}
+
+/// `Q8_0` matmul panel against f32 activations: the reference [`dot`] of
+/// each activation row with the dequantized weight row (`f32(q) · d`,
+/// exact), 16 values at a time.
+pub fn q8_0_f32_panel(w: &[BlockQ8_0], x: &[f32], k: usize, out: &mut [f32]) {
+    let m = x.len() / k;
+    let nb = k / QK;
+    for (wrow, o) in w.chunks_exact(nb).zip(out.chunks_exact_mut(m)) {
+        for (xrow, y) in x.chunks_exact(k).zip(o) {
+            let mut acc = [0f32; LANES];
+            for (b, xs) in wrow.iter().zip(xrow.as_chunks::<QK>().0) {
+                let d = f16_to_f32(b.d);
+                for (qs, xs) in
+                    b.qs.as_chunks::<LANES>()
+                        .0
+                        .iter()
+                        .zip(xs.as_chunks::<LANES>().0)
+                {
+                    for l in 0..LANES {
+                        acc[l] += xs[l] * (f32::from(qs[l]) * d);
+                    }
+                }
+            }
+            // The (empty) tail, as [`dot`] adds it.
+            *y = reduce16(&acc) + tail_dot(&[], &[]);
         }
     }
 }

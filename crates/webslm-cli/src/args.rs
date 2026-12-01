@@ -488,20 +488,14 @@ mod tests {
         };
         assert_eq!(run.generation.activations, Activations::F32);
         assert!(parse(&["--activations", "f16"]).is_err());
-        let cli = Cli::try_parse_from(argv(&[
-            "webslm",
-            "bench",
-            "dir",
-            "--activations",
-            "f32",
-        ]))
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(argv(&["webslm", "bench", "dir", "--activations", "f32"])).unwrap();
         let Command::Bench(bench) = cli.command else {
             panic!("not bench")
         };
         assert_eq!(bench.activations, Activations::F32);
-        let cli = Cli::try_parse_from(argv(&["webslm", "serve", "dir", "--activations", "f32"]))
-            .unwrap();
+        let cli =
+            Cli::try_parse_from(argv(&["webslm", "serve", "dir", "--activations", "f32"])).unwrap();
         let Command::Serve(serve) = cli.command else {
             panic!("not serve")
         };

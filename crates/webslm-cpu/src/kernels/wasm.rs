@@ -22,8 +22,8 @@ use core::arch::wasm32::*;
 
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK};
 
-use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET};
-use super::{F32Tile, Kernels, f32_panel_tiled, scalar};
+use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET, f16_to_f32};
+use super::{F32Tile, Kernels, TileRow, f32_panel_tiled, q8_0_f32_panel_tiled, scalar};
 use crate::isa::Isa;
 
 pub(super) fn table(isa: Isa, deterministic: bool) -> &'static Kernels {
@@ -45,6 +45,7 @@ static SIMD128: Kernels = Kernels {
     quantize8,
     quantize14,
     f32_panel: f32_panel::<false>,
+    q8_0_f32: q8_0_f32_panel::<false>,
     q8_0,
     q4_0: q4_0_simd128,
     q4_1: q4_1_simd128,
@@ -129,22 +130,60 @@ fn axpy<const RELAXED: bool>(a: f32, x: &[f32], y: &mut [f32]) {
 /// SIMD128 f32 tiles, with relaxed (maybe fused) multiply-adds or not.
 struct WasmTile<const RELAXED: bool>;
 
-impl<const RELAXED: bool> F32Tile for WasmTile<RELAXED> {
+/// Weight rows SIMD128 tiles read 16 values at a time.
+trait WasmRow<'a>: TileRow<'a> {
+    /// Values `i..i + 16`.
+    ///
+    /// # Safety
+    ///
+    /// `i + 16` values must exist.
+    unsafe fn load16(self, i: usize) -> [v128; 4];
+}
+
+impl<'a> WasmRow<'a> for &'a [f32] {
     #[inline(always)]
-    unsafe fn tile<const R: usize, const C: usize>(
-        w: [&[f32]; R],
-        x: [&[f32]; C],
-    ) -> [[f32; C]; R] {
-        let n = w[0].len();
+    unsafe fn load16(self, i: usize) -> [v128; 4] {
+        // SAFETY: the caller guarantees 16 values from `i`.
+        unsafe { load16(self.as_ptr().add(i)) }
+    }
+}
+
+impl<'a> WasmRow<'a> for &'a [BlockQ8_0] {
+    /// Dequantized in registers: `f32(q) · d` (exact).
+    #[inline(always)]
+    unsafe fn load16(self, i: usize) -> [v128; 4] {
+        // SAFETY: the caller guarantees 16 values from `i` (a multiple of
+        // 16, so within one block).
+        let (b, q) = unsafe {
+            let b = self.get_unchecked(i / QK);
+            (b, v128_load(b.qs.as_ptr().add(i % QK).cast()))
+        };
+        let d = f32x4_splat(f16_to_f32(b.d));
+        let lo = i16x8_extend_low_i8x16(q);
+        let hi = i16x8_extend_high_i8x16(q);
+        let f = |v: v128| f32x4_mul(f32x4_convert_i32x4(v), d);
+        [
+            f(i32x4_extend_low_i16x8(lo)),
+            f(i32x4_extend_high_i16x8(lo)),
+            f(i32x4_extend_low_i16x8(hi)),
+            f(i32x4_extend_high_i16x8(hi)),
+        ]
+    }
+}
+
+impl<'a, W: WasmRow<'a>, const RELAXED: bool> F32Tile<W> for WasmTile<RELAXED> {
+    #[inline(always)]
+    unsafe fn tile<const R: usize, const C: usize>(w: [W; R], x: [&[f32]; C]) -> [[f32; C]; R] {
+        let n = w[0].values();
         let full = n - n % 16;
         let mut acc = [[[f32x4_splat(0.0); 4]; C]; R];
         let mut i = 0;
         while i < full {
-            // SAFETY: every slice holds `n` floats (caller contract); loads
+            // SAFETY: every row holds `n` values (caller contract); loads
             // stay below `full`.
             let (wv, xv): ([[v128; 4]; R], [[v128; 4]; C]) = unsafe {
                 (
-                    core::array::from_fn(|r| load16(w[r].as_ptr().add(i))),
+                    core::array::from_fn(|r| w[r].load16(i)),
                     core::array::from_fn(|c| load16(x[c].as_ptr().add(i))),
                 )
             };
@@ -159,7 +198,7 @@ impl<const RELAXED: bool> F32Tile for WasmTile<RELAXED> {
         }
         core::array::from_fn(|r| {
             core::array::from_fn(|c| {
-                reduce16(acc[r][c]) + scalar::tail_dot(&x[c][full..n], &w[r][full..n])
+                reduce16(acc[r][c]) + scalar::tail_dot(&x[c][full..n], w[r].tail(full))
             })
         })
     }
@@ -168,6 +207,11 @@ impl<const RELAXED: bool> F32Tile for WasmTile<RELAXED> {
 fn f32_panel<const RELAXED: bool>(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
     // SAFETY: SIMD128 is enabled for the whole build.
     unsafe { f32_panel_tiled::<WasmTile<RELAXED>>(w, x, k, out) }
+}
+
+fn q8_0_f32_panel<const RELAXED: bool>(w: &[BlockQ8_0], x: &[f32], k: usize, out: &mut [f32]) {
+    // SAFETY: SIMD128 is enabled for the whole build.
+    unsafe { q8_0_f32_panel_tiled::<WasmTile<RELAXED>>(w, x, k, out) }
 }
 
 // ---- Activation quantization -----------------------------------------
@@ -894,6 +938,7 @@ mod relaxed {
         quantize8,
         quantize14,
         f32_panel: f32_panel::<true>,
+        q8_0_f32: q8_0_f32_panel::<true>,
         q8_0: q8_0_relaxed,
         q4_0,
         q4_1,
@@ -911,6 +956,7 @@ mod relaxed {
         quantize8,
         quantize14,
         f32_panel: f32_panel::<false>,
+        q8_0_f32: q8_0_f32_panel::<false>,
         q8_0: q8_0_relaxed,
         q4_0,
         q4_1,

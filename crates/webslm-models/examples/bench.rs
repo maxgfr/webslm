@@ -72,7 +72,9 @@ fn parse() -> Result<Args, String> {
             // `q8` is Q8_0 and `q4` the default 4-bit format (Q4_0_16).
             "--format" => args.format = value()?.parse().map_err(|e| format!("--format: {e}"))?,
             "--activations" => {
-                args.activations = value()?.parse().map_err(|e| format!("--activations: {e}"))?
+                args.activations = value()?
+                    .parse()
+                    .map_err(|e| format!("--activations: {e}"))?
             }
             "--threads" => args.threads = Some(number(value()?)?),
             "--prefill" => args.prefill = number(value()?)?,

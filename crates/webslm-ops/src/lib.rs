@@ -220,9 +220,7 @@ impl std::str::FromStr for Activations {
         match s.to_ascii_lowercase().as_str() {
             "quantized" => Ok(Self::Quantized),
             "f32" => Ok(Self::F32),
-            other => Err(format!(
-                "activations `{other}` (expected quantized or f32)"
-            )),
+            other => Err(format!("activations `{other}` (expected quantized or f32)")),
         }
     }
 }

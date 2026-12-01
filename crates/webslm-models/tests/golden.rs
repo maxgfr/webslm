@@ -47,8 +47,8 @@ use std::sync::Arc;
 
 use pollster::block_on;
 use serde::Deserialize;
-use webslm_core::sampling::argmax;
 use webslm_core::quant::{BlockQ8_0, QK};
+use webslm_core::sampling::argmax;
 use webslm_core::{ChatMessage, LocalDirSource, LoraAdapter, TensorTransform, WeightFormat};
 use webslm_cpu::CpuBackend;
 #[cfg(not(target_arch = "wasm32"))]
@@ -900,10 +900,16 @@ fn assert_q8_f32_activations_match_f32(deterministic: bool) {
         f32.len()
     );
     assert!(
-        q8_f32.iter().zip(&f32).all(|(a, b)| a.to_bits() == b.to_bits()),
+        q8_f32
+            .iter()
+            .zip(&f32)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
         "Q8_0 with f32 activations differs from f32 weights by up to {exact}"
     );
-    assert!(quantized > 1e-4, "quantized activations should move the logits");
+    assert!(
+        quantized > 1e-4,
+        "quantized activations should move the logits"
+    );
 }
 
 #[test]
@@ -943,7 +949,9 @@ fn smollm2_q8_f32_activations_match_f32_gpu() {
     for activations in [Activations::F32, Activations::Quantized] {
         let q8 = run(WeightFormat::Q8_0, activations).expect("GPU");
         let diff = max_abs_diff(&q8, &f32);
-        eprintln!("REPORT smollm2 Q8_0-exact weights on WebGPU, {activations} activations: max |q8 - f32| = {diff:e}");
+        eprintln!(
+            "REPORT smollm2 Q8_0-exact weights on WebGPU, {activations} activations: max |q8 - f32| = {diff:e}"
+        );
         assert!(diff <= 1e-3, "{activations} activations: {diff}");
     }
 }
