@@ -740,10 +740,12 @@ impl PackedOut<'_> {
 /// Bytes of packed weights a prefill tile keeps in cache: kernels walk the
 /// panels of a thread's chunk in groups this large, each group against every
 /// activation tile, so the group is read from L2 rather than memory.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const GROUP_BYTES: usize = 192 << 10;
 
 /// Panels per cache group (see [`GROUP_BYTES`]) for blocks of type `W`,
 /// `nb` per panel, against `m` activation rows (decode: no grouping).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn group_panels<W>(nb: usize, m: usize) -> usize {
     if m <= 2 {
         return usize::MAX / nb.max(1);
@@ -756,10 +758,12 @@ pub(crate) fn group_panels<W>(nb: usize, m: usize) -> usize {
 /// the running sums carried over), so a tile of rows of 8192 values does
 /// not spill to L2 for every panel. The blocks of an output are still added
 /// in order, so the results do not change.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const TILE_BYTES: usize = 24 << 10;
 
 /// Activation blocks per chunk of a tile of `rows` rows (or pairs) of
 /// blocks of type `A` (see [`TILE_BYTES`]).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn k_chunk<A>(rows: usize) -> usize {
     (TILE_BYTES / (rows * std::mem::size_of::<A>()).max(1)).max(4)
 }
