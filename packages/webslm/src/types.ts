@@ -108,9 +108,14 @@ export interface LoadModelOptions {
   readonly device?: Device;
   /**
    * Weight format. Defaults to `"q8"`; `"q4"` (4-bit, 16-value blocks) is
-   * smaller and less accurate.
+   * smaller and less accurate. `"auto"` estimates the memory of the model
+   * before downloading it (config.json and the safetensors headers) and
+   * loads Q8_0 unless it does not fit this environment's memory
+   * (`navigator.deviceMemory`, the WebGPU adapter limits, the 4 GiB of
+   * WebAssembly), then Q4 ({@link ModelInfo.quantNote} says why; see
+   * `fitModel`).
    */
-  readonly quant?: Quant;
+  readonly quant?: Quant | "auto";
   /**
    * Precision of the activations against quantized weights (default
    * `"quantized"`). With `"f32"`, `quant: "q8"` on a checkpoint whose
@@ -401,6 +406,8 @@ export interface ModelInfo {
   /** The LoRA adapter merged into the weights, if any. */
   readonly lora?: LoraInfo;
   readonly quant: string;
+  /** Why `quant: "auto"` did not load Q8_0, when it did not. */
+  readonly quantNote?: string;
   /** Precision of the activations against quantized weights (`"f32"` on WebGPU). */
   readonly activations: Activations;
   readonly hiddenSize: number;

@@ -5,6 +5,8 @@
  */
 
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
+import { estimateModelMemory, type MemoryEstimate } from "./memory.js";
+import type { Quant } from "./types.js";
 
 /** Default Hub endpoint. */
 export const DEFAULT_HUB_URL = "https://huggingface.co";
@@ -268,8 +270,40 @@ interface SearchEntry {
   gated?: unknown;
   downloads?: unknown;
   pipeline_tag?: unknown;
+  library_name?: unknown;
+  tags?: unknown;
   config?: { model_type?: unknown; architectures?: unknown };
   safetensors?: { total?: unknown; parameters?: Record<string, unknown> };
+}
+
+/** Why an embedding, reranker or classifier checkpoint is refused. */
+export const EMBEDDING_REASON = "embedding model, see #17";
+
+const ENCODER_PIPELINES = ["feature-extraction", "sentence-similarity", "text-ranking", "text-classification"];
+
+/**
+ * Whether a repository holds an embedding, reranker or classification model
+ * rather than one for text generation, even when its architecture is a
+ * supported decoder (`Qwen/Qwen3-Embedding-0.6B` is a `qwen3`): an encoder
+ * task, the `sentence-transformers` library or its files (`modules.json`,
+ * `config_sentence_transformers.json`), and as a last resort a name with
+ * `-Embedding` or `-Reranker` in it. The same rules as the CLI.
+ */
+export function isEmbeddingModel(info: {
+  readonly repo: string;
+  readonly pipelineTag?: string | undefined;
+  readonly libraryName?: string | undefined;
+  readonly tags?: readonly string[] | undefined;
+  readonly files?: readonly string[] | undefined;
+}): boolean {
+  const st = "sentence-transformers";
+  if (info.pipelineTag !== undefined && ENCODER_PIPELINES.includes(info.pipelineTag)) return true;
+  if (info.libraryName === st || info.tags?.includes(st) === true) return true;
+  if (info.files?.some((f) => f === "modules.json" || f === "config_sentence_transformers.json") === true) {
+    return true;
+  }
+  const name = (info.repo.split("/").pop() ?? "").toLowerCase();
+  return name.includes("-embedding") || name.includes("-reranker");
 }
 
 const DTYPE_BYTES: Readonly<Record<string, number>> = {
@@ -339,7 +373,7 @@ export async function searchModels(
   const maxParams = options.maxParams ?? 2e9;
   const limit = Math.max(1, Math.min(options.limit ?? 20, 100));
   const params = new URLSearchParams({ search: query.trim(), sort: "downloads", limit: String(limit) });
-  for (const field of ["safetensors", "config", "gated", "downloads", "pipeline_tag"]) {
+  for (const field of ["safetensors", "config", "gated", "downloads", "pipeline_tag", "library_name", "tags"]) {
     params.append("expand[]", field);
   }
   const url = `${hubBase(options.hubUrl)}/api/models?${params.toString()}`;
@@ -366,7 +400,13 @@ function toHubModel(entry: SearchEntry, maxParams: number): HubModel | undefined
   }
   const total = entry.safetensors?.total;
   const params = typeof total === "number" ? total : undefined;
-  let reason = unsupportedReason(modelType);
+  const embedding = isEmbeddingModel({
+    repo: entry.id,
+    pipelineTag: typeof entry.pipeline_tag === "string" ? entry.pipeline_tag : undefined,
+    libraryName: typeof entry.library_name === "string" ? entry.library_name : undefined,
+    tags: Array.isArray(entry.tags) ? entry.tags.filter((t): t is string => typeof t === "string") : undefined,
+  });
+  let reason = embedding ? EMBEDDING_REASON : unsupportedReason(modelType);
   if (reason === undefined && params === undefined) reason = "no safetensors weights";
   if (reason === undefined) reason = packedWeightsReason(byDtype);
   if (reason === undefined && params !== undefined && params > maxParams) {
@@ -426,12 +466,26 @@ export interface ModelCheck {
   readonly dtypes: Readonly<Record<string, number>>;
   /** Bytes to download. */
   readonly sizeBytes: number;
+  /** Weight memory per quant, from the parameter count (see {@link ModelCheck.memory} for the full estimate). */
   readonly estimatedMemoryBytes: { readonly q8: number; readonly q4: number; readonly f32: number };
+  /** The parsed `config.json`, when the repository has one. */
+  readonly config?: unknown;
+  /** Names and shapes of the tensors of the safetensors headers. */
+  readonly tensors?: readonly (readonly [string, readonly number[]])[];
+  /**
+   * Memory per weight format (weights, KV cache layer by layer and
+   * activations at {@link CheckModelOptions.contextLength}), as the engine
+   * estimates it before loading. Absent when the config cannot be read.
+   * {@link fitModel} compares it with this browser's resources.
+   */
+  readonly memory?: Readonly<Record<Quant, MemoryEstimate>>;
 }
 
 export interface CheckModelOptions extends HubOptions {
   /** Defaults to `"main"`. */
   readonly revision?: string;
+  /** Context length the memory estimate assumes (default: min(4096, the model's maximum)). */
+  readonly contextLength?: number;
 }
 
 /** A parsed safetensors header: tensor name to dtype and shape. */
@@ -479,14 +533,17 @@ export async function checkModel(repo: string, options: CheckModelOptions = {}):
   const url = (file: string) => fileUrl(repo, info.sha, file, options.hubUrl);
 
   let modelType: string | undefined;
+  let config: { model_type?: unknown } | undefined;
   if (names.includes("config.json")) {
-    const config = (await fetchJson(url("config.json"), options)) as { model_type?: unknown };
+    config = (await fetchJson(url("config.json"), options)) as { model_type?: unknown };
     modelType = typeof config.model_type === "string" ? config.model_type : undefined;
     const reason = unsupportedReason(modelType);
     if (reason !== undefined) reasons.push(reason);
   } else {
     reasons.push("no config.json");
   }
+
+  if (isEmbeddingModel({ repo, files: names })) reasons.unshift(EMBEDDING_REASON);
 
   const hasTokenizer = names.includes("tokenizer.json");
   if (!hasTokenizer) reasons.push("no tokenizer.json (only fast tokenizers are supported)");
@@ -507,11 +564,13 @@ export async function checkModel(repo: string, options: CheckModelOptions = {}):
   if (selected.weights.length === 0) reasons.push("no safetensors weights");
 
   const dtypes: Record<string, number> = {};
+  const shapes: (readonly [string, readonly number[]])[] = [];
   let params = 0;
   let hasEmbeddings = false;
   for (const file of selected.weights) {
     const tensors = await fetchSafetensorsHeader(url(file), options);
     for (const [name, tensor] of Object.entries(tensors)) {
+      shapes.push([name, tensor.shape]);
       const count = tensor.shape.reduce((n, d) => n * d, 1);
       params += count;
       dtypes[tensor.dtype] = (dtypes[tensor.dtype] ?? 0) + count;
@@ -543,5 +602,21 @@ export async function checkModel(repo: string, options: CheckModelOptions = {}):
     estimatedMemoryBytes: estimateMemory(params),
   };
   if (modelType !== undefined) check.modelType = modelType;
+  if (config !== undefined) {
+    check.config = config;
+    if (shapes.length > 0) {
+      check.tensors = shapes;
+      try {
+        const estimate = (quant: Quant) =>
+          estimateModelMemory(config, shapes, {
+            quant,
+            ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
+          });
+        check.memory = { q8: estimate("q8"), q4: estimate("q4"), f32: estimate("f32") };
+      } catch {
+        // A config the estimate cannot read: no memory figures.
+      }
+    }
+  }
   return check;
 }

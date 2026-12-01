@@ -84,6 +84,23 @@ license).
 demo build (`apps/demo/public/`) so the GitHub Pages site can be
 cross-origin isolated.
 
+## maxgfr/sift
+
+- Source: <https://github.com/maxgfr/sift>
+- License: MIT
+- Copyright: maxgfr
+
+The `webslm` command-line tool depends on `sift-core` (a git dependency
+pinned to a commit) to measure the machine: physical and available memory
+with cgroup limits, the accelerator memory the OS reports, memory pressure
+and read bandwidth. Its tests compare webslm's KV cache estimate with
+sift's per-layer sizing of the same `config.json`.
+`crates/webslm-cli/src/fit.rs` adapts two small functions of
+`crates/sift-cli/src/main.rs` (`os_reserve_bytes`, and `usable_ram` without
+the GPU wired limit) and says so in their doc comments; the fit thresholds
+of `crates/webslm-models/src/fit.rs` (80% and 100% of the usable memory)
+are those of sift's `Regime::classify`.
+
 ## Perplexity text
 
 `fixtures/perplexity/pride-and-prejudice.txt` holds chapters I to III of
@@ -103,7 +120,7 @@ Apache-2.0 (compatible with distribution alongside MIT code; their license
 and notices travel with the binary).
 
 The native `webslm` binary and Docker image also statically link, among
-others, `tokio`, `axum`, `hyper`, `clap`, `indicatif`, `rayon` and `ureq`
-(MIT or MIT OR Apache-2.0), `rustls` (Apache-2.0 OR ISC OR MIT),
+others, `tokio`, `axum`, `hyper`, `clap`, `indicatif`, `rayon`, `ureq` and
+`sift-core` (MIT or MIT OR Apache-2.0), `rustls` (Apache-2.0 OR ISC OR MIT),
 `rustls-webpki` (ISC), `ring` (Apache-2.0 AND ISC), and the Mozilla root
 certificates bundled by `webpki-roots` (CDLA-Permissive-2.0). `cargo tree -p webslm-cli -e normal` lists them all.

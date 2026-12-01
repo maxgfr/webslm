@@ -94,7 +94,7 @@ pub fn run(args: BenchArgs) -> CliResult {
         context_length: Some(prompt_tokens + tokens + 1),
         adapter: None,
         device: args.device,
-        quantized_dir: located.quantized_dir(args.quant),
+        quantized_dir: located.quantized_root(),
     })?;
     let load_s = started.elapsed().as_secs_f64();
     let device = match loaded.engine {

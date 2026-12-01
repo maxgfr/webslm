@@ -146,7 +146,7 @@ pub fn search_path(query: &str, limit: usize) -> String {
     format!(
         "/api/models?search={}&sort=downloads&direction=-1&limit={limit}\
          &expand[]=safetensors&expand[]=config&expand[]=gated\
-         &expand[]=downloads&expand[]=pipeline_tag&expand[]=library_name",
+         &expand[]=downloads&expand[]=pipeline_tag&expand[]=library_name&expand[]=tags",
         percent_encode(query)
     )
 }
@@ -232,6 +232,11 @@ pub struct ModelInfo {
     pub downloads: Option<u64>,
     /// Hub task, e.g. `text-generation`.
     pub pipeline_tag: Option<String>,
+    /// Library the repository is for, e.g. `transformers` or
+    /// `sentence-transformers`.
+    pub library_name: Option<String>,
+    /// Hub tags.
+    pub tags: Vec<String>,
     /// Files of the revision, when listed.
     pub files: Option<Vec<RepoFile>>,
 }
@@ -315,6 +320,17 @@ impl ModelInfo {
             parameters_by_dtype,
             downloads: object.get("downloads").and_then(Value::as_u64),
             pipeline_tag: str_field("pipeline_tag"),
+            library_name: str_field("library_name"),
+            tags: object
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|t| {
+                    t.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
             files,
         })
     }
@@ -415,6 +431,10 @@ pub fn check_compatibility(
     max_params: Option<u64>,
 ) -> Compatibility {
     let mut out = Compatibility::default();
+    let embedding = is_embedding_model(info);
+    if embedding {
+        out.problems.push(EMBEDDING_REASON.to_owned());
+    }
     match info.model_type.as_deref() {
         None => out
             .problems
@@ -471,6 +491,7 @@ pub fn check_compatibility(
             .push("gated: accept the terms on huggingface.co and set HF_TOKEN".to_owned());
     }
     if let Some(tag) = &info.pipeline_tag
+        && !embedding
         && !GENERATIVE_PIPELINES.contains(&tag.as_str())
     {
         out.notes
@@ -480,6 +501,50 @@ pub fn check_compatibility(
 }
 
 /// Hub tasks of models that generate text.
+/// Why an embedding, reranker or classifier checkpoint is refused.
+pub const EMBEDDING_REASON: &str = "embedding model, see #17";
+
+/// Hub tasks of encoders: embeddings, rerankers, classifiers.
+const ENCODER_PIPELINES: &[&str] = &[
+    "feature-extraction",
+    "sentence-similarity",
+    "text-ranking",
+    "text-classification",
+];
+
+/// Whether a repository holds an embedding, reranker or classification
+/// model rather than one for text generation, even when its architecture
+/// is a supported decoder (`Qwen/Qwen3-Embedding-0.6B` is a `qwen3`): an
+/// encoder task, the `sentence-transformers` library or its files
+/// (`modules.json`, `config_sentence_transformers.json`), and as a last
+/// resort a name with `-Embedding` or `-Reranker` in it.
+pub fn is_embedding_model(info: &ModelInfo) -> bool {
+    const ST: &str = "sentence-transformers";
+    if info
+        .pipeline_tag
+        .as_deref()
+        .is_some_and(|t| ENCODER_PIPELINES.contains(&t))
+        || info.library_name.as_deref() == Some(ST)
+        || info.tags.iter().any(|t| t == ST)
+    {
+        return true;
+    }
+    if info.files.as_ref().is_some_and(|files| {
+        files
+            .iter()
+            .any(|f| f.name == "modules.json" || f.name == "config_sentence_transformers.json")
+    }) {
+        return true;
+    }
+    let name = info
+        .id
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name.contains("-embedding") || name.contains("-reranker")
+}
+
 const GENERATIVE_PIPELINES: &[&str] =
     &["text-generation", "text2text-generation", "conversational"];
 
@@ -698,6 +763,49 @@ mod tests {
     const SUPPORTED: &[&str] = &["llama", "qwen3"];
 
     #[test]
+    fn embedding_models_are_not_for_generation() {
+        let info = |extra: Value| {
+            let mut value = json!({
+                "id": "Qwen/Qwen3-0.6B",
+                "config": {"model_type": "qwen3"},
+                "safetensors": {"total": 600_000_000, "parameters": {"BF16": 600_000_000}},
+                "pipeline_tag": "text-generation",
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                value[k] = v.clone();
+            }
+            ModelInfo::from_json(&value).unwrap()
+        };
+        let chat = info(json!({}));
+        assert!(!is_embedding_model(&chat));
+        assert!(check_compatibility(&chat, SUPPORTED, None).is_supported());
+        for extra in [
+            json!({"pipeline_tag": "feature-extraction"}),
+            json!({"pipeline_tag": "text-ranking"}),
+            json!({"library_name": "sentence-transformers"}),
+            json!({"tags": ["sentence-transformers", "qwen3"]}),
+            json!({"siblings": [{"rfilename": "config.json"}, {"rfilename": "modules.json"}]}),
+            json!({"id": "Qwen/Qwen3-Embedding-0.6B"}),
+            json!({"id": "Qwen/Qwen3-Reranker-0.6B"}),
+        ] {
+            let model = info(extra.clone());
+            assert!(is_embedding_model(&model), "{extra}");
+            let compatibility = check_compatibility(&model, SUPPORTED, None);
+            assert!(
+                compatibility
+                    .problems
+                    .contains(&EMBEDDING_REASON.to_owned()),
+                "{extra}"
+            );
+            assert!(
+                !compatibility.notes.iter().any(|n| n.contains("pipeline")),
+                "{extra}"
+            );
+        }
+        assert!(search_path("qwen", 5).contains("expand[]=tags"));
+    }
+
+    #[test]
     fn parses_repo_references() {
         let r: RepoRef = "Qwen/Qwen3-0.6B".parse().unwrap();
         assert_eq!(r.repo, "Qwen/Qwen3-0.6B");
@@ -797,11 +905,12 @@ mod tests {
         let mut embedding = models[0].clone();
         embedding.pipeline_tag = Some("feature-extraction".to_owned());
         let verdict = check_compatibility(&embedding, SUPPORTED, None);
+        assert_eq!(verdict.problems, [EMBEDDING_REASON], "{verdict:?}");
+        let mut summarizer = models[0].clone();
+        summarizer.pipeline_tag = Some("summarization".to_owned());
+        let verdict = check_compatibility(&summarizer, SUPPORTED, None);
         assert!(verdict.is_supported());
-        assert!(
-            verdict.notes[0].contains("feature-extraction"),
-            "{verdict:?}"
-        );
+        assert!(verdict.notes[0].contains("summarization"), "{verdict:?}");
         assert!(
             check_compatibility(&models[1], SUPPORTED, None)
                 .notes

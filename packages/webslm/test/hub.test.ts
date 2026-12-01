@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   bytesForParams,
   checkModel,
+  EMBEDDING_REASON,
+  isEmbeddingModel,
   estimateMemory,
   fileUrl,
   formatParams,
@@ -86,6 +88,23 @@ describe("searchModels", () => {
     expect(byRepo["meta-llama/Llama-3.2-1B"]).toMatchObject({ supported: true, gated: "manual" });
     expect(byRepo["someone/qwen-gguf"]).toMatchObject({ supported: false, reason: "no safetensors weights" });
     expect(byRepo["someone/no-config"]?.reason).toMatch(/model_type/);
+  });
+
+  it("refuses embedding, reranker and classifier checkpoints", async () => {
+    const entries = [
+      { id: "Qwen/Qwen3-Embedding-0.6B", config: { model_type: "qwen3" } },
+      { id: "org/embed", pipeline_tag: "feature-extraction", config: { model_type: "qwen3" } },
+      { id: "org/st", library_name: "sentence-transformers", config: { model_type: "qwen3" } },
+      { id: "org/tagged", tags: ["sentence-transformers"], config: { model_type: "qwen3" } },
+      { id: "Qwen/Qwen3-Reranker-0.6B", pipeline_tag: "text-ranking", config: { model_type: "qwen3" } },
+    ].map((e) => ({ ...e, safetensors: { parameters: { BF16: 1e8 }, total: 1e8 } }));
+    const fetchMock = (async () => Response.json(entries)) as typeof fetch;
+    const models = await searchModels("qwen", { fetch: fetchMock });
+    expect(models.map((m) => [m.supported, m.reason])).toEqual(
+      entries.map(() => [false, EMBEDDING_REASON]),
+    );
+    expect(isEmbeddingModel({ repo: "Qwen/Qwen3-0.6B", pipelineTag: "text-generation" })).toBe(false);
+    expect(isEmbeddingModel({ repo: "org/m", files: ["config.json", "modules.json"] })).toBe(true);
   });
 
   it("filters by size and support on request", async () => {

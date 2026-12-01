@@ -3,6 +3,8 @@
 import { AsyncQueue } from "./async-queue.js";
 import { EngineClient } from "./client.js";
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
+import { autoQuant, getBrowserResources, readCheckpointShapes, type CheckpointReader } from "./fit.js";
+import { checkModel } from "./hub.js";
 import type {
   LoadResult,
   Response,
@@ -225,15 +227,17 @@ export async function loadModel(
   options: LoadModelOptions = {},
 ): Promise<Model> {
   const device = resolveDevice(options.device);
-  const quant = options.quant ?? "q8";
-  if (!QUANTS.includes(quant)) {
-    throw new WebslmError("INVALID_ARGUMENT", `quant must be one of ${QUANTS.join(", ")}`);
+  const requested = options.quant ?? "q8";
+  if (requested !== "auto" && !QUANTS.includes(requested)) {
+    throw new WebslmError("INVALID_ARGUMENT", `quant must be one of ${QUANTS.join(", ")} or auto`);
   }
   const normalized = normalizeSource(source, options.revision);
   const adapter = options.adapter === undefined ? undefined : normalizeAdapterSource(options.adapter);
   checkScale(options.adapterScale);
   if (isAborted(options.signal)) throw abortError(options.signal);
   if (normalized.kind === "hub" && !isNode()) requestPersistentStorage();
+  const { quant, note: quantNote } =
+    requested === "auto" ? await resolveAutoQuant(normalized, options) : { quant: requested, note: undefined };
 
   const shared = options.engine;
   if (shared !== undefined && !(shared instanceof EngineHandle)) {
@@ -266,7 +270,8 @@ export async function loadModel(
         ...(adapter?.kind === "fetch" ? { onAdapterRead: adapter.fetch } : {}),
       },
     );
-    return new Model(client, result.model, result.info, {
+    const info = quantNote === undefined ? result.info : { ...result.info, quantNote };
+    return new Model(client, result.model, info, {
       ...(normalized.kind === "fetch" ? { fetch: normalized.fetch } : {}),
       ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
     }, shared === undefined);
@@ -275,6 +280,60 @@ export async function loadModel(
     if (isAborted(options.signal)) throw abortError(options.signal);
     throw toWebslmError(error);
   }
+}
+
+/**
+ * The weight format `quant: "auto"` loads: Q8_0 unless the memory estimate
+ * (config.json and the safetensors headers, before downloading) says it does
+ * not fit this environment, then Q4 (see {@link fitModel}). Falls back to
+ * Q8_0 when the checkpoint cannot be sized (offline, unreadable config).
+ */
+export async function resolveAutoQuant(
+  source: NormalizedSource,
+  options: LoadModelOptions,
+): Promise<{ quant: Quant; note?: string }> {
+  try {
+    const resources = await getBrowserResources();
+    let shapes;
+    if (source.kind === "hub") {
+      const check = await checkModel(source.repo, {
+        ...(source.revision === undefined ? {} : { revision: source.revision }),
+        ...(source.hubUrl === undefined ? {} : { hubUrl: source.hubUrl }),
+        ...(options.token === undefined ? {} : { token: options.token }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      });
+      if (check.config === undefined || check.tensors === undefined) {
+        throw new WebslmError("INVALID_CHECKPOINT", check.reasons.join("; ") || "no config.json");
+      }
+      shapes = { config: check.config, tensors: check.tensors, params: check.params };
+    } else {
+      shapes = await readCheckpointShapes(checkpointReader(source));
+    }
+    return autoQuant(shapes, resources, options.contextLength);
+  } catch (error) {
+    if (isAborted(options.signal)) throw abortError(options.signal);
+    const message = error instanceof Error ? error.message : String(error);
+    return { quant: "q8", note: `auto: q8 (the model could not be sized: ${message})` };
+  }
+}
+
+/** Reads the files of a `files` or `fetch` source. */
+function checkpointReader(source: Exclude<NormalizedSource, { kind: "hub" }>): CheckpointReader {
+  if (source.kind === "fetch") {
+    return async (path, range) => {
+      const bytes = await source.fetch(path, range);
+      if (bytes === null || bytes === undefined) return undefined;
+      return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    };
+  }
+  return async (path, range) => {
+    const data = source.files[path];
+    if (data === undefined) return undefined;
+    const [start, end] = range ?? [0, data instanceof Blob ? data.size : data.byteLength];
+    if (data instanceof Blob) return new Uint8Array(await data.slice(start, end).arrayBuffer());
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    return bytes.subarray(start, end);
+  };
 }
 
 function wireOptions(options: GenerateOptions & { addSpecialTokens?: boolean }): WireGenerateOptions {

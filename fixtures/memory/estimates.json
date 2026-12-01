@@ -1,0 +1,1461 @@
+{
+  "comment": "Memory estimates shared by crates/webslm-models/src/memory.rs and its TypeScript port, packages/webslm/src/memory.ts. Regenerate the expected values with WEBSLM_UPDATE_FIXTURES=1 cargo test -p webslm-models shared_fixture.",
+  "models": [
+    {
+      "cases": [
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 2048,
+            "decodeBytes": 611984,
+            "kvCache": 1048576,
+            "kvPerToken": 512,
+            "largestBuffer": 524288,
+            "weights": 87696
+          },
+          "quant": "q8"
+        },
+        {
+          "contextLength": 64,
+          "expected": {
+            "activations": 197008,
+            "contextLength": 64,
+            "decodeBytes": 104080,
+            "kvCache": 32768,
+            "kvPerToken": 512,
+            "largestBuffer": 65536,
+            "weights": 87696
+          },
+          "quant": "q8"
+        },
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 2048,
+            "decodeBytes": 579728,
+            "kvCache": 1048576,
+            "kvPerToken": 512,
+            "largestBuffer": 524288,
+            "weights": 55440
+          },
+          "quant": "q4"
+        },
+        {
+          "contextLength": 64,
+          "expected": {
+            "activations": 197008,
+            "contextLength": 64,
+            "decodeBytes": 71824,
+            "kvCache": 32768,
+            "kvPerToken": 512,
+            "largestBuffer": 65536,
+            "weights": 55440
+          },
+          "quant": "q4"
+        },
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 2048,
+            "decodeBytes": 847360,
+            "kvCache": 1048576,
+            "kvPerToken": 512,
+            "largestBuffer": 524288,
+            "weights": 323072
+          },
+          "quant": "f32"
+        },
+        {
+          "contextLength": 64,
+          "expected": {
+            "activations": 197008,
+            "contextLength": 64,
+            "decodeBytes": 339456,
+            "kvCache": 32768,
+            "kvPerToken": 512,
+            "largestBuffer": 65536,
+            "weights": 323072
+          },
+          "quant": "f32"
+        },
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 2048,
+            "decodeBytes": 686464,
+            "kvCache": 1048576,
+            "kvPerToken": 512,
+            "largestBuffer": 524288,
+            "weights": 162176
+          },
+          "quant": "f16"
+        },
+        {
+          "contextLength": 64,
+          "expected": {
+            "activations": 197008,
+            "contextLength": 64,
+            "decodeBytes": 178560,
+            "kvCache": 32768,
+            "kvPerToken": 512,
+            "largestBuffer": 65536,
+            "weights": 162176
+          },
+          "quant": "f16"
+        }
+      ],
+      "config": {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "max_position_embeddings": 2048,
+        "model_type": "llama",
+        "num_attention_heads": 4,
+        "num_hidden_layers": 2,
+        "num_key_value_heads": 2,
+        "tie_word_embeddings": true,
+        "vocab_size": 100
+      },
+      "name": "llama-tied",
+      "tensors": [
+        [
+          "model.embed_tokens.weight",
+          [
+            100,
+            64
+          ]
+        ],
+        [
+          "lm_head.weight",
+          [
+            100,
+            64
+          ]
+        ],
+        [
+          "model.norm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "vision_tower.patch.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.extra_proj.weight",
+          [
+            8,
+            40
+          ]
+        ],
+        [
+          "model.layers.0.input_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.0.post_attention_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.0.self_attn.q_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.self_attn.k_proj.weight",
+          [
+            32,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.self_attn.v_proj.weight",
+          [
+            32,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.self_attn.o_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.layers.1.input_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.1.post_attention_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.q_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.k_proj.weight",
+          [
+            32,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.v_proj.weight",
+          [
+            32,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.o_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ]
+      ]
+    },
+    {
+      "cases": [
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 4096,
+            "decodeBytes": 665360,
+            "kvCache": 1053184,
+            "kvPerToken": 256,
+            "largestBuffer": 524288,
+            "weights": 143264
+          },
+          "quant": "q8"
+        },
+        {
+          "contextLength": 512,
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 512,
+            "decodeBytes": 154640,
+            "kvCache": 135680,
+            "kvPerToken": 256,
+            "largestBuffer": 524288,
+            "weights": 91296
+          },
+          "quant": "q4"
+        }
+      ],
+      "config": {
+        "block_ff_dim": 128,
+        "conv_L_cache": 3,
+        "hidden_size": 64,
+        "layer_types": [
+          "conv",
+          "full_attention",
+          "conv"
+        ],
+        "max_position_embeddings": 128000,
+        "model_type": "lfm2",
+        "num_attention_heads": 4,
+        "num_hidden_layers": 3,
+        "num_key_value_heads": 2,
+        "tie_embedding": false,
+        "vocab_size": 100
+      },
+      "name": "lfm2-hybrid",
+      "tensors": [
+        [
+          "model.embed_tokens.weight",
+          [
+            100,
+            64
+          ]
+        ],
+        [
+          "lm_head.weight",
+          [
+            100,
+            64
+          ]
+        ],
+        [
+          "model.embedding_norm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.0.operator_norm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.0.ffn_norm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.0.conv.in_proj.weight",
+          [
+            192,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.conv.out_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.conv.conv.weight",
+          [
+            64,
+            1,
+            3
+          ]
+        ],
+        [
+          "model.layers.0.feed_forward.w1.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.feed_forward.w3.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.feed_forward.w2.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.layers.1.operator_norm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.1.ffn_norm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.q_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.k_proj.weight",
+          [
+            32,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.v_proj.weight",
+          [
+            32,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.o_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.q_norm.weight",
+          [
+            16
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.k_norm.weight",
+          [
+            16
+          ]
+        ],
+        [
+          "model.layers.1.feed_forward.w1.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.feed_forward.w3.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.feed_forward.w2.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.layers.2.operator_norm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.2.ffn_norm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.2.conv.in_proj.weight",
+          [
+            192,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.conv.out_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.conv.conv.weight",
+          [
+            64,
+            1,
+            3
+          ]
+        ],
+        [
+          "model.layers.2.feed_forward.w1.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.feed_forward.w3.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.feed_forward.w2.weight",
+          [
+            64,
+            128
+          ]
+        ]
+      ]
+    },
+    {
+      "cases": [
+        {
+          "contextLength": 8,
+          "expected": {
+            "activations": 24976,
+            "contextLength": 8,
+            "decodeBytes": 207248,
+            "kvCache": 11520,
+            "kvPerToken": 256,
+            "largestBuffer": 8192,
+            "weights": 196752
+          },
+          "quant": "q8"
+        },
+        {
+          "contextLength": 1024,
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 1024,
+            "decodeBytes": 349072,
+            "kvCache": 283392,
+            "kvPerToken": 256,
+            "largestBuffer": 524288,
+            "weights": 196752
+          },
+          "quant": "q8"
+        },
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 4096,
+            "decodeBytes": 1278464,
+            "kvCache": 1069824,
+            "kvPerToken": 256,
+            "largestBuffer": 524288,
+            "weights": 732928
+          },
+          "quant": "f32"
+        }
+      ],
+      "config": {
+        "conv_L_cache": 7,
+        "head_dim": 32,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "layer_types": [
+          "conv",
+          "sliding_attention",
+          "full_attention",
+          "sliding_attention"
+        ],
+        "max_position_embeddings": 262144,
+        "model_type": "lfm3",
+        "num_attention_heads": 4,
+        "num_hidden_layers": 4,
+        "num_key_value_heads": 1,
+        "sliding_window": 16,
+        "tie_word_embeddings": true,
+        "vocab_size": 100
+      },
+      "name": "lfm3-sliding",
+      "tensors": [
+        [
+          "model.embed_tokens.weight",
+          [
+            100,
+            64
+          ]
+        ],
+        [
+          "model.embedding_norm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.0.conv.in_proj.weight",
+          [
+            192,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.conv.out_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.conv.conv.weight",
+          [
+            64,
+            1,
+            7
+          ]
+        ],
+        [
+          "model.layers.0.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.q_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.k_proj.weight",
+          [
+            32,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.v_proj.weight",
+          [
+            32,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.o_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.q_norm.weight",
+          [
+            32
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.k_norm.weight",
+          [
+            32
+          ]
+        ],
+        [
+          "model.layers.1.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.layers.2.self_attn.q_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.self_attn.k_proj.weight",
+          [
+            32,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.self_attn.v_proj.weight",
+          [
+            32,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.self_attn.o_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.layers.2.self_attn.q_norm.weight",
+          [
+            32
+          ]
+        ],
+        [
+          "model.layers.2.self_attn.k_norm.weight",
+          [
+            32
+          ]
+        ],
+        [
+          "model.layers.2.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.layers.3.self_attn.q_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.3.self_attn.k_proj.weight",
+          [
+            32,
+            64
+          ]
+        ],
+        [
+          "model.layers.3.self_attn.v_proj.weight",
+          [
+            32,
+            64
+          ]
+        ],
+        [
+          "model.layers.3.self_attn.o_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.layers.3.self_attn.q_norm.weight",
+          [
+            32
+          ]
+        ],
+        [
+          "model.layers.3.self_attn.k_norm.weight",
+          [
+            32
+          ]
+        ],
+        [
+          "model.layers.3.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.3.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.3.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ]
+      ]
+    },
+    {
+      "cases": [
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 4096,
+            "decodeBytes": 1286848,
+            "kvCache": 2134016,
+            "kvPerToken": 512,
+            "largestBuffer": 1048576,
+            "weights": 208208
+          },
+          "quant": "q8"
+        },
+        {
+          "contextLength": 100,
+          "expected": {
+            "activations": 307600,
+            "contextLength": 100,
+            "decodeBytes": 188608,
+            "kvCache": 88064,
+            "kvPerToken": 512,
+            "largestBuffer": 102400,
+            "weights": 132944
+          },
+          "quant": "q4"
+        }
+      ],
+      "config": {
+        "model_type": "qwen3_5",
+        "text_config": {
+          "head_dim": 32,
+          "hidden_size": 64,
+          "intermediate_size": 128,
+          "layer_types": [
+            "linear_attention",
+            "linear_attention",
+            "linear_attention",
+            "full_attention"
+          ],
+          "linear_key_head_dim": 16,
+          "linear_num_key_heads": 4,
+          "max_position_embeddings": 262144,
+          "model_type": "qwen3_5_text",
+          "num_attention_heads": 4,
+          "num_hidden_layers": 4,
+          "num_key_value_heads": 2,
+          "vocab_size": 100
+        },
+        "tie_word_embeddings": false
+      },
+      "name": "qwen3_5-linear",
+      "tensors": [
+        [
+          "model.language_model.embed_tokens.weight",
+          [
+            100,
+            64
+          ]
+        ],
+        [
+          "lm_head.weight",
+          [
+            100,
+            64
+          ]
+        ],
+        [
+          "model.language_model.norm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "mtp.fc.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.visual.blocks.0.attn.qkv.weight",
+          [
+            192,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.0.input_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.0.post_attention_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+          [
+            192,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.0.linear_attn.out_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.0.linear_attn.A_log",
+          [
+            4
+          ]
+        ],
+        [
+          "model.language_model.layers.0.linear_attn.conv1d.weight",
+          [
+            192,
+            1,
+            4
+          ]
+        ],
+        [
+          "model.language_model.layers.0.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.0.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.0.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.language_model.layers.1.input_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.1.post_attention_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.1.linear_attn.in_proj_qkv.weight",
+          [
+            192,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.1.linear_attn.out_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.1.linear_attn.A_log",
+          [
+            4
+          ]
+        ],
+        [
+          "model.language_model.layers.1.linear_attn.conv1d.weight",
+          [
+            192,
+            1,
+            4
+          ]
+        ],
+        [
+          "model.language_model.layers.1.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.1.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.1.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.language_model.layers.2.input_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.2.post_attention_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.2.linear_attn.in_proj_qkv.weight",
+          [
+            192,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.2.linear_attn.out_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.2.linear_attn.A_log",
+          [
+            4
+          ]
+        ],
+        [
+          "model.language_model.layers.2.linear_attn.conv1d.weight",
+          [
+            192,
+            1,
+            4
+          ]
+        ],
+        [
+          "model.language_model.layers.2.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.2.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.2.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.language_model.layers.3.input_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.3.post_attention_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.3.self_attn.q_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.3.self_attn.k_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.3.self_attn.v_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.3.self_attn.o_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.language_model.layers.3.self_attn.q_norm.weight",
+          [
+            32
+          ]
+        ],
+        [
+          "model.language_model.layers.3.self_attn.k_norm.weight",
+          [
+            32
+          ]
+        ],
+        [
+          "model.language_model.layers.3.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.3.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.language_model.layers.3.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ]
+      ]
+    },
+    {
+      "cases": [
+        {
+          "contextLength": 32,
+          "expected": {
+            "activations": 98704,
+            "contextLength": 32,
+            "decodeBytes": 163472,
+            "kvCache": 49152,
+            "kvPerToken": 1536,
+            "largestBuffer": 32768,
+            "weights": 138896
+          },
+          "quant": "q8"
+        }
+      ],
+      "config": {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "model_type": "qwen2",
+        "num_attention_heads": 4,
+        "num_hidden_layers": 3,
+        "sliding_window": 8,
+        "tie_word_embeddings": true,
+        "use_sliding_window": false,
+        "vocab_size": 100
+      },
+      "name": "qwen2-no-sliding",
+      "tensors": [
+        [
+          "model.embed_tokens.weight",
+          [
+            100,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.input_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.0.post_attention_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.0.self_attn.q_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.self_attn.k_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.self_attn.v_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.self_attn.o_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.layers.1.input_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.1.post_attention_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.q_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.k_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.v_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.self_attn.o_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.1.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ],
+        [
+          "model.layers.2.input_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.2.post_attention_layernorm.weight",
+          [
+            64
+          ]
+        ],
+        [
+          "model.layers.2.self_attn.q_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.self_attn.k_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.self_attn.v_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.self_attn.o_proj.weight",
+          [
+            64,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.2.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ]
+      ]
+    },
+    {
+      "cases": [
+        {
+          "contextLength": 10,
+          "expected": {
+            "activations": 46480,
+            "contextLength": 10,
+            "decodeBytes": 32000,
+            "kvCache": 7168,
+            "kvPerToken": 256,
+            "largestBuffer": 20480,
+            "weights": 32912
+          },
+          "quant": "q8"
+        }
+      ],
+      "config": {
+        "conv_L_cache": 3,
+        "full_attn_idxs": [
+          1
+        ],
+        "hidden_size": 64,
+        "model_type": "lfm2",
+        "num_attention_heads": 4,
+        "num_hidden_layers": 3,
+        "num_key_value_heads": 2,
+        "vocab_size": 100
+      },
+      "name": "lfm2-full-attn-idxs",
+      "tensors": [
+        [
+          "model.embed_tokens.weight",
+          [
+            100,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.mlp.gate_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.mlp.up_proj.weight",
+          [
+            128,
+            64
+          ]
+        ],
+        [
+          "model.layers.0.mlp.down_proj.weight",
+          [
+            64,
+            128
+          ]
+        ]
+      ]
+    }
+  ]
+}

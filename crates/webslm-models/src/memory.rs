@@ -17,7 +17,7 @@
 //! with [`ModelError::InsufficientMemory`] before uploading anything.
 
 use webslm_core::hub::format_bytes;
-use webslm_core::{Checkpoint, LayerType, ModelConfig, WeightFormat, WeightSource};
+use webslm_core::{Checkpoint, LayerType, ModelConfig, TextConfig, WeightFormat, WeightSource};
 use webslm_ops::MemoryLimits;
 
 use crate::error::{ModelError, Result};
@@ -42,6 +42,93 @@ pub struct MemoryEstimate {
     pub largest_buffer: u64,
     /// Positions the estimate assumes.
     pub context_length: usize,
+    /// The KV cache by kind of layer ([`MemoryEstimate::kv_cache`] is its
+    /// total).
+    pub kv: KvBreakdown,
+    /// Bytes read from memory to decode one token, on average over a
+    /// context filled from empty to `context_length`: every weight except
+    /// the rows of an untied input embedding (one row is read per token),
+    /// plus the KV cache at half the context. Decoding is bound by memory
+    /// bandwidth, so `bandwidth / decode_bytes` is a ceiling on tokens per
+    /// second (see [`crate::fit::decode_tokens_per_second`]).
+    pub decode_bytes: u64,
+}
+
+/// Layers of one kind and the cache they hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KvLayers {
+    /// Number of layers of this kind.
+    pub layers: usize,
+    /// Bytes they hold together at the estimate's context length.
+    pub bytes: u64,
+}
+
+/// The KV cache and recurrent states of one sequence, by kind of layer.
+///
+/// - full-attention layers keep keys and values for every position;
+/// - sliding-window layers a ring of `2 × window - 1` positions;
+/// - short-convolution layers (LFM2, LFM3) their last `kernel` inputs;
+/// - linear-attention layers (Gated DeltaNet) a fixed-size state.
+///
+/// Everything is f32. Unknown layer types count as full attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KvBreakdown {
+    pub full_attention: KvLayers,
+    pub sliding_attention: KvLayers,
+    pub conv: KvLayers,
+    pub linear_attention: KvLayers,
+    /// What one more position adds (the full-attention layers).
+    pub per_token: u64,
+}
+
+impl KvBreakdown {
+    /// Bytes of every layer together.
+    pub fn total(&self) -> u64 {
+        self.full_attention.bytes
+            + self.sliding_attention.bytes
+            + self.conv.bytes
+            + self.linear_attention.bytes
+    }
+}
+
+/// The KV cache of one sequence of `context` positions (see [`KvBreakdown`]).
+pub fn kv_cache(text: &TextConfig, context: u64) -> KvBreakdown {
+    let kv_width = (text.num_key_value_heads * text.head_dim()) as u64;
+    let hidden = text.hidden_size as u64;
+    let full_per_token = 2 * kv_width * 4;
+    let mut kv = KvBreakdown::default();
+    for layer in &text.layer_types {
+        let (slot, bytes) = match layer {
+            LayerType::SlidingAttention => {
+                let window = text.sliding_window.map_or(context, |w| w as u64);
+                (
+                    &mut kv.sliding_attention,
+                    full_per_token * (2 * window).saturating_sub(1).min(context),
+                )
+            }
+            LayerType::Conv => (
+                &mut kv.conv,
+                hidden * 3 * 4 * text.conv_kernel.unwrap_or(3) as u64,
+            ),
+            LayerType::LinearAttention => {
+                let heads = text.linear_num_key_heads.unwrap_or(16) as u64;
+                let dim = text.linear_key_head_dim.unwrap_or(128) as u64;
+                // Value heads may be twice the key heads; the conv history
+                // is small next to the state.
+                (
+                    &mut kv.linear_attention,
+                    2 * heads * dim * dim * 4 + 4 * hidden * 4 * 4,
+                )
+            }
+            _ => {
+                kv.per_token += full_per_token;
+                (&mut kv.full_attention, full_per_token * context)
+            }
+        };
+        slot.layers += 1;
+        slot.bytes += bytes;
+    }
+    kv
 }
 
 impl MemoryEstimate {
@@ -154,23 +241,43 @@ pub fn estimate_memory<S: WeightSource>(
     checkpoint: &Checkpoint<S>,
     options: &LoadOptions,
 ) -> Result<MemoryEstimate> {
+    estimate_from_shapes(
+        config,
+        checkpoint
+            .tensor_names()
+            .filter_map(|name| checkpoint.tensor(name))
+            .map(|info| (info.name.as_str(), info.shape.as_slice())),
+        options,
+    )
+}
+
+/// Like [`estimate_memory`], from the tensor names and shapes of the
+/// safetensors headers (e.g. read by HTTP range requests, without the
+/// weights).
+pub fn estimate_from_shapes<'a>(
+    config: &ModelConfig,
+    tensors: impl IntoIterator<Item = (&'a str, &'a [usize])>,
+    options: &LoadOptions,
+) -> Result<MemoryEstimate> {
     let text = config.text()?;
     let embedding = embedding_format(options);
     // Tied checkpoints may still ship `lm_head.weight`; the loader skips it.
     let tied = text.tie_word_embeddings == Some(true);
     let mut weights = 0u64;
+    let mut input_embedding = 0u64;
     let mut widest_matrix = 0u64;
-    for name in checkpoint.tensor_names() {
-        let Some(info) = checkpoint.tensor(name) else {
-            continue;
-        };
+    for (name, shape) in tensors {
         if is_skipped(name) || (tied && name.starts_with("lm_head")) {
             continue;
         }
-        let elements = info.num_elements() as u64;
-        weights += match info.shape[..] {
+        let elements = shape.iter().product::<usize>() as u64;
+        weights += match *shape {
             [rows, cols] if name.contains("embed_tokens") || name.starts_with("lm_head") => {
-                matrix_bytes(rows as u64, cols as u64, embedding)
+                let bytes = matrix_bytes(rows as u64, cols as u64, embedding);
+                if !tied && name.contains("embed_tokens") {
+                    input_embedding += bytes;
+                }
+                bytes
             }
             [rows, cols] if rows > 1 && cols >= 16 && !name.contains("norm") => {
                 widest_matrix = widest_matrix.max(rows as u64);
@@ -184,30 +291,9 @@ pub fn estimate_memory<S: WeightSource>(
         text.max_position_embeddings
             .map_or(DEFAULT_CONTEXT, |max| max.min(DEFAULT_CONTEXT))
     }) as u64;
+    let kv = kv_cache(&text, context);
     let kv_width = (text.num_key_value_heads * text.head_dim()) as u64;
     let hidden = text.hidden_size as u64;
-    let mut kv_per_token = 0u64;
-    let mut kv_fixed = 0u64;
-    for layer in &text.layer_types {
-        match layer {
-            LayerType::SlidingAttention => {
-                let window = text.sliding_window.map_or(context, |w| w as u64);
-                kv_fixed += 2 * kv_width * 4 * (2 * window).saturating_sub(1).min(context);
-            }
-            LayerType::Conv => {
-                kv_fixed += hidden * 3 * 4 * text.conv_kernel.unwrap_or(3) as u64;
-            }
-            LayerType::LinearAttention => {
-                let heads = text.linear_num_key_heads.unwrap_or(16) as u64;
-                let dim = text.linear_key_head_dim.unwrap_or(128) as u64;
-                // Value heads may be twice the key heads; the conv history
-                // is small next to the state.
-                kv_fixed += 2 * heads * dim * dim * 4 + 4 * hidden * 4 * 4;
-            }
-            _ => kv_per_token += 2 * kv_width * 4,
-        }
-    }
-    let kv_cache = kv_per_token * context + kv_fixed;
     let intermediate = text.intermediate_size.map_or(4 * hidden, |i| i as u64);
     let vocab = text.vocab_size.map_or(0, |v| v as u64);
     let rows = PREFILL_ROWS.min(context.max(1));
@@ -215,13 +301,17 @@ pub fn estimate_memory<S: WeightSource>(
     let largest_buffer = (context * kv_width * 4)
         .max(rows * 2 * intermediate * 4)
         .max(rows * widest_matrix.max(hidden) * 4);
+    let kv_cache = kv.total();
+    let decode_bytes = weights - input_embedding + kv_cache - kv.per_token * context / 2;
     Ok(MemoryEstimate {
         weights,
         kv_cache,
-        kv_per_token,
+        kv_per_token: kv.per_token,
         activations,
         largest_buffer,
         context_length: context as usize,
+        kv,
+        decode_bytes,
     })
 }
 
@@ -284,6 +374,119 @@ mod tests {
             ..MemoryLimits::default()
         };
         assert!(q8.check(&small_buffers, "webgpu").is_err());
+    }
+
+    #[test]
+    fn shapes_give_the_checkpoint_estimate() {
+        let source = llama_checkpoint();
+        let options = LoadOptions {
+            context_length: Some(64),
+            ..LoadOptions::default()
+        };
+        let config =
+            ModelConfig::from_slice(&block_on(source.read("config.json", None)).unwrap()).unwrap();
+        let checkpoint = block_on(Checkpoint::open(&source)).unwrap();
+        let estimate = estimate_memory(&config, &checkpoint, &options).unwrap();
+        let shapes: Vec<(String, Vec<usize>)> = checkpoint
+            .tensor_names()
+            .map(|n| (n.to_owned(), checkpoint.tensor(n).unwrap().shape.clone()))
+            .collect();
+        let from_shapes = estimate_from_shapes(
+            &config,
+            shapes.iter().map(|(n, s)| (n.as_str(), s.as_slice())),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(estimate, from_shapes);
+        // Tied embeddings: the head reads the whole matrix every token.
+        assert_eq!(
+            estimate.decode_bytes,
+            estimate.weights + estimate.kv_cache / 2
+        );
+        assert_eq!(estimate.kv.full_attention.layers, 2);
+        assert_eq!(estimate.kv.total(), estimate.kv_cache);
+    }
+
+    #[test]
+    fn kv_cache_by_layer_type() {
+        let config = ModelConfig::from_json(
+            r#"{"model_type": "lfm3", "hidden_size": 64, "num_hidden_layers": 5,
+                "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 32,
+                "layer_types": ["conv", "sliding_attention", "full_attention",
+                                "linear_attention", "full_attention"],
+                "sliding_window": 16, "conv_L_cache": 7,
+                "linear_num_key_heads": 2, "linear_key_head_dim": 8}"#,
+        )
+        .unwrap();
+        let text = config.text().unwrap();
+        let kv = kv_cache(&text, 1000);
+        // 2 (K and V) x 32 (one KV head of 32) x 4 bytes per position.
+        assert_eq!(kv.per_token, 2 * 2 * 32 * 4);
+        assert_eq!(kv.full_attention.layers, 2);
+        assert_eq!(kv.full_attention.bytes, kv.per_token * 1000);
+        // A ring of 2 x 16 - 1 positions.
+        assert_eq!(kv.sliding_attention.bytes, 2 * 32 * 4 * 31);
+        assert_eq!(kv.conv.bytes, 64 * 3 * 4 * 7);
+        assert_eq!(
+            kv.linear_attention.bytes,
+            2 * 2 * 8 * 8 * 4 + 4 * 64 * 4 * 4
+        );
+        // Below the window, the ring holds the context.
+        assert_eq!(kv_cache(&text, 10).sliding_attention.bytes, 2 * 32 * 4 * 10);
+    }
+
+    /// The cases of `fixtures/memory/estimates.json`, which the TypeScript
+    /// port checks too (`WEBSLM_UPDATE_FIXTURES=1` rewrites the expected
+    /// values).
+    #[test]
+    fn shared_fixture() {
+        const PATH: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/memory/estimates.json"
+        );
+        let mut doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../../fixtures/memory/estimates.json")).unwrap();
+        let update = std::env::var("WEBSLM_UPDATE_FIXTURES").is_ok_and(|v| v == "1");
+        let mut checked = 0;
+        for model in doc["models"].as_array_mut().unwrap() {
+            let name = model["name"].as_str().unwrap().to_owned();
+            let config = ModelConfig::from_json(&model["config"].to_string()).unwrap();
+            let shapes: Vec<(String, Vec<usize>)> =
+                serde_json::from_value(model["tensors"].clone()).unwrap();
+            for case in model["cases"].as_array_mut().unwrap() {
+                let options = LoadOptions {
+                    weight_format: case["quant"].as_str().unwrap().parse().unwrap(),
+                    context_length: case["contextLength"].as_u64().map(|n| n as usize),
+                    ..LoadOptions::default()
+                };
+                let e = estimate_from_shapes(
+                    &config,
+                    shapes.iter().map(|(n, s)| (n.as_str(), s.as_slice())),
+                    &options,
+                )
+                .unwrap();
+                let actual = serde_json::json!({
+                    "weights": e.weights,
+                    "kvCache": e.kv_cache,
+                    "kvPerToken": e.kv_per_token,
+                    "activations": e.activations,
+                    "largestBuffer": e.largest_buffer,
+                    "contextLength": e.context_length,
+                    "decodeBytes": e.decode_bytes,
+                });
+                if update {
+                    case["expected"] = actual;
+                } else {
+                    assert_eq!(case["expected"], actual, "{name} {case}");
+                }
+                checked += 1;
+            }
+        }
+        if update {
+            let text = serde_json::to_string_pretty(&doc).unwrap();
+            std::fs::write(PATH, text + "\n").unwrap();
+        }
+        assert!(checked >= 15);
     }
 
     /// A GPU with a tiny budget refuses the model before uploading it

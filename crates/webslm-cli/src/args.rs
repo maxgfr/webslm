@@ -42,6 +42,44 @@ pub enum Command {
     Serve(ServeArgs),
     /// Measure prefill and decode speed on a fixed prompt (JSON output).
     Bench(BenchArgs),
+    /// Whether a model fits this machine: memory per weight format on the
+    /// CPU and the GPU, decode speed from the measured memory bandwidth,
+    /// and what `--quant auto` and `--device auto` pick. Reads only
+    /// config.json and the safetensors headers.
+    Fit(FitArgs),
+}
+
+/// Weight format, or `auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quant {
+    /// Q8_0, or the 4-bit format when Q8_0 does not fit in memory (see
+    /// `webslm fit`).
+    #[default]
+    Auto,
+    /// This format.
+    Format(WeightFormat),
+}
+
+impl std::str::FromStr for Quant {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        s.parse()
+            .map(Self::Format)
+            .map_err(|e: webslm_core::Error| format!("{e}, or auto"))
+    }
+}
+
+impl std::fmt::Display for Quant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Format(format) => format.fmt(f),
+        }
+    }
 }
 
 /// Where a model runs.
@@ -83,11 +121,12 @@ pub struct SearchArgs {
 pub struct PullArgs {
     /// Repository, `org/name` or `org/name@revision`.
     pub repo: String,
-    /// Weight format the model will run in: used for the memory estimate
-    /// and, when given, converted and cached now so that the first run
-    /// loads without converting.
-    #[arg(long, value_parser = parse_format)]
-    pub quant: Option<WeightFormat>,
+    /// Weight format the model will run in (or auto: q8, or q4 when q8
+    /// does not fit in memory): used for the memory estimate and, when
+    /// given, converted and cached now so that the first run loads
+    /// without converting.
+    #[arg(long, value_parser = parse_quant)]
+    pub quant: Option<Quant>,
 }
 
 /// `webslm rm`.
@@ -165,9 +204,10 @@ pub struct GenerationArgs {
     /// prompt) instead of stopping.
     #[arg(long)]
     pub context_shift: bool,
-    /// Weight format: q8, q4, f32, f16 or bf16.
-    #[arg(long, alias = "format", default_value = "q8", value_parser = parse_format)]
-    pub quant: WeightFormat,
+    /// Weight format: auto (q8, or q4 when q8 does not fit in memory), q8,
+    /// q4, f32, f16 or bf16.
+    #[arg(long, alias = "format", default_value = "auto", value_parser = parse_quant)]
+    pub quant: Quant,
     /// Activations against quantized weights: quantized (fast, integer dot
     /// products on the CPU) or f32 (weights dequantized in f32: the
     /// precision of f32 weights for checkpoints holding exact Q8_0 values).
@@ -264,9 +304,10 @@ pub struct ServeArgs {
     /// Require `Authorization: Bearer <KEY>` on /v1 routes.
     #[arg(long, env = "WEBSLM_API_KEY", hide_env_values = true)]
     pub api_key: Option<String>,
-    /// Weight format: q8, q4, f32, f16 or bf16.
-    #[arg(long, default_value = "q8", value_parser = parse_format)]
-    pub quant: WeightFormat,
+    /// Weight format: auto (q8, or q4 when q8 does not fit in memory,
+    /// decided per model), q8, q4, f32, f16 or bf16.
+    #[arg(long, default_value = "auto", value_parser = parse_quant)]
+    pub quant: Quant,
     /// Activations against quantized weights: quantized or f32.
     #[arg(long, default_value = "quantized", value_parser = parse_activations)]
     pub activations: Activations,
@@ -304,9 +345,9 @@ pub struct ServeArgs {
 pub struct BenchArgs {
     /// Repository (`org/name[@revision]`) or local directory.
     pub repo: String,
-    /// Weight format: q8, q4, f32, f16 or bf16.
-    #[arg(long, default_value = "q8", value_parser = parse_format)]
-    pub quant: WeightFormat,
+    /// Weight format: q8, q4, f32, f16, bf16 or auto.
+    #[arg(long, default_value = "q8", value_parser = parse_quant)]
+    pub quant: Quant,
     /// Activations against quantized weights: quantized or f32.
     #[arg(long, default_value = "quantized", value_parser = parse_activations)]
     pub activations: Activations,
@@ -326,6 +367,29 @@ pub struct BenchArgs {
     /// directory name).
     #[arg(long)]
     pub label: Option<String>,
+}
+
+/// `webslm fit`.
+#[derive(Debug, Args)]
+pub struct FitArgs {
+    /// Repository (`org/name[@revision]`) or local directory. Nothing is
+    /// downloaded: only config.json and the safetensors headers are read.
+    pub repo: String,
+    /// Context length the KV cache is sized for (default: 4096, capped by
+    /// the model).
+    #[arg(long, alias = "ctx", value_name = "N")]
+    pub context: Option<usize>,
+    /// Skip the memory bandwidth measurement (about a second), and with it
+    /// the decode speed estimates.
+    #[arg(long)]
+    pub no_measure: bool,
+    /// Print JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn parse_quant(s: &str) -> Result<Quant, String> {
+    s.parse()
 }
 
 fn parse_format(s: &str) -> Result<WeightFormat, String> {
@@ -418,7 +482,7 @@ mod tests {
             panic!("not run")
         };
         assert_eq!(run.repo, "Qwen/Qwen3-0.6B");
-        assert_eq!(run.generation.quant, WeightFormat::Q4);
+        assert_eq!(run.generation.quant, Quant::Format(WeightFormat::Q4));
         assert_eq!(run.generation.max_tokens, 8);
         assert_eq!(run.generation.temperature, Some(0.7));
         let kwargs = run.generation.template_kwargs();
@@ -456,7 +520,7 @@ mod tests {
         let Command::Bench(bench) = cli.command else {
             panic!("not bench")
         };
-        assert_eq!(bench.quant, WeightFormat::Q4);
+        assert_eq!(bench.quant, Quant::Format(WeightFormat::Q4));
         assert_eq!((bench.prompt_tokens, bench.tokens, bench.runs), (32, 8, 3));
         assert_eq!(bench.device, Device::Cpu);
 
@@ -470,6 +534,52 @@ mod tests {
             panic!("not pull")
         };
         assert_eq!(pull.quant, None);
+
+        let cli = Cli::try_parse_from(argv(&["webslm", "pull", "a/b", "--quant", "auto"])).unwrap();
+        let Command::Pull(pull) = cli.command else {
+            panic!("not pull")
+        };
+        assert_eq!(pull.quant, Some(Quant::Auto));
+    }
+
+    #[test]
+    fn quant_defaults_to_auto_except_for_bench() {
+        let Command::Run(run) = Cli::try_parse_from(argv(&["webslm", "run", "a/b", "hi"]))
+            .unwrap()
+            .command
+        else {
+            panic!("not run")
+        };
+        assert_eq!(run.generation.quant, Quant::Auto);
+        let Command::Bench(bench) = Cli::try_parse_from(argv(&["webslm", "bench", "a/b"]))
+            .unwrap()
+            .command
+        else {
+            panic!("not bench")
+        };
+        assert_eq!(bench.quant, Quant::Format(WeightFormat::Q8_0));
+        assert_eq!("AUTO".parse::<Quant>(), Ok(Quant::Auto));
+        assert_eq!(Quant::Format(WeightFormat::Q4).to_string(), "q4_0_16");
+        assert!("q3".parse::<Quant>().unwrap_err().contains("or auto"));
+
+        let Command::Fit(fit) = Cli::try_parse_from(argv(&[
+            "webslm",
+            "fit",
+            "a/b",
+            "--context",
+            "8192",
+            "--json",
+        ]))
+        .unwrap()
+        .command
+        else {
+            panic!("not fit")
+        };
+        assert_eq!(
+            (fit.repo.as_str(), fit.context, fit.json),
+            ("a/b", Some(8192), true)
+        );
+        assert!(!fit.no_measure);
     }
 
     #[test]
@@ -523,7 +633,7 @@ mod tests {
             panic!("not run")
         };
         assert!(run.raw);
-        assert_eq!(run.generation.quant, WeightFormat::F32);
+        assert_eq!(run.generation.quant, Quant::Format(WeightFormat::F32));
         // Untouched otherwise.
         assert_eq!(
             legacy_to_run(argv(&["webslm", "ls"])),

@@ -18,7 +18,8 @@ use webslm_hub::{Cache, HubClient, PullEvent, QuantizedOutcome, QuantizedWeights
 use webslm_models::{Activations, AdapterOptions, LanguageModel, LoadOptions, ModelError};
 
 use crate::CliResult;
-pub use crate::args::Device;
+pub use crate::args::{Device, Quant};
+use crate::fit::{Target, auto_gpu_refusal, load_plan};
 
 /// Where a model's files are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,24 +33,45 @@ pub struct Located {
     pub snapshot: Option<Snapshot>,
 }
 
+/// Where the converted weights of a Hub snapshot are cached, one
+/// directory per format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuantizedRoot {
+    /// `<snapshot>/quantized`.
+    pub dir: PathBuf,
+    /// `repo@sha`.
+    pub key: String,
+}
+
+impl QuantizedRoot {
+    /// The cache directory and key of `format`.
+    pub fn for_format(&self, format: WeightFormat) -> (PathBuf, String) {
+        (
+            self.dir.join(format.as_str()),
+            format!("{} {}", self.key, format.as_str()),
+        )
+    }
+}
+
 impl Located {
-    /// The converted-weight cache of a Hub snapshot in `format`: its
-    /// directory and key. `None` for local checkpoints (their directory is
-    /// left alone) and when `WEBSLM_QUANT_CACHE=0`.
-    pub fn quantized_dir(&self, format: WeightFormat) -> Option<(PathBuf, String)> {
+    /// The converted-weight cache of a Hub snapshot. `None` for local
+    /// checkpoints (their directory is left alone) and when
+    /// `WEBSLM_QUANT_CACHE=0`.
+    pub fn quantized_root(&self) -> Option<QuantizedRoot> {
         let snapshot = self.snapshot.as_ref()?;
         if std::env::var("WEBSLM_QUANT_CACHE").is_ok_and(|v| v.trim() == "0") {
             return None;
         }
-        Some((
-            snapshot.dir.join("quantized").join(format.as_str()),
-            format!(
-                "{}@{} {}",
-                snapshot.manifest.repo,
-                snapshot.manifest.sha,
-                format.as_str()
-            ),
-        ))
+        Some(QuantizedRoot {
+            dir: snapshot.dir.join("quantized"),
+            key: format!("{}@{}", snapshot.manifest.repo, snapshot.manifest.sha),
+        })
+    }
+
+    /// The converted-weight cache of a Hub snapshot in `format`: its
+    /// directory and key (see [`Located::quantized_root`]).
+    pub fn quantized_dir(&self, format: WeightFormat) -> Option<(PathBuf, String)> {
+        self.quantized_root().map(|root| root.for_format(format))
     }
 }
 
@@ -250,8 +272,8 @@ macro_rules! with_engine {
 pub struct LoadRequest {
     /// Checkpoint directory.
     pub dir: PathBuf,
-    /// Weight format.
-    pub format: WeightFormat,
+    /// Weight format, or `auto` (Q8_0 unless it does not fit in memory).
+    pub format: Quant,
     /// Activations against quantized weights.
     pub activations: Activations,
     /// Context length (`None`: the model's default).
@@ -260,9 +282,9 @@ pub struct LoadRequest {
     pub adapter: Option<AdapterSpec>,
     /// Device to run on.
     pub device: Device,
-    /// Directory of the converted-weight cache (Hub snapshots only; `None`
-    /// converts every time).
-    pub quantized_dir: Option<(PathBuf, String)>,
+    /// The converted-weight cache (Hub snapshots only; `None` converts
+    /// every time).
+    pub quantized_dir: Option<QuantizedRoot>,
 }
 
 /// A model loaded by [`load`].
@@ -271,8 +293,10 @@ pub struct Loaded {
     /// The device it runs on, e.g. `"cpu (neon-dotprod, 10 threads)"` or
     /// `"gpu (Apple M5, Metal)"`.
     pub device: String,
-    /// Why `--device auto` (or `gpu`) picked another device, if it did.
+    /// Why `auto` picked another device or format, if it did.
     pub note: Option<String>,
+    /// The weight format it was loaded in.
+    pub format: WeightFormat,
     /// What the converted-weight cache did.
     pub quantized: Option<QuantizedOutcome>,
 }
@@ -340,8 +364,9 @@ fn largest_tensor_bytes(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Where `--device auto` runs a model of `parameters` parameters: `Ok`
-/// with the GPU, or `Err` with the reason for the CPU.
+/// Where `--device auto` may run a model of `parameters` parameters: `Ok`
+/// with the GPU (the memory estimate decides next), or `Err` with the
+/// reason for the CPU.
 fn auto_gpu(parameters: u64) -> Result<GpuBackend, String> {
     if parameters <= AUTO_GPU_MIN_PARAMETERS {
         return Err(format!(
@@ -351,15 +376,10 @@ fn auto_gpu(parameters: u64) -> Result<GpuBackend, String> {
         ));
     }
     let gpu = open_gpu().map_err(|e| format!("auto: no GPU ({e})"))?;
-    if gpu.adapter_info().device_type == webslm_gpu::wgpu::DeviceType::Cpu {
-        // A software rasterizer (llvmpipe, lavapipe) is slower than the
-        // CPU backend.
-        return Err(format!(
-            "auto: the only GPU adapter is a software one ({})",
-            gpu.adapter_info().name
-        ));
+    match auto_gpu_refusal(parameters, &gpu) {
+        Some(reason) => Err(reason),
+        None => Ok(gpu),
     }
-    Ok(gpu)
 }
 
 /// Whether a failed GPU load should be retried on the CPU under `auto`.
@@ -383,8 +403,10 @@ fn is_gpu_failure(error: &ModelError) -> bool {
 }
 
 /// Loads a checkpoint on the device `request` asks for (see
-/// [`Device`]), merging the adapter when given and reading or writing the
-/// converted-weight cache. Prints the memory estimate on stderr first.
+/// [`Device`]), in the format it asks for (see [`Quant`]), merging the
+/// adapter when given and reading or writing the converted-weight cache.
+/// `auto` picks from the memory estimate of each option against the
+/// machine (see [`crate::fit`]). Prints the estimate on stderr first.
 pub fn load(request: &LoadRequest) -> CliResult<Loaded> {
     let adapter = match &request.adapter {
         Some(spec) => {
@@ -394,32 +416,8 @@ pub fn load(request: &LoadRequest) -> CliResult<Loaded> {
         }
         None => None,
     };
-    let cache = request
-        .quantized_dir
-        .as_ref()
-        .map(|(dir, key)| Rc::new(QuantizedWeights::open(dir, key)));
-    let options = LoadOptions {
-        weight_format: request.format,
-        activations: request.activations,
-        context_length: request.context_length,
-        adapter,
-        weight_cache: cache.clone().map(|c| c as Rc<dyn WeightCache>),
-        ..LoadOptions::default()
-    };
-    let source = || LocalDirSource::new(&request.dir);
-    if let Ok(estimate) =
-        pollster::block_on(webslm_models::memory::estimate_source(source(), &options))
-    {
-        let transient = largest_tensor_bytes(&request.dir);
-        eprintln!(
-            "memory (est.): {}; peak RAM about {} with the largest tensor being converted",
-            estimate.describe(),
-            format_bytes(estimate.total() + transient)
-        );
-    }
-
     let mut note = None;
-    let gpu = match request.device {
+    let mut gpu = match request.device {
         Device::Cpu => None,
         Device::Gpu => Some(open_gpu().map_err(|e| format!("--device gpu: {e}"))?),
         Device::Auto => match auto_gpu(checkpoint_parameters(&request.dir)?) {
@@ -430,6 +428,47 @@ pub fn load(request: &LoadRequest) -> CliResult<Loaded> {
             }
         },
     };
+    let plan = load_plan(
+        &request.dir,
+        request.format,
+        request.context_length,
+        request.device,
+        gpu.as_ref(),
+    );
+    let format = match (&plan, request.format) {
+        (Some(plan), _) => plan.format,
+        (None, Quant::Format(format)) => format,
+        (None, Quant::Auto) => WeightFormat::Q8_0,
+    };
+    if let Some(plan) = &plan {
+        if plan.target == Target::Cpu && gpu.is_some() {
+            // `auto`: the GPU cannot hold the model, the CPU can.
+            gpu = None;
+        }
+        if plan.note.is_some() {
+            note = plan.note.clone();
+        }
+        let transient = largest_tensor_bytes(&request.dir);
+        eprintln!(
+            "memory (est.): {}; peak RAM about {} with the largest tensor being converted",
+            plan.estimate.describe(),
+            format_bytes(plan.estimate.total() + transient)
+        );
+    }
+    let cache = request
+        .quantized_dir
+        .as_ref()
+        .map(|root| root.for_format(format))
+        .map(|(dir, key)| Rc::new(QuantizedWeights::open(&dir, &key)));
+    let options = LoadOptions {
+        weight_format: format,
+        activations: request.activations,
+        context_length: request.context_length,
+        adapter,
+        weight_cache: cache.clone().map(|c| c as Rc<dyn WeightCache>),
+        ..LoadOptions::default()
+    };
+    let source = || LocalDirSource::new(&request.dir);
     let load_cpu = || -> CliResult<Engine> {
         Ok(Engine::Cpu(pollster::block_on(LanguageModel::load(
             source(),
@@ -469,6 +508,7 @@ pub fn load(request: &LoadRequest) -> CliResult<Loaded> {
         engine,
         device,
         note,
+        format,
         quantized,
     })
 }

@@ -99,7 +99,7 @@ chat.reset();
 await llm.unload();
 ```
 
-`load(model?, options?)` takes what `loadModel` takes: a repository id (default `DEFAULT_MODEL`) or a [source](#sources), and options that are all optional: `device` (`"auto"` (default), `"webgpu"` or `"cpu"`; `"webgpu"` falls back to the CPU when no GPU device can be created, and `"auto"` also when the model does not fit in GPU memory or the device fails while loading; `ModelInfo.deviceNote` says why), `quant` (default `"q8"`; `"q4"`, 4-bit blocks of 16 values, is smaller and less accurate, `"f32"` unquantized), `revision`, `token` (gated or private repositories), `contextLength`, `onProgress`, `signal`, `worker` (default `true`), `cacheDir` (Node), `deterministic` (CPU only), and the advanced `wasmFlavour` and `threads` (see [CPU builds](#cpu-builds-and-deterministic-mode)).
+`load(model?, options?)` takes what `loadModel` takes: a repository id (default `DEFAULT_MODEL`) or a [source](#sources), and options that are all optional: `device` (`"auto"` (default), `"webgpu"` or `"cpu"`; `"webgpu"` falls back to the CPU when no GPU device can be created, and `"auto"` also when the model does not fit in GPU memory or the device fails while loading; `ModelInfo.deviceNote` says why), `quant` (default `"q8"`; `"q4"`, 4-bit blocks of 16 values, is smaller and less accurate, `"f32"` unquantized, `"auto"` picks `"q8"` unless the model does not fit this environment's memory, then `"q4"`, see [`fitModel`](#hub-helpers-and-cache); `ModelInfo.quantNote` says why), `revision`, `token` (gated or private repositories), `contextLength`, `onProgress`, `signal`, `worker` (default `true`), `cacheDir` (Node), `deterministic` (CPU only), and the advanced `wasmFlavour` and `threads` (see [CPU builds](#cpu-builds-and-deterministic-mode)).
 
 Each chat keeps its own cache in the engine, so a turn only processes the new message; `chat.dispose()` frees it. Calls on one model, and turns of one chat, run one after the other. `llm.model` is the underlying `Model`, for the advanced API.
 
@@ -307,15 +307,24 @@ Attention caches rewind for free. Models with recurrent layers (LFM2 and LFM3 sh
 ## Hub helpers and cache
 
 ```ts
-import { searchModels, checkModel, listCachedModels, deleteCachedModel, cacheUsage } from "webslm";
+import { searchModels, checkModel, fitModel, listCachedModels, deleteCachedModel, cacheUsage } from "webslm";
 
 const results = await searchModels("qwen", { maxParams: 2e9, limit: 20 });
 // [{ repo, supported, reason?, gated, params, sizeBytes, modelType, estimatedMemoryBytes }]
 const check = await checkModel("Qwen/Qwen3-0.6B"); // config, tokenizer, template, safetensors headers by Range
+check.memory?.q8; // { weights, kvCache, activations, total, largestBuffer, kvLayers, ... } at the context length
+
+const fit = await fitModel("LiquidAI/LFM3-1.7B", { contextLength: 8192 });
+fit.level; // "fits" | "tight" | "too-big" | "unknown"
+fit.recommended; // { quant: "q8", device: "webgpu", level: "fits", maxContextLength: 65536 }
+fit.devices; // per device: usable memory, fit and longest context per quant
+fit.storage; // { neededBytes, availableBytes, fits }
 await listCachedModels();
 await deleteCachedModel("Qwen/Qwen3-0.6B");
 await cacheUsage(); // { usedBytes, originUsageBytes, quotaBytes, persisted }
 ```
+
+`fitModel` estimates the memory of each weight format from `config.json` and the safetensors headers (no weights are downloaded): the weights in their load format, the KV cache layer by layer at `contextLength` (full attention grows with the context, sliding-window layers keep a ring of `2 × window - 1` positions, convolution and Gated DeltaNet layers a fixed state) and the activations of a prefill, the same numbers as the Rust engine's estimate (`estimateModelMemory` gives them for any config and tensor shapes). It compares them with what the environment reports: `navigator.deviceMemory` less a reserve for the browser and the OS, the 4 GiB a WebAssembly memory can address (the CPU engine), the largest buffer of the WebGPU adapter, and `navigator.storage.estimate()` for the download (`getBrowserResources()` reads them, `fitParams(params, resources)` gives a quick verdict from a parameter count, as search results carry no config). A model fits below 80% of the usable memory and is tight up to 100%. Browsers round `deviceMemory` down and cap it (8 GiB in Chromium), and do not report GPU memory, so the verdict is conservative.
 
 ## Node, Bun and Deno
 

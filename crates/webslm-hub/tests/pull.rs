@@ -64,6 +64,7 @@ fn serve(listener: TcpListener, files: Arc<Files>, log: Arc<Mutex<Log>>) {
         }
         let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
         let mut range = None;
+        let mut range_end = None;
         loop {
             let mut header = String::new();
             if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
@@ -74,7 +75,9 @@ fn serve(listener: TcpListener, files: Arc<Files>, log: Arc<Mutex<Log>>) {
                 log.lock().unwrap().saw_authorization = true;
             }
             if let Some(value) = lower.strip_prefix("range: bytes=") {
-                range = value.trim().trim_end_matches('-').parse::<usize>().ok();
+                let (from, end) = value.trim().split_once('-').unwrap_or((value.trim(), ""));
+                range = from.parse::<usize>().ok();
+                range_end = end.parse::<usize>().ok();
             }
         }
         log.lock()
@@ -137,6 +140,16 @@ fn serve(listener: TcpListener, files: Arc<Files>, log: Arc<Mutex<Log>>) {
                 body[0] ^= 0xff;
             }
             let from = range.unwrap_or(0);
+            if let Some(end) = range_end {
+                // A bounded range (a header read), served as asked.
+                respond(
+                    &mut stream,
+                    "206 Partial Content",
+                    &[("content-length", (end + 1 - from).to_string())],
+                    &body[from..=end],
+                );
+                continue;
+            }
             let first_full_request = {
                 let mut log = log.lock().unwrap();
                 let first = !log.dropped_once && from == 0;
@@ -331,4 +344,34 @@ fn corrupted_downloads_are_rejected() {
             .exists()
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn reads_byte_ranges() {
+    let hub = mock_hub(false);
+    let client = HubClient::new(&hub.url, None);
+    let weights: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    // Through the CDN redirect, which honours ranges.
+    let bytes = client
+        .read_range("Org/Model", SHA, "model.safetensors", 1000, 1008)
+        .unwrap();
+    assert_eq!(bytes, weights[1000..1008]);
+    // A server that ignores the range sends the whole file.
+    let bytes = client
+        .read_range("Org/Model", SHA, "config.json", 2, 7)
+        .unwrap();
+    assert_eq!(bytes, br#"{"model_type": "llama"}"#[2..7]);
+    assert!(
+        client
+            .read_range("Org/Model", SHA, "config.json", 5, 5)
+            .is_err()
+    );
+    assert!(
+        hub.log
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|(p, r)| p == "/cdn/weights" && r.as_deref() == Some("1000"))
+    );
 }

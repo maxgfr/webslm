@@ -1,0 +1,334 @@
+/**
+ * Memory a model needs, estimated from its `config.json` and safetensors
+ * headers before downloading it: a port of the Rust estimate
+ * (`crates/webslm-models/src/memory.rs`). Weights in the load format, the
+ * KV cache layer by layer (full attention grows with the context,
+ * sliding-window layers keep a ring of `2 × window - 1` positions,
+ * convolution and linear-attention layers a fixed state) and the
+ * activations of a 512-token prefill. Both implementations are checked
+ * against the same cases (`fixtures/memory/estimates.json`).
+ */
+
+import { WebslmError } from "./errors.js";
+import type { HeaderTensors } from "./hub.js";
+import type { Quant } from "./types.js";
+
+/** Formats an estimate can be made for. */
+export type EstimateFormat = Quant | "f16" | "bf16";
+
+/** Layers of one kind and the cache they hold. */
+export interface KvLayers {
+  readonly layers: number;
+  readonly bytes: number;
+}
+
+/** Memory a model needs in one weight format, in bytes. */
+export interface MemoryEstimate {
+  readonly quant: EstimateFormat;
+  /** Weights in their stored formats. */
+  readonly weights: number;
+  /** KV caches and recurrent states of one sequence at `contextLength`. */
+  readonly kvCache: number;
+  /** What one more position adds to the KV cache. */
+  readonly kvPerToken: number;
+  /** Activations of a prefill batch. */
+  readonly activations: number;
+  /** The largest single buffer (WebGPU binds each buffer whole). */
+  readonly largestBuffer: number;
+  /** Positions the estimate assumes. */
+  readonly contextLength: number;
+  /**
+   * Bytes read per decoded token, on average over a context filled from
+   * empty: decoding is bound by memory bandwidth.
+   */
+  readonly decodeBytes: number;
+  /** Weights, caches and activations. */
+  readonly total: number;
+  /** The KV cache by kind of layer. */
+  readonly kvLayers: {
+    readonly fullAttention: KvLayers;
+    readonly slidingAttention: KvLayers;
+    readonly conv: KvLayers;
+    readonly linearAttention: KvLayers;
+  };
+}
+
+export interface EstimateOptions {
+  /** Weight format (default `"q8"`). */
+  readonly quant?: EstimateFormat;
+  /** Positions of one sequence (default: min(4096, the model's maximum)). */
+  readonly contextLength?: number;
+}
+
+/** Rows of the prefill batch the activation estimate assumes. */
+const PREFILL_ROWS = 512;
+/** Context length when none is given, capped by the model. */
+const DEFAULT_CONTEXT = 4096;
+
+type Json = Record<string, unknown>;
+
+function isObject(value: unknown): value is Json {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** First present, non-null value among `keys`. */
+function lookup(map: Json, keys: readonly string[]): [string, unknown] | undefined {
+  for (const key of keys) {
+    const value = map[key];
+    if (value !== undefined && value !== null) return [key, value];
+  }
+  return undefined;
+}
+
+function configError(field: string, reason: string): WebslmError {
+  return new WebslmError("INVALID_CHECKPOINT", `invalid model config field \`${field}\`: ${reason}`);
+}
+
+function optInt(map: Json, keys: readonly string[]): number | undefined {
+  const found = lookup(map, keys);
+  if (found === undefined) return undefined;
+  const [key, value] = found;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw configError(key, `expected a non-negative integer, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+function reqInt(map: Json, keys: readonly string[]): number {
+  const value = optInt(map, keys);
+  if (value === undefined) throw configError(keys[0] ?? "?", "missing");
+  return value;
+}
+
+function optBool(map: Json, keys: readonly string[]): boolean | undefined {
+  const found = lookup(map, keys);
+  if (found === undefined) return undefined;
+  const [key, value] = found;
+  if (typeof value !== "boolean") throw configError(key, `expected a boolean, got ${JSON.stringify(value)}`);
+  return value;
+}
+
+export type LayerType = "full" | "sliding" | "conv" | "linear";
+
+/** The text decoder hyperparameters the estimate reads (see `TextConfig` in Rust). */
+export interface TextConfig {
+  readonly hiddenSize: number;
+  readonly numKeyValueHeads: number;
+  readonly headDim: number;
+  readonly intermediateSize: number | undefined;
+  readonly vocabSize: number | undefined;
+  readonly maxPositionEmbeddings: number | undefined;
+  readonly tieWordEmbeddings: boolean | undefined;
+  readonly layerTypes: readonly LayerType[];
+  readonly convKernel: number | undefined;
+  readonly slidingWindow: number | undefined;
+  readonly linearKeyHeadDim: number | undefined;
+  readonly linearNumKeyHeads: number | undefined;
+}
+
+function parseLayerType(name: string): LayerType {
+  switch (name) {
+    case "sliding_attention":
+      return "sliding";
+    case "conv":
+    case "short_conv":
+      return "conv";
+    case "linear_attention":
+      return "linear";
+    default:
+      // Full attention, and unknown types (counted like full attention).
+      return "full";
+  }
+}
+
+/** Multimodal configs nest the decoder under `text_config`. */
+export function textConfig(config: unknown): TextConfig {
+  if (!isObject(config)) throw new WebslmError("INVALID_CHECKPOINT", "config.json is not an object");
+  const map: Json = isObject(config.text_config) ? { ...config, ...config.text_config } : config;
+  const layers = reqInt(map, ["num_hidden_layers", "n_layer", "num_layers"]);
+  const heads = reqInt(map, ["num_attention_heads", "num_heads", "n_head"]);
+  const kvHeads = optInt(map, ["num_key_value_heads", "n_kv_heads"]) ?? heads;
+  const hidden = reqInt(map, ["hidden_size", "n_embd", "d_model"]);
+
+  let layerTypes: LayerType[];
+  const listed = lookup(map, ["layer_types"]);
+  if (listed !== undefined) {
+    const [, value] = listed;
+    if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) {
+      throw configError("layer_types", "expected a list of strings");
+    }
+    if (value.length !== layers) {
+      throw configError("layer_types", `${value.length} entries for ${layers} layers`);
+    }
+    layerTypes = value.map(parseLayerType);
+  } else {
+    const idxs = lookup(map, ["full_attn_idxs"]);
+    if (idxs !== undefined && Array.isArray(idxs[1])) {
+      // Early LFM2 configs list their attention layers instead.
+      const attention = new Set(idxs[1].filter((i): i is number => typeof i === "number"));
+      layerTypes = Array.from({ length: layers }, (_, i) => (attention.has(i) ? "full" : "conv"));
+    } else {
+      layerTypes = Array.from({ length: layers }, () => "full");
+    }
+  }
+  const slidingWindow =
+    optBool(map, ["use_sliding_window"]) === false ? undefined : optInt(map, ["sliding_window"]);
+  const headDim = optInt(map, ["head_dim"]) ?? Math.floor(hidden / Math.max(heads, 1));
+  return {
+    hiddenSize: hidden,
+    numKeyValueHeads: kvHeads,
+    headDim,
+    intermediateSize: optInt(map, ["intermediate_size", "block_ff_dim"]),
+    vocabSize: optInt(map, ["vocab_size"]),
+    maxPositionEmbeddings: optInt(map, ["max_position_embeddings"]),
+    tieWordEmbeddings: optBool(map, ["tie_word_embeddings", "tie_embedding"]),
+    layerTypes,
+    convKernel: optInt(map, ["conv_L_cache", "conv_l_cache", "conv_kernel_size"]),
+    slidingWindow,
+    linearKeyHeadDim: optInt(map, ["linear_key_head_dim"]),
+    linearNumKeyHeads: optInt(map, ["linear_num_key_heads"]),
+  };
+}
+
+/** Values per block and bytes per block of a weight format. */
+function blockOf(format: EstimateFormat): [number, number] {
+  switch (format) {
+    case "f32":
+      return [1, 4];
+    case "f16":
+    case "bf16":
+      return [1, 2];
+    case "q8":
+      // Q8_0: 34 bytes per 32 values.
+      return [32, 34];
+    case "q4":
+      // Q4_0_16 (what "q4" loads): 10 bytes per 16 values.
+      return [16, 10];
+  }
+}
+
+/** Bytes of a `[rows, cols]` matrix stored in `format` (block formats need whole blocks per row, else f32). */
+export function matrixBytes(rows: number, cols: number, format: EstimateFormat): number {
+  const values = rows * cols;
+  const [block, bytes] = blockOf(format);
+  if (cols % block !== 0) return values * 4;
+  return Math.floor(values / block) * bytes;
+}
+
+/** Tensors of parts of the checkpoint the text model does not load (vision tower, projector). */
+function isSkipped(name: string): boolean {
+  return ["vision", "visual", "multi_modal_projector", "mtp."].some((part) => name.includes(part));
+}
+
+const QUANT_NAMES: readonly EstimateFormat[] = ["q8", "q4", "f32", "f16", "bf16"];
+
+/**
+ * Estimates the memory of loading a checkpoint, from its `config.json`
+ * and the tensor shapes of its safetensors headers (no weights are read).
+ * Gives the numbers of the Rust engine's own estimate.
+ *
+ * @throws WebslmError `INVALID_CHECKPOINT` when the config is malformed.
+ */
+export function estimateModelMemory(
+  config: unknown,
+  tensors: HeaderTensors | Iterable<readonly [string, readonly number[]]>,
+  options: EstimateOptions = {},
+): MemoryEstimate {
+  const quant = options.quant ?? "q8";
+  if (!QUANT_NAMES.includes(quant)) {
+    throw new WebslmError("INVALID_ARGUMENT", `quant must be one of ${QUANT_NAMES.join(", ")}`);
+  }
+  const text = textConfig(config);
+  const embedding: EstimateFormat = quant === "q4" ? "q8" : quant;
+  const tied = text.tieWordEmbeddings === true;
+  const entries: Iterable<readonly [string, readonly number[]]> =
+    Symbol.iterator in tensors
+      ? (tensors as Iterable<readonly [string, readonly number[]]>)
+      : Object.entries(tensors as HeaderTensors).map(([n, t]) => [n, t.shape] as const);
+
+  let weights = 0;
+  let inputEmbedding = 0;
+  let widestMatrix = 0;
+  for (const [name, shape] of entries) {
+    if (isSkipped(name) || (tied && name.startsWith("lm_head"))) continue;
+    const elements = shape.reduce((n, d) => n * d, 1);
+    const [rows, cols] = shape;
+    if (shape.length === 2 && rows !== undefined && cols !== undefined) {
+      if (name.includes("embed_tokens") || name.startsWith("lm_head")) {
+        const bytes = matrixBytes(rows, cols, embedding);
+        if (!tied && name.includes("embed_tokens")) inputEmbedding += bytes;
+        weights += bytes;
+        continue;
+      }
+      if (rows > 1 && cols >= 16 && !name.includes("norm")) {
+        widestMatrix = Math.max(widestMatrix, rows);
+        weights += matrixBytes(rows, cols, quant);
+        continue;
+      }
+    }
+    weights += elements * 4;
+  }
+
+  const context =
+    options.contextLength ?? Math.min(text.maxPositionEmbeddings ?? DEFAULT_CONTEXT, DEFAULT_CONTEXT);
+  const kvWidth = text.numKeyValueHeads * text.headDim;
+  const hidden = text.hiddenSize;
+  const fullPerToken = 2 * kvWidth * 4;
+  const kv = {
+    fullAttention: { layers: 0, bytes: 0 },
+    slidingAttention: { layers: 0, bytes: 0 },
+    conv: { layers: 0, bytes: 0 },
+    linearAttention: { layers: 0, bytes: 0 },
+  };
+  let kvPerToken = 0;
+  for (const layer of text.layerTypes) {
+    switch (layer) {
+      case "sliding": {
+        const window = text.slidingWindow ?? context;
+        kv.slidingAttention.layers += 1;
+        kv.slidingAttention.bytes += fullPerToken * Math.min(Math.max(2 * window - 1, 0), context);
+        break;
+      }
+      case "conv":
+        kv.conv.layers += 1;
+        kv.conv.bytes += hidden * 3 * 4 * (text.convKernel ?? 3);
+        break;
+      case "linear": {
+        const heads = text.linearNumKeyHeads ?? 16;
+        const dim = text.linearKeyHeadDim ?? 128;
+        kv.linearAttention.layers += 1;
+        kv.linearAttention.bytes += 2 * heads * dim * dim * 4 + 4 * hidden * 4 * 4;
+        break;
+      }
+      case "full":
+        kvPerToken += fullPerToken;
+        kv.fullAttention.layers += 1;
+        kv.fullAttention.bytes += fullPerToken * context;
+        break;
+    }
+  }
+  const kvCache =
+    kv.fullAttention.bytes + kv.slidingAttention.bytes + kv.conv.bytes + kv.linearAttention.bytes;
+  const intermediate = text.intermediateSize ?? 4 * hidden;
+  const vocab = text.vocabSize ?? 0;
+  const rows = Math.min(PREFILL_ROWS, Math.max(context, 1));
+  const activations = rows * (6 * hidden + 3 * intermediate) * 4 + vocab * 4;
+  const largestBuffer = Math.max(
+    context * kvWidth * 4,
+    rows * 2 * intermediate * 4,
+    rows * Math.max(widestMatrix, hidden) * 4,
+  );
+  const decodeBytes = weights - inputEmbedding + kvCache - Math.floor((kvPerToken * context) / 2);
+  return {
+    quant,
+    weights,
+    kvCache,
+    kvPerToken,
+    activations,
+    largestBuffer,
+    contextLength: context,
+    decodeBytes,
+    total: weights + kvCache + activations,
+    kvLayers: kv,
+  };
+}
