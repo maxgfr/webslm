@@ -206,6 +206,10 @@ jobs:
       - name: Test
         run: pnpm -r --workspace-concurrency=1 test
 
+      # The version bump semantic-release runs on main (no dependencies).
+      - name: Test the release scripts
+        run: node --test scripts/release/*.test.mjs
+
       - name: Install Chromium
         run: pnpm --filter demo exec playwright install --with-deps chromium
 

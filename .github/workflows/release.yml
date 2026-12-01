@@ -1,21 +1,33 @@
 name: Release
 
-# Pushing a `v*` tag (matching the workspace version) builds the `webslm`
-# binary for macOS and Linux, publishes them with SHA256SUMS on a GitHub
-# Release, and pushes the Docker image to ghcr.io/maxgfr/webslm.
+# For a `v*` tag (matching the workspace version): builds the `webslm`
+# binary for macOS and Linux, adds them with SHA256SUMS to the tag's GitHub
+# Release (creating it if needed), and pushes the Docker image to
+# ghcr.io/maxgfr/webslm.
+#
+# semantic-release.yml calls it with the tag it just released: a tag pushed
+# with GITHUB_TOKEN starts no workflow, so the `push` trigger only fires for a
+# tag pushed by hand, and each release runs this once.
 on:
   push:
     tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag to build, e.g. v1.2.3
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   check:
@@ -23,12 +35,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
 
       - name: Compare tag and Cargo.toml
         run: |
           version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match the workspace version ${version}"
+          if [ "v${version}" != "${TAG}" ]; then
+            echo "::error::tag ${TAG} does not match the workspace version ${version}"
             exit 1
           fi
 
@@ -56,6 +70,8 @@ jobs:
             os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
 
       # Installs the toolchain pinned in rust-toolchain.toml.
       - name: Install Rust toolchain
@@ -118,15 +134,17 @@ jobs:
           sha256sum webslm-* > SHA256SUMS
           cat SHA256SUMS
 
+      # semantic-release has already written the release and its notes: add
+      # the files to it. A tag pushed by hand gets a release here.
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes \
-              --title "webslm ${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY"
+            gh release create "$TAG" dist/* --verify-tag --generate-notes \
+              --title "webslm ${TAG}" --repo "$GITHUB_REPOSITORY"
           fi
 
   docker:
@@ -138,6 +156,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
 
       # The image reuses the static musl release binaries, so both
       # platforms build in seconds without emulation.
@@ -161,13 +181,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
+      # The version comes from TAG, not from the triggering ref: when
+      # semantic-release.yml calls this workflow, that ref is main.
       - id: meta
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+            type=semver,pattern={{version}},value=${{ env.TAG }}
+            type=raw,value=latest,enable=${{ !contains(env.TAG, '-') }}
 
       - uses: docker/build-push-action@v7
         with:
