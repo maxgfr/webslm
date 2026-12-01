@@ -605,3 +605,148 @@ fn matmul_is_bit_identical_for_any_thread_count() {
         }
     }
 }
+
+/// Packed weights, with every table and both layouts: bit-identical to the
+/// scalar table on the weights before packing, for decode and prefill, row
+/// counts that leave the last panel partial, odd activation counts (the
+/// last pair padded) and the tiles' remainders.
+#[test]
+fn packed_matmul_matches_the_plain_scalar_matmul() {
+    for format in [WeightFormat::Q4_0, WeightFormat::Q8_0] {
+        for (n, k) in [
+            (1, 32),
+            (3, 64),
+            (4, 96),
+            (5, 32),
+            (9, 160),
+            (13, 64),
+            (21, 96),
+        ] {
+            let w = random(n * k, (n * k) as u64, 0.5);
+            let host = HostWeight::from_f32(n, k, &w, format).unwrap();
+            for packing in [Packing::Rows4, Packing::Rows8] {
+                let packed = PackedWeight::pack(&host, packing).unwrap();
+                for m in [1, 2, 3, 4, 5, 7, 8, 9, 10] {
+                    let x = activations(m * k, (31 * m + k) as u64);
+                    let expected = matmul(&scalar::KERNELS, &x, m, &host);
+                    for t in tables() {
+                        let got = matmul_packed(t, Activations::Quantized, &x, m, &packed);
+                        assert_eq!(
+                            bits(&got),
+                            bits(&expected),
+                            "{} {format} {packing:?} n={n} k={k} m={m}",
+                            t.isa
+                        );
+                        // f32 activations: the same table's f32 path.
+                        let got = matmul_packed(t, Activations::F32, &x, m, &packed);
+                        let plain = matmul_with(t, Activations::F32, &x, m, &host);
+                        assert_eq!(bits(&got), bits(&plain), "{} f32 {format}", t.isa);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Packed panels at the extremes of their integer ranges: nibbles 0 and
+/// 15, bytes ±127, against 8-bit activations at ±127 and 14-bit ones at
+/// ±8191.
+#[test]
+fn packed_panels_are_exact_at_the_extremes() {
+    let (n, nb) = (11, 4);
+    let k = nb * QK;
+    let q4: Vec<BlockQ4_0> = (0..n * nb)
+        .map(|i| BlockQ4_0 {
+            d: 0x3c00,
+            qs: std::array::from_fn(|j| if (i + j) % 2 == 0 { 0x00 } else { 0xff }),
+        })
+        .collect();
+    let q8: Vec<BlockQ8_0> = (0..n * nb)
+        .map(|i| BlockQ8_0 {
+            d: 0x3c00,
+            qs: std::array::from_fn(|j| if (i + j) % 3 == 0 { -127 } else { 127 }),
+        })
+        .collect();
+    // Activations whose blocks quantize to ±127 / ±8191 everywhere.
+    let x: Vec<f32> = (0..5 * k)
+        .map(|i| if (i / 3) % 2 == 0 { 2.0 } else { -2.0 })
+        .collect();
+    for (data, what) in [
+        (WeightData::Q4_0(q4), "q4_0"),
+        (WeightData::Q8_0(q8), "q8_0"),
+    ] {
+        let host = HostWeight {
+            rows: n,
+            cols: k,
+            data,
+        };
+        for m in [1, 2, 5] {
+            let x = &x[..m * k];
+            let expected = matmul(&scalar::KERNELS, x, m, &host);
+            for packing in [Packing::Rows4, Packing::Rows8] {
+                let packed = PackedWeight::pack(&host, packing).unwrap();
+                for t in tables() {
+                    let got = matmul_packed(t, Activations::Quantized, x, m, &packed);
+                    let what = format!("{} {what} {packing:?} m={m}", t.isa);
+                    assert_eq!(bits(&got), bits(&expected), "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn packed_matmul_is_bit_identical_for_any_thread_count() {
+    let (n, k) = (1037, 256);
+    let w = random(n * k, 7, 0.5);
+    for t in tables() {
+        let Some(packing) = t.packing else { continue };
+        for format in [WeightFormat::Q4_0, WeightFormat::Q8_0] {
+            let host = HostWeight::from_f32(n, k, &w, format).unwrap();
+            let packed = PackedWeight::pack(&host, packing).unwrap();
+            for m in [1, 2, 7] {
+                let x = random(m * k, 11 + m as u64, 1.0);
+                let product = || matmul_packed(t, Activations::Quantized, &x, m, &packed);
+                let run = |threads: usize| {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .unwrap();
+                    bits(&pool.install(product))
+                };
+                let single = run(1);
+                // The crate's own pool.
+                assert_eq!(bits(&product()), single);
+                for threads in [2, 3, 8] {
+                    let what = format!("{} {format} m={m} {threads} threads", t.isa);
+                    assert_eq!(run(threads), single, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The portable `exp` stays within 2 ulp of libm's `expf` over the range
+/// models use, and handles the ends of the range and NaN.
+#[test]
+fn exp_is_within_two_ulp_of_libm() {
+    let ulps = |a: f32, b: f32| (a.to_bits() as i64 - b.to_bits() as i64).unsigned_abs();
+    let mut x = -87.0f32;
+    while x < 88.0 {
+        let (got, expected) = (exp(x), libm::expf(x));
+        assert!(
+            ulps(got, expected) <= 2,
+            "exp({x}) = {got}, libm {expected}"
+        );
+        x += 0.001_37;
+    }
+    for x in [0.0f32, -0.0, 1.0, -1.0, 1e-8, -1e-8, 0.5, 20.0, -20.0] {
+        assert!(ulps(exp(x), libm::expf(x)) <= 2, "{x}");
+    }
+    assert_eq!(exp(0.0), 1.0);
+    assert_eq!(exp(-100.0), 0.0);
+    assert_eq!(exp(f32::NEG_INFINITY), 0.0);
+    assert_eq!(exp(100.0), f32::INFINITY);
+    assert!(exp(f32::NAN).is_nan());
+}

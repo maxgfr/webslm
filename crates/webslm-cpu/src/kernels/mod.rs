@@ -70,6 +70,7 @@ use webslm_ops::Activations;
 use crate::isa::Isa;
 
 pub(crate) mod act;
+pub mod packed;
 pub mod scalar;
 
 #[cfg(target_arch = "aarch64")]
@@ -83,6 +84,10 @@ mod x86;
 mod tests;
 
 pub use act::{BlockQ8x, BlockQ8x16, BlockQ14x};
+pub use packed::{
+    BlockQ4_0x4, BlockQ4_0x8, BlockQ8_0x4, BlockQ8_0x8, BlockQ14s, PackedData, PackedOut,
+    PackedPanel, PackedWeight, Packing, Pair8, Pair14,
+};
 
 /// `out[r * m + i] = x_i · w_r` for every weight row `r` of `w` (`k` values
 /// each) and activation row `i` of `x` (`m = x.len() / k` rows).
@@ -134,6 +139,17 @@ pub struct Kernels {
     pub q4_k: QuantPanel<BlockQ4K, BlockQ8x>,
     /// Matmul against Q4_0_16 weight rows (8-bit activations, reordered).
     pub q4_0_16: QuantPanel<BlockQ4_0x16, BlockQ8x16>,
+    /// The layout this table wants `Q4_0` and `Q8_0` weights repacked into
+    /// when they are uploaded ([`PackedWeight`]), if any.
+    pub packing: Option<Packing>,
+    /// Matmul against packed `Q4_0` panels of four rows.
+    pub q4_0x4: PackedPanel<BlockQ4_0x4, Pair8>,
+    /// Matmul against packed `Q8_0` panels of four rows.
+    pub q8_0x4: PackedPanel<BlockQ8_0x4, Pair14>,
+    /// Matmul against packed `Q4_0` panels of eight rows.
+    pub q4_0x8: PackedPanel<BlockQ4_0x8, BlockQ8x>,
+    /// Matmul against packed `Q8_0` panels of eight rows.
+    pub q8_0x8: PackedPanel<BlockQ8_0x8, BlockQ14s>,
 }
 
 impl Kernels {
@@ -196,66 +212,159 @@ pub fn matmul_with(
 ) -> Vec<f32> {
     let (n, k) = (w.rows, w.cols);
     debug_assert_eq!(x.len(), m * k);
+    let mut y = vec![0f32; m * n];
     if m == 0 || n == 0 {
-        return vec![0f32; m * n];
+        return y;
     }
-    // Transposed result `[n, m]`: one weight row's outputs are contiguous,
-    // so threads own disjoint ranges of weight rows.
-    let mut yt = vec![0f32; n * m];
     match &w.data {
         WeightData::F32(values) => {
-            crate::parallel::for_each_chunk(&mut yt, m, m * k, |first, out| {
-                let rows = out.len() / m;
+            rows_by_chunk(&mut y, m, n, m * k, |first, rows, out| {
                 (kernels.f32_panel)(&values[first * k..(first + rows) * k], x, k, out);
             });
         }
-        WeightData::F16(_) | WeightData::BF16(_) => dequantized(kernels, w, x, m, &mut yt),
+        WeightData::F16(_) | WeightData::BF16(_) => {
+            dequantized(kernels, k, &|r, dst| w.dequantize_row(r, dst), x, m, &mut y);
+        }
         // Decode: dequantized in registers. Prefill reuses each weight row
         // across many activation rows, so converting it once pays more.
         WeightData::Q8_0(blocks)
             if activations == Activations::F32 && m <= IN_REGISTERS_MAX_ROWS =>
         {
             let nb = k / QK;
-            crate::parallel::for_each_chunk(&mut yt, m, m * k, |first, out| {
-                let rows = out.len() / m;
+            rows_by_chunk(&mut y, m, n, m * k, |first, rows, out| {
                 (kernels.q8_0_f32)(&blocks[first * nb..(first + rows) * nb], x, k, out);
             });
         }
-        _ if activations == Activations::F32 => dequantized(kernels, w, x, m, &mut yt),
+        _ if activations == Activations::F32 => {
+            dequantized(kernels, k, &|r, dst| w.dequantize_row(r, dst), x, m, &mut y);
+        }
         WeightData::Q8_0(blocks) => {
             let xq = quantize(kernels.quantize14, BlockQ14x::ZERO, x, m, k);
-            quantized(kernels.q8_0, blocks, &xq, 1, 1, m, k, &mut yt);
+            quantized(kernels.q8_0, blocks, &xq, 1, 1, m, k, &mut y);
         }
         WeightData::Q4_0(blocks) => {
             let xq = quantize(kernels.quantize8, BlockQ8x::ZERO, x, m, k);
-            quantized(kernels.q4_0, blocks, &xq, 1, 1, m, k, &mut yt);
+            quantized(kernels.q4_0, blocks, &xq, 1, 1, m, k, &mut y);
         }
         WeightData::Q4_1(blocks) => {
             let xq = quantize(kernels.quantize8, BlockQ8x::ZERO, x, m, k);
-            quantized(kernels.q4_1, blocks, &xq, 1, 1, m, k, &mut yt);
+            quantized(kernels.q4_1, blocks, &xq, 1, 1, m, k, &mut y);
         }
         WeightData::Q4_K(blocks) => {
             let xq = quantize(kernels.quantize8, BlockQ8x::ZERO, x, m, k);
-            quantized(kernels.q4_k, blocks, &xq, 1, QK_K / QK, m, k, &mut yt);
+            quantized(kernels.q4_k, blocks, &xq, 1, QK_K / QK, m, k, &mut y);
         }
         WeightData::Q4_0_16(blocks) => {
             let xq: Vec<BlockQ8x16> = quantize(kernels.quantize8, BlockQ8x::ZERO, x, m, k)
                 .iter()
                 .map(BlockQ8x16::from_q8x)
                 .collect();
-            quantized(kernels.q4_0_16, blocks, &xq, 2, 1, m, k, &mut yt);
-        }
-    }
-    if m == 1 {
-        return yt;
-    }
-    let mut y = vec![0f32; m * n];
-    for (j, col) in yt.chunks_exact(m).enumerate() {
-        for (i, &v) in col.iter().enumerate() {
-            y[i * n + j] = v;
+            quantized(kernels.q4_0_16, blocks, &xq, 2, 1, m, k, &mut y);
         }
     }
     y
+}
+
+/// `y = x · Wᵀ` against a packed weight ([`PackedWeight`]): the same
+/// results as [`matmul_with`] on the weight before packing, bit for bit,
+/// with the panels of `kernels` (every table has all of them).
+pub fn matmul_packed(
+    kernels: &Kernels,
+    activations: Activations,
+    x: &[f32],
+    m: usize,
+    w: &PackedWeight,
+) -> Vec<f32> {
+    let (n, k) = (w.rows, w.cols);
+    debug_assert_eq!(x.len(), m * k);
+    let mut y = vec![0f32; m * n];
+    if m == 0 || n == 0 {
+        return y;
+    }
+    if activations == Activations::F32 {
+        dequantized(kernels, k, &|r, dst| w.dequantize_row(r, dst), x, m, &mut y);
+        return y;
+    }
+    let nb = k / QK;
+    match &w.data {
+        PackedData::Q4_0x4(blocks) => {
+            let xq = quantize(kernels.quantize8, BlockQ8x::ZERO, x, m, k);
+            let xp = packed::pairs8(&xq, nb);
+            run_packed(kernels.q4_0x4, blocks, &xp, nb, 4, m, n, &mut y);
+        }
+        PackedData::Q8_0x4(blocks) => {
+            let xq = quantize(kernels.quantize14, BlockQ14x::ZERO, x, m, k);
+            let xp = packed::pairs14(&xq, nb);
+            run_packed(kernels.q8_0x4, blocks, &xp, nb, 4, m, n, &mut y);
+        }
+        PackedData::Q4_0x8(blocks) => {
+            let xq = quantize(kernels.quantize8, BlockQ8x::ZERO, x, m, k);
+            run_packed(kernels.q4_0x8, blocks, &xq, nb, 8, m, n, &mut y);
+        }
+        PackedData::Q8_0x8(blocks) => {
+            let xq = quantize(kernels.quantize14, BlockQ14x::ZERO, x, m, k);
+            let xs = packed::q14s(&xq);
+            run_packed(kernels.q8_0x8, blocks, &xs, nb, 8, m, n, &mut y);
+        }
+    }
+    y
+}
+
+/// Runs `panel` over thread chunks of panels (`rows` weight rows each),
+/// writing `y: [m, n]` in place.
+#[allow(clippy::too_many_arguments)]
+fn run_packed<W: Sync, A: Sync>(
+    panel: PackedPanel<W, A>,
+    w: &[W],
+    x: &[A],
+    nb: usize,
+    rows: usize,
+    m: usize,
+    n: usize,
+    y: &mut [f32],
+) {
+    debug_assert_eq!(y.len(), m * n);
+    let panels = w.len() / nb;
+    let ptr = crate::parallel::SendPtr::new(y.as_mut_ptr());
+    crate::parallel::for_each_range(panels, rows * m * nb * QK, |range| {
+        let row0 = range.start * rows;
+        let end = (range.end * rows).min(n);
+        // SAFETY: `y` holds `m · n` values and outlives the parallel loop;
+        // chunks own disjoint ranges of panels, so of weight rows.
+        let out = unsafe { PackedOut::new(ptr.get(), n, m, row0, end - row0) };
+        panel(&w[range.start * nb..range.end * nb], x, nb, out);
+    });
+}
+
+/// Calls `f(first, rows, out)` on thread chunks of weight rows, `out` being
+/// the chunk's outputs `[rows, m]` (one weight row's outputs contiguous),
+/// and stores them into `y: [m, n]`.
+fn rows_by_chunk(
+    y: &mut [f32],
+    m: usize,
+    n: usize,
+    work_per_row: usize,
+    f: impl Fn(usize, usize, &mut [f32]) + Sync + Send,
+) {
+    if m == 1 {
+        crate::parallel::for_each_chunk(y, 1, work_per_row, |first, out| {
+            f(first, out.len(), out);
+        });
+        return;
+    }
+    let ptr = crate::parallel::SendPtr::new(y.as_mut_ptr());
+    crate::parallel::for_each_range(n, work_per_row, |range| {
+        let rows = range.len();
+        let mut out = vec![0f32; rows * m];
+        f(range.start, rows, &mut out);
+        for (r, col) in out.chunks_exact(m).enumerate() {
+            for (i, &v) in col.iter().enumerate() {
+                // SAFETY: `y` holds `m · n` values and outlives the loop;
+                // this chunk owns weight rows `range`.
+                unsafe { *ptr.get().add(i * n + range.start + r) = v };
+            }
+        }
+    });
 }
 
 /// Largest number of activation rows for which `Q8_0` weights meet f32
@@ -264,21 +373,29 @@ pub fn matmul_with(
 /// bits.
 const IN_REGISTERS_MAX_ROWS: usize = 2;
 
-/// The f32 panel over weight rows converted to f32 (exactly, by
-/// [`HostWeight::dequantize_row`]) a bounded number at a time, into a
-/// scratch buffer, per thread chunk of rows.
-fn dequantized(kernels: &Kernels, w: &HostWeight, x: &[f32], m: usize, yt: &mut [f32]) {
+/// The f32 panel over weight rows converted to f32 (exactly, by `row`:
+/// [`HostWeight::dequantize_row`] or [`PackedWeight::dequantize_row`]) a
+/// bounded number at a time, into a scratch buffer, per thread chunk of
+/// rows.
+fn dequantized(
+    kernels: &Kernels,
+    k: usize,
+    row: &(dyn Fn(usize, &mut [f32]) + Sync),
+    x: &[f32],
+    m: usize,
+    y: &mut [f32],
+) {
     const ROWS: usize = 16;
-    let k = w.cols;
-    crate::parallel::for_each_chunk(yt, m, m * k, |first, out| {
-        let mut scratch = vec![0f32; ROWS.min(out.len() / m) * k];
+    let n = y.len() / m;
+    rows_by_chunk(y, m, n, m * k, |first, rows, out| {
+        let mut scratch = vec![0f32; ROWS.min(rows) * k];
         for (c, part) in out.chunks_mut(ROWS * m).enumerate() {
-            let rows = part.len() / m;
+            let count = part.len() / m;
             let row0 = first + c * ROWS;
-            for (r, dst) in scratch.chunks_exact_mut(k).take(rows).enumerate() {
-                w.dequantize_row(row0 + r, dst);
+            for (r, dst) in scratch.chunks_exact_mut(k).take(count).enumerate() {
+                row(row0 + r, dst);
             }
-            (kernels.f32_panel)(&scratch[..rows * k], x, k, part);
+            (kernels.f32_panel)(&scratch[..count * k], x, k, part);
         }
     });
 }
@@ -422,10 +539,21 @@ unsafe fn panel_tiled<W, T: F32Tile<W>>(
     }
 }
 
-/// Quantizes `m` rows of `k` activations once per matmul.
-fn quantize<A: Copy>(quantize: Quantize<A>, zero: A, x: &[f32], m: usize, k: usize) -> Vec<A> {
-    let mut xq = vec![zero; m * (k / QK)];
-    quantize(x, &mut xq);
+/// Quantizes `m` rows of `k` activations once per matmul (rows split across
+/// threads when there are many).
+fn quantize<A: Copy + Send>(
+    quantize: Quantize<A>,
+    zero: A,
+    x: &[f32],
+    m: usize,
+    k: usize,
+) -> Vec<A> {
+    let nb = k / QK;
+    let mut xq = vec![zero; m * nb];
+    crate::parallel::for_each_chunk(&mut xq, nb, 4 * k, |first, out| {
+        let rows = out.len() / nb;
+        quantize(&x[first * k..(first + rows) * k], out);
+    });
     xq
 }
 
@@ -442,29 +570,71 @@ fn quantized<B: Sync, A: Sync>(
     over: usize,
     m: usize,
     k: usize,
-    yt: &mut [f32],
+    y: &mut [f32],
 ) {
     let nb = k / QK;
     let row = nb * per / over;
-    crate::parallel::for_each_chunk(yt, m, m * k, |first, out| {
-        let rows = out.len() / m;
+    let n = y.len() / m;
+    rows_by_chunk(y, m, n, m * k, |first, rows, out| {
         panel(&blocks[first * row..(first + rows) * row], xq, nb, out);
     });
+}
+
+/// `e^x` in plain f32 arithmetic: Cephes' `expf` (range reduction by
+/// `ln 2` in two parts, a degree-5 polynomial, then the power of two in the
+/// exponent bits), within about 1 ulp of the exact value. Every operation
+/// is a correctly rounded IEEE one (no fused multiply-add, no libm call,
+/// the rounding to an integer done by adding `1.5 · 2^23`), so every target
+/// gives the same bits, and loops over it vectorize. `0` below `-87.33`
+/// (where `e^x` leaves the normal range), `+∞` above `88.37`.
+#[inline(always)]
+pub fn exp(x: f32) -> f32 {
+    const LOG2E: f32 = std::f32::consts::LOG2_E;
+    const ROUND: f32 = 12_582_912.0;
+    const LN2_HI: f32 = 0.693_359_4;
+    const LN2_LO: f32 = -2.121_944_4e-4;
+    const LO: f32 = -87.336_55;
+    const HI: f32 = 88.376_26;
+    let xc = x.clamp(LO, HI);
+    let n = (xc * LOG2E + ROUND) - ROUND;
+    let r = (xc - n * LN2_HI) - n * LN2_LO;
+    let z = r * r;
+    let mut p = 1.987_569_1e-4_f32;
+    p = p * r + 1.398_199_9e-3;
+    p = p * r + 8.333_452e-3;
+    p = p * r + 4.166_579_6e-2;
+    p = p * r + 1.666_666_5e-1;
+    p = p * r + 0.5;
+    let y = (p * z + r) + 1.0;
+    // `n` is an integer in [-126, 127]: 2^n is exact.
+    let scale = f32::from_bits(((n as i32 + 127) as u32) << 23);
+    let e = y * scale;
+    if (LO..=HI).contains(&x) {
+        e
+    } else if x < LO {
+        0.0
+    } else if x > HI {
+        f32::INFINITY
+    } else {
+        x // NaN
+    }
 }
 
 /// `x * sigmoid(x)`.
 #[inline]
 pub fn silu(x: f32) -> f32 {
-    x / (1.0 + libm::expf(-x))
+    x / (1.0 + exp(-x))
 }
 
 /// In-place softmax of one row.
 pub fn softmax_in_place(row: &mut [f32]) {
     let max = row.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
-    let mut total = 0f32;
     for v in row.iter_mut() {
-        *v = libm::expf(*v - max);
-        total += *v;
+        *v = exp(*v - max);
+    }
+    let mut total = 0f32;
+    for &v in row.iter() {
+        total += v;
     }
     let inv = 1.0 / total;
     for v in row.iter_mut() {

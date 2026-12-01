@@ -1,7 +1,10 @@
 //! CPU backend.
 //!
 //! f32 activations; weights stay in their load format (F32, F16, BF16, Q8_0
-//! or one of the 4-bit formats Q4_0, Q4_1, Q4_K and Q4_0_16). Hot ops run
+//! or one of the 4-bit formats Q4_0, Q4_1, Q4_K and Q4_0_16), except that
+//! Q8_0 and Q4_0 weights are repacked at upload into panels of interleaved
+//! rows when the kernel set has kernels for them ([`CpuWeight`],
+//! [`kernels::packed`]; same results, faster matmuls). Hot ops run
 //! through a kernel table chosen once per instruction
 //! set ([`Isa`]): portable scalar code, NEON (with `dotprod` and `i8mm`),
 //! AVX2 (with AVX-VNNI or AVX-512 VNNI), or WebAssembly SIMD128 and relaxed
@@ -12,7 +15,8 @@
 //! dequantized in f32, then the f32 kernels).
 //!
 //! On native targets, matmul rows and attention heads are split across a
-//! rayon pool ([`parallel`]); results are bit-identical for any thread count.
+//! thread pool ([`parallel`]); results are bit-identical for any thread
+//! count.
 //! In `wasm32`, the `threads` feature does the same on a pool of Web Workers
 //! (see [`parallel`]); other wasm builds are single-threaded.
 //!
@@ -119,15 +123,17 @@ impl CpuTensor {
     }
 }
 
-/// Keys and values of every cached position, `[len, kv_heads * head_dim]`,
-/// or of the last `slots` positions in a ring buffer (position `p` in row
-/// `p % slots`, see [`Backend::kv_cache_ring`]).
+/// Keys and values of every cached position, one `[len, head_dim]` buffer
+/// per kv head (so attention reads a head's keys contiguously), or of the
+/// last `slots` positions in a ring buffer (position `p` in row `p %
+/// slots`, see [`Backend::kv_cache_ring`]).
 #[derive(Debug, Clone)]
 pub struct CpuKvCache {
     width: usize,
+    head_dim: usize,
     capacity: usize,
-    keys: Vec<f32>,
-    values: Vec<f32>,
+    keys: Vec<Vec<f32>>,
+    values: Vec<Vec<f32>>,
     /// Ring size, 0 for a cache that keeps every position.
     slots: usize,
     /// Positions appended to a ring (unused otherwise).
@@ -139,8 +145,20 @@ impl CpuKvCache {
         if self.slots > 0 {
             self.ring_len
         } else {
-            self.keys.len() / self.width
+            self.keys[0].len() / self.head_dim
         }
+    }
+
+    /// The rows holding positions `lo..=hi`, as at most two runs of
+    /// consecutive rows `(first row, count)` (a ring wraps once).
+    fn runs(&self, lo: usize, hi: usize) -> [(usize, usize); 2] {
+        let count = hi + 1 - lo;
+        if self.slots == 0 {
+            return [(lo, count), (0, 0)];
+        }
+        let first = lo % self.slots;
+        let head = count.min(self.slots - first);
+        [(first, head), (0, count - head)]
     }
 
     /// The row holding position `pos`.
@@ -186,6 +204,62 @@ pub struct CpuOptions {
     /// weights holding exact `Q8_0` values `Q8_0` gives what f32 weights
     /// give).
     pub activations: Activations,
+}
+
+/// A weight of the CPU backend: as loaded, or repacked for the kernel set
+/// of the backend that uploaded it (any kernel set multiplies either).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CpuWeight {
+    /// The load layout.
+    Plain(HostWeight),
+    /// Panels of interleaved rows (`Q4_0` and `Q8_0`).
+    Packed(kernels::PackedWeight),
+}
+
+impl CpuWeight {
+    /// Output dimension.
+    pub fn rows(&self) -> usize {
+        match self {
+            Self::Plain(w) => w.rows,
+            Self::Packed(w) => w.rows,
+        }
+    }
+
+    /// Input dimension.
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::Plain(w) => w.cols,
+            Self::Packed(w) => w.cols,
+        }
+    }
+
+    /// The storage format.
+    pub fn format(&self) -> WeightFormat {
+        match self {
+            Self::Plain(w) => w.format(),
+            Self::Packed(w) => w.format(),
+        }
+    }
+
+    /// Writes row `row` as f32 into `out`.
+    ///
+    /// # Panics
+    ///
+    /// If the row is out of range or `out.len() != cols`.
+    pub fn dequantize_row(&self, row: usize, out: &mut [f32]) {
+        match self {
+            Self::Plain(w) => w.dequantize_row(row, out),
+            Self::Packed(w) => w.dequantize_row(row, out),
+        }
+    }
+
+    /// The weight in its load layout.
+    pub fn to_host(&self) -> HostWeight {
+        match self {
+            Self::Plain(w) => w.clone(),
+            Self::Packed(w) => w.unpack(),
+        }
+    }
 }
 
 /// The CPU backend.
@@ -252,36 +326,54 @@ impl CpuBackend {
     }
 }
 
+/// Calls `f(first_row, rows)` on chunks of the rows of `out` (`cols`
+/// values each, `cost` operations per value), on several threads when the
+/// op is large enough. Row-wise ops give the same results either way.
+fn par_rows(
+    out: &mut [f32],
+    cols: usize,
+    cost: usize,
+    f: impl Fn(usize, &mut [f32]) + Sync + Send,
+) {
+    if cols > 0 {
+        parallel::for_each_chunk(out, cols, cols * cost, f);
+    }
+}
+
 /// Element-wise `f(a, b)` where `b` has `a`'s shape or is one row.
 fn binary(
     op: &'static str,
     a: &CpuTensor,
     b: &CpuTensor,
-    f: impl Fn(f32, f32) -> f32,
+    f: impl Fn(f32, f32) -> f32 + Sync + Send,
 ) -> Result<CpuTensor, CpuError> {
-    let data = if b.shape == a.shape {
-        a.data
-            .iter()
-            .zip(b.data.iter())
-            .map(|(&x, &y)| f(x, y))
-            .collect()
-    } else if b.shape == [1, a.cols()] && a.cols() > 0 {
-        a.data
-            .chunks_exact(a.cols())
-            .flat_map(|row| row.iter().zip(b.data.iter()).map(|(&x, &y)| f(x, y)))
-            .collect()
-    } else {
+    let cols = a.cols();
+    let same = b.shape == a.shape;
+    if !same && !(b.shape == [1, cols] && cols > 0) {
         return Err(shape_error(
             op,
             format!("{:?} and {:?} do not broadcast", a.shape, b.shape),
         ));
-    };
+    }
+    let mut data = a.data.to_vec();
+    par_rows(&mut data, cols, 1, |first, rows| {
+        for (r, row) in rows.chunks_exact_mut(cols).enumerate() {
+            let other = if same {
+                &b.data[(first + r) * cols..][..cols]
+            } else {
+                &b.data[..cols]
+            };
+            for (x, &y) in row.iter_mut().zip(other) {
+                *x = f(*x, y);
+            }
+        }
+    });
     Ok(CpuTensor::new(data, a.shape))
 }
 
 impl Backend for CpuBackend {
     type Tensor = CpuTensor;
-    type Weight = HostWeight;
+    type Weight = CpuWeight;
     type KvCache = CpuKvCache;
     type ConvState = CpuConvState;
     type Error = CpuError;
@@ -304,12 +396,19 @@ impl Backend for CpuBackend {
         true
     }
 
-    fn upload_weight(&self, weight: HostWeight) -> Result<HostWeight, CpuError> {
-        Ok(weight)
+    fn upload_weight(&self, weight: HostWeight) -> Result<CpuWeight, CpuError> {
+        let packed = self
+            .kernels()
+            .packing
+            .and_then(|packing| kernels::PackedWeight::pack(&weight, packing));
+        Ok(match packed {
+            Some(packed) => CpuWeight::Packed(packed),
+            None => CpuWeight::Plain(weight),
+        })
     }
 
-    fn weight_shape(&self, weight: &HostWeight) -> Shape {
-        [weight.rows, weight.cols]
+    fn weight_shape(&self, weight: &CpuWeight) -> Shape {
+        [weight.rows(), weight.cols()]
     }
 
     fn tensor(&self, data: &[f32], shape: Shape) -> Result<CpuTensor, CpuError> {
@@ -330,14 +429,14 @@ impl Backend for CpuBackend {
         ready(Ok(tensor.data.to_vec()))
     }
 
-    fn embedding(&self, table: &HostWeight, ids: &[u32]) -> Result<CpuTensor, CpuError> {
-        let dim = table.cols;
+    fn embedding(&self, table: &CpuWeight, ids: &[u32]) -> Result<CpuTensor, CpuError> {
+        let dim = table.cols();
         let mut out = vec![0f32; ids.len() * dim];
         for (&id, row) in ids.iter().zip(out.chunks_exact_mut(dim)) {
-            if id as usize >= table.rows {
+            if id as usize >= table.rows() {
                 return Err(shape_error(
                     "embedding",
-                    format!("id {id} >= vocabulary size {}", table.rows),
+                    format!("id {id} >= vocabulary size {}", table.rows()),
                 ));
             }
             table.dequantize_row(id as usize, row);
@@ -345,24 +444,26 @@ impl Backend for CpuBackend {
         Ok(CpuTensor::new(out, [ids.len(), dim]))
     }
 
-    fn matmul(&self, x: &CpuTensor, w: &HostWeight) -> Result<CpuTensor, CpuError> {
-        if x.cols() != w.cols {
+    fn matmul(&self, x: &CpuTensor, w: &CpuWeight) -> Result<CpuTensor, CpuError> {
+        if x.cols() != w.cols() {
             return Err(shape_error(
                 "matmul",
                 format!(
                     "activations {:?} against weight [{}, {}]",
-                    x.shape, w.rows, w.cols
+                    x.shape,
+                    w.rows(),
+                    w.cols()
                 ),
             ));
         }
-        let y = kernels::matmul_with(
-            self.kernels(),
-            self.options.activations,
-            &x.data,
-            x.rows(),
-            w,
-        );
-        Ok(CpuTensor::new(y, [x.rows(), w.rows]))
+        let (kernels, activations) = (self.kernels(), self.options.activations);
+        let y = match w {
+            CpuWeight::Plain(w) => kernels::matmul_with(kernels, activations, &x.data, x.rows(), w),
+            CpuWeight::Packed(w) => {
+                kernels::matmul_packed(kernels, activations, &x.data, x.rows(), w)
+            }
+        };
+        Ok(CpuTensor::new(y, [x.rows(), w.rows()]))
     }
 
     fn add(&self, a: &CpuTensor, b: &CpuTensor) -> Result<CpuTensor, CpuError> {
@@ -382,17 +483,20 @@ impl Backend for CpuBackend {
             ));
         }
         let mut out = x.data.to_vec();
-        if x.cols() > 0 {
-            let group = x.cols() / groups;
-            for (row, gates) in out
-                .chunks_exact_mut(x.cols())
-                .zip(gate.data.chunks_exact(groups))
-            {
-                for (values, &g) in row.chunks_exact_mut(group).zip(gates) {
-                    let s = 1.0 / (1.0 + libm::expf(-g));
-                    values.iter_mut().for_each(|v| *v *= s);
+        let cols = x.cols();
+        if cols > 0 {
+            let group = cols / groups;
+            par_rows(&mut out, cols, 1, |first, rows| {
+                for (row, gates) in rows
+                    .chunks_exact_mut(cols)
+                    .zip(gate.data[first * groups..].chunks_exact(groups))
+                {
+                    for (values, &g) in row.chunks_exact_mut(group).zip(gates) {
+                        let s = 1.0 / (1.0 + kernels::exp(-g));
+                        values.iter_mut().for_each(|v| *v *= s);
+                    }
                 }
-            }
+            });
         }
         Ok(CpuTensor::new(out, x.shape))
     }
@@ -417,14 +521,16 @@ impl Backend for CpuBackend {
             weight.data.to_vec()
         };
         let mut out = x.data.to_vec();
-        for group in out.chunks_exact_mut(d) {
-            // f64 accumulation: as accurate as PyTorch's cascaded sums.
-            let sum_sq = kernels::sum_squares(group);
-            let inv = (1.0 / (sum_sq / d as f64 + f64::from(eps)).sqrt()) as f32;
-            for (v, &wv) in group.iter_mut().zip(&w) {
-                *v = wv * (*v * inv);
+        par_rows(&mut out, x.cols(), 4, |_, rows| {
+            for group in rows.chunks_exact_mut(d) {
+                // f64 accumulation: as accurate as PyTorch's cascaded sums.
+                let sum_sq = kernels::sum_squares(group);
+                let inv = (1.0 / (sum_sq / d as f64 + f64::from(eps)).sqrt()) as f32;
+                for (v, &wv) in group.iter_mut().zip(&w) {
+                    *v = wv * (*v * inv);
+                }
             }
-        }
+        });
         Ok(CpuTensor::new(out, x.shape))
     }
 
@@ -435,21 +541,23 @@ impl Backend for CpuBackend {
                 format!("{:?} and {:?}", gate.shape, up.shape),
             ));
         }
-        let data = gate
-            .data
-            .iter()
-            .zip(up.data.iter())
-            .map(|(&g, &u)| kernels::silu(g) * u)
-            .collect();
+        let mut data = gate.data.to_vec();
+        let cols = gate.cols();
+        par_rows(&mut data, cols, 16, |first, rows| {
+            for (g, &u) in rows.iter_mut().zip(&up.data[first * cols..]) {
+                *g = kernels::silu(*g) * u;
+            }
+        });
         Ok(CpuTensor::new(data, gate.shape))
     }
 
     fn softmax(&self, x: &CpuTensor) -> Result<CpuTensor, CpuError> {
         let mut out = x.data.to_vec();
-        if x.cols() > 0 {
-            out.chunks_exact_mut(x.cols())
+        let cols = x.cols();
+        par_rows(&mut out, cols, 16, |_, rows| {
+            rows.chunks_exact_mut(cols)
                 .for_each(kernels::softmax_in_place);
-        }
+        });
         Ok(CpuTensor::new(out, x.shape))
     }
 
@@ -468,27 +576,31 @@ impl Backend for CpuBackend {
             ));
         }
         let mut out = x.data.to_vec();
-        let mut cos = vec![0f32; half];
-        let mut sin = vec![0f32; half];
-        let rows = x.rows();
-        for (r, row) in out.chunks_exact_mut(x.cols()).enumerate() {
-            for i in 0..half {
-                // The angle is rounded to f32 like `transformers` computes it.
-                let pos = rope.position(positions, rows, r, i);
-                let angle = f64::from(pos as f32 * rope.inv_freq[i]);
-                let (s, c) = libm::sincos(angle);
-                cos[i] = c as f32 * rope.attention_scaling;
-                sin[i] = s as f32 * rope.attention_scaling;
-            }
-            for head in row.chunks_exact_mut(rope.head_dim) {
-                let (first, second) = head[..rope.rotary_dim].split_at_mut(half);
+        let (rows, cols) = (x.rows(), x.cols());
+        // Per row: `half` sines and cosines, then the rotation.
+        let cost = 4 + 32 * half / cols.max(1);
+        par_rows(&mut out, cols, cost, |first, chunk| {
+            let mut cos = vec![0f32; half];
+            let mut sin = vec![0f32; half];
+            for (r, row) in (first..).zip(chunk.chunks_exact_mut(cols)) {
                 for i in 0..half {
-                    let (a, b) = (first[i], second[i]);
-                    first[i] = a * cos[i] - b * sin[i];
-                    second[i] = b * cos[i] + a * sin[i];
+                    // The angle is rounded to f32 like `transformers` computes it.
+                    let pos = rope.position(positions, rows, r, i);
+                    let angle = f64::from(pos as f32 * rope.inv_freq[i]);
+                    let (s, c) = libm::sincos(angle);
+                    cos[i] = c as f32 * rope.attention_scaling;
+                    sin[i] = s as f32 * rope.attention_scaling;
+                }
+                for head in row.chunks_exact_mut(rope.head_dim) {
+                    let (first, second) = head[..rope.rotary_dim].split_at_mut(half);
+                    for i in 0..half {
+                        let (a, b) = (first[i], second[i]);
+                        first[i] = a * cos[i] - b * sin[i];
+                        second[i] = b * cos[i] + a * sin[i];
+                    }
                 }
             }
-        }
+        });
         Ok(CpuTensor::new(out, x.shape))
     }
 
@@ -504,9 +616,10 @@ impl Backend for CpuBackend {
         }
         Ok(CpuKvCache {
             width,
+            head_dim,
             capacity,
-            keys: Vec::new(),
-            values: Vec::new(),
+            keys: vec![Vec::new(); num_kv_heads],
+            values: vec![Vec::new(); num_kv_heads],
             slots: 0,
             ring_len: 0,
         })
@@ -526,8 +639,9 @@ impl Backend for CpuBackend {
         // A ring as large as the capacity is a plain cache.
         if slots < capacity {
             cache.slots = slots;
-            cache.keys = vec![0.0; slots * cache.width];
-            cache.values = vec![0.0; slots * cache.width];
+            let buffer = vec![0.0; slots * head_dim];
+            cache.keys = vec![buffer.clone(); num_kv_heads];
+            cache.values = vec![buffer; num_kv_heads];
         }
         Ok(cache)
     }
@@ -549,9 +663,10 @@ impl Backend for CpuBackend {
             cache.ring_len = cache.ring_len.min(len);
             return;
         }
-        let keep = len.min(cache.len()) * cache.width;
-        cache.keys.truncate(keep);
-        cache.values.truncate(keep);
+        let keep = len.min(cache.len()) * cache.head_dim;
+        for buffer in cache.keys.iter_mut().chain(&mut cache.values) {
+            buffer.truncate(keep);
+        }
     }
 
     fn kv_append(
@@ -579,20 +694,28 @@ impl Backend for CpuBackend {
                 ),
             ));
         }
+        let (w, d) = (cache.width, cache.head_dim);
         if cache.slots > 0 {
-            let w = cache.width;
             // Only the last `slots` rows can survive the append.
             let skip = k.rows().saturating_sub(cache.slots);
             for i in skip..k.rows() {
                 let row = cache.row(cache.ring_len + i);
-                cache.keys[row * w..][..w].copy_from_slice(&k.data[i * w..][..w]);
-                cache.values[row * w..][..w].copy_from_slice(&v.data[i * w..][..w]);
+                for (head, (keys, values)) in
+                    cache.keys.iter_mut().zip(&mut cache.values).enumerate()
+                {
+                    keys[row * d..][..d].copy_from_slice(&k.data[i * w + head * d..][..d]);
+                    values[row * d..][..d].copy_from_slice(&v.data[i * w + head * d..][..d]);
+                }
             }
             cache.ring_len += k.rows();
             return Ok(());
         }
-        cache.keys.extend_from_slice(&k.data);
-        cache.values.extend_from_slice(&v.data);
+        for (head, (keys, values)) in cache.keys.iter_mut().zip(&mut cache.values).enumerate() {
+            for (krow, vrow) in k.data.chunks_exact(w).zip(v.data.chunks_exact(w)) {
+                keys.extend_from_slice(&krow[head * d..][..d]);
+                values.extend_from_slice(&vrow[head * d..][..d]);
+            }
+        }
         Ok(())
     }
 
@@ -639,39 +762,44 @@ impl Backend for CpuBackend {
             }
         }
         let group = h / kvh;
-        let width = cache.width;
         let kern = self.kernels();
-        // Heads are independent: each one is computed whole by one thread
-        // into its own `[m, d]` block, then interleaved into `[m, h * d]`.
-        let mut by_head = vec![0f32; h * m * d];
-        let work_per_head = m * cache.len() * d * 2;
-        parallel::for_each_chunk(&mut by_head, m * d, work_per_head, |first, chunk| {
+        // One output row per (query row, head), in the layout of the result
+        // `[m, h * d]`; each is computed whole by one thread. A head's keys
+        // and values are contiguous runs of rows, so the scores of a query
+        // are one f32 panel per run (the reference dot product per key).
+        let mut out = vec![0f32; m * h * d];
+        let work_per_row = 2 * cache.len() * d;
+        parallel::for_each_chunk(&mut out, d, work_per_row, |first, chunk| {
             let mut scores = Vec::with_capacity(cache.len());
-            for (head, block) in (first..).zip(chunk.chunks_exact_mut(m * d)) {
+            for (t, orow) in (first..).zip(chunk.chunks_exact_mut(d)) {
+                let (i, head) = (t / h, t % h);
                 let kv = head / group;
-                for (i, orow) in block.chunks_exact_mut(d).enumerate() {
-                    let pos = p.start_pos + i;
-                    let lo = p.sliding_window.map_or(0, |w| (pos + 1).saturating_sub(w));
-                    let qrow = &q.data[i * h * d + head * d..][..d];
-                    scores.clear();
-                    scores.extend((lo..=pos).map(|j| {
-                        let r = cache.row(j);
-                        (kern.dot)(qrow, &cache.keys[r * width + kv * d..][..d]) * p.scale
-                    }));
-                    kernels::softmax_in_place(&mut scores);
-                    for (j, &weight) in (lo..=pos).zip(&scores) {
-                        let r = cache.row(j);
-                        (kern.axpy)(weight, &cache.values[r * width + kv * d..][..d], orow);
+                let pos = p.start_pos + i;
+                let lo = p.sliding_window.map_or(0, |w| (pos + 1).saturating_sub(w));
+                let qrow = &q.data[i * h * d + head * d..][..d];
+                let runs = cache.runs(lo, pos);
+                scores.clear();
+                scores.resize(pos + 1 - lo, 0.0);
+                let (keys, values) = (&cache.keys[kv], &cache.values[kv]);
+                let mut at = 0;
+                for &(row, count) in &runs {
+                    let part = &mut scores[at..at + count];
+                    (kern.f32_panel)(&keys[row * d..(row + count) * d], qrow, d, part);
+                    at += count;
+                }
+                for s in &mut scores {
+                    *s *= p.scale;
+                }
+                kernels::softmax_in_place(&mut scores);
+                let mut at = 0;
+                for &(row, count) in &runs {
+                    for (j, &weight) in scores[at..at + count].iter().enumerate() {
+                        (kern.axpy)(weight, &values[(row + j) * d..][..d], orow);
                     }
+                    at += count;
                 }
             }
         });
-        let mut out = vec![0f32; m * h * d];
-        for (head, block) in by_head.chunks_exact(m * d).enumerate() {
-            for (i, row) in block.chunks_exact(d).enumerate() {
-                out[i * h * d + head * d..][..d].copy_from_slice(row);
-            }
-        }
         Ok(CpuTensor::new(out, [m, h * d]))
     }
 

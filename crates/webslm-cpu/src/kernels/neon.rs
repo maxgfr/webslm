@@ -20,6 +20,10 @@ use core::arch::asm;
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK};
 
 use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, Q14_MAX, Q14_OFFSET, f16_to_f32};
+use super::packed::{
+    self, BlockQ4_0x4, BlockQ8_0x4, PackedOut, Packing, Pair8 as PackedPair8,
+    Pair14 as PackedPair14,
+};
 use super::{F32Tile, Kernels, TileRow, f32_panel_tiled, q8_0_f32_panel_tiled, scalar};
 use crate::isa::Isa;
 
@@ -35,7 +39,10 @@ pub(super) fn table(isa: Isa, deterministic: bool) -> &'static Kernels {
 }
 
 macro_rules! tables {
-    ($fast:ident, $det:ident, $isa:expr, $q8:path, $q4:path, $q41:path, $q4k:path, $q416:path) => {
+    (
+        $fast:ident, $det:ident, $isa:expr, $q8:path, $q4:path, $q41:path, $q4k:path, $q416:path,
+        $packing:expr, $q4x4:path, $q8x4:path
+    ) => {
         static $fast: Kernels = Kernels {
             isa: $isa,
             fused: true,
@@ -50,6 +57,11 @@ macro_rules! tables {
             q4_1: $q41,
             q4_k: $q4k,
             q4_0_16: $q416,
+            packing: $packing,
+            q4_0x4: $q4x4,
+            q8_0x4: $q8x4,
+            q4_0x8: packed::q4_0x8_panel,
+            q8_0x8: packed::q8_0x8_panel,
         };
         static $det: Kernels = Kernels {
             isa: $isa,
@@ -65,6 +77,11 @@ macro_rules! tables {
             q4_1: $q41,
             q4_k: $q4k,
             q4_0_16: $q416,
+            packing: $packing,
+            q4_0x4: $q4x4,
+            q8_0x4: $q8x4,
+            q4_0x8: packed::q4_0x8_panel,
+            q8_0x8: packed::q8_0x8_panel,
         };
     };
 }
@@ -77,7 +94,10 @@ tables!(
     q4_0_neon,
     q4_1_neon,
     q4_k_neon,
-    q4_0_16_neon
+    q4_0_16_neon,
+    None,
+    packed::q4_0x4_panel,
+    packed::q8_0x4_panel
 );
 tables!(
     DOTPROD_FAST,
@@ -87,7 +107,10 @@ tables!(
     q4_0_dotprod,
     q4_1_dotprod,
     q4_k_dotprod,
-    q4_0_16_dotprod
+    q4_0_16_dotprod,
+    Some(Packing::Rows4),
+    q4_0x4_dotprod,
+    q8_0x4_dotprod
 );
 tables!(
     I8MM_FAST,
@@ -97,7 +120,10 @@ tables!(
     q4_0_i8mm,
     q4_1_dotprod,
     q4_k_dotprod,
-    q4_0_16_i8mm
+    q4_0_16_i8mm,
+    Some(Packing::Rows4),
+    q4_0x4_i8mm,
+    q8_0x4_i8mm
 );
 
 // ---- f32 -------------------------------------------------------------
@@ -1264,6 +1290,358 @@ fn q4_0_16_i8mm(w: &[BlockQ4_0x16], x: &[BlockQ8x16], nb: usize, out: &mut [f32]
     // SAFETY: the i8mm tables are only handed out when the CPU has
     // `dotprod` and `i8mm`.
     unsafe { q4_0_16_panel_i8mm(w, x, nb, out) }
+}
+
+// ---- Packed panels (four interleaved rows) ---------------------------------
+
+/// The weight vectors of a `Q4_0x4` block, signed values times 16 (the
+/// bytes were stored XOR `0x88`, see `packed`): `w[j] = (rows 0-1, rows
+/// 2-3)` of values `8j..8j + 8`, 8 bytes per row.
+#[inline(always)]
+unsafe fn q4x4_weights(b: &BlockQ4_0x4) -> [(int8x16_t, int8x16_t); 4] {
+    // SAFETY: `qs` holds 64 bytes; NEON is baseline.
+    unsafe {
+        let p = b.qs.as_ptr();
+        let v = [
+            vld1q_u8(p),
+            vld1q_u8(p.add(16)),
+            vld1q_u8(p.add(32)),
+            vld1q_u8(p.add(48)),
+        ];
+        let lo = |v: uint8x16_t| vreinterpretq_s8_u8(vshlq_n_u8::<4>(v));
+        let hi = |v: uint8x16_t| vreinterpretq_s8_u8(vandq_u8(v, vdupq_n_u8(0xf0)));
+        [
+            (lo(v[0]), lo(v[1])),
+            (lo(v[2]), lo(v[3])),
+            (hi(v[0]), hi(v[1])),
+            (hi(v[2]), hi(v[3])),
+        ]
+    }
+}
+
+/// The weight vectors of a `Q8_0x4` block, laid out like [`q4x4_weights`]
+/// (values as stored).
+#[inline(always)]
+unsafe fn q8x4_weights(b: &BlockQ8_0x4) -> [(int8x16_t, int8x16_t); 4] {
+    // SAFETY: `qs` holds 128 bytes; NEON is baseline.
+    unsafe {
+        let p = b.qs.as_ptr();
+        core::array::from_fn(|j| (vld1q_s8(p.add(32 * j)), vld1q_s8(p.add(32 * j + 16))))
+    }
+}
+
+/// Integer sums of one `Q4_0x4` block against row `a` and row `b` of a
+/// [`PackedPair8`] with `sdot`: `[w_0·x, w_1·x, w_2·x, w_3·x]` for each row
+/// (`ROWS = 1` for a pair of one row with itself, read once).
+///
+/// # Safety
+///
+/// The CPU must support `dotprod`.
+#[target_feature(enable = "dotprod")]
+#[inline]
+unsafe fn isum_q4x4_sdot<const ROWS: usize>(
+    w: &[(int8x16_t, int8x16_t); 4],
+    x: &PackedPair8,
+) -> [int32x4_t; ROWS] {
+    // SAFETY: `x.qs` holds 64 bytes.
+    unsafe {
+        let mut acc = [[vdupq_n_s32(0); 2]; ROWS];
+        for (j, (w01, w23)) in w.iter().enumerate() {
+            let xv = vld1q_s8(x.qs.as_ptr().add(16 * j));
+            for (r, a) in acc.iter_mut().enumerate() {
+                // Row `r` of the pair in both halves (a single row already
+                // is).
+                let xr = if ROWS == 1 {
+                    xv
+                } else {
+                    let v = vreinterpretq_s64_s8(xv);
+                    vreinterpretq_s8_s64(if r == 0 {
+                        vdupq_laneq_s64::<0>(v)
+                    } else {
+                        vdupq_laneq_s64::<1>(v)
+                    })
+                };
+                a[0] = vdotq_s32(a[0], *w01, xr);
+                a[1] = vdotq_s32(a[1], *w23, xr);
+            }
+        }
+        // Lanes `2i, 2i + 1` of `a[h]` sum the two halves of row `2h + i`;
+        // the values were scaled by 16.
+        acc.map(|a| vshrq_n_s32::<4>(vpaddq_s32(a[0], a[1])))
+    }
+}
+
+/// As [`isum_q4x4_sdot`] for a `Q8_0x4` block against a [`PackedPair14`]: `128 ·
+/// Σ w · hi + Σ w · lo`.
+///
+/// # Safety
+///
+/// The CPU must support `dotprod`.
+#[target_feature(enable = "dotprod")]
+#[inline]
+unsafe fn isum_q8x4_sdot<const ROWS: usize>(
+    w: &[(int8x16_t, int8x16_t); 4],
+    x: &PackedPair14,
+) -> [int32x4_t; ROWS] {
+    // SAFETY: the digit arrays hold 64 bytes each.
+    unsafe {
+        let mut hi = [[vdupq_n_s32(0); 2]; ROWS];
+        let mut lo = [[vdupq_n_s32(0); 2]; ROWS];
+        for (j, (w01, w23)) in w.iter().enumerate() {
+            let xh = vld1q_s8(x.hi.as_ptr().add(16 * j));
+            let xl = vld1q_s8(x.lo.as_ptr().add(16 * j));
+            for r in 0..ROWS {
+                let pick = |xv: int8x16_t| {
+                    if ROWS == 1 {
+                        xv
+                    } else {
+                        let v = vreinterpretq_s64_s8(xv);
+                        vreinterpretq_s8_s64(if r == 0 {
+                            vdupq_laneq_s64::<0>(v)
+                        } else {
+                            vdupq_laneq_s64::<1>(v)
+                        })
+                    }
+                };
+                let (xh, xl) = (pick(xh), pick(xl));
+                hi[r][0] = vdotq_s32(hi[r][0], *w01, xh);
+                hi[r][1] = vdotq_s32(hi[r][1], *w23, xh);
+                lo[r][0] = vdotq_s32(lo[r][0], *w01, xl);
+                lo[r][1] = vdotq_s32(lo[r][1], *w23, xl);
+            }
+        }
+        core::array::from_fn(|r| {
+            vaddq_s32(
+                vshlq_n_s32::<7>(vpaddq_s32(hi[r][0], hi[r][1])),
+                vpaddq_s32(lo[r][0], lo[r][1]),
+            )
+        })
+    }
+}
+
+/// Packed panels with `sdot`, one activation row of a pair at a time
+/// (decode: `m = 1`, the pair holds the row twice and is read once). Each
+/// output lane is row `r` of the panel: `Σ_b (d_w · d_x) · isum` in block
+/// order.
+macro_rules! packed_sdot {
+    ($name:ident, $block:ty, $act:ty, $weights:ident, $isum:ident) => {
+        /// # Safety
+        ///
+        /// The CPU must support `dotprod`.
+        #[target_feature(enable = "dotprod")]
+        unsafe fn $name(w: &[$block], x: &[$act], nb: usize, mut out: PackedOut<'_>) {
+            let m = out.m();
+            // SAFETY: the caller guarantees `dotprod`; every panel and pair
+            // row holds `nb` blocks.
+            unsafe {
+                for (p, panel) in w.chunks_exact(nb).enumerate() {
+                    if m == 1 {
+                        let mut acc = vdupq_n_f32(0.0);
+                        for (wb, xb) in panel.iter().zip(&x[..nb]) {
+                            let [isum] = $isum::<1>(&$weights(wb), xb);
+                            let d = vmulq_f32(scales4(wb.d), vdupq_n_f32(xb.d[0]));
+                            acc = vaddq_f32(acc, vmulq_f32(d, vcvtq_f32_s32(isum)));
+                        }
+                        out.set_rows(4 * p, 0, &lanes(acc));
+                        continue;
+                    }
+                    for (i, xs) in x.chunks_exact(nb).enumerate() {
+                        let mut acc = [vdupq_n_f32(0.0); 2];
+                        for (wb, xb) in panel.iter().zip(xs) {
+                            let isum = $isum::<2>(&$weights(wb), xb);
+                            let dw = scales4(wb.d);
+                            for r in 0..2 {
+                                let d = vmulq_f32(dw, vdupq_n_f32(xb.d[r]));
+                                acc[r] = vaddq_f32(acc[r], vmulq_f32(d, vcvtq_f32_s32(isum[r])));
+                            }
+                        }
+                        for (r, a) in acc.iter().enumerate() {
+                            out.set_rows(4 * p, 2 * i + r, &lanes(*a));
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+
+packed_sdot!(
+    q4_0x4_sdot,
+    BlockQ4_0x4,
+    PackedPair8,
+    q4x4_weights,
+    isum_q4x4_sdot
+);
+packed_sdot!(
+    q8_0x4_sdot,
+    BlockQ8_0x4,
+    PackedPair14,
+    q8x4_weights,
+    isum_q8x4_sdot
+);
+
+/// Activation pairs per `smmla` tile.
+const MMLA_PAIRS: usize = 4;
+
+/// Packed panels with `smmla` for prefill: `P` activation pairs at a time
+/// (each tile kept while every panel of the chunk passes, so weights stream
+/// from cache and the tile stays in L1), all `nb` blocks per tile. For
+/// weight rows `2h, 2h + 1` and pair `(a, b)`, `smmla` gives `[w_2h·a,
+/// w_2h·b, w_2h+1·a, w_2h+1·b]`. Decode (`m = 1`) uses `$sdot`.
+macro_rules! packed_mmla {
+    ($name:ident, $sdot:ident, $block:ty, $act:ty, $weights:ident, $isum:ident) => {
+        /// # Safety
+        ///
+        /// The CPU must support `dotprod` and `i8mm`.
+        #[target_feature(enable = "dotprod,i8mm")]
+        unsafe fn $name(w: &[$block], x: &[$act], nb: usize, mut out: PackedOut<'_>) {
+            let m = out.m();
+            // SAFETY: the caller guarantees both features.
+            if m == 1 {
+                return unsafe { $sdot(w, x, nb, out) };
+            }
+            let npairs = x.len() / nb;
+            let mut p0 = 0;
+            while p0 < npairs {
+                let tile = (npairs - p0).min(MMLA_PAIRS);
+                // SAFETY: the caller guarantees both features; every panel
+                // and pair row holds `nb` blocks.
+                unsafe {
+                    match tile {
+                        4 => tile_mmla::<4>(w, &x[p0 * nb..], nb, p0, &mut out),
+                        3 => tile_mmla::<3>(w, &x[p0 * nb..], nb, p0, &mut out),
+                        2 => tile_mmla::<2>(w, &x[p0 * nb..], nb, p0, &mut out),
+                        _ => tile_mmla::<1>(w, &x[p0 * nb..], nb, p0, &mut out),
+                    }
+                }
+                p0 += tile;
+            }
+
+            /// Every panel against pairs `p0..p0 + P`.
+            ///
+            /// # Safety
+            ///
+            /// As the enclosing function; `x` holds at least `P · nb`
+            /// pairs.
+            #[target_feature(enable = "dotprod,i8mm")]
+            #[inline]
+            unsafe fn tile_mmla<const P: usize>(
+                w: &[$block],
+                x: &[$act],
+                nb: usize,
+                p0: usize,
+                out: &mut PackedOut<'_>,
+            ) {
+                // SAFETY: as documented above.
+                unsafe {
+                    for (p, panel) in w.chunks_exact(nb).enumerate() {
+                        let mut acc = [[vdupq_n_f32(0.0); 2]; P];
+                        for (b, wb) in panel.iter().enumerate() {
+                            let wv = $weights(wb);
+                            let dw = scales4(wb.d);
+                            // `[d_2h, d_2h, d_2h+1, d_2h+1]`.
+                            let dws = [vzip1q_f32(dw, dw), vzip2q_f32(dw, dw)];
+                            for (q, acc) in acc.iter_mut().enumerate() {
+                                let xb = &x[q * nb + b];
+                                let isum: [int32x4_t; 2] = $isum(&wv, xb);
+                                let dx = vld1q_f32(xb.d.as_ptr());
+                                for h in 0..2 {
+                                    let d = vmulq_f32(dws[h], dx);
+                                    acc[h] =
+                                        vaddq_f32(acc[h], vmulq_f32(d, vcvtq_f32_s32(isum[h])));
+                                }
+                            }
+                        }
+                        for (q, acc) in acc.iter().enumerate() {
+                            let i = 2 * (p0 + q);
+                            for (h, a) in acc.iter().enumerate() {
+                                let y = lanes(*a);
+                                out.set(4 * p + 2 * h, i, y[0]);
+                                out.set(4 * p + 2 * h, i + 1, y[1]);
+                                out.set(4 * p + 2 * h + 1, i, y[2]);
+                                out.set(4 * p + 2 * h + 1, i + 1, y[3]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+
+/// `smmla` sums of a `Q4_0x4` block's two row pairs against a [`PackedPair8`]
+/// (values times 16, shifted back).
+#[inline(always)]
+unsafe fn isum_q4x4_mmla(w: &[(int8x16_t, int8x16_t); 4], x: &PackedPair8) -> [int32x4_t; 2] {
+    // SAFETY: `x.qs` holds 64 bytes; callers have `i8mm`.
+    unsafe {
+        let mut acc = [vdupq_n_s32(0); 2];
+        for (j, (w01, w23)) in w.iter().enumerate() {
+            let xv = vld1q_s8(x.qs.as_ptr().add(16 * j));
+            acc[0] = smmla(acc[0], *w01, xv);
+            acc[1] = smmla(acc[1], *w23, xv);
+        }
+        acc.map(|a| vshrq_n_s32::<4>(a))
+    }
+}
+
+/// `smmla` sums of a `Q8_0x4` block's two row pairs against a [`PackedPair14`]:
+/// `128 · Σ w · hi + Σ w · lo`.
+#[inline(always)]
+unsafe fn isum_q8x4_mmla(w: &[(int8x16_t, int8x16_t); 4], x: &PackedPair14) -> [int32x4_t; 2] {
+    // SAFETY: the digit arrays hold 64 bytes each; callers have `i8mm`.
+    unsafe {
+        let mut hi = [vdupq_n_s32(0); 2];
+        let mut lo = [vdupq_n_s32(0); 2];
+        for (j, (w01, w23)) in w.iter().enumerate() {
+            let xh = vld1q_s8(x.hi.as_ptr().add(16 * j));
+            let xl = vld1q_s8(x.lo.as_ptr().add(16 * j));
+            hi[0] = smmla(hi[0], *w01, xh);
+            hi[1] = smmla(hi[1], *w23, xh);
+            lo[0] = smmla(lo[0], *w01, xl);
+            lo[1] = smmla(lo[1], *w23, xl);
+        }
+        [0, 1].map(|h| vaddq_s32(vshlq_n_s32::<7>(hi[h]), lo[h]))
+    }
+}
+
+packed_mmla!(
+    q4_0x4_mmla,
+    q4_0x4_sdot,
+    BlockQ4_0x4,
+    PackedPair8,
+    q4x4_weights,
+    isum_q4x4_mmla
+);
+packed_mmla!(
+    q8_0x4_mmla,
+    q8_0x4_sdot,
+    BlockQ8_0x4,
+    PackedPair14,
+    q8x4_weights,
+    isum_q8x4_mmla
+);
+
+fn q4_0x4_dotprod(w: &[BlockQ4_0x4], x: &[PackedPair8], nb: usize, out: PackedOut<'_>) {
+    // SAFETY: the dotprod and i8mm tables are only handed out when the CPU
+    // has `dotprod`.
+    unsafe { q4_0x4_sdot(w, x, nb, out) }
+}
+
+fn q8_0x4_dotprod(w: &[BlockQ8_0x4], x: &[PackedPair14], nb: usize, out: PackedOut<'_>) {
+    // SAFETY: as above.
+    unsafe { q8_0x4_sdot(w, x, nb, out) }
+}
+
+fn q4_0x4_i8mm(w: &[BlockQ4_0x4], x: &[PackedPair8], nb: usize, out: PackedOut<'_>) {
+    // SAFETY: the i8mm tables are only handed out when the CPU has
+    // `dotprod` and `i8mm`.
+    unsafe { q4_0x4_mmla(w, x, nb, out) }
+}
+
+fn q8_0x4_i8mm(w: &[BlockQ8_0x4], x: &[PackedPair14], nb: usize, out: PackedOut<'_>) {
+    // SAFETY: as above.
+    unsafe { q8_0x4_mmla(w, x, nb, out) }
 }
 
 #[cfg(test)]
