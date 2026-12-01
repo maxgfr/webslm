@@ -1,19 +1,20 @@
 /**
  * The native engine in Node: a Node-API addon built from the same Rust
- * engine (`crates/webslm-node`), shipped as one optional dependency per
- * platform (`@webslm/native-<platform>`, the layout of `@napi-rs/cli`,
- * `@swc/core` or `lightningcss`). The package manager installs the one
- * matching the machine (`os`, `cpu` and `libc` fields); when it is missing
- * (another platform, `--no-optional`, a lockfile made elsewhere) the
- * WebAssembly engine runs instead.
+ * engine (`crates/webslm-node`). Each release attaches it to its GitHub
+ * Release for every platform (`webslm-node-<version>-<platform>.node.gz`),
+ * and the published package carries their SHA-256 (`native-manifest.json`).
+ * On first use the addon of this platform is downloaded into the cache
+ * directory, checked against the manifest and loaded; later runs load it
+ * from the cache, without network. When it cannot be (no build for this
+ * platform, offline, a failed download, a checksum that does not match) the
+ * WebAssembly engine runs instead. No install script runs.
  *
  * The addon runs the native CPU kernels (NEON, AVX2, AVX-512 VNNI) on every
  * core and the GPU through `wgpu` (Metal on macOS, Vulkan or DX12 on Linux
  * and Windows), with the device rules of the command-line tool.
  *
- * Node-only: the engine imports this module only in Node, and the package
- * name is computed at run time, so browser bundles never reference the
- * platform packages.
+ * Node-only: the engine imports this module only in Node; browser bundles
+ * never download or load the addon.
  */
 
 import { importNode } from "./runtime.js";
@@ -103,7 +104,7 @@ export type NativeAvailability =
   | { readonly addon: NativeAddon; readonly source: string }
   | { readonly addon?: undefined; readonly reason: string };
 
-/** What {@link nativePackage} reads; `process` by default. */
+/** What {@link nativePlatform} reads; `process` by default. */
 export interface PlatformInfo {
   readonly platform: string;
   readonly arch: string;
@@ -111,7 +112,7 @@ export interface PlatformInfo {
   readonly musl?: boolean;
 }
 
-/** The platforms a package is published for. */
+/** The platforms the native engine is released for. */
 export const NATIVE_PLATFORMS = [
   "darwin-arm64",
   "darwin-x64",
@@ -124,8 +125,14 @@ export const NATIVE_PLATFORMS = [
 
 export type NativePlatform = (typeof NATIVE_PLATFORMS)[number];
 
-/** The platform package for `info` (`@webslm/native-<platform>`), when one is published. */
-export function nativePackage(info: PlatformInfo): `@webslm/native-${NativePlatform}` | undefined {
+/** Where the release assets are downloaded from (`WEBSLM_NATIVE_URL` replaces it: a mirror, or tests). */
+export const NATIVE_RELEASES = "https://github.com/maxgfr/webslm/releases/download";
+
+/** Most milliseconds the download of the addon may take before WebAssembly runs instead. */
+export const NATIVE_DOWNLOAD_TIMEOUT_MS = 30_000;
+
+/** The native platform of `info`, when the engine is released for it. */
+export function nativePlatform(info: PlatformInfo): NativePlatform | undefined {
   let platform: string;
   switch (info.platform) {
     case "darwin":
@@ -140,9 +147,123 @@ export function nativePackage(info: PlatformInfo): `@webslm/native-${NativePlatf
     default:
       return undefined;
   }
-  return (NATIVE_PLATFORMS as readonly string[]).includes(platform)
-    ? (`@webslm/native-${platform}` as `@webslm/native-${NativePlatform}`)
-    : undefined;
+  return (NATIVE_PLATFORMS as readonly string[]).includes(platform) ? (platform as NativePlatform) : undefined;
+}
+
+/**
+ * `native-manifest.json`, written into the package when it is published
+ * (`scripts/release/native-manifest.mjs`): for each platform, the asset on
+ * the GitHub Release of the version and the SHA-256 of its bytes and of the
+ * addon inside.
+ */
+export interface NativeManifest {
+  readonly version: string;
+  readonly assets: Readonly<
+    Record<string, { readonly file: string; readonly size: number; readonly sha256: string; readonly nodeSha256: string }>
+  >;
+}
+
+/** Why the native engine cannot run; `auto` falls back to WebAssembly with this reason. */
+export class NativeUnavailable extends Error {
+  override readonly name = "NativeUnavailable";
+}
+
+/** What {@link fetchNativeAddon} needs; tests pass a fake manifest and server. */
+export interface NativeFetchOptions {
+  readonly platform: NativePlatform;
+  /** The version of this package: the release the asset comes from. */
+  readonly version: string;
+  /** `undefined` when the package has none (built from source). */
+  readonly manifest: NativeManifest | undefined;
+  /** The webslm cache directory; the addon goes to `<cacheDir>/native/<version>/`. */
+  readonly cacheDir: string;
+  /** Default {@link NATIVE_RELEASES}. */
+  readonly baseUrl?: string;
+  /** Network access forbidden (`WEBSLM_OFFLINE`): only a cached addon is used. */
+  readonly offline?: boolean;
+  /** Default {@link NATIVE_DOWNLOAD_TIMEOUT_MS}. */
+  readonly timeoutMs?: number;
+  readonly fetch?: typeof fetch;
+}
+
+interface Fs {
+  readFile(path: string): Promise<Uint8Array>;
+  writeFile(path: string, data: Uint8Array): Promise<void>;
+  rename(from: string, to: string): Promise<void>;
+  mkdir(path: string, options: { recursive: true }): Promise<unknown>;
+  rm(path: string, options: { force: true }): Promise<void>;
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const crypto = await importNode<{ createHash(algorithm: "sha256"): { update(b: Uint8Array): { digest(e: "hex"): string } } }>(
+    "crypto",
+  );
+  return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+/**
+ * The path of a verified copy of the addon for `options.platform`: the one
+ * in the cache when its SHA-256 matches the manifest, else the release asset,
+ * downloaded, checked (compressed and uncompressed), and stored in the cache.
+ * Throws {@link NativeUnavailable} with the reason otherwise.
+ */
+export async function fetchNativeAddon(options: NativeFetchOptions): Promise<string> {
+  const { manifest, version, platform } = options;
+  if (manifest === undefined) {
+    throw new NativeUnavailable("this build of webslm has no native-manifest.json (built from source: set WEBSLM_NATIVE_PATH)");
+  }
+  if (manifest.version !== version) {
+    throw new NativeUnavailable(`native-manifest.json describes ${manifest.version}, webslm is ${version}`);
+  }
+  const entry = manifest.assets[platform];
+  if (entry === undefined) throw new NativeUnavailable(`no native build of ${version} for ${platform}`);
+  const fs = await importNode<Fs>("fs/promises");
+  const path = await importNode<{ join(...parts: string[]): string }>("path");
+  const dir = path.join(options.cacheDir, "native", version);
+  const file = path.join(dir, entry.file.replace(/\.gz$/, ""));
+  const cached = await fs.readFile(file).catch(() => undefined);
+  if (cached !== undefined && (await sha256Hex(cached)) === entry.nodeSha256) return file;
+  if (options.offline === true) {
+    throw new NativeUnavailable(`offline mode is on and the native engine ${version} is not in the cache`);
+  }
+  const url = `${options.baseUrl ?? NATIVE_RELEASES}/v${version}/${entry.file}`;
+  let gzipped: Uint8Array;
+  try {
+    const response = await (options.fetch ?? fetch)(url, {
+      signal: AbortSignal.timeout(options.timeoutMs ?? NATIVE_DOWNLOAD_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    gzipped = new Uint8Array(await response.arrayBuffer());
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new NativeUnavailable(`cannot download the native engine from ${url} (${message})`);
+  }
+  if ((await sha256Hex(gzipped)) !== entry.sha256) {
+    throw new NativeUnavailable(`the native engine downloaded from ${url} does not match its SHA-256`);
+  }
+  const zlib = await importNode<{ gunzipSync(bytes: Uint8Array): Uint8Array }>("zlib");
+  let addon: Uint8Array;
+  try {
+    addon = zlib.gunzipSync(gzipped);
+  } catch {
+    throw new NativeUnavailable(`the native engine downloaded from ${url} is not a gzip file`);
+  }
+  if ((await sha256Hex(addon)) !== entry.nodeSha256) {
+    throw new NativeUnavailable(`the native engine downloaded from ${url} does not match its SHA-256`);
+  }
+  // Written under a temporary name and renamed: concurrent processes never
+  // load a partial file.
+  await fs.mkdir(dir, { recursive: true });
+  const partial = `${file}.${Date.now()}-${Math.random().toString(36).slice(2)}.partial`;
+  try {
+    await fs.writeFile(partial, addon);
+    await fs.rename(partial, file);
+  } catch (error) {
+    await fs.rm(partial, { force: true }).catch(() => {});
+    const message = error instanceof Error ? error.message : String(error);
+    throw new NativeUnavailable(`cannot store the native engine in ${dir} (${message})`);
+  }
+  return file;
 }
 
 interface NodeProcess {
@@ -187,43 +308,57 @@ let availability: Promise<NativeAvailability> | undefined;
 
 /**
  * Loads the addon once per thread: `WEBSLM_NATIVE_PATH` (a `.node` file, for
- * local builds) when set, else the platform package. Resolves with the
- * reason when it cannot be used: no package for this platform, not
- * installed, or built for another version of webslm.
+ * local builds) when set, else the release asset of this platform and
+ * version, from `<cacheDir>/native/<version>/` or downloaded there first and
+ * checked against `native-manifest.json` (see {@link fetchNativeAddon}).
+ * Resolves with the reason when it cannot be used.
  */
-export function loadNativeAddon(): Promise<NativeAvailability> {
+export function loadNativeAddon(cacheDir?: string): Promise<NativeAvailability> {
   availability ??= (async (): Promise<NativeAvailability> => {
     const process = nodeProcess();
     if (process === undefined) return { reason: "the native engine runs in Node only" };
     const { createRequire } = await importNode<{ createRequire(url: string): Loader }>("module");
     const base = import.meta.url;
     const loadModule = createRequire(base);
+    const version = packageVersion(loadModule);
     const explicit = process.env["WEBSLM_NATIVE_PATH"]?.trim();
     let source: string;
     if (explicit !== undefined && explicit !== "") {
       source = explicit;
     } else {
-      const name = nativePackage({
+      const platform = nativePlatform({
         platform: process.platform,
         arch: process.arch,
         ...(process.platform === "linux" ? { musl: await isMusl(process) } : {}),
       });
-      if (name === undefined) {
-        return { reason: `no native build for ${process.platform}-${process.arch}` };
+      if (platform === undefined) return { reason: `no native build for ${process.platform}-${process.arch}` };
+      if (version === undefined) return { reason: "the version of webslm is unknown" };
+      const { defaultCacheDir } = await import("./cache/node-fs.js");
+      const { offlineMode } = await import("./hub.js");
+      const baseUrl = process.env["WEBSLM_NATIVE_URL"]?.trim();
+      try {
+        source = await fetchNativeAddon({
+          platform,
+          version,
+          manifest: readManifest(loadModule),
+          cacheDir: cacheDir ?? (await defaultCacheDir()),
+          offline: offlineMode(),
+          ...(baseUrl === undefined || baseUrl === "" ? {} : { baseUrl }),
+        });
+      } catch (error) {
+        return { reason: error instanceof Error ? error.message : String(error) };
       }
-      source = name;
     }
     let addon: NativeAddon;
     try {
       addon = loadModule(source) as NativeAddon;
     } catch (error) {
       const message = error instanceof Error ? error.message.split("\n")[0] : String(error);
-      return { reason: `${source} is not installed or does not load (${message})` };
+      return { reason: `${source} does not load (${message})` };
     }
-    const expected = packageVersion(loadModule);
     const actual = addon.version();
-    if (expected !== undefined && actual !== expected) {
-      return { reason: `${source} is version ${actual}, webslm is ${expected}` };
+    if (version !== undefined && actual !== version) {
+      return { reason: `${source} is version ${actual}, webslm is ${version}` };
     }
     return { addon, source };
   })();
@@ -234,6 +369,15 @@ export function loadNativeAddon(): Promise<NativeAvailability> {
 function packageVersion(loadModule: Loader): string | undefined {
   try {
     return (loadModule("../package.json") as { version?: string }).version;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The package's `native-manifest.json`, when it has one (the published package does). */
+function readManifest(loadModule: Loader): NativeManifest | undefined {
+  try {
+    return loadModule("../native-manifest.json") as NativeManifest;
   } catch {
     return undefined;
   }

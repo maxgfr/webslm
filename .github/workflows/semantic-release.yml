@@ -3,22 +3,22 @@ name: Semantic release
 # Every push to main runs semantic-release (.releaserc.json). The conventional
 # commits since the last `v*` tag decide the next version: `fix:` or `perf:` a
 # patch, `feat:` a minor, a `!` or a `BREAKING CHANGE:` footer a major; other
-# types release nothing. A release:
+# types release nothing. A release, in this order:
 #
-# 1. sets the version in Cargo.toml, Cargo.lock, both npm packages, webslm-react's
-#    peer range and the pinned docs (scripts/release/bump-version.mjs), then
-#    builds the WebAssembly and both packages;
-# 2. commits that as `chore(release): x.y.z [skip ci]` and tags `vx.y.z`;
-# 3. publishes webslm and webslm-react to npm with provenance
-#    (scripts/release/publish-npm.mjs) and writes the GitHub Release notes;
-# 4. calls release.yml, which adds the CLI binaries, SHA256SUMS and the Docker
-#    images to that release;
-# 5. calls native.yml, which builds the Node-API addon for every platform, and
-#    publishes the platform packages `@webslm/native-<platform>` with the same
-#    version (scripts/release/publish-native.mjs). The published webslm lists
-#    them as optional dependencies and runs on WebAssembly until they are on
-#    npm; a platform package that is not set up for trusted publishing yet
-#    fails this job with the commands that fix it (see AGENTS.md).
+# 1. `release`: sets the version in Cargo.toml, Cargo.lock, both npm packages,
+#    webslm-react's peer range and the pinned docs
+#    (scripts/release/bump-version.mjs), commits that as
+#    `chore(release): x.y.z [skip ci]`, tags `vx.y.z` and writes the GitHub
+#    Release notes;
+# 2. `binaries`: calls release.yml for the tag, which attaches the CLI
+#    binaries, the Node addon of every platform
+#    (`webslm-node-<version>-<platform>.node.gz`, built by native.yml) and
+#    SHA256SUMS to that release, and pushes the Docker images;
+# 3. `npm`: once the assets are on the release, writes
+#    packages/webslm/native-manifest.json from the same artifacts (their
+#    SHA-256: webslm in Node downloads and checks the asset of its platform),
+#    builds the WebAssembly and both packages, and publishes webslm and
+#    webslm-react with provenance (scripts/release/publish-npm.mjs).
 #
 # npm trusted publishing (OIDC, no token) is bound to this file name:
 # renaming it breaks publishing until the packages trust the new name.
@@ -42,12 +42,11 @@ env:
 
 jobs:
   release:
-    name: Version, npm and GitHub Release
+    name: Version, tag and GitHub Release
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     permissions:
       contents: write
-      id-token: write
     outputs:
       version: ${{ steps.release.outputs.version }}
       tag: ${{ steps.release.outputs.tag }}
@@ -55,6 +54,66 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      # semantic-release and its plugins have their own lockfile, outside the
+      # pnpm workspace.
+      - name: Install semantic-release
+        run: npm ci --prefix scripts/release --no-audit --no-fund
+
+      - name: Release
+        id: release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: scripts/release/node_modules/.bin/semantic-release
+
+  # The tag was pushed with GITHUB_TOKEN, which starts no workflow: build the
+  # binaries, the Node addons and the Docker images for it here.
+  binaries:
+    name: Binaries, Node addons and Docker images
+    needs: release
+    if: needs.release.outputs.tag != ''
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+
+  npm:
+    name: npm (webslm, webslm-react)
+    needs: [release, binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.release.outputs.tag }}
+
+      # The assets release.yml attached to the release (native.yml's artifacts).
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: webslm-native-*
+          path: native-assets
+          merge-multiple: true
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Native manifest
+        run: node scripts/release/native-manifest.mjs "${{ needs.release.outputs.version }}" --from-dir native-assets
 
       # The WebAssembly build, as in ci.yml's web job (the `threads` flavour
       # installs its pinned nightly on first use).
@@ -76,94 +135,17 @@ jobs:
 
       - uses: pnpm/action-setup@v6
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: pnpm
-          registry-url: https://registry.npmjs.org
-
       # Trusted publishing needs npm >= 11.5.1.
       - name: Update npm
         run: |
           npm install -g npm@^11.5.1
           npm --version
 
-      - name: Install
-        run: pnpm install --frozen-lockfile
-
-      # semantic-release and its plugins have their own lockfile, outside the
-      # pnpm workspace.
-      - name: Install semantic-release
-        run: npm ci --prefix scripts/release --no-audit --no-fund
-
-      - name: Release
-        id: release
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GIT_AUTHOR_NAME: github-actions[bot]
-          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
-          GIT_COMMITTER_NAME: github-actions[bot]
-          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
-        run: scripts/release/node_modules/.bin/semantic-release
-
-  # The tag was pushed with GITHUB_TOKEN, which starts no workflow: build the
-  # binaries and the Docker image for it here.
-  binaries:
-    name: Binaries and Docker image
-    needs: release
-    if: needs.release.outputs.tag != ''
-    permissions:
-      contents: write
-      packages: write
-    uses: ./.github/workflows/release.yml
-    with:
-      tag: ${{ needs.release.outputs.tag }}
-
-  # The Node-API addon of every platform package, built at the tag.
-  native:
-    name: Native addons
-    needs: release
-    if: needs.release.outputs.tag != ''
-    uses: ./.github/workflows/native.yml
-    with:
-      ref: refs/tags/${{ needs.release.outputs.tag }}
-
-  # A separate job, so that webslm and the binaries are released whatever
-  # happens here: it fails, naming the packages and the one-time commands,
-  # when a platform package does not trust this workflow yet.
-  npm-native:
-    name: Publish the native platform packages
-    needs: [release, native]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: refs/tags/${{ needs.release.outputs.tag }}
-
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: webslm-native-*
-          path: native-artifacts
-
-      - name: Put the addons in their packages
+      - name: Build
         run: |
-          for dir in native-artifacts/webslm-native-*; do
-            platform="${dir#native-artifacts/webslm-native-}"
-            cp "$dir/webslm.$platform.node" "packages/native/$platform/"
-          done
-          ls -l packages/native/*/
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
-
-      # Trusted publishing needs npm >= 11.5.1.
-      - name: Update npm
-        run: npm install -g npm@^11.5.1
+          pnpm install --frozen-lockfile
+          cargo xtask build-wasm --release
+          pnpm --filter webslm --filter webslm-react build
 
       - name: Publish
-        run: node scripts/release/publish-native.mjs
+        run: node scripts/release/publish-npm.mjs

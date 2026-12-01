@@ -7,8 +7,7 @@
     [
       "@semantic-release/exec",
       {
-        "prepareCmd": "node scripts/release/bump-version.mjs ${nextRelease.version} && cargo xtask build-wasm --release && pnpm --filter webslm --filter webslm-react build",
-        "publishCmd": "node scripts/release/publish-npm.mjs",
+        "prepareCmd": "node scripts/release/bump-version.mjs ${nextRelease.version}",
         "successCmd": "test -z \"$GITHUB_OUTPUT\" || printf 'version=%s\\ntag=%s\\n' '${nextRelease.version}' '${nextRelease.gitTag}' >> \"$GITHUB_OUTPUT\""
       }
     ],
@@ -20,13 +19,6 @@
           "Cargo.lock",
           "packages/webslm/package.json",
           "packages/webslm-react/package.json",
-          "packages/native/darwin-arm64/package.json",
-          "packages/native/darwin-x64/package.json",
-          "packages/native/linux-x64-gnu/package.json",
-          "packages/native/linux-arm64-gnu/package.json",
-          "packages/native/linux-x64-musl/package.json",
-          "packages/native/linux-arm64-musl/package.json",
-          "packages/native/win32-x64-msvc/package.json",
           "docs/cdn.md",
           "docs/deno.md",
           "examples/cdn/index.html",

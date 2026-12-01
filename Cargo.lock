@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-bindings"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "js-sys",
  "serde",
@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-native"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "clap",
  "pollster",
@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-node"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "napi",
  "napi-build",

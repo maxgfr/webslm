@@ -1,10 +1,12 @@
 //! Node-API addon of webslm: the native engine for the `webslm` npm
 //! package in Node (and Bun), instead of the WebAssembly build.
 //!
-//! Built with `cargo xtask build-native` into the platform package
-//! `packages/native/<platform>/webslm.<platform>.node`
-//! (`@webslm/native-<platform>`, an optional dependency of `webslm`). The
-//! TypeScript engine drives it like the WebAssembly module (same options
+//! Built with `cargo xtask build-native` into
+//! `target/native/<platform>/webslm.node`. Each release attaches it to its
+//! GitHub Release (`webslm-node-<version>-<platform>.node.gz`); `webslm` in
+//! Node downloads the asset of its platform on first use, checks its SHA-256
+//! against the `native-manifest.json` it ships, and loads it (or the file
+//! `WEBSLM_NATIVE_PATH` names). The TypeScript engine drives it like the WebAssembly module (same options
 //! as JSON, same descriptions, same error codes, through `webslm-bindings`),
 //! with these differences:
 //!

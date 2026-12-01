@@ -5,8 +5,7 @@
  * the addon from that directory.
  *
  * Runs when the addon is built (`cargo xtask build-native --release` writes
- * `packages/native/<platform>/webslm.<platform>.node`, or set
- * `WEBSLM_NATIVE_PATH`) and the checkpoint is in `fixtures/cache/`. On
+ * `target/native/<platform>/webslm.node`, or set `WEBSLM_NATIVE_PATH`) and the checkpoint is in `fixtures/cache/`. On
  * macOS it also runs the model on Metal.
  */
 
@@ -29,14 +28,14 @@ const adapterDir = fileURLToPath(new URL("fixtures/cache/adapters/smollm2-lora-a
 const golden = fileURLToPath(new URL("fixtures/golden/smollm2.json", root));
 const wasmFile = fileURLToPath(new URL("packages/webslm/wasm/simd/webslm_wasm_bg.wasm", root));
 
-/** The addon built for this machine, if any. */
+/** The addon built for this machine (`target/native/<platform>/webslm.node`), if any. */
 function builtAddon(): string | undefined {
   const explicit = process.env["WEBSLM_NATIVE_PATH"];
   if (explicit !== undefined && explicit !== "") return existsSync(explicit) ? explicit : undefined;
-  const dir = fileURLToPath(new URL("packages/native/", root));
+  const dir = fileURLToPath(new URL("target/native/", root));
   if (!existsSync(dir)) return undefined;
   for (const platform of readdirSync(dir)) {
-    const file = join(dir, platform, `webslm.${platform}.node`);
+    const file = join(dir, platform, "webslm.node");
     if (existsSync(file) && platform.startsWith(`${process.platform}-${process.arch}`)) return file;
   }
   return undefined;

@@ -2,7 +2,9 @@ name: Release
 
 # For a `v*` tag (matching the workspace version): builds the `webslm`
 # binary for macOS and Linux, adds them with SHA256SUMS to the tag's GitHub
-# Release (creating it if needed), and pushes the Docker images to
+# Release (creating it if needed) with the Node addon of every platform
+# (native.yml: `webslm-node-<version>-<platform>.node.gz`, which webslm in Node
+# downloads), and pushes the Docker images to
 # ghcr.io/maxgfr/webslm: `<version>` (static, CPU) and `<version>-vulkan`
 # (glibc with the Vulkan loader and Mesa, for GPUs).
 #
@@ -116,9 +118,17 @@ jobs:
           path: dist/webslm-*
           if-no-files-found: error
 
+  # The Node addon of every platform, attached to the same release.
+  native:
+    name: Native addons
+    needs: check
+    uses: ./.github/workflows/native.yml
+    with:
+      ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
   release:
     name: GitHub Release
-    needs: build
+    needs: [build, native]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -128,6 +138,13 @@ jobs:
           pattern: webslm-*
           path: dist
           merge-multiple: true
+
+      - name: Check every native asset is there
+        run: |
+          version="${TAG#v}"
+          for p in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu linux-x64-musl linux-arm64-musl win32-x64-msvc; do
+            test -f "dist/webslm-node-${version}-${p}.node.gz" || { echo "::error::missing webslm-node-${version}-${p}.node.gz"; exit 1; }
+          done
 
       - name: Checksums
         working-directory: dist

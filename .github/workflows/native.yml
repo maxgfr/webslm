@@ -1,11 +1,12 @@
 name: Native addon
 
-# Builds the Node-API addon of webslm (crates/webslm-node) for every
-# platform package `@webslm/native-<platform>` and uploads each as the
-# artifact `webslm-native-<platform>` (the `.node` file, to put in
-# packages/native/<platform>/). semantic-release.yml calls it for a release
-# and then publishes the packages (scripts/release/publish-native.mjs); run
-# it by hand to check that every platform still builds.
+# Builds the Node-API addon of webslm (crates/webslm-node) for every platform
+# and uploads each as the artifact `webslm-native-<platform>`, holding the
+# release asset `webslm-node-<version>-<platform>.node.gz` (gzip -9n, so the
+# bytes are those the release attaches and the npm package's
+# native-manifest.json hashes). release.yml calls it for a tag and attaches the
+# assets to the GitHub Release; webslm in Node downloads the one of its
+# platform on first use. Run it by hand to check that every platform builds.
 #
 # - macOS: both architectures on one Apple silicon runner (x86_64 is
 #   cross-compiled).
@@ -116,13 +117,13 @@ jobs:
             apk add --no-cache musl-dev
             cargo xtask build-native --release --target "${{ matrix.target }}"
           '
-          sudo chown -R "$(id -u):$(id -g)" target packages/native
+          sudo chown -R "$(id -u):$(id -g)" target
 
       - name: Check the addon loads
         if: matrix.platform != 'darwin-x64'
         shell: bash
         run: |
-          file="packages/native/${{ matrix.platform }}/webslm.${{ matrix.platform }}.node"
+          file="target/native/${{ matrix.platform }}/webslm.node"
           if [ "${{ matrix.builder }}" = alpine ]; then
             docker run --rm -v "$PWD":/src -w /src node:24-alpine \
               node -e "const a = require('./$file'); console.log(a.version(), a.buildInfo())"
@@ -130,8 +131,17 @@ jobs:
             node -e "const a = require('./$file'); console.log(a.version(), a.buildInfo())"
           fi
 
+      - name: Name and compress the release asset
+        shell: bash
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          mkdir -p native-asset
+          gzip -9 -n -c "target/native/${{ matrix.platform }}/webslm.node" \
+            > "native-asset/webslm-node-${version}-${{ matrix.platform }}.node.gz"
+          ls -l native-asset
+
       - uses: actions/upload-artifact@v7
         with:
           name: webslm-native-${{ matrix.platform }}
-          path: packages/native/${{ matrix.platform }}/webslm.${{ matrix.platform }}.node
+          path: native-asset/*.node.gz
           if-no-files-found: error

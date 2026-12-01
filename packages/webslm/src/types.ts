@@ -16,11 +16,12 @@ export type Device = "auto" | "cpu" | "gpu" | "webgpu";
 /**
  * Which build of the engine runs a model in Node (see
  * {@link LoadModelOptions.backend}): `"native"` is the Node-API addon of the
- * platform package `@webslm/native-<platform>` (native SIMD kernels on every
- * core, the GPU through Metal, Vulkan or DX12), `"wasm"` the WebAssembly
+ * engine (native SIMD kernels on every core, the GPU through Metal, Vulkan or
+ * DX12), downloaded on first use from the GitHub Release of this version and
+ * checked against the SHA-256 the package carries; `"wasm"` the WebAssembly
  * build (the only one in browsers). `"auto"` (the default) picks `"native"`
- * when its platform package is installed and the source is a hub model, else
- * `"wasm"`.
+ * when the addon is available (cached, or downloaded and verified) and the
+ * source is a hub model, else `"wasm"`.
  */
 export type Backend = "auto" | "native" | "wasm";
 
@@ -143,9 +144,10 @@ export interface LoadModelOptions {
   readonly device?: Device;
   /**
    * The engine build in Node (see {@link Backend}). `"native"` fails with
-   * `UNSUPPORTED_DEVICE` when the platform package is missing (or in a
-   * browser); `"wasm"` keeps the WebAssembly build even when the native one
-   * is installed. {@link ModelInfo.runtime} reports which one runs.
+   * `UNSUPPORTED_DEVICE` when the addon is not available (no build for this
+   * platform, offline without it in the cache, a failed download or checksum,
+   * or a browser); `"wasm"` keeps the WebAssembly build. {@link
+   * ModelInfo.runtime} reports which one runs.
    */
   readonly backend?: Backend;
   /**

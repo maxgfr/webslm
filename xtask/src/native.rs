@@ -1,7 +1,8 @@
 //! `cargo xtask build-native [--release] [--target <triple>] [--zig <glibc>]`:
-//! builds the Node-API addon (`crates/webslm-node`) and copies it into its
-//! platform package, `packages/native/<platform>/webslm.<platform>.node`
-//! (`@webslm/native-<platform>`, an optional dependency of `webslm`).
+//! builds the Node-API addon (`crates/webslm-node`) and copies it to
+//! `target/native/<platform>/webslm.node` (the `webslm` package loads it with
+//! `WEBSLM_NATIVE_PATH`; releases attach it, gzipped, to the GitHub Release
+//! as `webslm-node-<version>-<platform>.node.gz`, see native.yml).
 //!
 //! `--zig 2.28` builds with `cargo zigbuild` against that glibc version, so
 //! that a Linux gnu addon built on a recent runner loads on older
@@ -21,7 +22,8 @@ use std::process::Command;
 
 use crate::{Result, workspace_root};
 
-/// Targets with a platform package: `(rust target, npm platform)`.
+/// Targets the native engine is released for: `(rust target, platform)`,
+/// the platform names of `NATIVE_PLATFORMS` in `packages/webslm/src/native.ts`.
 pub const PLATFORMS: &[(&str, &str)] = &[
     ("aarch64-apple-darwin", "darwin-arm64"),
     ("x86_64-apple-darwin", "darwin-x64"),
@@ -68,10 +70,7 @@ pub fn platform_of(target: &str) -> Result<&'static str> {
         .map(|(_, platform)| *platform)
         .ok_or_else(|| {
             let known: Vec<&str> = PLATFORMS.iter().map(|(t, _)| *t).collect();
-            format!(
-                "no platform package for {target} (known: {})",
-                known.join(", ")
-            )
+            format!("no native build for {target} (known: {})", known.join(", "))
         })
 }
 
@@ -144,15 +143,18 @@ pub fn build_native(options: BuildNative) -> Result {
         .join(&target)
         .join(profile_dir)
         .join(library_file("webslm_node", &target));
-    let package = root.join("packages/native").join(platform);
-    if !package.join("package.json").is_file() {
-        return Err(format!("{} has no package.json", package.display()));
-    }
-    let out = package.join(format!("webslm.{platform}.node"));
+    let dir = output_dir(&root, platform);
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let out = dir.join("webslm.node");
     fs::copy(&built, &out)
         .map_err(|e| format!("cannot copy {} to {}: {e}", built.display(), out.display()))?;
     println!("{} -> {}", built.display(), out.display());
     Ok(())
+}
+
+/// Where the addon of `platform` is copied: `target/native/<platform>/`.
+pub fn output_dir(root: &std::path::Path, platform: &str) -> PathBuf {
+    root.join("target/native").join(platform)
 }
 
 fn env_or(name: &str, default: &str) -> String {
@@ -180,26 +182,15 @@ mod tests {
     }
 
     #[test]
-    fn every_target_has_a_package() {
-        let root = workspace_root();
+    fn every_target_has_a_platform() {
         for (target, platform) in PLATFORMS {
             assert_eq!(platform_of(target).unwrap(), *platform);
-            let manifest = root
-                .join("packages/native")
-                .join(platform)
-                .join("package.json");
-            let text = fs::read_to_string(&manifest)
-                .unwrap_or_else(|e| panic!("{}: {e}", manifest.display()));
-            assert!(
-                text.contains(&format!("\"name\": \"@webslm/native-{platform}\"")),
-                "{platform}"
-            );
-            assert!(
-                text.contains(&format!("\"main\": \"webslm.{platform}.node\"")),
-                "{platform}"
-            );
         }
         assert!(platform_of("riscv64gc-unknown-linux-gnu").is_err());
+        assert!(
+            output_dir(std::path::Path::new("/repo"), "linux-x64-gnu")
+                .ends_with("target/native/linux-x64-gnu")
+        );
     }
 
     #[test]

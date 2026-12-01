@@ -13,8 +13,8 @@
 //!   reference checkpoints into `fixtures/cache/` and regenerates the golden
 //!   outputs in `fixtures/golden/`.
 //! - `build-native [--release] [--target <triple>] [--zig <glibc>]`: builds the Node-API
-//!   addon (`webslm-node`) into its platform package
-//!   `packages/native/<platform>/` (see [`native`]).
+//!   addon (`webslm-node`) into
+//!   `target/native/<platform>/webslm.node` (see [`native`]).
 //! - `test-wasm`, `parity`, `bench`: CPU kernel tests under Node, native /
 //!   wasm32 bit-identity of deterministic logits, and throughput tables
 //!   (see [`cpu`]).
@@ -40,7 +40,7 @@ Commands:
   build-wasm [--release] [--flavours simd,relaxed,threads]
                            Build webslm-wasm and generate JS bindings into packages/webslm/wasm/<flavour>/
   build-native [--release] [--target <triple>] [--zig <glibc>]
-                           Build the Node-API addon into packages/native/<platform>/
+                           Build the Node-API addon into target/native/<platform>/webslm.node
   fixtures [--models a,b] [--download-only]
                            Download reference checkpoints and regenerate golden outputs (needs uv)
   test-wasm                Run the op, CPU and model tests for wasm32 (SIMD128 and relaxed SIMD) under Node

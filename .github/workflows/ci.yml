@@ -93,12 +93,12 @@ jobs:
         run: cargo xtask build-native --release
 
       - name: Check the addon loads
-        run: node -e "const a = require('./packages/native/linux-x64-gnu/webslm.linux-x64-gnu.node'); console.log(a.version(), a.buildInfo())"
+        run: node -e "const a = require('./target/native/linux-x64-gnu/webslm.node'); console.log(a.version(), a.buildInfo())"
 
       - uses: actions/upload-artifact@v7
         with:
           name: webslm-native-linux-x64-gnu
-          path: packages/native/linux-x64-gnu/webslm.linux-x64-gnu.node
+          path: target/native/linux-x64-gnu/webslm.node
           retention-days: 1
           if-no-files-found: error
 
@@ -291,10 +291,10 @@ jobs:
   examples:
     # Each project in examples/ installs the packed webslm and webslm-react
     # tarballs, as an application would from npm, and runs its end-to-end
-    # test with SmolLM2-135M served by a stand-in for huggingface.co. The
-    # packed linux-x64-gnu platform package is installed with them: the Node
-    # examples run on the native engine (WEBSLM_BACKEND=native makes a
-    # fallback to WebAssembly fail), the others on WebAssembly.
+    # test with SmolLM2-135M served by a stand-in for huggingface.co. The Node
+    # examples run on the native engine built by the native job
+    # (WEBSLM_NATIVE_PATH; WEBSLM_BACKEND=native makes a fallback to
+    # WebAssembly fail), the others on WebAssembly.
     name: Examples (Next.js, Node servers, Bun, Deno, bundlers, CDN)
     needs: [web, golden, native]
     runs-on: ubuntu-latest
@@ -317,7 +317,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: webslm-native-linux-x64-gnu
-          path: packages/native/linux-x64-gnu
+          path: target/native/linux-x64-gnu
 
       - name: Make the CLI executable
         run: chmod +x target/release/webslm
@@ -359,6 +359,8 @@ jobs:
       # The addon against the WebAssembly engine and the goldens (greedy
       # tokens in f32 and q8, sessions, cancellation, LoRA, weight cache).
       - name: Native engine tests
+        env:
+          WEBSLM_NATIVE_PATH: ${{ github.workspace }}/target/native/linux-x64-gnu/webslm.node
         run: pnpm --filter webslm exec vitest run test/native.test.ts test/native-engine.test.ts
 
       - name: Pack the packages
@@ -382,6 +384,7 @@ jobs:
         working-directory: examples
         env:
           WEBSLM_BACKEND: native
+          WEBSLM_NATIVE_PATH: ${{ github.workspace }}/target/native/linux-x64-gnu/webslm.node
         run: node scripts/test-all.mjs express hono bun nextjs
 
       - name: Test the other examples

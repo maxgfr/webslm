@@ -10,9 +10,8 @@
  * LoRA adapter reads the affected base matrices again. Reads of a `fetch`
  * source are forwarded to the page under the request being served.
  *
- * In Node, a model runs on the native engine (the Node-API addon of the
- * platform package `@webslm/native-<platform>`, see `native.ts`) when it is
- * installed, the source is a hub model and `backend` allows it; otherwise
+ * In Node, a model runs on the native engine (the Node-API addon, downloaded on first use
+ * and verified, see `native.ts`) when it is available, the source is a hub model and `backend` allows it; otherwise
  * on the WebAssembly engine. Both take the same options and report the same
  * descriptions: the requests below are served the same way for both.
  */
@@ -683,7 +682,7 @@ export class Engine {
     const started = now();
     const active: ActiveRequest = { id: requestId, signal };
     const progress = (p: LoadProgress) => this.#host.post({ type: "progress", id: active.id, progress: p });
-    const native = await chooseNative(options.backend ?? "auto", source, options.wasmFlavour);
+    const native = await chooseNative(options.backend ?? "auto", source, options.wasmFlavour, options.cacheDir);
     if (native.addon !== undefined) {
       // The native engine needs no WebAssembly: hash downloads with Node's own SHA-256.
       const createHasher = await nodeSha256();
@@ -1046,6 +1045,7 @@ export async function chooseNative(
   backend: Backend,
   source: WireSource,
   wasmFlavour?: WasmFlavour,
+  cacheDir?: string,
 ): Promise<{ readonly addon?: NativeAddon; readonly note?: string }> {
   if (backend === "wasm") return {};
   // Asking for a WebAssembly build asks for WebAssembly.
@@ -1067,7 +1067,7 @@ export async function chooseNative(
   if (source.kind !== "hub") {
     return unsupported("the native engine loads hub models, from the cache directory");
   }
-  const available = await loadNativeAddon();
+  const available = await loadNativeAddon(cacheDir);
   if (available.addon === undefined) return unsupported(available.reason);
   return { addon: available.addon };
 }

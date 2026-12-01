@@ -9,8 +9,9 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
-# Built with `cargo xtask build-native`, which copies the library into the
-# platform package `packages/native/<platform>/webslm.<platform>.node`.
+# Built with `cargo xtask build-native`, which copies the library to
+# `target/native/<platform>/webslm.node`; releases attach it to the GitHub
+# Release as `webslm-node-<version>-<platform>.node.gz` (native.yml).
 [lib]
 crate-type = ["cdylib", "rlib"]
 
