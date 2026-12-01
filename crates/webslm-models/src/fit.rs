@@ -82,6 +82,12 @@ impl FitLevel {
 /// The formats `auto` tries, in order of preference.
 pub const AUTO_FORMATS: [WeightFormat; 2] = [WeightFormat::Q8_0, WeightFormat::Q4];
 
+/// Models with more parameters than this run on the GPU under `device:
+/// "auto"` / `--device auto` (when a hardware adapter exists); smaller ones
+/// decode about as fast on the CPU, without the GPU's per-step latency. The
+/// same threshold in the browser, in Node and in the command-line tool.
+pub const AUTO_GPU_MIN_PARAMETERS: u64 = 100_000_000;
+
 /// One option for [`choose`]: a format on a device, and how it fits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate<D> {

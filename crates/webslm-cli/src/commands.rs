@@ -205,6 +205,7 @@ fn pull(args: PullArgs) -> CliResult {
             adapter: None,
             device: Device::Cpu,
             quantized_dir: Some(quantized_dir),
+            deterministic: false,
         })?;
         if let Some(note) = &loaded.note {
             println!("{note}");

@@ -1,0 +1,69 @@
+# syntax=docker/dockerfile:1
+#
+# webslm with the GPU: the OpenAI-compatible server on Vulkan (glibc, the
+# Vulkan loader and Mesa's drivers), published as ghcr.io/maxgfr/webslm:<v>-vulkan.
+# The static image (Dockerfile) runs on the CPU only.
+#
+#   docker build -f Dockerfile.vulkan -t webslm:vulkan .
+#
+# NVIDIA (the NVIDIA Container Toolkit mounts the driver's Vulkan ICD when the
+# `graphics` capability is asked for, as NVIDIA_DRIVER_CAPABILITIES below
+# does):
+#
+#   docker run --rm --gpus all -p 8080:8080 -v webslm-cache:/cache \
+#     -e WEBSLM_MODELS=Qwen/Qwen3-0.6B ghcr.io/maxgfr/webslm:<v>-vulkan
+#
+# AMD and Intel (Mesa's RADV and ANV drivers are in the image; the render
+# node's group lets the non-root user open it):
+#
+#   docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" \
+#     -p 8080:8080 -v webslm-cache:/cache -e WEBSLM_MODELS=Qwen/Qwen3-0.6B \
+#     ghcr.io/maxgfr/webslm:<v>-vulkan
+#
+# `--device auto` (the default) skips software adapters: without a GPU the
+# server runs on the CPU, and Mesa's lavapipe (a CPU Vulkan driver, in the
+# image) is only used with `--device gpu`, which checks the plumbing.
+#
+# By default the binary is compiled from source (glibc). The release workflow
+# passes `--build-arg BINARY_SOURCE=prebuilt` to reuse the Linux gnu release
+# binaries staged in docker-bin/<arch>/webslm instead.
+
+ARG BINARY_SOURCE=source
+
+FROM rust:1-bookworm AS source
+# Optional: limit build parallelism (`--build-arg CARGO_BUILD_JOBS=2`).
+ARG CARGO_BUILD_JOBS
+WORKDIR /src
+COPY . .
+# rustup installs the toolchain pinned in rust-toolchain.toml.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p webslm-cli \
+    && mkdir -p /out/cache \
+    && cp target/release/webslm /out/webslm
+
+# Runs on the build platform: only copies a binary, no emulation needed.
+FROM --platform=$BUILDPLATFORM alpine:3 AS prebuilt
+ARG TARGETARCH
+COPY docker-bin/${TARGETARCH}/webslm /out/webslm
+RUN chmod 0755 /out/webslm && mkdir -p /out/cache
+
+FROM ${BINARY_SOURCE} AS binary
+
+# The release binaries are built on Ubuntu 24.04: same glibc.
+FROM ubuntu:24.04
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers \
+    && rm -rf /var/lib/apt/lists/*
+# Mesa keeps its shader cache under $HOME, which the non-root user lacks.
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
+    MESA_SHADER_CACHE_DIR=/tmp/mesa-shader-cache
+COPY --from=binary /out/webslm /usr/local/bin/webslm
+COPY --from=binary --chown=65532:65532 /out/cache /cache
+ENV WEBSLM_CACHE_DIR=/cache
+USER 65532:65532
+VOLUME ["/cache"]
+EXPOSE 8080
+ENTRYPOINT ["webslm"]
+CMD ["serve", "--host", "0.0.0.0"]

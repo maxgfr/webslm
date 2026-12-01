@@ -1,0 +1,39 @@
+[package]
+name = "webslm-node"
+description = "Node-API addon of webslm: the native engine (SIMD kernels, Metal, Vulkan or DX12) for the `webslm` npm package in Node."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# Built with `cargo xtask build-native`, which copies the library to
+# `target/native/<platform>/webslm.node`; releases attach it to the GitHub
+# Release as `webslm-node-<version>-<platform>.node.gz` (native.yml).
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+webslm-bindings.workspace = true
+webslm-core.workspace = true
+webslm-cpu.workspace = true
+webslm-gpu.workspace = true
+webslm-hub.workspace = true
+webslm-models.workspace = true
+webslm-native.workspace = true
+webslm-ops.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+# Node-API 8 (Node 12.22+, every Node the package supports); `serde-json`
+# converts `serde_json::Value` to JavaScript values.
+napi = { version = "3.16.3", features = ["napi8", "serde-json"] }
+napi-derive = "3.7.2"
+
+[build-dependencies]
+napi-build = "2.7.0"
+
+[lints]
+workspace = true

@@ -15,18 +15,23 @@
 //! - [`version`], [`supported_model_types`], [`parse_safetensors_header`].
 //!
 //! Errors are JavaScript `Error`s named `"WebslmError"` with a stable
-//! `code` (see [`error`]).
+//! `code` (see [`error`]). Options, error codes, model descriptions and the
+//! generation loop are shared with the Node-API addon (`webslm-node`)
+//! through `webslm-bindings`. Options, error codes, model descriptions and the
+//! generation loop are shared with the Node-API addon (`webslm-node`)
+//! through `webslm-bindings`.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 use webslm_core::SafetensorsHeader;
 
-pub mod error;
 pub mod model;
-pub mod options;
 pub mod source;
 pub mod weight_cache;
+
+/// Option parsing and error codes, shared with the Node-API addon.
+pub use webslm_bindings::{error, options};
 
 pub use model::{WasmModel, WasmSession};
 pub use source::JsSource;

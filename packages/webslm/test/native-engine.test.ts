@@ -1,0 +1,252 @@
+/**
+ * The native engine (the Node-API addon) against the WebAssembly engine and
+ * the `transformers` goldens: SmolLM2-135M-Instruct served by a local
+ * stand-in for the Hub, downloaded into a temporary cache, then loaded by
+ * the addon from that directory.
+ *
+ * Runs when the addon is built (`cargo xtask build-native --release` writes
+ * `target/native/<platform>/webslm.node`, or set `WEBSLM_NATIVE_PATH`) and the checkpoint is in `fixtures/cache/`. On
+ * macOS it also runs the model on Metal.
+ */
+
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import type { Model } from "../src/index.js";
+import { serveCheckpoint, type HubServer } from "./hub-server.js";
+
+const root = new URL("../../../", import.meta.url);
+const REPO = "HuggingFaceTB/SmolLM2-135M-Instruct";
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+const checkpoint = fileURLToPath(new URL("fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct/", root));
+const adapterDir = fileURLToPath(new URL("fixtures/cache/adapters/smollm2-lora-attention/", root));
+const golden = fileURLToPath(new URL("fixtures/golden/smollm2.json", root));
+const wasmFile = fileURLToPath(new URL("packages/webslm/wasm/simd/webslm_wasm_bg.wasm", root));
+
+/** The addon built for this machine (`target/native/<platform>/webslm.node`), if any. */
+function builtAddon(): string | undefined {
+  const explicit = process.env["WEBSLM_NATIVE_PATH"];
+  if (explicit !== undefined && explicit !== "") return existsSync(explicit) ? explicit : undefined;
+  const dir = fileURLToPath(new URL("target/native/", root));
+  if (!existsSync(dir)) return undefined;
+  for (const platform of readdirSync(dir)) {
+    const file = join(dir, platform, "webslm.node");
+    if (existsSync(file) && platform.startsWith(`${process.platform}-${process.arch}`)) return file;
+  }
+  return undefined;
+}
+
+const addon = builtAddon();
+const ready = addon !== undefined && existsSync(`${checkpoint}model.safetensors`);
+if (!ready) {
+  console.warn(
+    "SKIPPED native engine test: build the addon (`cargo xtask build-native --release`) and download the checkpoint (`cargo xtask fixtures --models smollm2 --download-only`)",
+  );
+}
+
+interface GoldenCase {
+  name: string;
+  messages: { role: string; content: string }[] | null;
+  prompt: string;
+  input_ids: number[];
+  greedy_ids: number[];
+}
+
+function chatCase(): GoldenCase {
+  const cases = (JSON.parse(readFileSync(golden, "utf8")) as { cases: GoldenCase[] }).cases;
+  const found = cases.find((c) => c.name === "chat");
+  if (found === undefined) throw new Error("no chat case in the golden file");
+  return found;
+}
+
+async function greedyTokens(model: Model, messages: GoldenCase["messages"], maxTokens = 32): Promise<number[]> {
+  const stream = model.chat(messages ?? [], { maxTokens, temperature: 0, ignoreStopTokens: true });
+  let text = "";
+  for await (const delta of stream) text += delta;
+  const result = await stream.result;
+  expect(result.text).toBe(text);
+  return [...result.tokens];
+}
+
+function commonPrefix(a: readonly number[], b: readonly number[]): number {
+  let n = 0;
+  while (n < a.length && n < b.length && a[n] === b[n]) n++;
+  return n;
+}
+
+describe.skipIf(!ready)("SmolLM2-135M on the native engine (Node)", () => {
+  const g = ready ? chatCase() : undefined;
+  let hub: HubServer;
+  let cacheDir: string;
+  let api: typeof import("../src/index.js");
+
+  beforeAll(async () => {
+    process.env["WEBSLM_NATIVE_PATH"] = addon;
+    hub = await serveCheckpoint(checkpoint, REPO, SHA);
+    cacheDir = await mkdtemp(join(tmpdir(), "webslm-native-test-"));
+    api = await import("../src/index.js");
+  }, 60_000);
+
+  afterAll(async () => {
+    await hub?.close();
+    if (cacheDir !== undefined) await rm(cacheDir, { recursive: true, force: true });
+  });
+
+  const load = (options: Parameters<typeof api.loadModel>[1] = {}) =>
+    api.loadModel({ hub: REPO, revision: SHA, hubUrl: hub.url }, { cacheDir, worker: false, ...options });
+
+  it("matches the 32 golden greedy tokens in f32 on the CPU, and the session calls work", async () => {
+    const model = await load({ backend: "native", device: "cpu", quant: "f32" });
+    try {
+      const info = model.info();
+      expect(info).toMatchObject({ runtime: "native", device: "cpu", quant: "f32", numLayers: 30 });
+      expect(info.backend).toMatch(/^CPU \(native, [\w-]+, \d+ threads?\)$/);
+      expect(info.cpu?.flavour).toBe("native");
+      expect(info.weightCache.status).toBe("off");
+      expect(await model.renderChat(g!.messages ?? [])).toBe(g!.prompt);
+      expect(Array.from(await model.tokenize(g!.prompt))).toEqual(g!.input_ids);
+      expect(await greedyTokens(model, g!.messages)).toEqual(g!.greedy_ids);
+
+      const session = await model.session();
+      const scored = await session.score(g!.input_ids, { logits: "all", hiddenStates: [0, 30] });
+      expect(scored.positions).toBe(g!.input_ids.length);
+      expect(scored.logits?.length).toBe(g!.input_ids.length * scored.vocabSize);
+      expect(scored.hidden[30]?.length).toBe(g!.input_ids.length * scored.hiddenSize);
+      expect(session.length).toBe(g!.input_ids.length);
+      const fork = await session.fork();
+      const stepped = await fork.step(g!.greedy_ids[0]!, { logits: true });
+      expect(stepped.length).toBe(g!.input_ids.length + 1);
+      expect(fork.length).toBe(g!.input_ids.length + 1);
+      expect(session.length).toBe(g!.input_ids.length);
+      const [first] = await session.scoreContinuations(g!.input_ids.slice(0, 4), [g!.input_ids.slice(4, 6)]);
+      expect(first?.length).toBe(2);
+      await session.truncate(3);
+      expect(session.length).toBe(3);
+      await session.reset();
+      expect(session.length).toBe(0);
+      await fork.dispose();
+      await session.dispose();
+    } finally {
+      await model.unload();
+    }
+  }, 300_000);
+
+  it("gives the WebAssembly engine's greedy tokens in q8, and caches the converted weights", async () => {
+    const tokens: Record<string, number[]> = {};
+    const native = await load({ backend: "native", device: "cpu", quant: "q8" });
+    try {
+      expect(native.info().quant).toBe("q8_0");
+      expect(native.info().weightCache.status).toBe("written");
+      tokens["native"] = await greedyTokens(native, g!.messages);
+    } finally {
+      await native.unload();
+    }
+    const again = await load({ backend: "native", device: "cpu", quant: "q8" });
+    try {
+      expect(again.info().weightCache.status).toBe("hit");
+      expect(await greedyTokens(again, g!.messages)).toEqual(tokens["native"]);
+    } finally {
+      await again.unload();
+    }
+    if (existsSync(wasmFile)) {
+      const wasm = await load({ backend: "wasm", quant: "q8" });
+      try {
+        expect(wasm.info().runtime).toBe("wasm");
+        tokens["wasm"] = await greedyTokens(wasm, g!.messages);
+      } finally {
+        await wasm.unload();
+      }
+      expect(tokens["native"]).toEqual(tokens["wasm"]);
+    }
+    expect(commonPrefix(tokens["native"]!, g!.greedy_ids)).toBeGreaterThanOrEqual(16);
+  }, 300_000);
+
+  it("picks the native engine under auto, on the GPU when there is a hardware one", async () => {
+    const model = await load();
+    try {
+      const info = model.info();
+      expect(info.runtime).toBe("native");
+      expect(info.runtimeNote).toBeUndefined();
+      // SmolLM2-135M has 134.5M parameters, above the 100M threshold: Metal
+      // on macOS; without a GPU (CI runners) the CPU, saying why.
+      if (process.platform === "darwin") expect(info.device).toBe("gpu");
+      if (info.device === "cpu") expect(info.deviceNote).toMatch(/^auto: /);
+    } finally {
+      await model.unload();
+    }
+  }, 300_000);
+
+  it("stops a generation on abort and streams every token it counts", async () => {
+    const model = await load({ backend: "native", device: "cpu", quant: "q8" });
+    try {
+      const controller = new AbortController();
+      let seen = 0;
+      const stream = model.chat(g!.messages ?? [], {
+        maxTokens: 200,
+        temperature: 0,
+        ignoreStopTokens: true,
+        signal: controller.signal,
+        onToken: () => {
+          seen += 1;
+          if (seen === 4) controller.abort();
+        },
+      });
+      let text = "";
+      for await (const delta of stream) text += delta;
+      const result = await stream.result;
+      expect(result.finishReason).toBe("aborted");
+      expect(result.tokens.length).toBeLessThan(200);
+      expect(result.text).toBe(text);
+    } finally {
+      await model.unload();
+    }
+  }, 300_000);
+
+  it.skipIf(!existsSync(`${adapterDir}adapter_model.safetensors`))(
+    "applies and removes a LoRA adapter held in files",
+    async () => {
+      const model = await load({ backend: "native", device: "cpu", quant: "f32" });
+      try {
+        const files = Object.fromEntries(
+          ["adapter_config.json", "adapter_model.safetensors"].map((f) => [
+            f,
+            new Uint8Array(readFileSync(adapterDir + f)),
+          ]),
+        );
+        const base = await greedyTokens(model, g!.messages, 8);
+        const lora = await model.applyAdapter({ files });
+        expect(lora.mode).toBe("unmerged");
+        expect(lora.modules.length).toBeGreaterThan(0);
+        expect(model.info().lora?.rank).toBe(lora.rank);
+        await model.removeAdapter();
+        expect(model.info().lora).toBeUndefined();
+        expect(await greedyTokens(model, g!.messages, 8)).toEqual(base);
+      } finally {
+        await model.unload();
+      }
+    },
+    300_000,
+  );
+
+  it.skipIf(process.platform !== "darwin")(
+    "runs on Metal",
+    async () => {
+      const model = await load({ backend: "native", device: "gpu", quant: "f32" });
+      try {
+        const info = model.info();
+        expect(info.device).toBe("gpu");
+        expect(info.backend).toMatch(/^GPU \(native, .*Metal/);
+        const tokens = await greedyTokens(model, g!.messages);
+        expect(commonPrefix(tokens, g!.greedy_ids)).toBeGreaterThanOrEqual(16);
+      } finally {
+        await model.unload();
+      }
+    },
+    300_000,
+  );
+});

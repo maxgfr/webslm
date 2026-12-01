@@ -21,15 +21,19 @@ use js_sys::{Float32Array, Function, Object, Promise, Reflect};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
+use webslm_bindings::generation::check_room;
+use webslm_bindings::{GenerationSink, drive};
 use webslm_core::LoraAdapter;
 use webslm_core::checkpoint::Checkpoint;
 use webslm_cpu::CpuBackend;
 use webslm_gpu::GpuBackend;
-use webslm_models::{
-    AdapterOptions, AdapterReport, FinishReason, ForwardOutput, LanguageModel, Logits, Session,
-    Step,
-};
+use webslm_models::{AdapterOptions, ForwardOutput, LanguageModel, Logits, Session, Step};
 use webslm_ops::{Activations, Backend};
+
+pub use webslm_bindings::AUTO_GPU_MIN_PARAMETERS;
+pub use webslm_bindings::info::{
+    FileInfo, GenerationConfigInfo, LoraInfo, ModelInfo, TokenizerInfo,
+};
 
 use crate::error::{BindingError, is_gpu_failure};
 use crate::options::{
@@ -38,11 +42,6 @@ use crate::options::{
 };
 use crate::source::{JsSource, await_value};
 use crate::weight_cache::{JsWeightCache, WeightCacheOutcome};
-
-/// Models with more parameters than this run on WebGPU under
-/// `device: "auto"` (when an adapter exists); smaller ones decode about as
-/// fast on the CPU, without the GPU's per-step latency.
-pub const AUTO_GPU_MIN_PARAMETERS: u64 = 100_000_000;
 
 /// A loaded network on one of the backends.
 #[derive(Clone)]
@@ -224,7 +223,7 @@ impl WasmModel {
             let adapter = LoraAdapter::load(&lora).await.map_err(BindingError::from)?;
             let report = with_lm!(&model, lm => lm.apply_adapter(&source, &adapter, scale).await)
                 .map_err(BindingError::from)?;
-            Ok(LoraInfo::from(report).to_js()?)
+            Ok(to_js(&LoraInfo::from(report))?)
         })
     }
 
@@ -239,7 +238,7 @@ impl WasmModel {
             let removed = with_lm!(&model, lm => lm.remove_adapter(&source).await)
                 .map_err(BindingError::from)?;
             match removed {
-                Some(report) => Ok(LoraInfo::from(report).to_js()?),
+                Some(report) => Ok(to_js(&LoraInfo::from(report))?),
                 None => Ok(JsValue::NULL),
             }
         })
@@ -269,7 +268,7 @@ impl WasmModel {
         info.adapter = self.adapter.clone();
         info.lora = with_lm!(&self.model, lm => lm.adapter()).map(LoraInfo::from);
         info.weight_cache = self.weight_cache.clone();
-        Ok(info.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
+        Ok(to_js(&info)?)
     }
 
     /// Starts a new, empty session over the same weights.
@@ -340,177 +339,12 @@ impl WasmModel {
     }
 }
 
-/// Summary returned by `WasmModel.info()`.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelInfo {
-    pub model_type: String,
-    pub architecture: String,
-    pub backend: &'static str,
-    /// CPU kernel set, e.g. `"relaxed-simd"`, or `"webgpu"`.
-    pub kernels: &'static str,
-    /// Whether the deterministic kernels run.
-    pub deterministic: bool,
-    /// Precision of the activations against quantized weights: `"quantized"`
-    /// or `"f32"` (WebGPU always multiplies f32 activations).
-    pub activations: &'static str,
-    /// Threads the kernels split work across.
-    pub threads: usize,
-    pub weight_format: &'static str,
-    pub hidden_size: usize,
-    pub num_layers: usize,
-    pub vocab_size: usize,
-    pub context_length: usize,
-    pub ties_embeddings: bool,
-    pub has_recurrent_state: bool,
-    pub has_chat_template: bool,
-    pub stop_tokens: Vec<u32>,
-    pub tokenizer: TokenizerInfo,
-    pub generation_config: GenerationConfigInfo,
-    pub files: Vec<FileInfo>,
-    /// Why the requested device was not used, when it was not.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub device_note: Option<String>,
-    /// The GPU adapter (vendor, architecture, name), on WebGPU.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adapter: Option<String>,
-    /// The LoRA adapter applied to the model.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lora: Option<LoraInfo>,
-    /// What the load did with the converted-weight cache.
-    pub weight_cache: WeightCacheOutcome,
-}
-
-/// A LoRA adapter applied to a model.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoraInfo {
-    /// Modules whose weights changed, e.g. `model.layers.0.self_attn.q_proj`.
-    pub modules: Vec<String>,
-    pub scale: f32,
-    /// Largest rank over the modules.
-    pub rank: usize,
-    /// `base_model_name_or_path` from `adapter_config.json`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_model: Option<String>,
-    /// `"unmerged"` or `"merged"`.
-    pub mode: &'static str,
-}
-
-impl From<AdapterReport> for LoraInfo {
-    fn from(report: AdapterReport) -> Self {
-        Self {
-            modules: report.modules,
-            scale: report.scale,
-            rank: report.rank,
-            base_model: report.base_model,
-            mode: report.mode.as_str(),
-        }
-    }
-}
-
-impl LoraInfo {
-    fn to_js(&self) -> Result<JsValue, BindingError> {
-        self.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
-            .map_err(|e| BindingError::new(crate::error::ENGINE, e.to_string()))
-    }
-}
-
-/// Sampling defaults of `generation_config.json` (fields it does not set are
-/// left out).
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GenerationConfigInfo {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub do_sample: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_p: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_p: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repetition_penalty: Option<f64>,
-}
-
-/// Tokenizer part of [`ModelInfo`].
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TokenizerInfo {
-    pub vocab_size: usize,
-    pub stop_token_strings: Vec<String>,
-}
-
-/// One file read while loading.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileInfo {
-    pub file: String,
-    /// Hex SHA-256 when the file was read whole.
-    pub sha256: Option<String>,
-    pub bytes_read: u64,
-    pub reads: u64,
-}
-
-impl ModelInfo {
-    /// The summary of `model`; `(kernels, deterministic, threads)` describe
-    /// how its backend runs.
-    pub fn new<B: Backend>(
-        model: &LanguageModel<B>,
-        (kernels, deterministic, threads): (&'static str, bool, usize),
-    ) -> Self {
-        let net = &model.model;
-        Self {
-            model_type: model.config.model_type.clone(),
-            architecture: format!("{:?}", net.architecture()).to_lowercase(),
-            backend: net.backend().name(),
-            kernels,
-            deterministic,
-            activations: Activations::Quantized.as_str(),
-            threads,
-            weight_format: net.weight_format().as_str(),
-            hidden_size: net.hidden_size(),
-            num_layers: net.layers().len(),
-            vocab_size: net.vocab_size(),
-            context_length: net.context_length(),
-            ties_embeddings: net.ties_embeddings(),
-            has_recurrent_state: net.has_recurrent_state(),
-            has_chat_template: model.chat_template.is_some(),
-            stop_tokens: model.stop_tokens.clone(),
-            tokenizer: TokenizerInfo {
-                vocab_size: model.tokenizer.vocab_size(),
-                stop_token_strings: model
-                    .stop_tokens
-                    .iter()
-                    .filter_map(|&id| model.tokenizer.id_to_token(id))
-                    .collect(),
-            },
-            generation_config: GenerationConfigInfo {
-                do_sample: model.generation_config.do_sample,
-                temperature: model.generation_config.temperature,
-                top_k: model.generation_config.top_k,
-                top_p: model.generation_config.top_p,
-                min_p: model.generation_config.min_p,
-                repetition_penalty: model.generation_config.repetition_penalty,
-            },
-            files: model
-                .files
-                .iter()
-                .map(|f| FileInfo {
-                    file: f.file.clone(),
-                    sha256: f.sha256.clone(),
-                    bytes_read: f.bytes_read,
-                    reads: f.reads,
-                })
-                .collect(),
-            device_note: None,
-            weight_cache: WeightCacheOutcome::default(),
-            adapter: None,
-            lora: None,
-        }
-    }
+/// Serializes a description for JavaScript (maps as plain objects, `u64`
+/// as numbers).
+fn to_js<T: Serialize>(value: &T) -> Result<JsValue, BindingError> {
+    value
+        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(|e| BindingError::new(crate::error::ENGINE, e.to_string()))
 }
 
 /// An independent conversation (KV cache) over a model.
@@ -622,7 +456,7 @@ impl<B: Backend + 'static> Core<B> {
                 generate.sampling.seed = Some(random_seed());
             }
             let session = lease.get()?;
-            let mut generation = match input {
+            let generation = match input {
                 GenerationInput::Chat(messages_json) => {
                     let messages = parse_messages(&messages_json)?;
                     session.chat(&messages, generate)
@@ -635,75 +469,13 @@ impl<B: Backend + 'static> Core<B> {
             }
             .map_err(BindingError::from)?;
 
-            let mut text = String::new();
-            let mut tokens = Vec::new();
-            let mut stopped = false;
-            // With a progress callback, the prompt runs in pieces and the
-            // callback may stop the generation between them.
-            if let Some(on_prefill) = &on_prefill {
-                loop {
-                    let (before, _) = generation.prefill(0).await.map_err(BindingError::from)?;
-                    let (done, total) = generation
-                        .prefill(PREFILL_CHUNK)
-                        .await
-                        .map_err(BindingError::from)?;
-                    let verdict = on_prefill.call2(
-                        &JsValue::NULL,
-                        &JsValue::from_f64(done as f64),
-                        &JsValue::from_f64(total as f64),
-                    )?;
-                    if await_value(verdict).await? == JsValue::FALSE {
-                        stopped = true;
-                        break;
-                    }
-                    if done == before || done + 1 >= total {
-                        break;
-                    }
-                }
-            }
-            while !stopped
-                && let Some(step) = generation.next().await.map_err(BindingError::from)?
-            {
-                tokens.push(step.token);
-                text.push_str(&step.text);
-                let verdict = on_delta.call3(
-                    &JsValue::NULL,
-                    &JsValue::from_str(&step.text),
-                    &JsValue::from_f64(f64::from(step.token)),
-                    &step_info(&step)?,
-                )?;
-                let verdict = await_value(verdict).await?;
-                if verdict == JsValue::FALSE && step.finish.is_none() {
-                    stopped = true;
-                    text.push_str(&generation.abort());
-                    break;
-                }
-            }
-            let stats = generation.stats();
-            let finish = if stopped {
-                "aborted"
-            } else {
-                match generation.finish_reason() {
-                    Some(FinishReason::StopToken | FinishReason::Complete) => "stop",
-                    Some(FinishReason::StopString) => "stop_string",
-                    Some(FinishReason::ContextFull) => "context_full",
-                    Some(FinishReason::Loop) => "loop",
-                    Some(FinishReason::Aborted) => "aborted",
-                    Some(FinishReason::MaxTokens) | None => "length",
-                }
+            let mut sink = JsSink {
+                on_delta,
+                on_prefill,
             };
-            drop(generation);
-            let summary = GenerationSummary {
-                text,
-                tokens,
-                finish_reason: finish,
-                prompt_tokens: stats.prompt_tokens,
-                reused_tokens: stats.reused_tokens,
-                generated_tokens: stats.generated_tokens,
-                dropped_tokens: stats.dropped_tokens,
-                length: lease.get()?.len(),
-            };
-            Ok(summary.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
+            let mut summary = drive(generation, &mut sink).await?;
+            summary.length = lease.get()?.len();
+            Ok(to_js(&summary)?)
         })
     }
 
@@ -768,22 +540,8 @@ impl<B: Backend + 'static> Core<B> {
             let mut lease = lease?;
             let options = ForwardOptionsJs::parse(&options_json)?
                 .to_forward_options(default, model.model.layers().len())?;
-            if ids.is_empty() {
-                return Err(BindingError::invalid_argument("ids must not be empty").into());
-            }
             let session = lease.get()?;
-            if session.len() + ids.len() > session.state().capacity() {
-                return Err(BindingError::new(
-                    crate::error::INVALID_STATE,
-                    format!(
-                        "{} positions do not fit: the session holds {} of {}",
-                        ids.len(),
-                        session.len(),
-                        session.state().capacity()
-                    ),
-                )
-                .into());
-            }
+            check_room(session, ids.len())?;
             let output = session
                 .score(&ids, &options)
                 .await
@@ -804,21 +562,44 @@ enum GenerationInput {
     Text(String),
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct GenerationSummary {
-    text: String,
-    tokens: Vec<u32>,
-    finish_reason: &'static str,
-    prompt_tokens: usize,
-    reused_tokens: usize,
-    generated_tokens: usize,
-    dropped_tokens: usize,
-    length: usize,
+/// Reports a generation to the JavaScript callbacks: `on_delta(text,
+/// tokenId, info)` after every token and `on_prefill(done, total)` after
+/// every piece of the prompt; either stops the generation by returning
+/// `false` (or a promise resolving to `false`).
+struct JsSink {
+    on_delta: Function,
+    on_prefill: Option<Function>,
 }
 
-/// Prompt tokens run between two calls of the prefill callback.
-const PREFILL_CHUNK: usize = 128;
+impl GenerationSink for JsSink {
+    type Error = JsValue;
+
+    fn wants_prefill(&self) -> bool {
+        self.on_prefill.is_some()
+    }
+
+    async fn prefill(&mut self, done: usize, total: usize) -> Result<bool, JsValue> {
+        let Some(on_prefill) = &self.on_prefill else {
+            return Ok(true);
+        };
+        let verdict = on_prefill.call2(
+            &JsValue::NULL,
+            &JsValue::from_f64(done as f64),
+            &JsValue::from_f64(total as f64),
+        )?;
+        Ok(await_value(verdict).await? != JsValue::FALSE)
+    }
+
+    async fn token(&mut self, step: &Step) -> Result<bool, JsValue> {
+        let verdict = self.on_delta.call3(
+            &JsValue::NULL,
+            &JsValue::from_str(&step.text),
+            &JsValue::from_f64(f64::from(step.token)),
+            &step_info(step)?,
+        )?;
+        Ok(await_value(verdict).await? != JsValue::FALSE)
+    }
+}
 
 /// The third argument of the token callback: `undefined`, or
 /// `{ logprob?, topLogprobs?: [id, logprob][], forced? }`.

@@ -19,7 +19,7 @@ The first call downloads the default model ([LFM2.5 350M](https://huggingface.co
 - Streams answers, keeps conversations, and exposes a low-level session API (teacher-forced scoring, step-wise decoding, logits and hidden states as `Float32Array`s).
 - Searches the Hub for models it can run.
 
-Supported architectures: Llama-style (SmolLM2, Mistral), Qwen2, Qwen3, Qwen3.5 (language model; Gated DeltaNet hybrid), LFM2 / LFM2.5 and LFM3. Models run on WebGPU or on the CPU through WebAssembly (SIMD, and Web Worker threads where the page allows): with `device: "auto"` (the default), WebGPU for models above ~100M parameters when the browser has an adapter, the CPU otherwise; `ModelInfo.backend` says which one runs. ESM only; browsers with WebAssembly SIMD (every current browser). Demo: <https://maxgfr.github.io/webslm/>.
+Supported architectures: Llama-style (SmolLM2, Mistral), Qwen2, Qwen3, Qwen3.5 (language model; Gated DeltaNet hybrid), LFM2 / LFM2.5 and LFM3. Models run on WebGPU or on the CPU through WebAssembly (SIMD, and Web Worker threads where the page allows): with `device: "auto"` (the default), WebGPU for models above ~100M parameters when the browser has an adapter, the CPU otherwise; `ModelInfo.backend` says which one runs. In Node and Bun, the [native engine](#native-engine-in-node) runs instead (downloaded once from the release, checked, and cached): native SIMD kernels on every core, and the GPU through Metal, Vulkan or DX12. ESM only; browsers with WebAssembly SIMD (every current browser). Demo: <https://maxgfr.github.io/webslm/>.
 
 ## Ask
 
@@ -363,7 +363,7 @@ The first load writes the file as it converts (0.1 to 1.8 s more, once). Each we
 
 ## Node, Bun and Deno
 
-The same API works in Node 20+ and Bun, as a plain ESM script with no bundler. The cache lives in `WEBSLM_CACHE_DIR` or `~/.cache/webslm` (`cacheDir` in the options overrides it). `WEBSLM_OFFLINE=1` (or `HF_HUB_OFFLINE=1`) forbids network access: models already in the cache load, anything else rejects with `NETWORK`. `HF_ENDPOINT` replaces `https://huggingface.co` (a mirror, or a local stand-in in tests) unless a source gives its own `hubUrl`. The engine runs in a `worker_threads` worker, which does not keep the process alive between calls; pass `worker: false` to run it on the calling thread. Deno 2 runs Hub models as is; for a `files` source of a few hundred megabytes, pass `worker: false` (Deno's `worker_threads` cannot copy buffers that large).
+The same API works in Node 20+ and Bun, as a plain ESM script with no bundler, on the [native engine](#native-engine-in-node) when it is available, else on WebAssembly. The cache lives in `WEBSLM_CACHE_DIR` or `~/.cache/webslm` (`cacheDir` in the options overrides it). `WEBSLM_OFFLINE=1` (or `HF_HUB_OFFLINE=1`) forbids network access: models already in the cache load, anything else rejects with `NETWORK`. `HF_ENDPOINT` replaces `https://huggingface.co` (a mirror, or a local stand-in in tests) unless a source gives its own `hubUrl`. The engine runs in a `worker_threads` worker, which does not keep the process alive between calls; pass `worker: false` to run it on the calling thread. Deno 2 runs Hub models as is; for a `files` source of a few hundred megabytes, pass `worker: false` (Deno's `worker_threads` cannot copy buffers that large).
 
 ```ts
 import { readFile } from "node:fs/promises";
@@ -381,6 +381,27 @@ const llm = await load({ files });
 console.log(await llm.ask("Hello!"));
 ```
 
+## Native engine in Node
+
+Each release attaches to its [GitHub Release](https://github.com/maxgfr/webslm/releases) a Node-API addon built from the same Rust engine, for `darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu` (glibc 2.28 and later), `linux-x64-musl`, `linux-arm64-musl` (Alpine) and `win32-x64-msvc`: `webslm-node-<version>-<platform>.node.gz`, about 5 MB. The npm package carries the SHA-256 of each (`native-manifest.json`). The first time a model loads in Node or Bun, webslm downloads the addon of its platform and version into the cache directory (`<cache>/native/<version>/`), checks both the download and the uncompressed addon against the manifest, and loads it; later runs load it from the cache, offline. Nothing runs at install time. The addon runs hub models instead of the WebAssembly build:
+
+- the native CPU kernels (NEON with dotprod and i8mm, AVX2, AVX-512 VNNI) on every core, capped by the container's CPU quota, instead of WebAssembly SIMD on at most 8 threads;
+- the GPU through Metal (macOS), Vulkan or DX12 (Linux, Windows), with the device rules of the command-line tool: `device: "auto"` runs models above ~100M parameters on a hardware GPU that holds them (software rasterizers such as llvmpipe are skipped; the model is sized against the GPU's memory before anything is uploaded), the CPU otherwise; `device: "gpu"` fails with `UNSUPPORTED_DEVICE` when there is no GPU;
+- `quant: "auto"` decided against the machine's memory and the GPU's (measured with [sift](https://github.com/maxgfr/sift)), not the 4 GiB of WebAssembly;
+- the converted-weight cache in the same file as the command-line tool (`<repo>/<sha>/quantized/<format>/weights.webslmq`), so `webslm pull --quant q8` and the package share it when `WEBSLM_CACHE_DIR` points both at one directory.
+
+The API is the same (`load`, `ask`, `stream`, `loadModel`, sessions with `score`, `step`, `fork`, LoRA adapters, the AI SDK provider), and so are the results on the CPU: the quantized kernels are bit-identical across builds, so `q8` gives the WebAssembly engine's greedy tokens, and `f32` the `transformers` goldens (both checked in CI).
+
+```ts
+const model = await loadModel("HuggingFaceTB/SmolLM2-360M-Instruct");
+model.info().runtime; // "native" (or "wasm")
+model.info().backend; // "GPU (native, Apple M5 (Metal))", "CPU (native, neon-i8mm, 10 threads)"...
+```
+
+`backend` in the load options picks the engine: `"auto"` (the default) the native one when it is available and the source is a hub model, else WebAssembly, with the reason in `info().runtimeNote`; `"native"` fails with `UNSUPPORTED_DEVICE` when it cannot run; `"wasm"` keeps WebAssembly and downloads nothing. `WEBSLM_BACKEND=native|wasm|auto` sets the default for a whole process (to pin a deployment, or to make an unavailable native engine an error in CI). `files` and `fetch` sources always run on WebAssembly (the native engine reads the cache directory); `files` and `fetch` LoRA adapters work on both. The models run on threads of their own: the JavaScript thread never waits for a token, and several calls on one model interleave token by token. `threads` sizes the CPU pool (default: the available cores, capped by the cgroup CPU quota in a container); the first native load of the process decides it.
+
+WebAssembly runs instead, and `info().runtimeNote` says why, when the native engine is not available: no build for the platform, offline mode (`WEBSLM_OFFLINE=1`) without the addon in the cache, a download that fails or takes more than 30 seconds, a checksum that does not match (the file is then discarded), or a package built from source (it has no manifest). The download goes to `https://github.com/maxgfr/webslm/releases/download/v<version>/`; `WEBSLM_NATIVE_URL` replaces that base (a mirror holding the same files), and behind a proxy, Node's `fetch` uses `HTTPS_PROXY` when `NODE_USE_ENV_PROXY=1` (Node 24; Bun reads it by itself). For an air-gapped or locked-down deployment, put the addon in the cache directory beforehand (`<cache>/native/<version>/webslm-node-<version>-<platform>.node`, the uncompressed release asset) or point `WEBSLM_NATIVE_PATH` at a `.node` file (`cargo xtask build-native --release` builds one into `target/native/<platform>/webslm.node`). Bun loads the addon through its Node-API support. Deno runs on WebAssembly under `"auto"`; `backend: "native"` loads the addon there with `--allow-ffi`. Browser bundles never download or load it.
+
 ## CPU builds and deterministic mode
 
 The package ships three WebAssembly builds of the engine and each worker picks the fastest one the environment supports (`selectWasmFlavour()`), unless `wasmFlavour` says otherwise:
@@ -389,7 +410,7 @@ The package ships three WebAssembly builds of the engine and each worker picks t
 - `"relaxed"`: SIMD128 and relaxed SIMD, one thread.
 - `"simd"`: SIMD128, one thread; runs wherever WebAssembly SIMD does.
 
-`model.info().cpu` reports `{ flavour, kernels, threads, deterministic }`, and `model.info().backend` a readable summary such as `"CPU (wasm, relaxed SIMD, 8 threads)"`. Each worker instantiates one build: the first model loaded in it decides.
+`model.info().cpu` reports `{ flavour, kernels, threads, deterministic }` (`flavour: "native"` on the native engine), and `model.info().backend` a readable summary such as `"CPU (wasm, relaxed SIMD, 8 threads)"`. Each worker instantiates one build: the first model loaded in it decides.
 
 `deterministic: true` selects kernels whose results are bit-identical in every build and natively (the `webslm` command-line tool and the Rust crates on x86_64 and aarch64): same weights, prompt and options, same logits, whatever the browser, CPU or thread count. It gives up fused multiply-adds, which costs speed with `f32` weights only; quantized weights run the same kernels either way.
 

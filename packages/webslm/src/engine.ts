@@ -9,6 +9,11 @@
  * A model keeps reading its source after the load: applying or removing a
  * LoRA adapter reads the affected base matrices again. Reads of a `fetch`
  * source are forwarded to the page under the request being served.
+ *
+ * In Node, a model runs on the native engine (the Node-API addon, downloaded on first use
+ * and verified, see `native.ts`) when it is available, the source is a hub model and `backend` allows it; otherwise
+ * on the WebAssembly engine. Both take the same options and report the same
+ * descriptions: the requests below are served the same way for both.
  */
 
 import type { WasmModel, WasmSession } from "../wasm/simd/webslm_wasm.js";
@@ -28,11 +33,19 @@ import type {
   WireSource,
 } from "./protocol.js";
 import { scoreTransferables } from "./protocol.js";
+import type {
+  NativeAddon,
+  NativeCancelToken,
+  NativeModel,
+  NativeModelInfo,
+  NativeSession,
+} from "./native.js";
 import { installNodeWebWorker, nodePoolAvailable } from "./node-web-worker.js";
 import { installPoolWorkerFactory } from "./pool.js";
-import { isNode, now, yieldToEventLoop } from "./runtime.js";
+import { importNode, isNode, now, yieldToEventLoop } from "./runtime.js";
 import type {
   Activations,
+  Backend,
   CpuInfo,
   FileData,
   LoadedFile,
@@ -49,6 +62,14 @@ import {
   selectWasmFlavour,
   type WasmFlavour,
 } from "./wasm-flavour.js";
+
+/** Incremental SHA-256 (the wasm `Sha256Hasher`, or Node's own). */
+interface Hasher {
+  update(bytes: Uint8Array): void;
+  /** Hex digest of everything fed so far; resets the hasher. */
+  finish(): string;
+  free(): void;
+}
 
 /** Third argument of the wasm token callback. */
 interface TokenInfo {
@@ -70,9 +91,16 @@ interface ActiveRequest {
   signal: AbortSignal;
 }
 
+/** A model on one of the engines; both answer the same calls. */
+type ModelHandle =
+  | { readonly runtime: "wasm"; readonly model: WasmModel }
+  | { readonly runtime: "native"; readonly model: NativeModel; readonly addon: NativeAddon };
+
+type SessionHandle = WasmSession | NativeSession;
+
 interface LoadedModel {
-  readonly wasm: WasmModel;
-  readonly sessions: Map<number, WasmSession>;
+  readonly handle: ModelHandle;
+  readonly sessions: Map<number, SessionHandle>;
   info: ModelInfo;
   /** Where reads of the model's source report progress and forward `fetch` reads. */
   readonly active: ActiveRequest;
@@ -186,14 +214,16 @@ const FLAVOUR_NAMES: Readonly<Record<WasmFlavour, string>> = {
 };
 
 /**
- * Human-readable CPU backend, e.g. `"CPU (wasm, relaxed SIMD, 8 threads)"` or
- * `"CPU (wasm, SIMD128, 1 thread, deterministic, f32 activations)"`.
+ * Human-readable CPU backend, e.g. `"CPU (wasm, relaxed SIMD, 8 threads)"`,
+ * `"CPU (wasm, SIMD128, 1 thread, deterministic, f32 activations)"` or
+ * `"CPU (native, neon-i8mm, 10 threads)"`.
  */
 export function describeCpu(cpu: CpuInfo, activations: Activations = "quantized"): string {
   const threads = cpu.threads === 1 ? "1 thread" : `${cpu.threads} threads`;
   const mode = cpu.deterministic ? ", deterministic" : "";
   const precision = activations === "f32" ? ", f32 activations" : "";
-  return `CPU (wasm, ${FLAVOUR_NAMES[cpu.flavour]}, ${threads}${mode}${precision})`;
+  const build = cpu.flavour === "native" ? `native, ${cpu.kernels}` : `wasm, ${FLAVOUR_NAMES[cpu.flavour]}`;
+  return `CPU (${build}, ${threads}${mode}${precision})`;
 }
 
 export class Engine {
@@ -253,22 +283,22 @@ export class Engine {
       case "createSession": {
         const model = this.#model(request.model);
         const id = this.#nextSession++;
-        model.sessions.set(id, model.wasm.createSession());
+        model.sessions.set(id, await model.handle.model.createSession());
         return [id];
       }
       case "forkSession": {
         const model = this.#model(request.model);
-        const fork = this.#session(request.model, request.session).fork();
+        const fork = await this.#session(request.model, request.session).fork();
         const id = this.#nextSession++;
         model.sessions.set(id, fork);
         return [id];
       }
       case "scoreContinuations": {
         const session = this.#session(request.model, request.session);
-        const scores = (await session.scoreContinuations(
-          request.prefix,
-          JSON.stringify(request.continuations),
-        )) as Float32Array[];
+        const runtime = this.#model(request.model).handle.runtime;
+        const scores = (
+          (await session.scoreContinuations(request.prefix, JSON.stringify(request.continuations))) as Float32Array[]
+        ).map((a) => transferable(a, runtime));
         return [scores, scores.map((a) => a.buffer as ArrayBuffer)];
       }
       case "shiftContext": {
@@ -285,31 +315,40 @@ export class Engine {
       case "step": {
         const session = this.#session(request.model, request.session);
         const options = JSON.stringify(request.options);
-        const raw = (await (request.type === "score"
+        const result = (await (request.type === "score"
           ? session.score(request.ids, options)
           : session.step(request.token, options))) as WireScoreResult;
+        const runtime = this.#model(request.model).handle.runtime;
+        const raw: WireScoreResult = {
+          ...result,
+          ...(result.logits === undefined ? {} : { logits: transferable(result.logits, runtime) }),
+          hidden: Object.fromEntries(Object.entries(result.hidden).map(([i, a]) => [i, transferable(a, runtime)])),
+        };
         return [raw, scoreTransferables(raw)];
       }
       case "truncate": {
         const session = this.#session(request.model, request.session);
-        session.truncate(request.length);
+        await session.truncate(request.length);
         return [session.length];
       }
       case "reset": {
         const model = this.#model(request.model);
-        if (request.session === undefined) model.wasm.reset();
-        else this.#session(request.model, request.session).reset();
+        if (request.session === undefined) await model.handle.model.reset();
+        else await this.#session(request.model, request.session).reset();
         return [0];
       }
       case "tokenize": {
-        const ids = this.#model(request.model).wasm.tokenize(request.text, request.addSpecialTokens);
+        const { handle } = this.#model(request.model);
+        const ids = transferable(await handle.model.tokenize(request.text, request.addSpecialTokens), handle.runtime);
         return [ids, [ids.buffer as ArrayBuffer]];
       }
       case "detokenize":
-        return [this.#model(request.model).wasm.detokenize(request.ids, request.skipSpecialTokens)];
+        return [
+          await this.#model(request.model).handle.model.detokenize(request.ids, request.skipSpecialTokens),
+        ];
       case "renderChat":
         return [
-          this.#model(request.model).wasm.renderChat(
+          await this.#model(request.model).handle.model.renderChat(
             JSON.stringify(request.messages),
             JSON.stringify(request.templateKwargs),
           ),
@@ -318,7 +357,7 @@ export class Engine {
         const model = this.#models.get(request.model);
         if (model !== undefined) {
           for (const session of model.sessions.values()) session.free();
-          model.wasm.free();
+          model.handle.model.free();
           this.#models.delete(request.model);
         }
         return [true];
@@ -334,7 +373,7 @@ export class Engine {
     return model;
   }
 
-  #session(modelId: number, sessionId: number): WasmSession {
+  #session(modelId: number, sessionId: number): SessionHandle {
     const session = this.#model(modelId).sessions.get(sessionId);
     if (session === undefined) throw new WebslmError("DISPOSED", "this session was disposed");
     return session;
@@ -345,7 +384,9 @@ export class Engine {
     signal: AbortSignal,
   ): Promise<WireGenerationResult> {
     const model = this.#model(request.model);
-    const target = request.session === undefined ? model.wasm : this.#session(request.model, request.session);
+    if (model.handle.runtime === "native") return this.#generateNative(request, model.handle, signal);
+    const target =
+      request.session === undefined ? model.handle.model : (this.#session(request.model, request.session) as WasmSession);
     const started = now();
     let first: number | undefined;
     let last = started;
@@ -378,13 +419,68 @@ export class Engine {
       WireGenerationResult,
       "timeToFirstTokenMs" | "tokensPerSecond"
     >;
-    const decoded = summary.generatedTokens - 1;
-    const decodeSeconds = first === undefined ? 0 : (last - first) / 1000;
-    return {
-      ...summary,
-      timeToFirstTokenMs: first === undefined ? 0 : first - started,
-      tokensPerSecond: decoded > 0 && decodeSeconds > 0 ? decoded / decodeSeconds : 0,
+    return withTimings(summary, started, first, last);
+  }
+
+  /**
+   * A generation on the native engine: tokens arrive from the model's thread
+   * through a threadsafe function, and the signal cancels the call (before
+   * its next token, or the next piece of its prompt).
+   */
+  async #generateNative(
+    request: Extract<Request, { type: "chat" | "generate" }>,
+    handle: Extract<ModelHandle, { runtime: "native" }>,
+    signal: AbortSignal,
+  ): Promise<WireGenerationResult> {
+    const target =
+      request.session === undefined ? handle.model : (this.#session(request.model, request.session) as NativeSession);
+    const cancel: NativeCancelToken = new handle.addon.CancelToken();
+    const onAbort = () => cancel.cancel();
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) cancel.cancel();
+    const started = now();
+    let first: number | undefined;
+    let last = started;
+    // The result and the tokens come through different queues: the result
+    // waits for every token it counts, so that the stream gets them all.
+    let received = 0;
+    let expected = Number.POSITIVE_INFINITY;
+    let allReceived = () => {};
+    const done = new Promise<void>((resolve) => {
+      allReceived = resolve;
+    });
+    const onDelta = (text: string, token: number, info: TokenInfo | null) => {
+      last = now();
+      first ??= last;
+      this.#host.post({
+        type: "delta",
+        id: request.id,
+        text,
+        token,
+        ...(info?.logprob === undefined ? {} : { logprob: info.logprob }),
+        ...(info?.topLogprobs === undefined ? {} : { topLogprobs: info.topLogprobs }),
+        ...(info?.forced === true ? { forced: true } : {}),
+      });
+      received += 1;
+      if (received >= expected) allReceived();
     };
+    const onPrefill = (doneTokens: number, total: number) => {
+      this.#host.post({ type: "prefill", id: request.id, done: doneTokens, total });
+    };
+    const options = JSON.stringify(request.options);
+    try {
+      const summary = (await (request.type === "chat"
+        ? target.chat(JSON.stringify(request.messages), options, onDelta, onPrefill, cancel)
+        : target.generate(request.prompt, options, onDelta, onPrefill, cancel))) as Omit<
+        WireGenerationResult,
+        "timeToFirstTokenMs" | "tokensPerSecond"
+      >;
+      expected = summary.tokens.length;
+      if (received < expected) await done;
+      return withTimings(summary, started, first, last);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 
   /**
@@ -397,10 +493,9 @@ export class Engine {
     source: WireSource,
     cacheDir: string | undefined,
     progress: (p: LoadProgress) => void,
-    bindings: EngineWasm["bindings"],
+    createHasher: () => Hasher,
     target?: "adapter",
   ): Promise<OpenedSource> {
-    const { Sha256Hasher } = bindings;
     const sizes = new Map<string, number>();
     const hashes = new Map<string, string>();
     switch (source.kind) {
@@ -410,7 +505,7 @@ export class Engine {
           store,
           signal: active.signal,
           onProgress: progress,
-          createHasher: () => new Sha256Hasher(),
+          createHasher,
           ...(source.hubUrl === undefined ? {} : { hubUrl: source.hubUrl }),
           ...(source.token === undefined ? {} : { token: source.token }),
         };
@@ -435,7 +530,7 @@ export class Engine {
         for (const [name, data] of Object.entries(files)) {
           sizes.set(name, fileSize(data));
           if (active.signal.aborted) throw abortError(active.signal);
-          hashes.set(name, await hashFile(data, () => new Sha256Hasher()));
+          hashes.set(name, await hashFile(data, createHasher));
         }
         return {
           read: async (path, start, end) => {
@@ -587,17 +682,29 @@ export class Engine {
     const started = now();
     const active: ActiveRequest = { id: requestId, signal };
     const progress = (p: LoadProgress) => this.#host.post({ type: "progress", id: active.id, progress: p });
+    const native = await chooseNative(options.backend ?? "auto", source, options.wasmFlavour, options.cacheDir);
+    if (native.addon !== undefined) {
+      // The native engine needs no WebAssembly: hash downloads with Node's own SHA-256.
+      const createHasher = await nodeSha256();
+      const opened = await this.#openSource(active, source, options.cacheDir, progress, createHasher);
+      const adapter =
+        adapterSource === undefined
+          ? undefined
+          : await this.#openSource(active, adapterSource, options.cacheDir, progress, createHasher, "adapter");
+      return this.#loadNative(native.addon, opened, adapter, options, active, started, progress);
+    }
     const engine = await initEngineWasm({
       ...(options.wasmFlavour === undefined ? {} : { flavour: options.wasmFlavour }),
       ...(options.threads === undefined ? {} : { threads: options.threads }),
     });
     const { WasmModel } = engine.bindings;
+    const wasmHasher = () => new engine.bindings.Sha256Hasher();
 
-    const opened = await this.#openSource(active, source, options.cacheDir, progress, engine.bindings);
+    const opened = await this.#openSource(active, source, options.cacheDir, progress, wasmHasher);
     const adapter =
       adapterSource === undefined
         ? undefined
-        : await this.#openSource(active, adapterSource, options.cacheDir, progress, engine.bindings, "adapter");
+        : await this.#openSource(active, adapterSource, options.cacheDir, progress, wasmHasher, "adapter");
     const { source: jsSource, weightTotal } = this.#jsSource(opened, active, progress, engine.bindings);
     const weightCache = await this.#openWeightCache(opened, options, progress, engine.bindings);
     let wasm: WasmModel;
@@ -692,6 +799,8 @@ export class Engine {
       ...(repo === undefined ? {} : { repo }),
       ...(revision === undefined ? {} : { revision }),
       device: gpu ? "webgpu" : "cpu",
+      runtime: "wasm",
+      ...(native.note === undefined ? {} : { runtimeNote: native.note }),
       backend: gpu
         ? `WebGPU${gpuAdapter === undefined ? "" : ` (${gpuAdapter})`}`
         : describeCpu(cpu, rest.activations),
@@ -705,7 +814,89 @@ export class Engine {
       loadTimeMs: now() - started,
     };
     const id = this.#nextModel++;
-    this.#models.set(id, { wasm, sessions: new Map(), info, active, adapterQueue: Promise.resolve() });
+    this.#models.set(id, {
+      handle: { runtime: "wasm", model: wasm },
+      sessions: new Map(),
+      info,
+      active,
+      adapterQueue: Promise.resolve(),
+    });
+    progress({
+      phase: "ready",
+      loadedBytes: weightTotal,
+      totalBytes: weightTotal,
+      overallLoadedBytes: weightTotal,
+      overallTotalBytes: weightTotal,
+    });
+    return { model: id, info };
+  }
+
+  /**
+   * Loads a hub checkpoint on the native engine, from the snapshot directory
+   * the download wrote (the command-line tool's layout), with its
+   * converted-weight cache next to it.
+   */
+  async #loadNative(
+    addon: NativeAddon,
+    opened: OpenedSource,
+    adapter: OpenedSource | undefined,
+    options: WireLoadOptions,
+    active: ActiveRequest,
+    started: number,
+    progress: (p: LoadProgress) => void,
+  ): Promise<LoadResult> {
+    const dir = await snapshotDirectory(opened);
+    if (dir === undefined) throw new WebslmError("ENGINE", "the native engine needs the model in the cache directory");
+    // Block-quantized weights only, as the WebAssembly engine keeps them
+    // (float formats convert quickly).
+    const cache =
+      options.weightCache !== false &&
+      !weightCacheDisabledByEnv() &&
+      (options.autoQuant === true || options.quant !== "f32") &&
+      opened.repo !== undefined &&
+      opened.revision !== undefined
+        ? { weightCacheDir: await joinFsPath(dir, "quantized"), weightCacheKey: `${opened.repo}@${opened.revision}` }
+        : {};
+    const adapterDir = adapter === undefined ? undefined : await adapterDirectory(adapter);
+    const weightTotal = [...opened.sizes]
+      .filter(([file]) => file.endsWith(".safetensors"))
+      .reduce((n, [, size]) => n + size, 0);
+    progress({ phase: "load", loadedBytes: 0, totalBytes: weightTotal, overallLoadedBytes: 0, overallTotalBytes: weightTotal });
+    let model: NativeModel;
+    try {
+      model = await addon.NativeModel.load(
+        dir,
+        JSON.stringify({
+          format: options.autoQuant === true ? "auto" : options.quant,
+          device: options.device ?? "auto",
+          ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
+          ...(options.deterministic === true ? { deterministic: true } : {}),
+          ...(options.activations === undefined ? {} : { activations: options.activations }),
+          ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
+          ...(options.adapterMode === undefined ? {} : { adapterMode: options.adapterMode }),
+        }),
+        {
+          ...cache,
+          ...(adapterDir === undefined ? {} : { adapterDir: adapterDir.path }),
+          ...(options.threads === undefined ? {} : { threads: options.threads }),
+        },
+      );
+    } finally {
+      await adapterDir?.dispose();
+    }
+    if (active.signal.aborted) {
+      model.free();
+      throw abortError(active.signal);
+    }
+    const info = nativeModelInfo(model.info(), opened, adapter, now() - started);
+    const id = this.#nextModel++;
+    this.#models.set(id, {
+      handle: { runtime: "native", model, addon },
+      sessions: new Map(),
+      info,
+      active,
+      adapterQueue: Promise.resolve(),
+    });
     progress({
       phase: "ready",
       loadedBytes: weightTotal,
@@ -736,20 +927,27 @@ export class Engine {
   ): Promise<WireLoraResult> {
     const model = this.#model(request.model);
     return this.#exclusive(model, request.id, signal, async () => {
-      const engine = await initEngineWasm();
       const progress = (p: LoadProgress) => this.#host.post({ type: "progress", id: request.id, progress: p });
       const active: ActiveRequest = { id: request.id, signal };
-      const opened = await this.#openSource(
-        active,
-        request.source,
-        request.options.cacheDir,
-        progress,
-        engine.bindings,
-        "adapter",
-      );
-      const adapter = this.#jsSource(opened, active, () => {}, engine.bindings).source;
       const options = JSON.stringify(request.options.scale === undefined ? {} : { scale: request.options.scale });
-      const lora = withOrigin((await model.wasm.applyAdapter(adapter, options)) as LoraInfo, opened);
+      let opened: OpenedSource;
+      let applied: LoraInfo;
+      if (model.handle.runtime === "native") {
+        opened = await this.#openSource(active, request.source, request.options.cacheDir, progress, await nodeSha256(), "adapter");
+        const dir = await adapterDirectory(opened);
+        try {
+          applied = (await model.handle.model.applyAdapter(dir.path, options)) as LoraInfo;
+        } finally {
+          await dir.dispose();
+        }
+      } else {
+        const engine = await initEngineWasm();
+        const createHasher = () => new engine.bindings.Sha256Hasher();
+        opened = await this.#openSource(active, request.source, request.options.cacheDir, progress, createHasher, "adapter");
+        const adapter = this.#jsSource(opened, active, () => {}, engine.bindings).source;
+        applied = (await model.handle.model.applyAdapter(adapter, options)) as LoraInfo;
+      }
+      const lora = withOrigin(applied, opened);
       model.info = { ...model.info, lora };
       return lora;
     });
@@ -758,7 +956,7 @@ export class Engine {
   async #removeAdapter(id: number, modelId: number, signal: AbortSignal): Promise<WireLoraResult | null> {
     const model = this.#model(modelId);
     return this.#exclusive(model, id, signal, async () => {
-      const removed = (await model.wasm.removeAdapter()) as LoraInfo | null;
+      const removed = (await model.handle.model.removeAdapter()) as LoraInfo | null;
       const { lora, ...info } = model.info;
       model.info = info;
       return removed === null ? null : (lora ?? removed);
@@ -789,7 +987,7 @@ export class Engine {
 }
 
 /** `lora` with the hub repository and revision it came from, when known. */
-function withOrigin(lora: LoraInfo, source: OpenedSource): LoraInfo {
+function withOrigin(lora: LoraInfo, source: Pick<OpenedSource, "repo" | "revision">): LoraInfo {
   return {
     ...lora,
     ...(source.repo === undefined ? {} : { repo: source.repo }),
@@ -813,10 +1011,7 @@ async function readFileData(data: FileData, start?: number, end?: number): Promi
 
 const HASH_CHUNK = 16 * 1024 * 1024;
 
-async function hashFile(
-  data: FileData,
-  createHasher: () => { update(bytes: Uint8Array): void; finish(): string; free(): void },
-): Promise<string> {
+async function hashFile(data: FileData, createHasher: () => Hasher): Promise<string> {
   const hasher = createHasher();
   try {
     const size = fileSize(data);
@@ -827,4 +1022,218 @@ async function hashFile(
   } finally {
     hasher.free();
   }
+}
+
+/** `summary` with the timings measured on this side. */
+function withTimings(
+  summary: Omit<WireGenerationResult, "timeToFirstTokenMs" | "tokensPerSecond">,
+  started: number,
+  first: number | undefined,
+  last: number,
+): WireGenerationResult {
+  const decoded = summary.generatedTokens - 1;
+  const decodeSeconds = first === undefined ? 0 : (last - first) / 1000;
+  return {
+    ...summary,
+    timeToFirstTokenMs: first === undefined ? 0 : first - started,
+    tokensPerSecond: decoded > 0 && decodeSeconds > 0 ? decoded / decodeSeconds : 0,
+  };
+}
+
+/** The engine `backend` picks for `source`: the native addon, or why not. */
+export async function chooseNative(
+  backend: Backend,
+  source: WireSource,
+  wasmFlavour?: WasmFlavour,
+  cacheDir?: string,
+): Promise<{ readonly addon?: NativeAddon; readonly note?: string }> {
+  if (backend === "wasm") return {};
+  // Asking for a WebAssembly build asks for WebAssembly.
+  if (backend === "auto" && wasmFlavour !== undefined) return {};
+  const unsupported = (reason: string) => {
+    if (backend === "native") throw new WebslmError("UNSUPPORTED_DEVICE", `backend "native": ${reason}`);
+    return { note: `auto: WebAssembly (${reason})` };
+  };
+  if (!isNode()) {
+    // Browsers have only the WebAssembly engine: nothing to explain under auto.
+    if (backend === "native") throw new WebslmError("UNSUPPORTED_DEVICE", 'backend "native": the native engine runs in Node only');
+    return {};
+  }
+  const { loadNativeAddon, nativeAutoAllowed } = await import("./native.js");
+  const process = (globalThis as unknown as { process: { versions: Record<string, string | undefined> } }).process;
+  if (backend === "auto" && !nativeAutoAllowed(process)) {
+    return { note: 'auto: WebAssembly (in Deno, backend: "native" loads the native engine, with --allow-ffi)' };
+  }
+  if (source.kind !== "hub") {
+    return unsupported("the native engine loads hub models, from the cache directory");
+  }
+  const available = await loadNativeAddon(cacheDir);
+  if (available.addon === undefined) return unsupported(available.reason);
+  return { addon: available.addon };
+}
+
+interface PathModule {
+  join(...parts: string[]): string;
+}
+
+async function joinFsPath(...parts: string[]): Promise<string> {
+  return (await importNode<PathModule>("path")).join(...parts);
+}
+
+/** The directory of a hub snapshot in the Node cache directory, if that is where it is. */
+async function snapshotDirectory(opened: OpenedSource): Promise<string | undefined> {
+  const root = (opened.store as { root?: unknown } | undefined)?.root;
+  if (opened.store?.kind !== "fs" || typeof root !== "string" || opened.repo === undefined) return undefined;
+  if (opened.revision === undefined) return undefined;
+  return joinFsPath(root, ...opened.repo.split("/"), opened.revision);
+}
+
+/**
+ * A directory holding a LoRA adapter's files for the native engine: the
+ * snapshot of a hub adapter, else a temporary copy of its two files
+ * (`dispose` removes it).
+ */
+async function adapterDirectory(
+  opened: OpenedSource,
+): Promise<{ readonly path: string; dispose(): Promise<void> }> {
+  const snapshot = await snapshotDirectory(opened);
+  if (snapshot !== undefined) return { path: snapshot, dispose: async () => {} };
+  const fs = await importNode<{
+    mkdtemp(prefix: string): Promise<string>;
+    writeFile(path: string, data: Uint8Array): Promise<void>;
+    rm(path: string, options: { recursive: true; force: true }): Promise<void>;
+  }>("fs/promises");
+  const os = await importNode<{ tmpdir(): string }>("os");
+  const dir = await fs.mkdtemp(await joinFsPath(os.tmpdir(), "webslm-adapter-"));
+  const dispose = () => fs.rm(dir, { recursive: true, force: true });
+  try {
+    for (const file of ["adapter_config.json", "adapter_model.safetensors"]) {
+      const bytes = await opened.read(file);
+      if (bytes === null) throw new WebslmError("INVALID_ADAPTER", `the adapter has no ${file}`);
+      await fs.writeFile(await joinFsPath(dir, file), bytes);
+    }
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+  return { path: dir, dispose };
+}
+
+const NATIVE_CACHE_STATUS: Readonly<Record<string, WeightCacheInfo["status"]>> = {
+  hit: "hit",
+  written: "written",
+  failed: "failed",
+};
+
+/** The {@link ModelInfo} of a model on the native engine. */
+export function nativeModelInfo(
+  raw: NativeModelInfo,
+  opened: Pick<OpenedSource, "repo" | "revision" | "hashes" | "sizes" | "fromCache">,
+  adapter: Pick<OpenedSource, "repo" | "revision"> | undefined,
+  loadTimeMs: number,
+): ModelInfo {
+  const {
+    device,
+    weightFormat,
+    kernels,
+    deterministic,
+    threads,
+    backend: _backend,
+    deviceNote,
+    adapter: gpuAdapter,
+    lora,
+    files: rawFiles,
+    weightCache,
+    ...rest
+  } = raw as unknown as {
+    device: "gpu" | "cpu";
+    weightFormat: string;
+    kernels: string;
+    deterministic: boolean;
+    threads: number;
+    backend: string;
+    deviceNote?: string;
+    adapter?: string;
+    lora?: LoraInfo;
+    files: { file: string; sha256?: string | null; bytesRead: number }[];
+    weightCache: { status: string; bytes: number };
+  } & Omit<
+    ModelInfo,
+    | "repo"
+    | "revision"
+    | "device"
+    | "runtime"
+    | "backend"
+    | "quant"
+    | "fromCache"
+    | "loadTimeMs"
+    | "files"
+    | "cpu"
+    | "lora"
+    | "weightCache"
+  >;
+  void _backend;
+  const files: LoadedFile[] = rawFiles.map((f) => {
+    const sha256 = f.sha256 ?? opened.hashes.get(f.file);
+    const size = opened.sizes.get(f.file);
+    return {
+      file: f.file,
+      bytesRead: f.bytesRead,
+      ...(sha256 === undefined || sha256 === null ? {} : { sha256 }),
+      ...(size === undefined ? {} : { sizeBytes: size }),
+    };
+  });
+  const gpu = device === "gpu";
+  const cpu: CpuInfo = { flavour: "native", kernels, threads, deterministic };
+  const status = NATIVE_CACHE_STATUS[weightCache.status] ?? "off";
+  const { repo, revision } = opened;
+  return {
+    ...rest,
+    ...(repo === undefined ? {} : { repo }),
+    ...(revision === undefined ? {} : { revision }),
+    device: gpu ? "gpu" : "cpu",
+    runtime: "native",
+    backend: gpu
+      ? `GPU (native${gpuAdapter === undefined ? "" : `, ${gpuAdapter}`})`
+      : describeCpu(cpu, rest.activations),
+    ...(gpu ? {} : { cpu }),
+    ...(deviceNote === undefined ? {} : { deviceNote }),
+    ...(lora === undefined || adapter === undefined ? {} : { lora: withOrigin(lora, adapter) }),
+    quant: weightFormat,
+    files,
+    fromCache: opened.fromCache,
+    weightCache: { status, bytes: status === "hit" || status === "written" ? weightCache.bytes : 0 },
+    loadTimeMs,
+  };
+}
+
+/** SHA-256 hashers on `node:crypto`, for loads that never start the WebAssembly engine. */
+async function nodeSha256(): Promise<() => Hasher> {
+  const crypto = await importNode<{
+    createHash(algorithm: "sha256"): { update(bytes: Uint8Array): unknown; digest(encoding: "hex"): string };
+  }>("crypto");
+  return () => {
+    let hash = crypto.createHash("sha256");
+    return {
+      update: (bytes) => {
+        hash.update(bytes);
+      },
+      finish: () => {
+        const digest = hash.digest("hex");
+        hash = crypto.createHash("sha256");
+        return digest;
+      },
+      free: () => {},
+    };
+  };
+}
+
+/**
+ * `array` in a buffer `postMessage` can transfer: the native engine's typed
+ * arrays wrap memory Node-API allocated outside the JavaScript heap, which
+ * cannot be transferred to another thread, so they are copied; the
+ * WebAssembly engine's are plain JavaScript arrays already.
+ */
+function transferable<T extends Float32Array | Uint32Array>(array: T, runtime: ModelHandle["runtime"]): T {
+  return runtime === "native" ? (array.slice() as T) : array;
 }

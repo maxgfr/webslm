@@ -23,6 +23,7 @@ webslm-cpu.workspace = true
 webslm-gpu.workspace = true
 webslm-hub.workspace = true
 webslm-models.workspace = true
+webslm-native = { workspace = true, features = ["clap"] }
 webslm-ops.workspace = true
 serde.workspace = true
 serde_json.workspace = true

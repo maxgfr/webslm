@@ -1,6 +1,6 @@
 //! Command-line arguments.
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value};
 use webslm_core::WeightFormat;
 use webslm_models::{Activations, AdapterMode};
@@ -49,53 +49,9 @@ pub enum Command {
     Fit(FitArgs),
 }
 
-/// Weight format, or `auto`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Quant {
-    /// Q8_0, or the 4-bit format when Q8_0 does not fit in memory (see
-    /// `webslm fit`).
-    #[default]
-    Auto,
-    /// This format.
-    Format(WeightFormat),
-}
-
-impl std::str::FromStr for Quant {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.eq_ignore_ascii_case("auto") {
-            return Ok(Self::Auto);
-        }
-        s.parse()
-            .map(Self::Format)
-            .map_err(|e: webslm_core::Error| format!("{e}, or auto"))
-    }
-}
-
-impl std::fmt::Display for Quant {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Auto => f.write_str("auto"),
-            Self::Format(format) => format.fmt(f),
-        }
-    }
-}
-
-/// Where a model runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
-pub enum Device {
-    /// The GPU for models above 100M parameters when a hardware adapter
-    /// exists (falling back to the CPU when the model does not fit in GPU
-    /// memory), else the CPU.
-    #[default]
-    Auto,
-    /// The GPU (Metal, Vulkan or DX12); fails when there is none or the
-    /// model does not fit.
-    Gpu,
-    /// The CPU backend.
-    Cpu,
-}
+/// Weight format (or `auto`) and device (`--device auto|gpu|cpu`), shared
+/// with the Node addon.
+pub use webslm_native::{Device, Quant};
 
 /// `webslm search`.
 #[derive(Debug, Args)]

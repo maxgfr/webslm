@@ -1,7 +1,7 @@
 //! Options passed from JavaScript, as JSON documents with camelCase keys.
 //!
-//! Parsing lives here, away from `wasm-bindgen` types, so it is unit-tested
-//! natively.
+//! Parsing lives here, away from `wasm-bindgen` and Node-API types, so both
+//! bindings share it and it is unit-tested natively.
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -15,7 +15,7 @@ use webslm_models::{
 
 use crate::error::BindingError;
 
-/// Options of `WasmModel.load`.
+/// Options of `WasmModel.load` and `NativeModel.load`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LoadOptionsJs {
@@ -30,7 +30,7 @@ pub struct LoadOptionsJs {
     /// Precision of the activations against quantized weights:
     /// `"quantized"` (default) or `"f32"` (see `webslm_models::Activations`).
     pub activations: Option<String>,
-    /// `"cpu"` (default), `"webgpu"` or `"auto"`.
+    /// `"cpu"` (default), `"webgpu"` (or `"gpu"`) or `"auto"`.
     pub device: Option<String>,
     /// Scale of the LoRA adapter passed to `WasmModel.load` (default 1).
     pub adapter_scale: Option<f32>,
@@ -43,6 +43,8 @@ pub struct LoadOptionsJs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Device {
     Cpu,
+    /// The GPU: WebGPU in browsers, Metal, Vulkan or DX12 natively (through
+    /// `wgpu`, which implements WebGPU).
     WebGpu,
     /// WebGPU for models above a size threshold when an adapter exists.
     Auto,
@@ -57,10 +59,10 @@ impl LoadOptionsJs {
     pub fn device(&self) -> Result<Device, BindingError> {
         match self.device.as_deref() {
             None | Some("cpu") => Ok(Device::Cpu),
-            Some("webgpu") => Ok(Device::WebGpu),
+            Some("webgpu" | "gpu") => Ok(Device::WebGpu),
             Some("auto") => Ok(Device::Auto),
             Some(other) => Err(BindingError::invalid_argument(format!(
-                "device `{other}` (expected cpu, webgpu or auto)"
+                "device `{other}` (expected cpu, gpu, webgpu or auto)"
             ))),
         }
     }
@@ -440,6 +442,7 @@ mod tests {
         let device = |json: &str| LoadOptionsJs::parse(json).unwrap().device();
         assert_eq!(device("{}").unwrap(), Device::Cpu);
         assert_eq!(device(r#"{"device":"webgpu"}"#).unwrap(), Device::WebGpu);
+        assert_eq!(device(r#"{"device":"gpu"}"#).unwrap(), Device::WebGpu);
         assert_eq!(device(r#"{"device":"auto"}"#).unwrap(), Device::Auto);
         assert!(device(r#"{"device":"tpu"}"#).is_err());
         assert!(

@@ -50,6 +50,7 @@
   },
   "files": [
     "dist",
+    "native-manifest.json",
     "wasm/simd/webslm_wasm.js",
     "wasm/simd/webslm_wasm.d.ts",
     "wasm/simd/webslm_wasm_bg.wasm",

@@ -19,4 +19,6 @@ deno run --allow-env --allow-read --allow-write --allow-net --allow-sys main.ts
 
 The permissions: `--allow-net` for the Hugging Face downloads, `--allow-read` and `--allow-write` for the model cache and webslm's own files, `--allow-env` for its settings (`WEBSLM_CACHE_DIR`, `WEBSLM_OFFLINE`, `HF_ENDPOINT`), `--allow-sys` for the CPU count (the size of the thread pool).
 
+Deno runs the WebAssembly engine. The native engine of Node (a Node-API addon, see [the package README](../packages/webslm/README.md#native-engine-in-node)) loads in Deno with `backend: "native"` in the load options and `--allow-ffi` (webslm downloads it on first use, like in Node).
+
 The example's `deno.json` sets `"nodeModulesDir": "none"`, so that Deno keeps npm packages in its global cache even when a `package.json` sits in a parent directory. For a `files` source of a few hundred megabytes, pass `worker: false` (Deno's `worker_threads` cannot copy buffers that large); Hub models are not affected.

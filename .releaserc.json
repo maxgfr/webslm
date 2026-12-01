@@ -7,8 +7,7 @@
     [
       "@semantic-release/exec",
       {
-        "prepareCmd": "node scripts/release/bump-version.mjs ${nextRelease.version} && cargo xtask build-wasm --release && pnpm --filter webslm --filter webslm-react build",
-        "publishCmd": "node scripts/release/publish-npm.mjs",
+        "prepareCmd": "node scripts/release/bump-version.mjs ${nextRelease.version}",
         "successCmd": "test -z \"$GITHUB_OUTPUT\" || printf 'version=%s\\ntag=%s\\n' '${nextRelease.version}' '${nextRelease.gitTag}' >> \"$GITHUB_OUTPUT\""
       }
     ],

@@ -7,7 +7,7 @@
  */
 
 import type { SerializedError } from "./errors.js";
-import type { Activations, AdapterMode, FileData, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
+import type { Activations, AdapterMode, Backend, FileData, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
 import type { WasmFlavour } from "./wasm-flavour.js";
 
 /** A model source in a form that can be posted to a worker. */
@@ -25,8 +25,16 @@ export type WireSource =
 
 export interface WireLoadOptions {
   readonly quant: string;
-  /** `"auto"`, `"cpu"` or `"webgpu"`; the engine reports what it used. */
+  /**
+   * The caller asked for `quant: "auto"` (and resolved it to `quant` for the
+   * WebAssembly engine): the native engine decides again, against the
+   * machine's memory and GPU.
+   */
+  readonly autoQuant?: boolean;
+  /** `"auto"`, `"cpu"`, `"gpu"` or `"webgpu"`; the engine reports what it used. */
   readonly device?: string;
+  /** `"auto"` (default), `"native"` or `"wasm"`. */
+  readonly backend?: Backend;
   readonly contextLength?: number;
   /** Scale of the adapter of a `load` request. */
   readonly adapterScale?: number;

@@ -1,0 +1,27 @@
+[package]
+name = "webslm-bindings"
+description = "What the JavaScript bindings of webslm (webslm-wasm, webslm-node) share: options, error codes, model descriptions and the generation loop."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+webslm-core.workspace = true
+webslm-ops.workspace = true
+webslm-models.workspace = true
+webslm-gpu.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+
+[features]
+# `From<BindingError> for JsValue`, for webslm-wasm.
+wasm-bindgen = ["dep:wasm-bindgen", "dep:js-sys"]
+
+[lints]
+workspace = true

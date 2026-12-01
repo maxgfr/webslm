@@ -40,7 +40,7 @@ jobs:
       - name: Clippy (wasm32)
         run: >-
           cargo clippy --target wasm32-unknown-unknown --locked
-          -p webslm-core -p webslm-ops -p webslm-gpu -p webslm-cpu -p webslm-models -p webslm-wasm
+          -p webslm-core -p webslm-ops -p webslm-gpu -p webslm-cpu -p webslm-models -p webslm-bindings -p webslm-wasm
           -- -D warnings
 
       - name: Test
@@ -73,6 +73,34 @@ jobs:
         run: |
           target/x86_64-unknown-linux-musl/debug/webslm --version
           target/x86_64-unknown-linux-musl/debug/webslm info
+
+  native:
+    # The Node-API addon for linux-x64-gnu, for the examples job (which runs
+    # the native engine's tests against WebAssembly and the examples on it).
+    name: Native addon (linux-x64-gnu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: native
+
+      - name: Build
+        run: cargo xtask build-native --release
+
+      - name: Check the addon loads
+        run: node -e "const a = require('./target/native/linux-x64-gnu/webslm.node'); console.log(a.version(), a.buildInfo())"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: webslm-native-linux-x64-gnu
+          path: target/native/linux-x64-gnu/webslm.node
+          retention-days: 1
+          if-no-files-found: error
 
   golden:
     name: Golden and server tests (SmolLM2-135M)
@@ -263,9 +291,12 @@ jobs:
   examples:
     # Each project in examples/ installs the packed webslm and webslm-react
     # tarballs, as an application would from npm, and runs its end-to-end
-    # test with SmolLM2-135M served by a stand-in for huggingface.co.
+    # test with SmolLM2-135M served by a stand-in for huggingface.co. The Node
+    # examples run on the native engine built by the native job
+    # (WEBSLM_NATIVE_PATH; WEBSLM_BACKEND=native makes a fallback to
+    # WebAssembly fail), the others on WebAssembly.
     name: Examples (Next.js, Node servers, Bun, Deno, bundlers, CDN)
-    needs: [web, golden]
+    needs: [web, golden, native]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -281,6 +312,12 @@ jobs:
         with:
           name: webslm-cli
           path: target/release
+
+      - name: Download the native addon
+        uses: actions/download-artifact@v8
+        with:
+          name: webslm-native-linux-x64-gnu
+          path: target/native/linux-x64-gnu
 
       - name: Make the CLI executable
         run: chmod +x target/release/webslm
@@ -319,6 +356,13 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter webslm --filter webslm-react build
 
+      # The addon against the WebAssembly engine and the goldens (greedy
+      # tokens in f32 and q8, sessions, cancellation, LoRA, weight cache).
+      - name: Native engine tests
+        env:
+          WEBSLM_NATIVE_PATH: ${{ github.workspace }}/target/native/linux-x64-gnu/webslm.node
+        run: pnpm --filter webslm exec vitest run test/native.test.ts test/native-engine.test.ts
+
       - name: Pack the packages
         run: node examples/scripts/pack.mjs
 
@@ -336,9 +380,16 @@ jobs:
         working-directory: examples/vite-vanilla
         run: pnpm exec playwright install --with-deps chromium
 
-      - name: Test the examples
+      - name: Test the Node examples on the native engine
         working-directory: examples
-        run: node scripts/test-all.mjs
+        env:
+          WEBSLM_BACKEND: native
+          WEBSLM_NATIVE_PATH: ${{ github.workspace }}/target/native/linux-x64-gnu/webslm.node
+        run: node scripts/test-all.mjs express hono bun nextjs
+
+      - name: Test the other examples
+        working-directory: examples
+        run: node scripts/test-all.mjs openai-client deno vite-vanilla webpack5 cdn
 
       - name: Upload Playwright traces
         if: failure()

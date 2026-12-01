@@ -12,6 +12,9 @@
 //!   `scripts/fixtures/make_fixtures.py` with `uv`, which downloads the
 //!   reference checkpoints into `fixtures/cache/` and regenerates the golden
 //!   outputs in `fixtures/golden/`.
+//! - `build-native [--release] [--target <triple>] [--zig <glibc>]`: builds the Node-API
+//!   addon (`webslm-node`) into
+//!   `target/native/<platform>/webslm.node` (see [`native`]).
 //! - `test-wasm`, `parity`, `bench`: CPU kernel tests under Node, native /
 //!   wasm32 bit-identity of deterministic logits, and throughput tables
 //!   (see [`cpu`]).
@@ -23,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 mod cpu;
+mod native;
 mod wasm;
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -35,6 +39,8 @@ Usage: cargo xtask <command>
 Commands:
   build-wasm [--release] [--flavours simd,relaxed,threads]
                            Build webslm-wasm and generate JS bindings into packages/webslm/wasm/<flavour>/
+  build-native [--release] [--target <triple>] [--zig <glibc>]
+                           Build the Node-API addon into target/native/<platform>/webslm.node
   fixtures [--models a,b] [--download-only]
                            Download reference checkpoints and regenerate golden outputs (needs uv)
   test-wasm                Run the op, CPU and model tests for wasm32 (SIMD128 and relaxed SIMD) under Node
@@ -47,6 +53,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("build-wasm") => wasm::parse_build_wasm(&args[1..]).and_then(wasm::build_wasm),
+        Some("build-native") => {
+            native::parse_build_native(&args[1..]).and_then(native::build_native)
+        }
         Some("fixtures") => parse_fixtures(&args[1..]).and_then(|a| fixtures(&a)),
         Some("test-wasm") => cpu::test_wasm(&args[1..]),
         Some("parity") => cpu::parity(&args[1..]),

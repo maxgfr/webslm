@@ -19,6 +19,8 @@ webslm-models = { path = "crates/webslm-models" }
 webslm-gpu = { path = "crates/webslm-gpu" }
 webslm-cpu = { path = "crates/webslm-cpu" }
 webslm-hub = { path = "crates/webslm-hub" }
+webslm-bindings = { path = "crates/webslm-bindings" }
+webslm-native = { path = "crates/webslm-native" }
 
 half = { version = "2.7.1", default-features = false }
 # `unstable_wasm` selects the pure-Rust `fancy-regex` engine (no C `onig`) and
@@ -107,3 +109,10 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+# The Node addon (`cargo xtask build-native --release`): a panic must unwind,
+# so that it rejects the calls of the model that panicked instead of
+# aborting the Node process.
+[profile.node]
+inherits = "release"
+panic = "unwind"
