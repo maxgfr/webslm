@@ -737,6 +737,20 @@ impl PackedOut<'_> {
     }
 }
 
+/// Bytes of packed weights a prefill tile keeps in cache: kernels walk the
+/// panels of a thread's chunk in groups this large, each group against every
+/// activation tile, so the group is read from L2 rather than memory.
+const GROUP_BYTES: usize = 192 << 10;
+
+/// Panels per cache group (see [`GROUP_BYTES`]) for blocks of type `W`,
+/// `nb` per panel, against `m` activation rows (decode: no grouping).
+pub(crate) fn group_panels<W>(nb: usize, m: usize) -> usize {
+    if m <= 2 {
+        return usize::MAX / nb.max(1);
+    }
+    (GROUP_BYTES / (nb * std::mem::size_of::<W>()).max(1)).max(1)
+}
+
 /// A matmul panel against packed weights: every panel of `w` (`nb` blocks
 /// each) against every activation row of `x` (in the layout of the packed
 /// format: [`Pair8`], [`Pair14`], [`BlockQ8x`] or [`BlockQ14s`]).

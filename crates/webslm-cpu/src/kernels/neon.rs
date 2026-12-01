@@ -1574,23 +1574,30 @@ macro_rules! packed_mmla {
                 return unsafe { $sdot(w, x, nb, out) };
             }
             let npairs = x.len() / nb;
-            let mut p0 = 0;
-            while p0 < npairs {
-                let tile = (npairs - p0).min(MMLA_PAIRS);
-                // SAFETY: the caller guarantees both features; every panel
-                // and pair row holds `nb` blocks.
-                unsafe {
-                    match tile {
-                        4 => tile_mmla::<4>(w, &x[p0 * nb..], nb, p0, &mut out),
-                        3 => tile_mmla::<3>(w, &x[p0 * nb..], nb, p0, &mut out),
-                        2 => tile_mmla::<2>(w, &x[p0 * nb..], nb, p0, &mut out),
-                        _ => tile_mmla::<1>(w, &x[p0 * nb..], nb, p0, &mut out),
+            // Groups of panels that stay in L2 while every tile passes.
+            let group = packed::group_panels::<$block>(nb, m);
+            for (g, w) in w.chunks(group * nb).enumerate() {
+                let q0 = g * group;
+                let mut p0 = 0;
+                while p0 < npairs {
+                    let tile = (npairs - p0).min(MMLA_PAIRS);
+                    let x = &x[p0 * nb..];
+                    // SAFETY: the caller guarantees both features; every
+                    // panel and pair row holds `nb` blocks.
+                    unsafe {
+                        match tile {
+                            4 => tile_mmla::<4>(w, x, nb, p0, q0, &mut out),
+                            3 => tile_mmla::<3>(w, x, nb, p0, q0, &mut out),
+                            2 => tile_mmla::<2>(w, x, nb, p0, q0, &mut out),
+                            _ => tile_mmla::<1>(w, x, nb, p0, q0, &mut out),
+                        }
                     }
+                    p0 += tile;
                 }
-                p0 += tile;
             }
 
-            /// Every panel against pairs `p0..p0 + P`.
+            /// Every panel of `w` (panels `q0..` of the chunk) against
+            /// pairs `p0..p0 + P`.
             ///
             /// # Safety
             ///
@@ -1603,11 +1610,12 @@ macro_rules! packed_mmla {
                 x: &[$act],
                 nb: usize,
                 p0: usize,
+                q0: usize,
                 out: &mut PackedOut<'_>,
             ) {
                 // SAFETY: as documented above.
                 unsafe {
-                    for (p, panel) in w.chunks_exact(nb).enumerate() {
+                    for (p, panel) in (q0..).zip(w.chunks_exact(nb)) {
                         let mut acc = [[vdupq_n_f32(0.0); 2]; P];
                         for (b, wb) in panel.iter().enumerate() {
                             let wv = Packed4::<$h>::weights(wb);
@@ -1697,9 +1705,58 @@ packed_mmla!(
     2,
     isum_nib4_mmla
 );
+/// `Q8_0x4` decode (`m = 1`) with `smmla`: the high and low digits of the
+/// activations are the two rows of `smmla`'s second operand, so one
+/// instruction gives `[w_2k·hi, w_2k·lo, w_2k+1·hi, w_2k+1·lo]` (twice the
+/// products of two `sdot`s).
+///
+/// # Safety
+///
+/// The CPU must support `i8mm`; `x` holds the pairs of one activation row.
+#[target_feature(enable = "dotprod,i8mm")]
+unsafe fn q8_0x4_gemv_mmla(
+    w: &[BlockQ8_0x4],
+    x: &[PackedPair14],
+    nb: usize,
+    mut out: PackedOut<'_>,
+) {
+    // SAFETY: the caller guarantees `i8mm`; the digit arrays hold 64 bytes.
+    unsafe {
+        // Per block and chunk `j`: `[hi of values 8j.., lo of values 8j..]`
+        // (a single row's pair holds it twice: take the first halves).
+        let hl: Vec<[int8x16_t; 4]> = x[..nb]
+            .iter()
+            .map(|xb| {
+                core::array::from_fn(|j| {
+                    let h = vreinterpretq_s64_s8(vld1q_s8(xb.hi.as_ptr().add(16 * j)));
+                    let l = vreinterpretq_s64_s8(vld1q_s8(xb.lo.as_ptr().add(16 * j)));
+                    vreinterpretq_s8_s64(vzip1q_s64(h, l))
+                })
+            })
+            .collect();
+        for (p, panel) in w.chunks_exact(nb).enumerate() {
+            let mut acc = vdupq_n_f32(0.0);
+            for ((wb, xv), xb) in panel.iter().zip(&hl).zip(x) {
+                let wv = q8x4_weights(wb);
+                let mut a = [vdupq_n_s32(0); 2];
+                for (j, (w01, w23)) in wv.iter().enumerate() {
+                    a[0] = smmla(a[0], *w01, xv[j]);
+                    a[1] = smmla(a[1], *w23, xv[j]);
+                }
+                // Even lanes: high digits of rows 0-3; odd lanes: low.
+                let hi = vuzp1q_s32(a[0], a[1]);
+                let lo = vuzp2q_s32(a[0], a[1]);
+                let isum = vaddq_s32(vshlq_n_s32::<7>(hi), lo);
+                acc = vaddq_f32(acc, term(&[scales4(wb.d)], vdupq_n_f32(xb.d[0]), &[isum]));
+            }
+            out.set_rows(4 * p, 0, &lanes(acc));
+        }
+    }
+}
+
 packed_mmla!(
     q8_0x4_mmla,
-    q8_0x4_sdot,
+    q8_0x4_gemv_mmla,
     BlockQ8_0x4,
     PackedPair14,
     1,

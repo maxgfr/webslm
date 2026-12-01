@@ -1277,6 +1277,7 @@ unsafe fn tile8<W, A: Act8, const C: usize, const H: usize>(
     x: &[A],
     nb: usize,
     i0: usize,
+    panel0: usize,
     out: &mut PackedOut<'_>,
     scales: impl Fn(&W) -> [__m256; H],
     isum: impl Fn(&W, [&A; C]) -> [[__m256i; H]; C],
@@ -1305,14 +1306,15 @@ unsafe fn tile8<W, A: Act8, const C: usize, const H: usize>(
             for (j, a) in acc.iter().enumerate() {
                 let mut y = [0f32; 8];
                 _mm256_storeu_ps(y.as_mut_ptr(), *a);
-                out.set_rows(8 * p, i0 + j, &y);
+                out.set_rows(8 * (panel0 + p), i0 + j, &y);
             }
         }
     }
 }
 
-/// Packed panels in tiles of `C` activation rows (each tile kept while
-/// every panel of the chunk passes), then the remaining rows one by one.
+/// Packed panels in groups that fit in L2 ([`super::packed::group_panels`]),
+/// each group against tiles of `C` activation rows (a tile kept while the
+/// group's panels pass), then against the remaining rows one by one.
 ///
 /// # Safety
 ///
@@ -1328,16 +1330,20 @@ unsafe fn panel8<W, A: Act8, const C: usize, const H: usize>(
     isum1: impl Fn(&W, [&A; 1]) -> [[__m256i; H]; 1] + Copy,
 ) {
     let m = out.m();
-    let mut i = 0;
-    // SAFETY: guaranteed by the caller.
-    unsafe {
-        while i + C <= m {
-            tile8::<W, A, C, H>(w, x, nb, i, &mut out, scales, isum);
-            i += C;
-        }
-        while i < m {
-            tile8::<W, A, 1, H>(w, x, nb, i, &mut out, scales, isum1);
-            i += 1;
+    let group = packed::group_panels::<W>(nb, m);
+    for (g, panels) in w.chunks(group * nb).enumerate() {
+        let panel0 = g * group;
+        let mut i = 0;
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            while i + C <= m {
+                tile8::<W, A, C, H>(panels, x, nb, i, panel0, &mut out, scales, isum);
+                i += C;
+            }
+            while i < m {
+                tile8::<W, A, 1, H>(panels, x, nb, i, panel0, &mut out, scales, isum1);
+                i += 1;
+            }
         }
     }
 }

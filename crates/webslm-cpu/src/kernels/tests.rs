@@ -625,6 +625,8 @@ fn packed_matmul_matches_the_plain_scalar_matmul() {
             (9, 160),
             (13, 64),
             (21, 96),
+            // Several cache groups of panels per chunk.
+            (203, 2048),
         ] {
             let w = random(n * k, (n * k) as u64, 0.5);
             let host = HostWeight::from_f32(n, k, &w, format).unwrap();
