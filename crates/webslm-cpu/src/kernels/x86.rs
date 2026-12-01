@@ -8,8 +8,8 @@
 //! nearest even) and packed like `quantize_row_q8_0`. The float combination
 //! of block results follows the scalar reference (see `super`).
 
-// Adapted in part from ggml (ggml/src/ggml-cpu/arch/x86/quants.c), licensed
-// under MIT. See THIRD_PARTY.md.
+// Adapted in part from ggml (ggml/src/ggml-cpu/arch/x86/quants.c and
+// arch/x86/repack.cpp), licensed under MIT. See THIRD_PARTY.md.
 
 use core::arch::x86_64::*;
 
@@ -1278,31 +1278,41 @@ unsafe fn tile8<W, A: Act8, const C: usize, const H: usize>(
     nb: usize,
     i0: usize,
     panel0: usize,
+    kc: usize,
     out: &mut PackedOut<'_>,
     scales: impl Fn(&W) -> [__m256; H],
     isum: impl Fn(&W, [&A; C]) -> [[__m256i; H]; C],
 ) {
     // SAFETY: guaranteed by the caller.
     unsafe {
-        for (p, panel) in w.chunks_exact(nb).enumerate() {
-            let mut acc = [_mm256_setzero_ps(); C];
-            for (b, wb) in panel.iter().enumerate() {
-                let xs: [&A; C] = core::array::from_fn(|j| x.get_unchecked((i0 + j) * nb + b));
-                let sums = isum(wb, xs);
-                let dw = scales(wb);
-                for j in 0..C {
-                    let dx = _mm256_set1_ps(xs[j].d());
-                    let t = |k: usize| {
-                        _mm256_mul_ps(_mm256_mul_ps(dw[k], dx), _mm256_cvtepi32_ps(sums[j][k]))
-                    };
-                    let term = if H == 1 {
-                        t(0)
-                    } else {
-                        _mm256_add_ps(t(0), t(1))
-                    };
-                    acc[j] = _mm256_add_ps(acc[j], term);
+        // `kc` blocks at a time: every panel, then the next blocks (the
+        // running sums wait in `state`).
+        let mut state = vec![[_mm256_setzero_ps(); C]; w.len() / nb];
+        let mut b0 = 0;
+        while b0 < nb {
+            let b1 = (b0 + kc).min(nb);
+            for (panel, acc) in w.chunks_exact(nb).zip(state.iter_mut()) {
+                for (b, wb) in (b0..).zip(&panel[b0..b1]) {
+                    let xs: [&A; C] = core::array::from_fn(|j| x.get_unchecked((i0 + j) * nb + b));
+                    let sums = isum(wb, xs);
+                    let dw = scales(wb);
+                    for j in 0..C {
+                        let dx = _mm256_set1_ps(xs[j].d());
+                        let t = |k: usize| {
+                            _mm256_mul_ps(_mm256_mul_ps(dw[k], dx), _mm256_cvtepi32_ps(sums[j][k]))
+                        };
+                        let term = if H == 1 {
+                            t(0)
+                        } else {
+                            _mm256_add_ps(t(0), t(1))
+                        };
+                        acc[j] = _mm256_add_ps(acc[j], term);
+                    }
                 }
             }
+            b0 = b1;
+        }
+        for (p, acc) in state.iter().enumerate() {
             for (j, a) in acc.iter().enumerate() {
                 let mut y = [0f32; 8];
                 _mm256_storeu_ps(y.as_mut_ptr(), *a);
@@ -1331,17 +1341,18 @@ unsafe fn panel8<W, A: Act8, const C: usize, const H: usize>(
 ) {
     let m = out.m();
     let group = packed::group_panels::<W>(nb, m);
+    let kc = packed::k_chunk::<A>(C);
     for (g, panels) in w.chunks(group * nb).enumerate() {
         let panel0 = g * group;
         let mut i = 0;
         // SAFETY: guaranteed by the caller.
         unsafe {
             while i + C <= m {
-                tile8::<W, A, C, H>(panels, x, nb, i, panel0, &mut out, scales, isum);
+                tile8::<W, A, C, H>(panels, x, nb, i, panel0, kc, &mut out, scales, isum);
                 i += C;
             }
             while i < m {
-                tile8::<W, A, 1, H>(panels, x, nb, i, panel0, &mut out, scales, isum1);
+                tile8::<W, A, 1, H>(panels, x, nb, i, panel0, nb, &mut out, scales, isum1);
                 i += 1;
             }
         }

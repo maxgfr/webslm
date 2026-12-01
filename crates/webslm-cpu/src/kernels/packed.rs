@@ -751,6 +751,19 @@ pub(crate) fn group_panels<W>(nb: usize, m: usize) -> usize {
     (GROUP_BYTES / (nb * std::mem::size_of::<W>()).max(1)).max(1)
 }
 
+/// Bytes of activations a prefill tile keeps in L1: long rows are walked
+/// in chunks of blocks this large (all panels of a cache group per chunk,
+/// the running sums carried over), so a tile of rows of 8192 values does
+/// not spill to L2 for every panel. The blocks of an output are still added
+/// in order, so the results do not change.
+const TILE_BYTES: usize = 24 << 10;
+
+/// Activation blocks per chunk of a tile of `rows` rows (or pairs) of
+/// blocks of type `A` (see [`TILE_BYTES`]).
+pub(crate) fn k_chunk<A>(rows: usize) -> usize {
+    (TILE_BYTES / (rows * std::mem::size_of::<A>()).max(1)).max(4)
+}
+
 /// A matmul panel against packed weights: every panel of `w` (`nb` blocks
 /// each) against every activation row of `x` (in the layout of the packed
 /// format: [`Pair8`], [`Pair14`], [`BlockQ8x`] or [`BlockQ14s`]).

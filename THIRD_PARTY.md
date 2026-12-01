@@ -63,6 +63,16 @@ form of `vpmaddubsw`, and NEON `sdot` / `smmla` usage.
 | `crates/webslm-cpu/src/kernels/neon.rs` | `ggml/src/ggml-cpu/arch/arm/quants.c` (`ggml_vec_dot_q8_0_q8_0`, `ggml_vec_dot_q4_0_q8_0`, `quantize_row_q8_0`) |
 | `crates/webslm-cpu/src/kernels/x86.rs` | `ggml/src/ggml-cpu/arch/x86/quants.c` (`mul_sum_i8_pairs`, `bytes_from_nibbles_32`, `quantize_row_q8_0`) |
 | `crates/webslm-cpu/src/kernels/wasm.rs` | `ggml/src/ggml-cpu/arch/wasm/quants.c` (`ggml_vec_dot_q4_0_q8_0`) |
+| `crates/webslm-cpu/src/kernels/packed.rs` | `ggml/src/ggml-cpu/repack.cpp` (`block_q4_0x4`, `block_q4_0x8`, `block_q8_0x4` interleaved layouts, `make_block_q4_0x4` with its `0x88` XOR) |
+| `crates/webslm-cpu/src/kernels/neon.rs` (packed panels) | `ggml/src/ggml-cpu/arch/arm/repack.cpp` (`ggml_gemv_q4_0_4x8_q8_0`, `ggml_gemm_q4_0_4x8_q8_0`: `sdot` and `smmla` on 4-row panels) |
+| `crates/webslm-cpu/src/kernels/x86.rs` (packed panels) | `ggml/src/ggml-cpu/arch/x86/repack.cpp` (`ggml_gemv_q4_0_8x8_q8_0`, `ggml_gemm_q4_0_8x8_q8_0`: one row per 32-bit lane, broadcast activations) |
+
+`crates/webslm-cpu/src/parallel.rs`'s thread pool (persistent workers that
+spin before parking, tasks claimed from an atomic counter) follows the
+design of ggml's CPU threadpool (`ggml/src/ggml-cpu/ggml-cpu.c`) without
+copying its code. `kernels::exp` uses the polynomial and range reduction of
+Cephes' `expf` (Stephen L. Moshier, public domain / BSD-style Cephes
+license).
 
 ## coi-serviceworker
 

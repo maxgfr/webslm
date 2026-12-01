@@ -300,7 +300,7 @@ packages/webslm-react  npm package: React hooks
 crates/webslm-wasm   wasm-bindgen entry point, built into packages/webslm/wasm/
 crates/webslm-models model architectures, written once against the Backend trait
 crates/webslm-gpu    WebGPU backend (wgpu + WGSL kernels)
-crates/webslm-cpu    CPU backend: scalar, NEON, AVX2, wasm SIMD128 / relaxed SIMD kernels, rayon threads
+crates/webslm-cpu    CPU backend: scalar, NEON, AVX2, wasm SIMD128 / relaxed SIMD kernels, its own thread pool
 crates/webslm-ops    Backend trait: the op set every backend implements
 crates/webslm-core   checkpoints, config.json, tokenizer, chat templates, sampling, quantization
 crates/webslm-hub    native Hugging Face client: resolve, search, verified resumable downloads, cache

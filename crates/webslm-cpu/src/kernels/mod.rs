@@ -44,6 +44,10 @@
 //!
 //!   The two products of a term are added together before the running
 //!   sum, which halves its chain of dependent additions.
+//!
+//!   Weights repacked into panels of interleaved rows ([`packed`]: `Q8_0`,
+//!   `Q4_0` and `Q4_0_16` on NEON `dotprod`/`i8mm` and x86) give the same
+//!   terms in the same order, so the same bits.
 //! - **Quantized weights, f32 activations** ([`Activations::F32`], see
 //!   [`matmul_with`]): the f32 dot product above on the dequantized values.
 //!   For decode, `Q8_0` blocks are dequantized in registers inside the f32
@@ -60,8 +64,10 @@
 //! bit-identical to the reference in both modes.
 //!
 //! Elementwise ops, norms, RoPE and softmax are scalar code without
-//! contraction (Rust never fuses `a * b + c`), with `exp`, `sin` and `cos`
-//! from the pure-Rust `libm` crate, so they match across targets too.
+//! contraction (Rust never fuses `a * b + c`), with `sin`, `cos` and the
+//! remaining `exp` calls from the pure-Rust `libm` crate, and SiLU and
+//! softmax on [`exp`] (plain IEEE arithmetic that vectorizes), so they
+//! match across targets too.
 
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK, QK_K};
 use webslm_core::{HostWeight, WeightData};

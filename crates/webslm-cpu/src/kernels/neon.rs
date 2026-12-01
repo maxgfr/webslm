@@ -11,8 +11,8 @@
 //! only requirements are the pointer contracts they document and, for
 //! `dotprod` and `i8mm` helpers, the features their tables are gated on.
 
-// Adapted in part from ggml (ggml/src/ggml-cpu/arch/arm/quants.c), licensed
-// under MIT. See THIRD_PARTY.md.
+// Adapted in part from ggml (ggml/src/ggml-cpu/arch/arm/quants.c and
+// arch/arm/repack.cpp), licensed under MIT. See THIRD_PARTY.md.
 
 use core::arch::aarch64::*;
 use core::arch::asm;
@@ -1341,6 +1341,8 @@ unsafe fn q8x4_weights(b: &BlockQ8_0x4) -> [(int8x16_t, int8x16_t); 4] {
 /// Packed block types of four rows: weight vectors and `H` scale vectors
 /// (one per part of the block with its own scale).
 trait Packed4<const H: usize> {
+    /// Whether the integer sums come out times 16 (4-bit weights).
+    const SCALED: bool;
     /// The weight vectors (see [`nib4_weights`]).
     ///
     /// # Safety
@@ -1354,6 +1356,7 @@ trait Packed4<const H: usize> {
 }
 
 impl Packed4<1> for BlockQ4_0x4 {
+    const SCALED: bool = true;
     #[inline(always)]
     unsafe fn weights(&self) -> [(int8x16_t, int8x16_t); 4] {
         // SAFETY: NEON is baseline.
@@ -1367,6 +1370,7 @@ impl Packed4<1> for BlockQ4_0x4 {
 }
 
 impl Packed4<2> for BlockQ4_0_16x4 {
+    const SCALED: bool = true;
     #[inline(always)]
     unsafe fn weights(&self) -> [(int8x16_t, int8x16_t); 4] {
         // SAFETY: NEON is baseline.
@@ -1386,6 +1390,7 @@ impl Packed4<2> for BlockQ4_0_16x4 {
 }
 
 impl Packed4<1> for BlockQ8_0x4 {
+    const SCALED: bool = false;
     #[inline(always)]
     unsafe fn weights(&self) -> [(int8x16_t, int8x16_t); 4] {
         // SAFETY: NEON is baseline.
@@ -1399,16 +1404,26 @@ impl Packed4<1> for BlockQ8_0x4 {
 }
 
 /// The reference term of one block: `(d_w · d_x) · isum` (one part), or
-/// `(d_0 · d_x) · isum_0 + (d_1 · d_x) · isum_1` (`Q4_0_16`).
+/// `(d_0 · d_x) · isum_0 + (d_1 · d_x) · isum_1` (`Q4_0_16`). With
+/// `scaled`, the integer sums are `16 · isum` (packed 4-bit weights), and the
+/// fixed-point conversion divides by 16 exactly.
 #[inline(always)]
 unsafe fn term<const H: usize>(
     dw: &[float32x4_t; H],
     dx: float32x4_t,
     isum: &[int32x4_t; H],
+    scaled: bool,
 ) -> float32x4_t {
     // SAFETY: NEON is baseline.
     unsafe {
-        let t = |h: usize| vmulq_f32(vmulq_f32(dw[h], dx), vcvtq_f32_s32(isum[h]));
+        let cvt = |v: int32x4_t| {
+            if scaled {
+                vcvtq_n_f32_s32::<4>(v)
+            } else {
+                vcvtq_f32_s32(v)
+            }
+        };
+        let t = |h: usize| vmulq_f32(vmulq_f32(dw[h], dx), cvt(isum[h]));
         if H == 1 { t(0) } else { vaddq_f32(t(0), t(1)) }
     }
 }
@@ -1457,8 +1472,8 @@ unsafe fn isum_nib4_sdot<const ROWS: usize, const H: usize>(
             }
         }
         // Lanes `2i, 2i + 1` of `a[h][k]` sum the two halves of row `2k +
-        // i`; the values were scaled by 16.
-        acc.map(|a| a.map(|p| vshrq_n_s32::<4>(vpaddq_s32(p[0], p[1]))))
+        // i`; the values are scaled by 16 (see `term`).
+        acc.map(|a| a.map(|p| vpaddq_s32(p[0], p[1])))
     }
 }
 
@@ -1518,7 +1533,8 @@ macro_rules! packed_sdot {
                         for (wb, xb) in panel.iter().zip(&x[..nb]) {
                             let [isum] = $isum::<1, $h>(&Packed4::<$h>::weights(wb), xb);
                             let dw = Packed4::<$h>::scales(wb);
-                            acc = vaddq_f32(acc, term(&dw, vdupq_n_f32(xb.d[0]), &isum));
+                            let scaled = <$block as Packed4<$h>>::SCALED;
+                            acc = vaddq_f32(acc, term(&dw, vdupq_n_f32(xb.d[0]), &isum, scaled));
                         }
                         out.set_rows(4 * p, 0, &lanes(acc));
                         continue;
@@ -1529,7 +1545,8 @@ macro_rules! packed_sdot {
                             let isum = $isum::<2, $h>(&Packed4::<$h>::weights(wb), xb);
                             let dw = Packed4::<$h>::scales(wb);
                             for r in 0..2 {
-                                let t = term(&dw, vdupq_n_f32(xb.d[r]), &isum[r]);
+                                let scaled = <$block as Packed4<$h>>::SCALED;
+                                let t = term(&dw, vdupq_n_f32(xb.d[r]), &isum[r], scaled);
                                 acc[r] = vaddq_f32(acc[r], t);
                             }
                         }
@@ -1574,8 +1591,10 @@ macro_rules! packed_mmla {
                 return unsafe { $sdot(w, x, nb, out) };
             }
             let npairs = x.len() / nb;
-            // Groups of panels that stay in L2 while every tile passes.
+            // Groups of panels that stay in L2 while every tile passes, and
+            // chunks of blocks of a tile that stay in L1.
             let group = packed::group_panels::<$block>(nb, m);
+            let kc = packed::k_chunk::<$act>(MMLA_PAIRS);
             for (g, w) in w.chunks(group * nb).enumerate() {
                 let q0 = g * group;
                 let mut p0 = 0;
@@ -1586,10 +1605,10 @@ macro_rules! packed_mmla {
                     // panel and pair row holds `nb` blocks.
                     unsafe {
                         match tile {
-                            4 => tile_mmla::<4>(w, x, nb, p0, q0, &mut out),
-                            3 => tile_mmla::<3>(w, x, nb, p0, q0, &mut out),
-                            2 => tile_mmla::<2>(w, x, nb, p0, q0, &mut out),
-                            _ => tile_mmla::<1>(w, x, nb, p0, q0, &mut out),
+                            4 => tile_mmla::<4>(w, x, nb, kc, p0, q0, &mut out),
+                            3 => tile_mmla::<3>(w, x, nb, kc, p0, q0, &mut out),
+                            2 => tile_mmla::<2>(w, x, nb, kc, p0, q0, &mut out),
+                            _ => tile_mmla::<1>(w, x, nb, kc, p0, q0, &mut out),
                         }
                     }
                     p0 += tile;
@@ -1597,7 +1616,8 @@ macro_rules! packed_mmla {
             }
 
             /// Every panel of `w` (panels `q0..` of the chunk) against
-            /// pairs `p0..p0 + P`.
+            /// pairs `p0..p0 + P`, `kc` blocks at a time (every panel, then
+            /// the next blocks: the running sums wait in `state`).
             ///
             /// # Safety
             ///
@@ -1609,29 +1629,39 @@ macro_rules! packed_mmla {
                 w: &[$block],
                 x: &[$act],
                 nb: usize,
+                kc: usize,
                 p0: usize,
                 q0: usize,
                 out: &mut PackedOut<'_>,
             ) {
                 // SAFETY: as documented above.
                 unsafe {
-                    for (p, panel) in (q0..).zip(w.chunks_exact(nb)) {
-                        let mut acc = [[vdupq_n_f32(0.0); 2]; P];
-                        for (b, wb) in panel.iter().enumerate() {
-                            let wv = Packed4::<$h>::weights(wb);
-                            let dw = Packed4::<$h>::scales(wb);
-                            // Per row pair `k`: `[d_2k, d_2k, d_2k+1, d_2k+1]`.
-                            let dws: [[float32x4_t; $h]; 2] =
-                                [dw.map(|d| vzip1q_f32(d, d)), dw.map(|d| vzip2q_f32(d, d))];
-                            for (q, acc) in acc.iter_mut().enumerate() {
-                                let xb = &x[q * nb + b];
-                                let isum: [[int32x4_t; $h]; 2] = $isum(&wv, xb);
-                                let dx = vld1q_f32(xb.d.as_ptr());
-                                for k in 0..2 {
-                                    acc[k] = vaddq_f32(acc[k], term(&dws[k], dx, &isum[k]));
+                    let mut state = vec![[[vdupq_n_f32(0.0); 2]; P]; w.len() / nb];
+                    let mut b0 = 0;
+                    while b0 < nb {
+                        let b1 = (b0 + kc).min(nb);
+                        for (panel, acc) in w.chunks_exact(nb).zip(state.iter_mut()) {
+                            for (b, wb) in (b0..).zip(&panel[b0..b1]) {
+                                let wv = Packed4::<$h>::weights(wb);
+                                let dw = Packed4::<$h>::scales(wb);
+                                // Per row pair `k`: `[d_2k, d_2k, d_2k+1, d_2k+1]`.
+                                let dws: [[float32x4_t; $h]; 2] =
+                                    [dw.map(|d| vzip1q_f32(d, d)), dw.map(|d| vzip2q_f32(d, d))];
+                                for (q, acc) in acc.iter_mut().enumerate() {
+                                    let xb = &x[q * nb + b];
+                                    let isum: [[int32x4_t; $h]; 2] = $isum(&wv, xb);
+                                    let dx = vld1q_f32(xb.d.as_ptr());
+                                    for k in 0..2 {
+                                        let scaled = <$block as Packed4<$h>>::SCALED;
+                                        let t = term(&dws[k], dx, &isum[k], scaled);
+                                        acc[k] = vaddq_f32(acc[k], t);
+                                    }
                                 }
                             }
                         }
+                        b0 = b1;
+                    }
+                    for (p, acc) in (q0..).zip(&state) {
                         for (q, acc) in acc.iter().enumerate() {
                             let i = 2 * (p0 + q);
                             for (k, a) in acc.iter().enumerate() {
@@ -1650,7 +1680,7 @@ macro_rules! packed_mmla {
 }
 
 /// `smmla` sums of a packed 4-bit block's two row pairs against a
-/// [`PackedPair8`] (values times 16, shifted back), per row pair and part.
+/// [`PackedPair8`] (values times 16, see `term`), per row pair and part.
 #[inline(always)]
 unsafe fn isum_nib4_mmla<const H: usize>(
     w: &[(int8x16_t, int8x16_t); 4],
@@ -1665,7 +1695,7 @@ unsafe fn isum_nib4_mmla<const H: usize>(
             acc[0][h] = smmla(acc[0][h], *w01, xv);
             acc[1][h] = smmla(acc[1][h], *w23, xv);
         }
-        acc.map(|a| a.map(|v| vshrq_n_s32::<4>(v)))
+        acc
     }
 }
 
@@ -1747,7 +1777,10 @@ unsafe fn q8_0x4_gemv_mmla(
                 let hi = vuzp1q_s32(a[0], a[1]);
                 let lo = vuzp2q_s32(a[0], a[1]);
                 let isum = vaddq_s32(vshlq_n_s32::<7>(hi), lo);
-                acc = vaddq_f32(acc, term(&[scales4(wb.d)], vdupq_n_f32(xb.d[0]), &[isum]));
+                acc = vaddq_f32(
+                    acc,
+                    term(&[scales4(wb.d)], vdupq_n_f32(xb.d[0]), &[isum], false),
+                );
             }
             out.set_rows(4 * p, 0, &lanes(acc));
         }

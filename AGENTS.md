@@ -15,7 +15,7 @@ Conventions for everyone working on this repository, human or automated.
 | `crates/webslm-ops`      | `Backend` trait, scalar reference ops and the backend conformance suite |
 | `crates/webslm-models`   | Architectures and generation sessions (generation controls, forking, context shift), generic over `Backend`, dispatched on `model_type` |
 | `crates/webslm-gpu`      | WebGPU backend on `wgpu` (browser WebGPU on wasm32, Metal/Vulkan/DX12 natively) |
-| `crates/webslm-cpu`      | CPU backend: a scalar reference and NEON / AVX2 / WebAssembly SIMD kernels chosen per instruction set, split across a rayon pool (native, and the wasm `threads` build); deterministic mode bit-identical across targets |
+| `crates/webslm-cpu`      | CPU backend: a scalar reference and NEON / AVX2 / WebAssembly SIMD kernels chosen per instruction set (Q8_0, Q4_0 and Q4_0_16 weights repacked into interleaved panels at upload), split across a persistent thread pool natively and a rayon pool in the wasm `threads` build; deterministic mode bit-identical across targets |
 | `crates/webslm-wasm`     | wasm-bindgen bindings, the only crate that knows about JavaScript       |
 | `crates/webslm-hub`      | Native Hugging Face client (ureq + rustls): resolve, search, resumable verified downloads, the model cache and its converted-weight files (not built for wasm32) |
 | `crates/webslm-cli`      | The `webslm` binary: search, pull, ls, rm, info, run, chat, bench, and the OpenAI-compatible `serve` (axum), on the CPU or the GPU (`--device`) (not built for wasm32) |
