@@ -612,7 +612,11 @@ fn matmul_is_bit_identical_for_any_thread_count() {
 /// last pair padded) and the tiles' remainders.
 #[test]
 fn packed_matmul_matches_the_plain_scalar_matmul() {
-    for format in [WeightFormat::Q4_0, WeightFormat::Q8_0] {
+    for format in [
+        WeightFormat::Q4_0,
+        WeightFormat::Q8_0,
+        WeightFormat::Q4_0_16,
+    ] {
         for (n, k) in [
             (1, 32),
             (3, 64),
@@ -702,7 +706,11 @@ fn packed_matmul_is_bit_identical_for_any_thread_count() {
     let w = random(n * k, 7, 0.5);
     for t in tables() {
         let Some(packing) = t.packing else { continue };
-        for format in [WeightFormat::Q4_0, WeightFormat::Q8_0] {
+        for format in [
+            WeightFormat::Q4_0,
+            WeightFormat::Q8_0,
+            WeightFormat::Q4_0_16,
+        ] {
             let host = HostWeight::from_f32(n, k, &w, format).unwrap();
             let packed = PackedWeight::pack(&host, packing).unwrap();
             for m in [1, 2, 7] {

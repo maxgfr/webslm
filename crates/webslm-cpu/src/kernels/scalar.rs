@@ -33,6 +33,8 @@ pub(crate) static KERNELS: Kernels = Kernels {
     q8_0x4: super::packed::q8_0x4_panel,
     q4_0x8: super::packed::q4_0x8_panel,
     q8_0x8: super::packed::q8_0x8_panel,
+    q4_0_16x4: super::packed::q4_0_16x4_panel,
+    q4_0_16x8: super::packed::q4_0_16x8_panel,
 };
 
 /// Lanes of f32 dot products.

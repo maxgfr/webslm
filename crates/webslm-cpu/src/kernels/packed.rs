@@ -22,6 +22,11 @@
 //!   (the kernels subtract `8 · Σ x`) and `Q8_0` bytes are stored XOR
 //!   `0x80` (`w + 128`, unsigned; the kernels subtract `128 · Σ v`).
 //!
+//! `Q4_0_16` (two 16-value blocks per 32 values) uses the `Q4_0` layouts
+//! with both blocks' nibbles in the order of one 32-value block (low
+//! nibbles: values `0..16`, high nibbles: `16..32`) and one scale per
+//! half, so the kernels keep the two halves' integer sums apart.
+//!
 //! The results are the reference ones bit for bit (see `super`): every
 //! output is `Σ_b (d_w · d_x) · f32(isum)` in block order, the integer sums
 //! being exact in any order. A packed weight row past the last real row
@@ -37,11 +42,11 @@
 
 use std::marker::PhantomData;
 
-use webslm_core::quant::{BlockQ4_0, BlockQ8_0, QK};
+use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ8_0, QK, QK16};
 use webslm_core::{HostWeight, WeightData, WeightFormat};
 
-use super::act::{BlockQ8x, BlockQ14x, f16_to_f32};
-use super::scalar::{isum_q4_0, isum_q8_0};
+use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, f16_to_f32};
+use super::scalar::{isum_q4_0, isum_q4_0_16, isum_q8_0};
 
 /// How a kernel table wants block-quantized weights laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,6 +111,55 @@ pub struct BlockQ8_0x8 {
     pub d: [u16; 8],
     /// Interleaved values plus 128.
     pub qs: [u8; 256],
+}
+
+/// Block `b` (32 values) of four `Q4_0_16` rows, laid out like
+/// [`BlockQ4_0x4`]: `d[r]` scales values `0..16` of row `r`, `d[4 + r]`
+/// values `16..32`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct BlockQ4_0_16x4 {
+    /// Scales (f16 bits), first halves then second halves.
+    pub d: [u16; 8],
+    /// Interleaved nibbles.
+    pub qs: [u8; 64],
+}
+
+/// Block `b` (32 values) of eight `Q4_0_16` rows, laid out like
+/// [`BlockQ4_0x8`]: `d[r]` scales values `0..16` of row `r`, `d[8 + r]`
+/// values `16..32`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct BlockQ4_0_16x8 {
+    /// Scales (f16 bits), first halves then second halves.
+    pub d: [u16; 16],
+    /// Interleaved nibbles.
+    pub qs: [u8; 128],
+}
+
+/// The two `Q4_0_16` blocks covering 32 values as one `Q4_0` nibble layout
+/// (byte `i`: value `i` low, value `i + 16` high; scale left at zero) and
+/// their scales.
+fn join16(pair: &[BlockQ4_0x16; 2]) -> (BlockQ4_0, [u16; 2]) {
+    // Value `j` of a 16-value block: byte `j % 8`, high nibble for `j >= 8`.
+    let value = |b: &BlockQ4_0x16, j: usize| (b.qs[j % 8] >> (4 * (j / 8))) & 0x0f;
+    let mut out = BlockQ4_0 {
+        d: 0,
+        qs: [0; QK / 2],
+    };
+    for (i, q) in out.qs.iter_mut().enumerate() {
+        *q = value(&pair[0], i) | (value(&pair[1], i) << 4);
+    }
+    (out, [pair[0].d, pair[1].d])
+}
+
+/// The inverse of [`join16`].
+fn split16(b: &BlockQ4_0, d: [u16; 2]) -> [BlockQ4_0x16; 2] {
+    let value = |v: usize| (b.qs[v % 16] >> (4 * (v / 16))) & 0x0f;
+    [0, 1].map(|h| BlockQ4_0x16 {
+        d: d[h],
+        qs: std::array::from_fn(|j| value(16 * h + j) | (value(16 * h + j + 8) << 4)),
+    })
 }
 
 /// A block of `ROWS` interleaved rows of plain blocks `Host`.
@@ -258,6 +312,64 @@ impl Interleaved for BlockQ8_0x8 {
     }
 }
 
+impl Interleaved for BlockQ4_0_16x4 {
+    type Host = [BlockQ4_0x16; 2];
+    const ROWS: usize = 4;
+
+    fn pack(rows: &[Option<&[BlockQ4_0x16; 2]>]) -> Self {
+        let joined: Vec<Option<(BlockQ4_0, [u16; 2])>> =
+            rows.iter().map(|r| r.map(join16)).collect();
+        let plain: Vec<Option<&BlockQ4_0>> =
+            joined.iter().map(|j| j.as_ref().map(|(b, _)| b)).collect();
+        let packed = BlockQ4_0x4::pack(&plain);
+        let mut d = [0u16; 8];
+        for (r, j) in joined.iter().enumerate() {
+            if let Some((_, scales)) = j {
+                (d[r], d[4 + r]) = (scales[0], scales[1]);
+            }
+        }
+        Self { d, qs: packed.qs }
+    }
+
+    fn unpack(&self, r: usize) -> [BlockQ4_0x16; 2] {
+        let plain = BlockQ4_0x4 {
+            d: [0; 4],
+            qs: self.qs,
+        }
+        .unpack(r);
+        split16(&plain, [self.d[r], self.d[4 + r]])
+    }
+}
+
+impl Interleaved for BlockQ4_0_16x8 {
+    type Host = [BlockQ4_0x16; 2];
+    const ROWS: usize = 8;
+
+    fn pack(rows: &[Option<&[BlockQ4_0x16; 2]>]) -> Self {
+        let joined: Vec<Option<(BlockQ4_0, [u16; 2])>> =
+            rows.iter().map(|r| r.map(join16)).collect();
+        let plain: Vec<Option<&BlockQ4_0>> =
+            joined.iter().map(|j| j.as_ref().map(|(b, _)| b)).collect();
+        let packed = BlockQ4_0x8::pack(&plain);
+        let mut d = [0u16; 16];
+        for (r, j) in joined.iter().enumerate() {
+            if let Some((_, scales)) = j {
+                (d[r], d[8 + r]) = (scales[0], scales[1]);
+            }
+        }
+        Self { d, qs: packed.qs }
+    }
+
+    fn unpack(&self, r: usize) -> [BlockQ4_0x16; 2] {
+        let plain = BlockQ4_0x8 {
+            d: [0; 8],
+            qs: self.qs,
+        }
+        .unpack(r);
+        split16(&plain, [self.d[r], self.d[8 + r]])
+    }
+}
+
 /// Packs `rows` rows of `nb` blocks into panels: panel `p` holds blocks
 /// `p · nb .. (p + 1) · nb`.
 fn pack_rows<P: Interleaved>(blocks: &[P::Host], rows: usize, nb: usize) -> Vec<P> {
@@ -287,6 +399,10 @@ pub enum PackedData {
     Q4_0x8(Vec<BlockQ4_0x8>),
     /// `Q8_0`, [`Packing::Rows8`].
     Q8_0x8(Vec<BlockQ8_0x8>),
+    /// `Q4_0_16`, [`Packing::Rows4`].
+    Q4_0_16x4(Vec<BlockQ4_0_16x4>),
+    /// `Q4_0_16`, [`Packing::Rows8`].
+    Q4_0_16x8(Vec<BlockQ4_0_16x8>),
 }
 
 /// A block-quantized weight repacked into panels of interleaved rows.
@@ -302,7 +418,7 @@ pub struct PackedWeight {
 
 impl PackedWeight {
     /// Packs `w` for `packing`, or returns `None` when its format has no
-    /// packed layout (only `Q4_0` and `Q8_0` do).
+    /// packed layout (only `Q4_0`, `Q4_0_16` and `Q8_0` do).
     pub fn pack(w: &HostWeight, packing: Packing) -> Option<Self> {
         let nb = w.cols / QK;
         if nb == 0 || w.rows == 0 {
@@ -313,6 +429,12 @@ impl PackedWeight {
             (WeightData::Q8_0(b), Packing::Rows4) => PackedData::Q8_0x4(pack_rows(b, w.rows, nb)),
             (WeightData::Q4_0(b), Packing::Rows8) => PackedData::Q4_0x8(pack_rows(b, w.rows, nb)),
             (WeightData::Q8_0(b), Packing::Rows8) => PackedData::Q8_0x8(pack_rows(b, w.rows, nb)),
+            (WeightData::Q4_0_16(b), Packing::Rows4) => {
+                PackedData::Q4_0_16x4(pack_rows(b.as_chunks::<2>().0, w.rows, nb))
+            }
+            (WeightData::Q4_0_16(b), Packing::Rows8) => {
+                PackedData::Q4_0_16x8(pack_rows(b.as_chunks::<2>().0, w.rows, nb))
+            }
             _ => return None,
         };
         Some(Self {
@@ -327,14 +449,19 @@ impl PackedWeight {
         match self.data {
             PackedData::Q4_0x4(_) | PackedData::Q4_0x8(_) => WeightFormat::Q4_0,
             PackedData::Q8_0x4(_) | PackedData::Q8_0x8(_) => WeightFormat::Q8_0,
+            PackedData::Q4_0_16x4(_) | PackedData::Q4_0_16x8(_) => WeightFormat::Q4_0_16,
         }
     }
 
     /// The layout.
     pub fn packing(&self) -> Packing {
         match self.data {
-            PackedData::Q4_0x4(_) | PackedData::Q8_0x4(_) => Packing::Rows4,
-            PackedData::Q4_0x8(_) | PackedData::Q8_0x8(_) => Packing::Rows8,
+            PackedData::Q4_0x4(_) | PackedData::Q8_0x4(_) | PackedData::Q4_0_16x4(_) => {
+                Packing::Rows4
+            }
+            PackedData::Q4_0x8(_) | PackedData::Q8_0x8(_) | PackedData::Q4_0_16x8(_) => {
+                Packing::Rows8
+            }
         }
     }
 
@@ -345,6 +472,8 @@ impl PackedWeight {
             PackedData::Q8_0x4(b) => std::mem::size_of_val(b.as_slice()),
             PackedData::Q4_0x8(b) => std::mem::size_of_val(b.as_slice()),
             PackedData::Q8_0x8(b) => std::mem::size_of_val(b.as_slice()),
+            PackedData::Q4_0_16x4(b) => std::mem::size_of_val(b.as_slice()),
+            PackedData::Q4_0_16x8(b) => std::mem::size_of_val(b.as_slice()),
         }
     }
 
@@ -375,6 +504,8 @@ impl PackedWeight {
             PackedData::Q8_0x4(b) => unpack(b, nb, row, out, BlockQ8_0::dequantize),
             PackedData::Q4_0x8(b) => unpack(b, nb, row, out, BlockQ4_0::dequantize),
             PackedData::Q8_0x8(b) => unpack(b, nb, row, out, BlockQ8_0::dequantize),
+            PackedData::Q4_0_16x4(b) => unpack(b, nb, row, out, dequantize16),
+            PackedData::Q4_0_16x8(b) => unpack(b, nb, row, out, dequantize16),
         }
     }
 
@@ -394,12 +525,25 @@ impl PackedWeight {
             PackedData::Q8_0x4(b) => WeightData::Q8_0(rows(b, self.rows, nb)),
             PackedData::Q4_0x8(b) => WeightData::Q4_0(rows(b, self.rows, nb)),
             PackedData::Q8_0x8(b) => WeightData::Q8_0(rows(b, self.rows, nb)),
+            PackedData::Q4_0_16x4(b) => {
+                WeightData::Q4_0_16(rows(b, self.rows, nb).into_iter().flatten().collect())
+            }
+            PackedData::Q4_0_16x8(b) => {
+                WeightData::Q4_0_16(rows(b, self.rows, nb).into_iter().flatten().collect())
+            }
         };
         HostWeight {
             rows: self.rows,
             cols: self.cols,
             data,
         }
+    }
+}
+
+/// Dequantizes the two `Q4_0_16` blocks of 32 values.
+fn dequantize16(pair: &[BlockQ4_0x16; 2], out: &mut [f32; QK]) {
+    for (b, half) in pair.iter().zip(out.as_chunks_mut::<QK16>().0) {
+        b.dequantize(half);
     }
 }
 
@@ -444,6 +588,33 @@ pub struct BlockQ14s {
     pub d: f32,
     /// `Σ v`.
     pub sum: i32,
+}
+
+/// 8-bit activations with the sums of both halves of the block, for
+/// [`Packing::Rows8`] `Q4_0_16` kernels (which subtract `8 · Σ` per half).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C, align(16))]
+pub struct BlockQ8h {
+    /// Quantized values.
+    pub qs: [i8; QK],
+    /// Scale.
+    pub d: f32,
+    /// `Σ qs[0..16]` and `Σ qs[16..32]`.
+    pub sum: [i32; 2],
+}
+
+/// 8-bit activations as [`BlockQ8h`].
+pub fn q8h(x: &[BlockQ8x]) -> Vec<BlockQ8h> {
+    x.iter()
+        .map(|b| {
+            let first: i32 = b.qs[..QK16].iter().map(|&q| i32::from(q)).sum();
+            BlockQ8h {
+                qs: b.qs,
+                d: b.d,
+                sum: [first, b.sum - first],
+            }
+        })
+        .collect()
 }
 
 /// Interleaves two rows of 32 bytes.
@@ -663,6 +834,60 @@ pub fn q8_0x8_panel(w: &[BlockQ8_0x8], x: &[BlockQ14s], nb: usize, out: PackedOu
     });
 }
 
+/// The reference `Q4_0_16` panel over either layout: per activation block,
+/// `(d_0 · d_x) · isum_0 + (d_1 · d_x) · isum_1` added to the running sum.
+fn reference_panel16<P: Interleaved<Host = [BlockQ4_0x16; 2]>>(
+    w: &[P],
+    nb: usize,
+    mut out: PackedOut<'_>,
+    act: impl Fn(usize, usize) -> BlockQ8x,
+) {
+    let m = out.m();
+    for (p, panel) in w.chunks_exact(nb).enumerate() {
+        for r in 0..P::ROWS {
+            for i in 0..m {
+                let mut acc = 0f32;
+                for (b, blk) in panel.iter().enumerate() {
+                    let pair = blk.unpack(r);
+                    let xb = act(i, b);
+                    let x16 = BlockQ8x16::from_q8x(&xb);
+                    let t0 =
+                        (f16_to_f32(pair[0].d) * xb.d) * isum_q4_0_16(&pair[0], &x16, 0) as f32;
+                    let t1 =
+                        (f16_to_f32(pair[1].d) * xb.d) * isum_q4_0_16(&pair[1], &x16, 1) as f32;
+                    acc += t0 + t1;
+                }
+                out.set(p * P::ROWS + r, i, acc);
+            }
+        }
+    }
+}
+
+/// Reference `Q4_0_16x4` panel.
+pub fn q4_0_16x4_panel(w: &[BlockQ4_0_16x4], x: &[Pair8], nb: usize, out: PackedOut<'_>) {
+    reference_panel16(w, nb, out, |i, b| {
+        let pair = &x[(i / 2) * nb + b];
+        let qs = pair_row(&pair.qs, i % 2);
+        BlockQ8x {
+            d: pair.d[i % 2],
+            sum: qs.iter().map(|&q| i32::from(q)).sum(),
+            qs,
+        }
+    });
+}
+
+/// Reference `Q4_0_16x8` panel.
+pub fn q4_0_16x8_panel(w: &[BlockQ4_0_16x8], x: &[BlockQ8h], nb: usize, out: PackedOut<'_>) {
+    reference_panel16(w, nb, out, |i, b| {
+        let a = &x[i * nb + b];
+        BlockQ8x {
+            d: a.d,
+            sum: a.sum[0] + a.sum[1],
+            qs: a.qs,
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,7 +895,11 @@ mod tests {
 
     #[test]
     fn packing_round_trips() {
-        for format in [WeightFormat::Q4_0, WeightFormat::Q8_0] {
+        for format in [
+            WeightFormat::Q4_0,
+            WeightFormat::Q8_0,
+            WeightFormat::Q4_0_16,
+        ] {
             for rows in [1, 3, 4, 5, 8, 9, 17] {
                 for packing in [Packing::Rows4, Packing::Rows8] {
                     let cols = 96;

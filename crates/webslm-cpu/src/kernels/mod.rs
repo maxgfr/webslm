@@ -85,8 +85,8 @@ mod tests;
 
 pub use act::{BlockQ8x, BlockQ8x16, BlockQ14x};
 pub use packed::{
-    BlockQ4_0x4, BlockQ4_0x8, BlockQ8_0x4, BlockQ8_0x8, BlockQ14s, PackedData, PackedOut,
-    PackedPanel, PackedWeight, Packing, Pair8, Pair14,
+    BlockQ4_0_16x4, BlockQ4_0_16x8, BlockQ4_0x4, BlockQ4_0x8, BlockQ8_0x4, BlockQ8_0x8, BlockQ8h,
+    BlockQ14s, PackedData, PackedOut, PackedPanel, PackedWeight, Packing, Pair8, Pair14,
 };
 
 /// `out[r * m + i] = x_i · w_r` for every weight row `r` of `w` (`k` values
@@ -150,6 +150,10 @@ pub struct Kernels {
     pub q4_0x8: PackedPanel<BlockQ4_0x8, BlockQ8x>,
     /// Matmul against packed `Q8_0` panels of eight rows.
     pub q8_0x8: PackedPanel<BlockQ8_0x8, BlockQ14s>,
+    /// Matmul against packed `Q4_0_16` panels of four rows.
+    pub q4_0_16x4: PackedPanel<BlockQ4_0_16x4, Pair8>,
+    /// Matmul against packed `Q4_0_16` panels of eight rows.
+    pub q4_0_16x8: PackedPanel<BlockQ4_0_16x8, BlockQ8h>,
 }
 
 impl Kernels {
@@ -305,6 +309,16 @@ pub fn matmul_packed(
             let xq = quantize(kernels.quantize14, BlockQ14x::ZERO, x, m, k);
             let xs = packed::q14s(&xq);
             run_packed(kernels.q8_0x8, blocks, &xs, nb, 8, m, n, &mut y);
+        }
+        PackedData::Q4_0_16x4(blocks) => {
+            let xq = quantize(kernels.quantize8, BlockQ8x::ZERO, x, m, k);
+            let xp = packed::pairs8(&xq, nb);
+            run_packed(kernels.q4_0_16x4, blocks, &xp, nb, 4, m, n, &mut y);
+        }
+        PackedData::Q4_0_16x8(blocks) => {
+            let xq = quantize(kernels.quantize8, BlockQ8x::ZERO, x, m, k);
+            let xh = packed::q8h(&xq);
+            run_packed(kernels.q4_0_16x8, blocks, &xh, nb, 8, m, n, &mut y);
         }
     }
     y

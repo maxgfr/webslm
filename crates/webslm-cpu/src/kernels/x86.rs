@@ -16,7 +16,9 @@ use core::arch::x86_64::*;
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK};
 
 use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET, f16_to_f32};
-use super::packed::{self, BlockQ4_0x8, BlockQ8_0x8, BlockQ14s, PackedOut, Packing};
+use super::packed::{
+    self, BlockQ4_0_16x8, BlockQ4_0x8, BlockQ8_0x8, BlockQ8h, BlockQ14s, PackedOut, Packing,
+};
 use super::{F32Tile, Kernels, TileRow, f32_panel_tiled, q8_0_f32_panel_tiled, scalar};
 use crate::isa::Isa;
 
@@ -34,7 +36,7 @@ pub(super) fn table(isa: Isa, deterministic: bool) -> &'static Kernels {
 macro_rules! tables {
     (
         $fast:ident, $det:ident, $isa:expr, $q4:path, $q41:path, $q4k:path, $q416:path,
-        $q4x8:path, $q8x8:path
+        $q4x8:path, $q8x8:path, $q416x8:path
     ) => {
         static $fast: Kernels = Kernels {
             isa: $isa,
@@ -55,6 +57,8 @@ macro_rules! tables {
             q8_0x4: packed::q8_0x4_panel,
             q4_0x8: $q4x8,
             q8_0x8: $q8x8,
+            q4_0_16x4: packed::q4_0_16x4_panel,
+            q4_0_16x8: $q416x8,
         };
         static $det: Kernels = Kernels {
             isa: $isa,
@@ -75,6 +79,8 @@ macro_rules! tables {
             q8_0x4: packed::q8_0x4_panel,
             q4_0x8: $q4x8,
             q8_0x8: $q8x8,
+            q4_0_16x4: packed::q4_0_16x4_panel,
+            q4_0_16x8: $q416x8,
         };
     };
 }
@@ -88,7 +94,8 @@ tables!(
     q4_k_avx2,
     q4_0_16_avx2,
     q4_0x8_avx2,
-    q8_0x8_avx2
+    q8_0x8_avx2,
+    q4_0_16x8_avx2
 );
 tables!(
     AVXVNNI_FAST,
@@ -99,7 +106,8 @@ tables!(
     q4_k_avxvnni,
     q4_0_16_avxvnni,
     q4_0x8_avxvnni,
-    q8_0x8_avxvnni
+    q8_0x8_avxvnni,
+    q4_0_16x8_avxvnni
 );
 tables!(
     AVX512VNNI_FAST,
@@ -110,7 +118,8 @@ tables!(
     q4_k_avx512vnni,
     q4_0_16_avx512vnni,
     q4_0x8_avx512vnni,
-    q8_0x8_avx512vnni
+    q8_0x8_avx512vnni,
+    q4_0_16x8_avx512vnni
 );
 
 // Every function below that uses AVX2 instructions is compiled with
@@ -1071,8 +1080,9 @@ nibble_entries! {
 /// Unsigned-by-signed byte dot products into 32-bit lanes, one lane per
 /// weight row: `acc + Σ_{4 bytes} u · x`.
 trait PackedDot {
-    /// Whether 16-bit sums of eight `vpmaddubsw` results of nibbles stay
-    /// exact (AVX2 then sums nibble products in 16 bits and widens once).
+    /// Whether 16-bit sums of `vpmaddubsw` results of nibbles are
+    /// accumulated before widening (AVX2: one `vpmaddwd` per part instead
+    /// of one per group).
     const WIDEN_ONCE: bool;
 
     /// `acc + Σ u · x` per 32-bit lane (`u` unsigned, `x` signed; every
@@ -1128,38 +1138,41 @@ unsafe fn bcast4(qs: &[i8; QK], g: usize) -> __m256i {
 /// The scales of eight rows (f16 bits) as f32, with F16C (exact for every
 /// finite value).
 #[inline(always)]
-unsafe fn scales8x(d: &[u16; 8]) -> __m256 {
+unsafe fn scales8x(d: &[u16]) -> __m256 {
+    debug_assert!(d.len() >= 8);
     // SAFETY: 16 readable bytes; callers are compiled with `f16c`.
     unsafe { _mm256_cvtph_ps(_mm_loadu_si128(d.as_ptr().cast())) }
 }
 
-/// Integer sums of a `Q4_0x8` block against `C` activation blocks: lane `r`
-/// is `Σ (n_r - 8) · x` (unsigned nibbles, minus `8 · Σ x`).
+/// Integer sums of a packed 4-bit block of eight rows (`Q4_0x8`,
+/// `Q4_0_16x8`: 128 bytes of nibbles) against `C` activation blocks, each
+/// given with `8 · Σ x` per part: lane `r` is `Σ (n_r - 8) · x` over the
+/// block (`H = 1`) or over values `0..16` and `16..32` (`H = 2`).
 ///
 /// # Safety
 ///
 /// The CPU must support AVX2 and the instruction set of `D`.
 #[inline(always)]
-unsafe fn isum_q4x8<D: PackedDot, const C: usize>(
-    w: &BlockQ4_0x8,
-    x: [&BlockQ8x; C],
-) -> [__m256i; C] {
+unsafe fn isum_nib8<D: PackedDot, const C: usize, const H: usize>(
+    qs: &[u8; 128],
+    x: [(&[i8; QK], [i32; H]); C],
+) -> [[__m256i; H]; C] {
     // SAFETY: guaranteed by the caller; `qs` holds 128 bytes.
     unsafe {
         let mask = _mm256_set1_epi8(0x0f);
         let mut lo = [_mm256_setzero_si256(); C];
         let mut hi = [_mm256_setzero_si256(); C];
         for c in 0..4 {
-            let v = _mm256_loadu_si256(w.qs.as_ptr().add(32 * c).cast());
+            let v = _mm256_loadu_si256(qs.as_ptr().add(32 * c).cast());
             // Lane `r`: row `r`'s values `4c..4c + 4` (low nibbles) and
             // `16 + 4c..` (high nibbles).
             let nl = _mm256_and_si256(v, mask);
             let nh = _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask);
             for j in 0..C {
-                let (xl, xh) = (bcast4(&x[j].qs, c), bcast4(&x[j].qs, c + 4));
+                let (xl, xh) = (bcast4(x[j].0, c), bcast4(x[j].0, c + 4));
                 if D::WIDEN_ONCE {
                     // 16-bit pair sums of nibble products: at most
-                    // 8 · 2 · 15 · 127 over the block, exact.
+                    // 4 · 2 · 15 · 127 per part, exact.
                     lo[j] = _mm256_add_epi16(lo[j], _mm256_maddubs_epi16(nl, xl));
                     hi[j] = _mm256_add_epi16(hi[j], _mm256_maddubs_epi16(nh, xh));
                 } else {
@@ -1169,12 +1182,24 @@ unsafe fn isum_q4x8<D: PackedDot, const C: usize>(
             }
         }
         core::array::from_fn(|j| {
-            let sum = if D::WIDEN_ONCE {
-                _mm256_madd_epi16(_mm256_add_epi16(lo[j], hi[j]), _mm256_set1_epi16(1))
+            let (l, h) = if D::WIDEN_ONCE {
+                let ones = _mm256_set1_epi16(1);
+                (
+                    _mm256_madd_epi16(lo[j], ones),
+                    _mm256_madd_epi16(hi[j], ones),
+                )
             } else {
-                _mm256_add_epi32(lo[j], hi[j])
+                (lo[j], hi[j])
             };
-            _mm256_sub_epi32(sum, _mm256_set1_epi32(8 * x[j].sum))
+            let off = x[j].1;
+            if H == 1 {
+                [_mm256_sub_epi32(_mm256_add_epi32(l, h), _mm256_set1_epi32(off[0])); H]
+            } else {
+                core::array::from_fn(|k| {
+                    let part = if k == 0 { l } else { h };
+                    _mm256_sub_epi32(part, _mm256_set1_epi32(off[k]))
+                })
+            }
         })
     }
 }
@@ -1190,7 +1215,7 @@ unsafe fn isum_q4x8<D: PackedDot, const C: usize>(
 unsafe fn isum_q8x8<D: PackedDot, const C: usize>(
     w: &BlockQ8_0x8,
     x: [&BlockQ14s; C],
-) -> [__m256i; C] {
+) -> [[__m256i; 1]; C] {
     // SAFETY: guaranteed by the caller; `qs` holds 256 bytes. Pair sums of
     // `(w + 128) · digit` are at most 2 · 255 · 64.
     unsafe {
@@ -1205,7 +1230,7 @@ unsafe fn isum_q8x8<D: PackedDot, const C: usize>(
         }
         core::array::from_fn(|j| {
             let sum = _mm256_add_epi32(_mm256_slli_epi32::<7>(hi[j]), lo[j]);
-            _mm256_sub_epi32(sum, _mm256_set1_epi32(128 * x[j].sum))
+            [_mm256_sub_epi32(sum, _mm256_set1_epi32(128 * x[j].sum))]
         })
     }
 }
@@ -1229,22 +1254,32 @@ impl Act8 for BlockQ14s {
     }
 }
 
+impl Act8 for BlockQ8h {
+    #[inline(always)]
+    fn d(&self) -> f32 {
+        self.d
+    }
+}
+
 /// Every panel of `w` against activation rows `i0..i0 + C`: lane `r` of the
-/// result is `Σ_b (d_w · d_x) · isum` in block order.
+/// result is the reference sum of row `r`'s terms in block order (`(d_w ·
+/// d_x) · isum`, or for two parts `(d_0 · d_x) · isum_0 + (d_1 · d_x) ·
+/// isum_1`).
 ///
 /// # Safety
 ///
 /// The CPU must support AVX2, F16C and what `isum` uses; every panel and
 /// activation row holds `nb` blocks.
 #[inline(always)]
-unsafe fn tile8<W, A: Act8, const C: usize>(
+#[allow(clippy::too_many_arguments)]
+unsafe fn tile8<W, A: Act8, const C: usize, const H: usize>(
     w: &[W],
     x: &[A],
     nb: usize,
     i0: usize,
     out: &mut PackedOut<'_>,
-    scales: impl Fn(&W) -> &[u16; 8],
-    isum: impl Fn(&W, [&A; C]) -> [__m256i; C],
+    scales: impl Fn(&W) -> [__m256; H],
+    isum: impl Fn(&W, [&A; C]) -> [[__m256i; H]; C],
 ) {
     // SAFETY: guaranteed by the caller.
     unsafe {
@@ -1253,10 +1288,18 @@ unsafe fn tile8<W, A: Act8, const C: usize>(
             for (b, wb) in panel.iter().enumerate() {
                 let xs: [&A; C] = core::array::from_fn(|j| x.get_unchecked((i0 + j) * nb + b));
                 let sums = isum(wb, xs);
-                let dw = scales8x(scales(wb));
+                let dw = scales(wb);
                 for j in 0..C {
-                    let d = _mm256_mul_ps(dw, _mm256_set1_ps(xs[j].d()));
-                    acc[j] = _mm256_add_ps(acc[j], _mm256_mul_ps(d, _mm256_cvtepi32_ps(sums[j])));
+                    let dx = _mm256_set1_ps(xs[j].d());
+                    let t = |k: usize| {
+                        _mm256_mul_ps(_mm256_mul_ps(dw[k], dx), _mm256_cvtepi32_ps(sums[j][k]))
+                    };
+                    let term = if H == 1 {
+                        t(0)
+                    } else {
+                        _mm256_add_ps(t(0), t(1))
+                    };
+                    acc[j] = _mm256_add_ps(acc[j], term);
                 }
             }
             for (j, a) in acc.iter().enumerate() {
@@ -1275,46 +1318,75 @@ unsafe fn tile8<W, A: Act8, const C: usize>(
 ///
 /// As [`tile8`].
 #[inline(always)]
-unsafe fn panel8<W, A: Act8, const C: usize>(
+unsafe fn panel8<W, A: Act8, const C: usize, const H: usize>(
     w: &[W],
     x: &[A],
     nb: usize,
     mut out: PackedOut<'_>,
-    scales: impl Fn(&W) -> &[u16; 8] + Copy,
-    isum: impl Fn(&W, [&A; C]) -> [__m256i; C] + Copy,
-    isum1: impl Fn(&W, [&A; 1]) -> [__m256i; 1] + Copy,
+    scales: impl Fn(&W) -> [__m256; H] + Copy,
+    isum: impl Fn(&W, [&A; C]) -> [[__m256i; H]; C] + Copy,
+    isum1: impl Fn(&W, [&A; 1]) -> [[__m256i; H]; 1] + Copy,
 ) {
     let m = out.m();
     let mut i = 0;
     // SAFETY: guaranteed by the caller.
     unsafe {
         while i + C <= m {
-            tile8::<W, A, C>(w, x, nb, i, &mut out, scales, isum);
+            tile8::<W, A, C, H>(w, x, nb, i, &mut out, scales, isum);
             i += C;
         }
         while i < m {
-            tile8::<W, A, 1>(w, x, nb, i, &mut out, scales, isum1);
+            tile8::<W, A, 1, H>(w, x, nb, i, &mut out, scales, isum1);
             i += 1;
         }
     }
 }
 
-/// Activation rows per tile of the `Q4_0x8` and `Q8_0x8` panels: AVX-512
-/// has 32 vector registers, AVX2 16.
+/// An 8-bit activation block and `8 · Σ x`.
+#[inline(always)]
+fn act8(a: &BlockQ8x) -> (&[i8; QK], [i32; 1]) {
+    (&a.qs, [8 * a.sum])
+}
+
+/// An 8-bit activation block and `8 · Σ x` per half.
+#[inline(always)]
+fn act8h(a: &BlockQ8h) -> (&[i8; QK], [i32; 2]) {
+    (&a.qs, [8 * a.sum[0], 8 * a.sum[1]])
+}
+
+/// The packed panels of one instruction set, `$c4` and `$c8` activation
+/// rows per tile for the 4-bit and 8-bit formats (AVX-512 has 32 vector
+/// registers, AVX2 16).
 macro_rules! packed8_panels {
-    ($q4:ident, $q8:ident, $dot:ty, $features:literal, $c4:literal, $c8:literal) => {
+    ($q4:ident, $q8:ident, $q416:ident, $dot:ty, $features:literal, $c4:literal, $c8:literal) => {
         #[target_feature(enable = $features)]
         unsafe fn $q4(w: &[BlockQ4_0x8], x: &[BlockQ8x], nb: usize, out: PackedOut<'_>) {
             // SAFETY: the features are enabled in this function.
             unsafe {
-                panel8::<_, _, $c4>(
+                panel8::<_, _, $c4, 1>(
                     w,
                     x,
                     nb,
                     out,
-                    |b| &b.d,
-                    |b, xs| isum_q4x8::<$dot, $c4>(b, xs),
-                    |b, xs| isum_q4x8::<$dot, 1>(b, xs),
+                    |b| [scales8x(&b.d)],
+                    |b, xs| isum_nib8::<$dot, $c4, 1>(&b.qs, xs.map(act8)),
+                    |b, xs| isum_nib8::<$dot, 1, 1>(&b.qs, xs.map(act8)),
+                );
+            }
+        }
+
+        #[target_feature(enable = $features)]
+        unsafe fn $q416(w: &[BlockQ4_0_16x8], x: &[BlockQ8h], nb: usize, out: PackedOut<'_>) {
+            // SAFETY: the features are enabled in this function.
+            unsafe {
+                panel8::<_, _, $c4, 2>(
+                    w,
+                    x,
+                    nb,
+                    out,
+                    |b| [scales8x(&b.d[..8]), scales8x(&b.d[8..])],
+                    |b, xs| isum_nib8::<$dot, $c4, 2>(&b.qs, xs.map(act8h)),
+                    |b, xs| isum_nib8::<$dot, 1, 2>(&b.qs, xs.map(act8h)),
                 );
             }
         }
@@ -1323,12 +1395,12 @@ macro_rules! packed8_panels {
         unsafe fn $q8(w: &[BlockQ8_0x8], x: &[BlockQ14s], nb: usize, out: PackedOut<'_>) {
             // SAFETY: the features are enabled in this function.
             unsafe {
-                panel8::<_, _, $c8>(
+                panel8::<_, _, $c8, 1>(
                     w,
                     x,
                     nb,
                     out,
-                    |b| &b.d,
+                    |b| [scales8x(&b.d)],
                     |b, xs| isum_q8x8::<$dot, $c8>(b, xs),
                     |b, xs| isum_q8x8::<$dot, 1>(b, xs),
                 );
@@ -1340,6 +1412,7 @@ macro_rules! packed8_panels {
 packed8_panels!(
     q4_0x8_panel_avx2,
     q8_0x8_panel_avx2,
+    q4_0_16x8_panel_avx2,
     Avx2Dot,
     "avx2,fma,f16c",
     4,
@@ -1348,6 +1421,7 @@ packed8_panels!(
 packed8_panels!(
     q4_0x8_panel_avxvnni,
     q8_0x8_panel_avxvnni,
+    q4_0_16x8_panel_avxvnni,
     AvxVnniDot,
     "avx2,fma,f16c,avxvnni",
     4,
@@ -1356,6 +1430,7 @@ packed8_panels!(
 packed8_panels!(
     q4_0x8_panel_avx512vnni,
     q8_0x8_panel_avx512vnni,
+    q4_0_16x8_panel_avx512vnni,
     Avx512VnniDot,
     "avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni",
     4,
@@ -1377,8 +1452,11 @@ macro_rules! packed8_entries {
 packed8_entries! {
     q4_0x8_avx2 => q4_0x8_panel_avx2, BlockQ4_0x8, BlockQ8x;
     q8_0x8_avx2 => q8_0x8_panel_avx2, BlockQ8_0x8, BlockQ14s;
+    q4_0_16x8_avx2 => q4_0_16x8_panel_avx2, BlockQ4_0_16x8, BlockQ8h;
     q4_0x8_avxvnni => q4_0x8_panel_avxvnni, BlockQ4_0x8, BlockQ8x;
     q8_0x8_avxvnni => q8_0x8_panel_avxvnni, BlockQ8_0x8, BlockQ14s;
+    q4_0_16x8_avxvnni => q4_0_16x8_panel_avxvnni, BlockQ4_0_16x8, BlockQ8h;
     q4_0x8_avx512vnni => q4_0x8_panel_avx512vnni, BlockQ4_0x8, BlockQ8x;
     q8_0x8_avx512vnni => q8_0x8_panel_avx512vnni, BlockQ8_0x8, BlockQ14s;
+    q4_0_16x8_avx512vnni => q4_0_16x8_panel_avx512vnni, BlockQ4_0_16x8, BlockQ8h;
 }

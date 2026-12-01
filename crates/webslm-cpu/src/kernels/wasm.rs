@@ -56,6 +56,8 @@ static SIMD128: Kernels = Kernels {
     q8_0x4: super::packed::q8_0x4_panel,
     q4_0x8: super::packed::q4_0x8_panel,
     q8_0x8: super::packed::q8_0x8_panel,
+    q4_0_16x4: super::packed::q4_0_16x4_panel,
+    q4_0_16x8: super::packed::q4_0_16x8_panel,
 };
 
 // ---- f32 -------------------------------------------------------------
@@ -954,6 +956,8 @@ mod relaxed {
         q8_0x4: crate::kernels::packed::q8_0x4_panel,
         q4_0x8: crate::kernels::packed::q4_0x8_panel,
         q8_0x8: crate::kernels::packed::q8_0x8_panel,
+        q4_0_16x4: crate::kernels::packed::q4_0_16x4_panel,
+        q4_0_16x8: crate::kernels::packed::q4_0_16x8_panel,
     };
 
     /// Relaxed integer dot products are exact here, so only the f32
@@ -977,6 +981,8 @@ mod relaxed {
         q8_0x4: crate::kernels::packed::q8_0x4_panel,
         q4_0x8: crate::kernels::packed::q4_0x8_panel,
         q8_0x8: crate::kernels::packed::q8_0x8_panel,
+        q4_0_16x4: crate::kernels::packed::q4_0_16x4_panel,
+        q4_0_16x8: crate::kernels::packed::q4_0_16x8_panel,
     };
 
     /// Q4_0 with `relaxed_dot`: `Σ (n - 8) · q = Σ n · q - 8 · Σ q`, the
