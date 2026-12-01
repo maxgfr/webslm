@@ -62,6 +62,7 @@ fn main() {
         (WeightFormat::Q8_0, Activations::Quantized),
         (WeightFormat::Q8_0, Activations::F32),
         (WeightFormat::Q4_0, Activations::Quantized),
+        (WeightFormat::Q4_0_16, Activations::Quantized),
     ] {
         let host = HostWeight::from_f32(n, k, &w, format).expect("weight");
         for isa in Isa::available() {
@@ -75,18 +76,20 @@ fn main() {
                 {
                     continue;
                 }
+                // Packed panels where the table packs this format.
+                let packed = table
+                    .packing
+                    .filter(|_| activations == Activations::Quantized)
+                    .and_then(|p| kernels::PackedWeight::pack(&host, p));
                 let mut rates = Vec::new();
                 for m in [1, 64] {
                     let x = random(m * k, 2);
                     let runs = if m == 1 { 200 } else { 10 };
                     let mut run = || {
-                        std::hint::black_box(kernels::matmul_with(
-                            table,
-                            activations,
-                            &x,
-                            m,
-                            &host,
-                        ));
+                        std::hint::black_box(match &packed {
+                            Some(w) => kernels::matmul_packed(table, activations, &x, m, w),
+                            None => kernels::matmul_with(table, activations, &x, m, &host),
+                        });
                     };
                     #[cfg(not(target_arch = "wasm32"))]
                     let t = pool.install(|| best(runs, &mut run));
@@ -97,10 +100,10 @@ fn main() {
                 println!(
                     "{:<14} {:<10} {:>5} {:>9.2} {:>9.2}",
                     isa.name(),
-                    if activations == Activations::F32 {
-                        format!("{format}+f32")
-                    } else {
-                        format.to_string()
+                    match (activations, &packed) {
+                        (Activations::F32, _) => format!("{format}+f32"),
+                        (_, Some(_)) => format!("{format}+pack"),
+                        _ => format.to_string(),
                     },
                     if table.fused { "fma" } else { "det" },
                     rates[0],

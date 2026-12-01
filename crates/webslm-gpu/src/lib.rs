@@ -238,7 +238,11 @@ fn format_source(format: WeightFormat) -> String {
 }
 
 /// Rows per workgroup of the matrix-vector kernel.
-const MATVEC_ROWS: u32 = 8;
+const MATVEC_ROWS: u32 = 16;
+
+/// Longest cache that decode attention walks in one pass (one workgroup per
+/// head); longer ones are split along the keys and merged.
+const ONE_PASS_DECODE_KEYS: usize = 512;
 
 use Kind::{ArenaRead, Read, Uniform, Write};
 
@@ -1479,10 +1483,42 @@ impl Backend for GpuBackend {
             return Ok(y);
         };
         let total = cache.len;
+        // Decode over a short cache: one pass, a workgroup of 256 threads
+        // per head (`attention_decode.wgsl`).
+        if m == 1 && 256 % d == 0 && total <= ONE_PASS_DECODE_KEYS {
+            let kernel = self.kernel(
+                "attention_decode",
+                include_str!("shaders/attention_decode.wgsl"),
+                &[Read, Read, Read, Write, Uniform],
+                &[],
+            );
+            let params = self.params(&[
+                h as u32,
+                kvh as u32,
+                d as u32,
+                p.start_pos as u32,
+                p.sliding_window.unwrap_or(0) as u32,
+                cache.slots as u32,
+                p.scale.to_bits(),
+                0,
+            ]);
+            self.rt.dispatch(
+                &kernel,
+                &[
+                    q.bind(),
+                    Bind::Buffer(keys.buffer()),
+                    Bind::Buffer(values.buffer()),
+                    y.bind(),
+                    Bind::Arena(params),
+                ],
+                [h as u32, 1, 1],
+            );
+            return Ok(y);
+        }
         // Decode: split the keys so that about 256 workgroups share the
         // work, past 256 keys (below, one pass is cheaper than a second
         // dispatch); prefill already has one workgroup per query and head.
-        let keys_per_split = if m == 1 && total > 256 {
+        let keys_per_split = if m == 1 && total > 64 {
             let target = 256usize.div_ceil(h).max(1);
             total.div_ceil(target).next_multiple_of(64).max(64)
         } else {

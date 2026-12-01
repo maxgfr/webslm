@@ -28,7 +28,7 @@ pub enum Isa {
     NeonDotprod,
     /// NEON with `dotprod` and `i8mm` (`smmla`, used for prefill).
     NeonI8mm,
-    /// x86_64 AVX2 with FMA.
+    /// x86_64 AVX2 with FMA (and F16C, which every AVX2 CPU has).
     Avx2,
     /// AVX2 with FMA and AVX-VNNI (`vpdpbusd` on 256-bit vectors).
     AvxVnni,
@@ -88,6 +88,7 @@ impl Isa {
             Self::Avx2 => {
                 std::arch::is_x86_feature_detected!("avx2")
                     && std::arch::is_x86_feature_detected!("fma")
+                    && std::arch::is_x86_feature_detected!("f16c")
             }
             #[cfg(target_arch = "x86_64")]
             Self::AvxVnni => {

@@ -281,15 +281,113 @@ Running today, from safetensors: SmolLM2 (and other Llama-style or Mistral check
 | Qwen3.5-0.8B | `qwen3_5` | 18 Gated DeltaNet, 6 gated attention | when asked | 106 / 54 | 246 / 67 | 1,022 / 85 |
 | LFM3-1.7B | `lfm3` | 13 conv, 5 sliding, 6 full attention | on by default | 46 / 24 | 117 / 38 | 492 / 54 |
 
-Tokens per second in Q8_0, prefill / decode (128-token prompt then 64 tokens on the CPU, `cargo xtask bench`; 256 then 64 on the GPU, `examples/throughput.rs`), on an Apple M5 (16 GB).
+Tokens per second in Q8_0, prefill / decode (128-token prompt then 64 tokens on the CPU, `cargo xtask bench`; 256 then 64 on the GPU, `examples/throughput.rs`), on an Apple M5 (16 GB), before the performance pass of [Performance](#performance), which makes most of these CPU numbers 1.3 to 2.6 times higher and GPU decode 1.2 to 1.6 times faster.
 
-**Servers.** The `Bench` workflow (`.github/workflows/bench.yml`, run by hand from the Actions tab) measures `webslm bench` against llama.cpp's `llama-bench` on GitHub's 4-vCPU x86_64 and arm64 runners: SmolLM2-360M, Qwen3-0.6B and LFM2.5-1.2B in webslm's q8, q4 and q4_0 against GGUF Q8_0 and Q4_0 converted from the same checkpoints with llama.cpp's own script, at 1 and 4 threads. The tables land in the run's summary and in the `bench-x86_64` / `bench-arm64` artifacts.
+**Servers.** See [Performance](#performance) for webslm next to llama.cpp on GitHub's 4-vCPU x86_64 and arm64 runners.
 
 **Memory per layer type.** Only full-attention layers keep a cache that grows with the sequence. LFM3's sliding-window layers (window 256) keep the last `2 × 256 - 1` positions in a fixed ring buffer (one batch of up to 256 new positions can be appended and attended at once; longer prefills run in batches of 256), its convolution layers a 6-position history, and Qwen3.5's Gated DeltaNet layers a 3-position convolution history and a `16 × 128 × 128` recurrent state (1 MiB in f32). For LFM3-1.7B and Qwen3.5-0.8B only 6 of 24 layers grow, 24 KiB per position in f32.
 
 **Rewinding.** Attention caches rewind for free. Convolution histories, DeltaNet states and ring buffers cannot be rewound: `truncate` (and a chat whose new prompt diverges inside the cache) recomputes them from the kept tokens, a prefill of that length. Forks and snapshots copy them (`Backend::kv_copy`, `conv_copy`; the DeltaNet state is never modified in place, so a copy shares it until the next step).
 
 **LFM3's partial RoPE.** Full-attention layers rotate half of each head (`partial_rotary_factor: 0.5`): the first 32 of the 64 frequencies keep the progression of the whole 128-wide head and the other 32 are zero (the checkpoint's own `modeling_lfm3.py` and llama.cpp do the same). `transformers` 5.24.1 ignores `partial_rotary_factor` for LFM3; the golden script patches its frequencies to match the checkpoint's code.
+
+## Performance
+
+### Against llama.cpp on servers
+
+The `Bench` workflow (`.github/workflows/bench.yml`, run by hand from the Actions tab) measures `webslm bench` against llama.cpp's `llama-bench` on the same GitHub runner (4 vCPU, x86_64 and arm64): SmolLM2-360M, Qwen3-0.6B and LFM2.5-1.2B in webslm's `q8` (Q8_0), `q4` (`q4_0_16`, webslm's 4-bit default) and `q4_0` against GGUF Q8_0 and Q4_0 converted from the same checkpoints with llama.cpp's own script, at 1 and 4 threads. Its inputs narrow a run to some models, formats or thread counts, or skip llama.cpp; the CPU kernel tests run first on each runner. The tables land in the run's summary and in the `bench-x86_64` / `bench-arm64` artifacts. Latest run:
+
+#### x86_64: AMD EPYC 9V74 80-Core Processor, 4 vCPU (ubuntu-latest), llama.cpp v1.1.0 1715275226
+
+| Model | webslm format | Threads | webslm prefill | webslm decode | llama.cpp type | llama.cpp prefill | llama.cpp decode | prefill ratio | decode ratio |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| LFM2.5-1.2B-Instruct | q8_0 | 1 | 73.4 | 25.4 | Q8_0 | 57.9 | 16.4 | 1.27x | 1.55x |
+| LFM2.5-1.2B-Instruct | q8_0 | 4 | 145.9 | 28.4 | Q8_0 | 109.6 | 28.1 | 1.33x | 1.01x |
+| LFM2.5-1.2B-Instruct | q4_0_16 | 1 | 94.3 | 39.3 | Q4_0 | 68.7 | 28.6 | 1.37x | 1.37x |
+| LFM2.5-1.2B-Instruct | q4_0_16 | 4 | 184.6 | 43.6 | Q4_0 | 147.0 | 49.4 | 1.26x | 0.88x |
+| LFM2.5-1.2B-Instruct | q4_0 | 1 | 124.5 | 43.3 | Q4_0 | 68.7 | 28.6 | 1.81x | 1.51x |
+| LFM2.5-1.2B-Instruct | q4_0 | 4 | 240.8 | 47.3 | Q4_0 | 147.0 | 49.4 | 1.64x | 0.96x |
+| Qwen3-0.6B | q8_0 | 1 | 155.2 | 44.6 | Q8_0 | 118.9 | 31.7 | 1.30x | 1.40x |
+| Qwen3-0.6B | q8_0 | 4 | 298.5 | 49.1 | Q8_0 | 226.6 | 51.2 | 1.32x | 0.96x |
+| Qwen3-0.6B | q4_0_16 | 1 | 188.2 | 59.5 | Q4_0 | 143.6 | 50.5 | 1.31x | 1.18x |
+| Qwen3-0.6B | q4_0_16 | 4 | 374.9 | 66.6 | Q4_0 | 303.4 | 80.8 | 1.24x | 0.82x |
+| Qwen3-0.6B | q4_0 | 1 | 247.8 | 62.9 | Q4_0 | 143.6 | 50.5 | 1.73x | 1.25x |
+| Qwen3-0.6B | q4_0 | 4 | 469.1 | 71.4 | Q4_0 | 303.4 | 80.8 | 1.55x | 0.88x |
+| SmolLM2-360M-Instruct | q8_0 | 1 | 209.4 | 74.7 | Q8_0 | 168.5 | 53.9 | 1.24x | 1.38x |
+| SmolLM2-360M-Instruct | q8_0 | 4 | 375.1 | 82.7 | Q8_0 | 318.8 | 83.8 | 1.18x | 0.99x |
+| SmolLM2-360M-Instruct | q4_0_16 | 1 | 267.7 | 106.7 | Q4_0 | 205.2 | 80.5 | 1.30x | 1.33x |
+| SmolLM2-360M-Instruct | q4_0_16 | 4 | 508.4 | 121.7 | Q4_0 | 428.3 | 130.7 | 1.19x | 0.93x |
+| SmolLM2-360M-Instruct | q4_0 | 1 | 344.8 | 116.1 | Q4_0 | 205.2 | 80.5 | 1.68x | 1.44x |
+| SmolLM2-360M-Instruct | q4_0 | 4 | 635.5 | 133.6 | Q4_0 | 428.3 | 130.7 | 1.48x | 1.02x |
+
+#### arm64: Neoverse-N2, 4 vCPU (ubuntu-24.04-arm), llama.cpp v1.1.0 1715275226
+
+| Model | webslm format | Threads | webslm prefill | webslm decode | llama.cpp type | llama.cpp prefill | llama.cpp decode | prefill ratio | decode ratio |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| LFM2.5-1.2B-Instruct | q8_0 | 1 | 41.5 | 14.4 | Q8_0 | 56.9 | 14.6 | 0.73x | 0.98x |
+| LFM2.5-1.2B-Instruct | q8_0 | 4 | 154.2 | 39.2 | Q8_0 | 228.6 | 51.0 | 0.67x | 0.77x |
+| LFM2.5-1.2B-Instruct | q4_0_16 | 1 | 45.9 | 16.1 | Q4_0 | 70.5 | 14.7 | 0.65x | 1.09x |
+| LFM2.5-1.2B-Instruct | q4_0_16 | 4 | 172.2 | 49.2 | Q4_0 | 271.4 | 48.1 | 0.63x | 1.02x |
+| LFM2.5-1.2B-Instruct | q4_0 | 1 | 62.6 | 19.0 | Q4_0 | 70.5 | 14.7 | 0.89x | 1.29x |
+| LFM2.5-1.2B-Instruct | q4_0 | 4 | 233.2 | 66.0 | Q4_0 | 271.4 | 48.1 | 0.86x | 1.37x |
+| Qwen3-0.6B | q8_0 | 1 | 86.0 | 25.5 | Q8_0 | 77.5 | 27.5 | 1.11x | 0.93x |
+| Qwen3-0.6B | q8_0 | 4 | 309.4 | 81.0 | Q8_0 | 301.9 | 83.4 | 1.03x | 0.97x |
+| Qwen3-0.6B | q4_0_16 | 1 | 93.9 | 26.9 | Q4_0 | 85.2 | 23.3 | 1.10x | 1.15x |
+| Qwen3-0.6B | q4_0_16 | 4 | 337.6 | 87.0 | Q4_0 | 331.9 | 71.7 | 1.02x | 1.21x |
+| Qwen3-0.6B | q4_0 | 1 | 123.1 | 31.1 | Q4_0 | 85.2 | 23.3 | 1.44x | 1.33x |
+| Qwen3-0.6B | q4_0 | 4 | 433.8 | 97.7 | Q4_0 | 331.9 | 71.7 | 1.31x | 1.36x |
+| SmolLM2-360M-Instruct | q8_0 | 1 | 122.9 | 44.7 | Q8_0 | 122.5 | 45.6 | 1.00x | 0.98x |
+| SmolLM2-360M-Instruct | q8_0 | 4 | 422.6 | 128.1 | Q8_0 | 378.9 | 123.2 | 1.12x | 1.04x |
+| SmolLM2-360M-Instruct | q4_0_16 | 1 | 133.9 | 46.1 | Q4_0 | 139.0 | 51.2 | 0.96x | 0.90x |
+| SmolLM2-360M-Instruct | q4_0_16 | 4 | 477.6 | 120.0 | Q4_0 | 412.3 | 138.7 | 1.16x | 0.87x |
+| SmolLM2-360M-Instruct | q4_0 | 1 | 175.3 | 54.1 | Q4_0 | 139.0 | 51.2 | 1.26x | 1.06x |
+| SmolLM2-360M-Instruct | q4_0 | 4 | 617.7 | 156.5 | Q4_0 | 412.3 | 138.7 | 1.50x | 1.13x |
+
+Tokens per second: prefill of a 128-token prompt, then 64 decoded tokens (best of 3 runs for webslm, mean of 3 for llama-bench). Ratios above 1 mean webslm is faster. GitHub's `ubuntu-latest` runners are Intel Xeon (AVX-512 VNNI) or AMD EPYC (Zen 3: AVX2 only; Zen 4: AVX-512 VNNI) machines; the CPU is in each table's heading.
+
+Where webslm is behind: `q8` prefill where the matrices are large (LFM2.5-1.2B on arm64, about 0.7x) or the CPU has no VNNI (an AMD EPYC 7763, Zen 3, gave 0.79x to 0.92x in an earlier run of the same code), because Q8 activations are quantized to 14 bits (see [CPU backend](#cpu-backend)), twice the integer work of llama.cpp's 8-bit activations; and 4-bit decode of Qwen3 at 4 threads on x86_64 (0.88x), which is bound by memory bandwidth and reads Qwen3's 151936 x 1024 output matrix in Q8_0 where llama.cpp's Q4_0 file holds it in Q6_K. Four-thread decode varies by about 10% from run to run on these shared runners (LFM2.5 `q8` on arm64 measured 0.93x to 0.97x in the earlier runs).
+
+### What makes the CPU fast
+
+- **Packed weights.** `Q8_0`, `Q4_0` and `Q4_0_16` matrices are repacked once, when they are uploaded, into panels of interleaved rows (the layouts of ggml's `block_q4_0x4` / `block_q4_0x8`): four rows in 8-byte groups on aarch64, eight rows in 4-byte groups on x86_64. An integer dot product instruction then leaves each row's block sum in its own lane (`sdot`, `vpdpbusd`), with no horizontal sum per block, and `smmla` multiplies two rows by two activation rows at once.
+- **Matrix products for prefill.** Tiles of 4 weight rows by 8 activation rows (`smmla`) or 8 by 4 (AVX2, AVX-512 VNNI) unpack each weight block once for the whole tile; each thread walks its panels in groups that stay in L2 against every tile, and long rows in chunks whose activations stay in L1.
+- **A thread pool built for decode.** Persistent threads spin for half a millisecond after each job before parking, so the matrix products and the attention of each decoder layer start within about a microsecond instead of waking sleeping threads (4-thread decode was barely faster than 1 thread before); the calling thread works too and chunks are claimed from an atomic counter. Activation quantization, row-wise ops and attention (one task per query row and head) are split as well.
+- **Exact results.** Every output is still the reference sum of per-block terms in block order, so the results do not depend on the kernel set, the packing or the thread count (`cargo xtask parity` checks native and wasm32 logits bit for bit), and SiLU and softmax use a portable `exp` that vectorizes and gives the same bits everywhere.
+
+### Apple M5
+
+| Model | Format | Device | Prefill before | Prefill after | Decode before | Decode after |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| SmolLM2-360M | q8_0 | CPU, 1 thread | 180 | 240 | 107 | 149 |
+| SmolLM2-360M | q8_0 | CPU, 4 threads | 364 | 613 | 101 | 212 |
+| SmolLM2-360M | q8_0 | Metal (GPU) | 1,929 | 1,883 | 137 | 199 |
+| SmolLM2-360M | q4_0_16 | CPU, 1 thread | 192 | 296 | 113 | 159 |
+| SmolLM2-360M | q4_0_16 | CPU, 4 threads | 295 | 673 | 117 | 241 |
+| SmolLM2-360M | q4_0_16 | Metal (GPU) | 1,793 | 1,845 | 137 | 224 |
+| SmolLM2-360M | q4_0 | CPU, 1 thread | 234 | 357 | 123 | 182 |
+| SmolLM2-360M | q4_0 | CPU, 4 threads | 417 | 913 | 112 | 296 |
+| SmolLM2-360M | q4_0 | Metal (GPU) | 1,767 | 1,544 | 137 | 158 |
+| Qwen3-0.6B | q8_0 | CPU, 1 thread | 76 | 133 | 49 | 61 |
+| Qwen3-0.6B | q8_0 | CPU, 4 threads | 189 | 189 | 57 | 77 |
+| Qwen3-0.6B | q8_0 | Metal (GPU) | 1,201 | 1,233 | 89 | 125 |
+| Qwen3-0.6B | q4_0_16 | CPU, 1 thread | 121 | 207 | 65 | 92 |
+| Qwen3-0.6B | q4_0_16 | CPU, 4 threads | 235 | 552 | 93 | 165 |
+| Qwen3-0.6B | q4_0_16 | Metal (GPU) | 1,262 | 1,245 | 97 | 142 |
+| Qwen3-0.6B | q4_0 | CPU, 1 thread | 145 | 246 | 69 | 101 |
+| Qwen3-0.6B | q4_0 | CPU, 4 threads | 246 | 618 | 86 | 153 |
+| Qwen3-0.6B | q4_0 | Metal (GPU) | 1,241 | 1,262 | 90 | 141 |
+
+Tokens per second, best of 3 runs of `webslm bench` (128-token prompt, 64 decoded tokens), before (main at `622a326`) and after this pass, the two builds alternating on each line on a machine with other load (so the absolute numbers are low, and a few lines are noisy). On the GPU (Metal), decode attention runs in one pass for caches up to 512 keys (one workgroup of 256 threads per head, instead of a split pass and a merge pass) and matrix-vector workgroups compute 16 rows; `cargo run --release -p webslm-gpu --example dispatch` measures the cost of one dispatch, the bandwidth of the matrix-vector kernels and decode attention.
+
+### Browser
+
+| SmolLM2-360M, 1 thread, Node | SIMD128 prefill / decode | relaxed SIMD prefill / decode |
+| --- | ---: | ---: |
+| `q8` | 72 / 49 | 111 / 76 |
+| `q4` (`q4_0_16`) | 79 / 63 | 152 / 95 |
+| `q4_0` | 87 / 69 | 168 / 106 |
+
+Tokens per second under Node 24 on the same M5 (`cargo xtask bench`: the `wasm32-wasip1` builds of the `simd` and `relaxed` flavours). Relaxed SIMD's `relaxed_dot` makes the 4-bit formats about 1.9 times and Q8 1.5 times faster than SIMD128; `q4_0` is about 10% faster than `q4` (`q4_0_16`: two scales per 32 values). The WebAssembly builds do not repack weights yet. The `threads` build (Web Workers) and WebGPU in Chrome were not measured in this pass (no headless browser run).
 
 ## Architecture
 
@@ -300,7 +398,7 @@ packages/webslm-react  npm package: React hooks
 crates/webslm-wasm   wasm-bindgen entry point, built into packages/webslm/wasm/
 crates/webslm-models model architectures, written once against the Backend trait
 crates/webslm-gpu    WebGPU backend (wgpu + WGSL kernels)
-crates/webslm-cpu    CPU backend: scalar, NEON, AVX2, wasm SIMD128 / relaxed SIMD kernels, rayon threads
+crates/webslm-cpu    CPU backend: scalar, NEON, AVX2, wasm SIMD128 / relaxed SIMD kernels, its own thread pool
 crates/webslm-ops    Backend trait: the op set every backend implements
 crates/webslm-core   checkpoints, config.json, tokenizer, chat templates, sampling, quantization
 crates/webslm-hub    native Hugging Face client: resolve, search, verified resumable downloads, cache
@@ -312,7 +410,7 @@ The engine runs in a Web Worker. `device: "auto"` (the default) runs models abov
 
 ## WebGPU backend
 
-The WebGPU backend (`crates/webslm-gpu`, on `wgpu`: the browser's WebGPU, natively Metal, Vulkan or DX12) runs the same model code as the CPU backend. Ops record compute passes into one command encoder and only reading a result submits; greedy and top-k sampling pick the next token on the GPU, so a decode step reads back a few bytes instead of the vocabulary's logits. Weights stay in their load format (f32, f16, bf16, Q8_0 and the 4-bit formats) and are decoded in registers by the WGSL kernels, which accumulate in f32; matrices larger than one storage binding (Qwen3's 151936 x 1024 embedding) are split by rows. Decode uses matrix-vector kernels fused with the RMSNorm before them and the residual add after them, a single projection for query, key and value (and for gate and up), and split-K flash attention; prefill uses tiled matrix products. On an Apple M5 (Metal), Qwen3-0.6B in Q8 prefills about 1,100 tokens/s and decodes about 90 tokens/s; in Chrome, about 80 tokens/s.
+The WebGPU backend (`crates/webslm-gpu`, on `wgpu`: the browser's WebGPU, natively Metal, Vulkan or DX12) runs the same model code as the CPU backend. Ops record compute passes into one command encoder and only reading a result submits; greedy and top-k sampling pick the next token on the GPU, so a decode step reads back a few bytes instead of the vocabulary's logits. Weights stay in their load format (f32, f16, bf16, Q8_0 and the 4-bit formats) and are decoded in registers by the WGSL kernels, which accumulate in f32; matrices larger than one storage binding (Qwen3's 151936 x 1024 embedding) are split by rows. Decode uses matrix-vector kernels fused with the RMSNorm before them and the residual add after them, a single projection for query, key and value (and for gate and up), and split-K flash attention; prefill uses tiled matrix products. On an Apple M5 (Metal), Qwen3-0.6B in Q8 prefills about 1,200 tokens/s and decodes about 125 tokens/s (90 before the one-pass decode attention of [Performance](#performance)); in Chrome, about 80 tokens/s (measured before that change).
 
 WebGPU reports errors after the call that caused them, and an allocation that does not fit hands back a buffer whose reads return zeros. The backend wraps allocations, uploads, submissions and readbacks in out-of-memory and validation error scopes and installs the device's uncaptured-error handler and lost callback; the first error is kept and every later read returns it (`GpuError::OutOfMemory`, `DeviceLost`, `Validation`). Natively a scope resolves at once and the failing call returns the error; in the browser the next read does, and loading ends with `Backend::synchronize`, so a model that does not fit fails to load. `Backend::memory_limits` gives loaders the budget and the largest buffer to check their estimate (`webslm_models::memory`) against before uploading.
 
@@ -337,7 +435,7 @@ The `webslm` package ships three WebAssembly builds and picks one at run time (`
 | `relaxed` | relaxed SIMD | 1 |
 | `simd` | SIMD128 | 1 |
 
-**Deterministic mode.** `loadModel(..., { deterministic: true })` (and `LoadOptions::deterministic` in Rust) selects kernels whose evaluation order and rounding are the same on every instruction set: dot products in a fixed 16-lane order with a fixed pairwise combination, multiplies and adds rounded separately (no fused multiply-add), exact integer arithmetic for quantized weights, and `libm` for transcendental functions. For the same weights, prompt and options, the logits are then bit-identical natively (x86_64, aarch64, any thread count) and in every WebAssembly build. Without it, results are still independent of the thread count, but fused multiply-adds (NEON, AVX2, relaxed SIMD) change the last bits of f32 dot products between machines. The cost is only on f32, f16 and bf16 weights (and attention), where fused multiply-adds are given up; quantized matmuls run the same kernels in both modes. WebGPU results are not covered.
+**Deterministic mode.** `loadModel(..., { deterministic: true })` (and `LoadOptions::deterministic` in Rust) selects kernels whose evaluation order and rounding are the same on every instruction set: dot products in a fixed 16-lane order with a fixed pairwise combination, multiplies and adds rounded separately (no fused multiply-add), exact integer arithmetic for quantized weights, and transcendental functions in plain IEEE arithmetic (`libm`, and a portable `exp` for SiLU and softmax). For the same weights, prompt and options, the logits are then bit-identical natively (x86_64, aarch64, any thread count) and in every WebAssembly build. Without it, results are still independent of the thread count, but fused multiply-adds (NEON, AVX2, relaxed SIMD) change the last bits of f32 dot products between machines. The cost is only on f32, f16 and bf16 weights (and attention), where fused multiply-adds are given up; quantized matmuls run the same kernels in both modes. WebGPU results are not covered.
 
 ## Build locally
 
