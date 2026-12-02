@@ -29,6 +29,10 @@ When adding adapted code, keep that header and list the upstream files below.
 | `crates/webslm-cpu/src/kernels/wasm.rs` | `candle-core/src/quantized/simd128.rs` (SIMD128 quantized dot products: nibble unpacking, widening multiply-adds) |
 | `crates/webslm-models/src/vision/tower.rs` | `candle-transformers/src/models/siglip.rs` (SigLIP embeddings, encoder layers, weight names), `qwen2_5_vl` (vision rotary embeddings) |
 | `crates/webslm-models/src/encoder/bert.rs` | `candle-transformers/src/models/bert.rs` (BERT embeddings, post-norm encoder layers, weight names) |
+| `crates/webslm-models/src/diffusion/clip.rs` | `candle-transformers/src/models/stable_diffusion/clip.rs` (CLIP text encoder) |
+| `crates/webslm-models/src/diffusion/unet.rs` | `candle-transformers/src/models/stable_diffusion/unet_2d.rs`, `unet_2d_blocks.rs` (UNet blocks, weight names) |
+| `crates/webslm-models/src/diffusion/layers.rs` | `candle-transformers/src/models/stable_diffusion/resnet.rs`, `attention.rs` (ResNet blocks, spatial transformers) |
+| `crates/webslm-models/src/diffusion/autoencoder.rs` | `candle-transformers/src/models/stable_diffusion/vae.rs` (KL decoder) |
 
 ## ggml
 
@@ -51,6 +55,7 @@ header saying so.
 | ----------- | ------------- |
 | `crates/webslm-gpu/src/shaders/matvec.wgsl` | `mul_mat_vec.wgsl` (rows per workgroup, workgroup reduction) |
 | `crates/webslm-gpu/src/shaders/matmul.wgsl` | `mul_mat_reg_tile.wgsl` (register-tiled matmul) |
+| `crates/webslm-gpu/src/shaders/conv2d.wgsl` | `mul_mat_reg_tile.wgsl` (the register-tiled matmul of `matmul.wgsl`, with im2col loads) |
 | `crates/webslm-gpu/src/shaders/attention.wgsl`, `attention_reduce.wgsl` | `flash_attn_vec_split.wgsl`, `flash_attn_vec_reduce.wgsl` (split-K flash decoding) |
 | `crates/webslm-gpu/src/shaders/rms_norm.wgsl` | `rms_norm_mul.wgsl` |
 | `crates/webslm-gpu/src/shaders/formats.wgsl` | `mul_mat_vec_acc.tmpl` (in-register `Q4_K` decoding) |
@@ -115,6 +120,42 @@ outputs match; one string is copied verbatim:
 | webslm file | Upstream file |
 | ----------- | ------------- |
 | `crates/webslm-models/src/vision/idefics3.rs` (`VIDEO_CHAT_TEMPLATE`) | `src/transformers/models/smolvlm/processing_smolvlm.py` (`DEFAULT_CHAT_TEMPLATE`) |
+
+`crates/webslm-models/src/diffusion/clip.rs` follows transformers'
+`models/clip/modeling_clip.py` (`CLIPTextModel`), and `clip_tokenizer` in
+`crates/webslm-core/src/diffusion.rs` its `models/clip/tokenization_clip.py`
+(byte-level BPE with `</w>` word ends, lowercasing); their headers say so.
+
+## huggingface/diffusers
+
+- Source: <https://github.com/huggingface/diffusers>
+- License: Apache-2.0
+- Copyright: the Hugging Face team
+
+The text-to-image pipeline follows diffusers so that its images match:
+the UNet, ResNet and attention blocks and the autoencoders of
+`crates/webslm-models/src/diffusion/` (`unet.rs`, `layers.rs`,
+`autoencoder.rs`, after `models/unets/unet_2d_condition.py`,
+`unet_2d_blocks.py`, `embeddings.py`, `resnet.py`, `attention.py`,
+`transformers/transformer_2d.py`, `autoencoders/vae.py`,
+`autoencoder_kl.py` and `autoencoder_tiny.py`), and the schedulers and
+timestep embeddings of `crates/webslm-core/src/diffusion.rs` (after
+`schedulers/scheduling_euler_discrete.py`, `scheduling_lcm.py` and
+`scheduling_deis_multistep.py`, and `models/embeddings.py`), whose
+arithmetic is reimplemented in diffusers' order. Each file's header names
+its upstream files. `scripts/fixtures/make_diffusion_fixtures.py` runs
+diffusers to produce `fixtures/golden/diffusion_*.json`.
+
+## madebyollin/taesd
+
+- Source: <https://github.com/madebyollin/taesd>
+- License: MIT
+- Copyright: 2023 Ollin Boer Bohan
+
+The tiny autoencoder decoder (`TinyDecoder` in
+`crates/webslm-models/src/diffusion/autoencoder.rs`) follows `taesd.py`
+(block layout, `tanh` latent clamp); its header says so. No weights are
+redistributed: they are downloaded from the Hub like any checkpoint.
 
 ## Pillow
 
@@ -196,7 +237,7 @@ italics markers removed and each paragraph on one line.
 Crates and npm packages are pulled in as regular dependencies and keep their
 own licenses (see `Cargo.lock` and `pnpm-lock.yaml`). The WebAssembly build
 statically links Rust crates such as `serde`, `serde_json`, `wasm-bindgen`,
-`wgpu`, `half`, `fancy-regex`, `libm` and `sha2`, available under MIT or
+`wgpu`, `half`, `fancy-regex`, `libm`, `sha2` and `png`, available under MIT or
 MIT OR Apache-2.0,
 and `tokenizers`, `minijinja` and `minijinja-contrib`, available under
 Apache-2.0 (compatible with distribution alongside MIT code; their license

@@ -25,5 +25,8 @@ wasm-bindgen = ["dep:wasm-bindgen", "dep:js-sys"]
 # Image files (PNG, JPEG, WebP, GIF) in `chat` media, for the Node addon.
 decode = ["webslm-core/decode"]
 
+[dev-dependencies]
+png.workspace = true
+
 [lints]
 workspace = true

@@ -25,6 +25,19 @@
  * });
  * ```
  *
+ * Text-to-image models come from `webslm.imageModel(id)`, for the AI SDK's
+ * `generateImage`:
+ *
+ * ```ts
+ * import { generateImage } from "ai";
+ *
+ * const { image } = await generateImage({
+ *   model: webslm.imageModel("IDKiro/sdxs-512-dreamshaper"),
+ *   prompt: "a lighthouse at dusk",
+ *   seed: 42,
+ * });
+ * ```
+ *
  * `ai` (v7) and `@ai-sdk/provider` (v4) are optional peer dependencies of
  * `webslm`: install them to use this entry point.
  *
@@ -34,12 +47,19 @@
 import type { ProviderV4 } from "@ai-sdk/provider";
 
 import { WebslmError } from "../errors.js";
+import { loadImageModel } from "../image.js";
 import { loadModel } from "../models.js";
 import {
   EMBEDDING_SETTING_KEYS,
   WebslmEmbeddingModel,
   type WebslmEmbeddingSettings,
 } from "./embedding-model.js";
+import {
+  ImageModelSlot,
+  WebslmImageModel,
+  type WebslmImageEngine,
+  type WebslmImageModelSettings,
+} from "./image-model.js";
 import { CALL_SETTING_KEYS, WebslmLanguageModel, type WebslmModelSettings } from "./language-model.js";
 import {
   ModelSlot,
@@ -74,6 +94,14 @@ export {
   type WebslmEmbeddingSettings,
 } from "./embedding-model.js";
 export type { WebslmEngine, WebslmLoadOptions } from "./loader.js";
+export {
+  MAX_IMAGES_PER_CALL,
+  WebslmImageModel,
+  type WebslmImageEngine,
+  type WebslmImageLoadOptions,
+  type WebslmImageModelSettings,
+} from "./image-model.js";
+export { DEFAULT_IMAGE_MODEL } from "../image.js";
 
 /** Options of {@link createWebslm}. */
 export interface WebslmProviderSettings {
@@ -84,6 +112,8 @@ export interface WebslmProviderSettings {
   readonly loadOptions?: WebslmLoadOptions;
   /** What loads the models (defaults to webslm's `loadModel`). */
   readonly engine?: WebslmEngine;
+  /** What loads the image models (defaults to webslm's `loadImageModel`). */
+  readonly imageEngine?: WebslmImageEngine;
 }
 
 /**
@@ -96,12 +126,13 @@ export interface WebslmProvider extends ProviderV4 {
   languageModel(modelId: string, settings?: WebslmModelSettings): WebslmLanguageModel;
   /** An encoder (BERT, ModernBERT, model2vec) as an embedding model, for `embed` and `embedMany`. */
   embeddingModel(modelId: string, settings?: WebslmEmbeddingSettings): WebslmEmbeddingModel;
+  /**
+   * A text-to-image model (a `diffusers` pipeline repository); the image
+   * models of one id and the same load options share one loaded model.
+   */
+  imageModel(modelId: string, settings?: WebslmImageModelSettings): WebslmImageModel;
   /** Frees every model this provider loaded (each loads again on its next call). */
   unloadAll(): Promise<void>;
-}
-
-function unsupportedModel(kind: string): never {
-  throw new WebslmError("INVALID_ARGUMENT", `webslm provides language and embedding models, not ${kind} models`);
 }
 
 function checkModelId(modelId: string): string {
@@ -124,6 +155,23 @@ function checkModelId(modelId: string): string {
 export function createWebslm(options: WebslmProviderSettings = {}): WebslmProvider {
   const engine = options.engine ?? { loadModel };
   const slots = new Map<string, ModelSlot>();
+  const imageEngine = options.imageEngine ?? { loadImageModel };
+  const imageSlots = new Map<string, ImageModelSlot>();
+
+  const imageModel = (modelId: string, settings: WebslmImageModelSettings = {}): WebslmImageModel => {
+    const id = checkModelId(modelId);
+    const { steps: _steps, guidance: _guidance, negativePrompt: _negative, onProgress, ...load } = settings;
+    void _steps;
+    void _guidance;
+    void _negative;
+    const key = JSON.stringify([id, Object.entries(load).sort(([a], [b]) => a.localeCompare(b))]);
+    let slot = imageSlots.get(key);
+    if (slot === undefined) {
+      slot = new ImageModelSlot(imageEngine, id, { ...load, ...(onProgress === undefined ? {} : { onProgress }) });
+      imageSlots.set(key, slot);
+    }
+    return new WebslmImageModel(id, slot, settings);
+  };
 
   const slotFor = (id: string, loadOptions: WebslmLoadOptions): ModelSlot => {
     const key = slotKey(id, loadOptions);
@@ -152,10 +200,10 @@ export function createWebslm(options: WebslmProviderSettings = {}): WebslmProvid
     specificationVersion: "v4" as const,
     languageModel,
     embeddingModel,
-    imageModel: () => unsupportedModel("image"),
+    imageModel,
     unloadAll: async () => {
       const all = [...slots.values()];
-      await Promise.all(all.map((slot) => slot.unload()));
+      await Promise.all([...all.map((slot) => slot.unload()), ...[...imageSlots.values()].map((slot) => slot.unload())]);
     },
   });
 }

@@ -113,6 +113,7 @@ pub fn model_error_code(error: &ModelError) -> &'static str {
         ModelError::Weights(_) => INVALID_CHECKPOINT,
         ModelError::State(_) => INVALID_STATE,
         ModelError::NoChatTemplate => NO_CHAT_TEMPLATE,
+        ModelError::Cancelled => ABORTED,
         ModelError::InsufficientMemory { backend, .. } if *backend == "webgpu" => GPU_OUT_OF_MEMORY,
         ModelError::Backend(source) => source
             .downcast_ref::<webslm_gpu::GpuError>()

@@ -8,6 +8,7 @@
 
 import type { SerializedError } from "./errors.js";
 import type { Activations, AdapterMode, Backend, FileData, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
+import type { ImageModelInfo, ImagePhase, ImageQuant } from "./image.js";
 import type { KvCacheType } from "./memory.js";
 import type { WasmFlavour } from "./wasm-flavour.js";
 
@@ -58,6 +59,27 @@ export interface WireLoadOptions {
   readonly activations?: Activations;
   readonly wasmFlavour?: WasmFlavour;
   readonly threads?: number;
+}
+
+/** Load options of a text-to-image pipeline. */
+export interface WireImageLoadOptions {
+  readonly quant: ImageQuant;
+  /** `"auto"`, `"cpu"`, `"gpu"` or `"webgpu"`. */
+  readonly device?: string;
+  readonly backend?: Backend;
+  readonly cacheDir?: string;
+  readonly wasmFlavour?: WasmFlavour;
+  readonly threads?: number;
+}
+
+/** Image options as sent to the engine (no signal). */
+export interface WireImageOptions {
+  readonly width?: number;
+  readonly height?: number;
+  readonly steps?: number;
+  readonly guidance?: number;
+  readonly seed?: number;
+  readonly negativePrompt?: string;
 }
 
 /** Generation options as sent to the engine (no signal). */
@@ -202,6 +224,19 @@ export type Request = WithId<
       readonly texts: readonly string[];
       readonly options: { readonly pooling?: string; readonly normalize?: boolean };
     }
+  | {
+      readonly type: "loadImage";
+      readonly source: WireSource;
+      /** A standalone autoencoder replacing the pipeline's decoder. */
+      readonly decoder?: WireSource;
+      readonly options: WireImageLoadOptions;
+    }
+  | {
+      readonly type: "generateImage";
+      readonly model: number;
+      readonly prompt: string;
+      readonly options: WireImageOptions;
+    }
   | { readonly type: "unload"; readonly model: number }
   | { readonly type: "abort"; readonly target: number }
   | {
@@ -230,14 +265,24 @@ export type Response =
     }
   | { readonly type: "prefill"; readonly id: number; readonly done: number; readonly total: number }
   | {
+      readonly type: "imageProgress";
+      readonly id: number;
+      readonly phase: ImagePhase;
+      readonly step: number;
+      readonly steps: number;
+    }
+  | {
       readonly type: "read";
       readonly id: number;
       readonly readId: number;
       readonly path: string;
       readonly start?: number;
       readonly end?: number;
-      /** `"adapter"` for files of the LoRA adapter, absent for the model's own. */
-      readonly target?: "adapter";
+      /**
+       * `"adapter"` for files of the LoRA adapter, `"decoder"` for those of
+       * an image model's standalone decoder, absent for the model's own.
+       */
+      readonly target?: "adapter" | "decoder";
     };
 
 /** Value of an `applyAdapter` result (`removeAdapter` resolves to it or `null`). */
@@ -254,6 +299,22 @@ export interface WireEmbedResult {
 export interface LoadResult {
   readonly model: number;
   readonly info: ModelInfo;
+}
+
+/** Value of a `loadImage` result. */
+export interface ImageLoadResult {
+  readonly model: number;
+  readonly info: ImageModelInfo;
+}
+
+/** Value of a `generateImage` result. */
+export interface WireImageResult {
+  readonly width: number;
+  readonly height: number;
+  readonly seed: number;
+  /** Row-major 8-bit RGBA pixels. */
+  readonly rgba: Uint8Array;
+  readonly timeMs: number;
 }
 
 /** Value of a `chat` or `generate` result. */

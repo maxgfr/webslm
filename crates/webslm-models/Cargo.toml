@@ -14,6 +14,8 @@ webslm-core.workspace = true
 webslm-ops.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# PNG output of text-to-image models.
+png.workspace = true
 
 [dev-dependencies]
 webslm-cpu.workspace = true
@@ -23,8 +25,6 @@ half.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rayon.workspace = true
-# The vision goldens read the PNG test image.
-png.workspace = true
 # Native GPU runs of the golden tests and examples (Metal, Vulkan, DX12).
 webslm-gpu.workspace = true
 

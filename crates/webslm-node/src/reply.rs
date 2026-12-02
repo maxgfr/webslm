@@ -22,6 +22,9 @@ pub enum Reply {
     Embeddings(EmbedReply),
     Session(NativeSession),
     Model(crate::model::NativeModel),
+    /// `{ width, height, seed, rgba: Uint8Array }`.
+    Image(webslm_models::GeneratedImage),
+    ImageModel(crate::image::NativeImageModel),
 }
 
 /// The result of `score` and `step`: `{ logits?, hidden: { [i]: Float32Array },
@@ -62,6 +65,10 @@ impl ToNapiValue for Reply {
                 Reply::Embeddings(embeddings) => embed_to_napi(env, embeddings),
                 Reply::Session(session) => NativeSession::to_napi_value(env, session),
                 Reply::Model(model) => crate::model::NativeModel::to_napi_value(env, model),
+                Reply::Image(image) => image_to_napi(env, image),
+                Reply::ImageModel(model) => {
+                    crate::image::NativeImageModel::to_napi_value(env, model)
+                }
             }
         }
     }
@@ -101,6 +108,24 @@ unsafe fn embed_to_napi(env: sys::napi_env, embed: EmbedReply) -> napi::Result<s
     result.set("data", Float32Array::new(embed.data))?;
     result.set("dimensions", embed.dimensions as f64)?;
     result.set("tokens", Uint32Array::new(embed.tokens))?;
+    // SAFETY: `result` was created in `env`, which is the current one.
+    unsafe { napi::bindgen_prelude::Object::to_napi_value(env.raw(), result) }
+}
+
+/// # Safety
+///
+/// `env` must be the environment of the current napi call.
+unsafe fn image_to_napi(
+    env: sys::napi_env,
+    image: webslm_models::GeneratedImage,
+) -> napi::Result<sys::napi_value> {
+    let env = Env::from_raw(env);
+    let mut result = napi::bindgen_prelude::Object::new(&env)?;
+    result.set("width", image.width as f64)?;
+    result.set("height", image.height as f64)?;
+    // Seeds are below 2^53.
+    result.set("seed", image.seed as f64)?;
+    result.set("rgba", napi::bindgen_prelude::Uint8Array::new(image.rgba))?;
     // SAFETY: `result` was created in `env`, which is the current one.
     unsafe { napi::bindgen_prelude::Object::to_napi_value(env.raw(), result) }
 }

@@ -713,7 +713,7 @@ describe("loading", () => {
     expect(model.provider).toBe("webslm");
     expect(model.modelId).toBe("org/model");
     expect(webslm.embeddingModel("x").specificationVersion).toBe("v4");
-    expect(() => webslm.imageModel("x")).toThrow(/not image models/);
+    expect(webslm.imageModel("x").specificationVersion).toBe("v4");
     expect(() => webslm(" ")).toThrow(/repository id/);
   });
 });

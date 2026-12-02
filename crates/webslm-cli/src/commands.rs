@@ -40,6 +40,10 @@ pub fn dispatch(cli: Cli) -> CliResult {
             configure_threads(cli.threads)?;
             generate::run(args)
         }
+        Command::Image(args) => {
+            configure_threads(cli.threads)?;
+            crate::image::run(args)
+        }
         Command::Chat(args) => {
             configure_threads(cli.threads)?;
             generate::chat(args)

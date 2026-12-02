@@ -422,11 +422,12 @@ jobs:
           pnpm --filter webslm --filter webslm-react build
 
       # The addon against the WebAssembly engine and the goldens (greedy
-      # tokens in f32 and q8, sessions, cancellation, LoRA, weight cache).
+      # tokens in f32 and q8, sessions, cancellation, LoRA, weight cache,
+      # text-to-image).
       - name: Native engine tests
         env:
           WEBSLM_NATIVE_PATH: ${{ github.workspace }}/target/native/linux-x64-gnu/webslm.node
-        run: pnpm --filter webslm exec vitest run test/native.test.ts test/native-engine.test.ts
+        run: pnpm --filter webslm exec vitest run test/native.test.ts test/native-engine.test.ts test/image-native.test.ts
 
       - name: Pack the packages
         run: node examples/scripts/pack.mjs

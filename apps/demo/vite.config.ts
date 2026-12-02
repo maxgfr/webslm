@@ -23,11 +23,12 @@ export default defineConfig({
   worker: { format: "es" },
   build: {
     target: "es2022",
-    // The chat demo, and the AI SDK example page.
+    // The chat demo, the AI SDK example page and the image generation page.
     rolldownOptions: {
       input: {
         main: fileURLToPath(new URL("index.html", import.meta.url)),
         aiSdk: fileURLToPath(new URL("ai-sdk.html", import.meta.url)),
+        images: fileURLToPath(new URL("images.html", import.meta.url)),
       },
     },
   },

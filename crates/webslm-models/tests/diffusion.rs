@@ -1,0 +1,453 @@
+//! Text-to-image pipelines against `diffusers`.
+//!
+//! `fixtures/golden/diffusion_tiny.json` (from
+//! `scripts/fixtures/make_diffusion_fixtures.py --tiny`) holds tiny
+//! pipelines whose weights are not stored: every tensor is drawn from a
+//! seeded generator ([`fill`], the same rule as the script), so these tests
+//! need no download and run everywhere. Each case checks, against the
+//! `diffusers` pipeline started from the same initial latents:
+//!
+//! - the prompt's token ids (CLIP's BPE built from `vocab.json` and
+//!   `merges.txt`), exactly;
+//! - the final latents after the scheduler's steps (text encoder, UNet,
+//!   classifier-free guidance, Euler / LCM updates), within `1e-4`
+//!   relative to the largest latent (measured: below 2e-6 on the CPU and
+//!   on Metal);
+//! - the decoder's image (TAESD or the full VAE) from the reference's final
+//!   latents, within `1e-4` of the largest value.
+//!
+//! The cases cover a one-step UNet without middle block and TAESD (the
+//! SDXS layout), guidance over two steps with a middle block and the full
+//! VAE, v-prediction over three steps, and an LCM UNet with its guidance
+//! embedding and the noise LCM steps add.
+//!
+//! `fixtures/golden/diffusion_sdxs.json` (`--sdxs`) holds a 512x512 image of
+//! `IDKiro/sdxs-512-dreamshaper` for a fixed prompt and seed, downsampled
+//! to 128x128; `sdxs_matches_diffusers` (skipped when the checkpoint is not
+//! in `fixtures/cache/`) compares the same downsampling of ours by PSNR.
+//!
+//! Every test runs on the CPU and, natively when a GPU adapter exists, on
+//! WebGPU (f32 weights for the tiny cases; f16 for SDXS on the GPU).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use pollster::block_on;
+use serde::Deserialize;
+use serde_json::Value;
+use webslm_core::diffusion::gaussian_noise;
+use webslm_core::{FilesSource, LocalDirSource, WeightFormat};
+use webslm_cpu::CpuBackend;
+#[cfg(not(target_arch = "wasm32"))]
+use webslm_gpu::GpuBackend;
+use webslm_models::{
+    DiffusionLoadOptions, DiffusionModel, ImageOptions, ImageProgress, ModelError,
+};
+use webslm_ops::Backend;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+#[derive(Deserialize)]
+struct Tiny {
+    shared_files: HashMap<String, Value>,
+    cases: Vec<Case>,
+}
+
+#[derive(Deserialize)]
+struct Case {
+    name: String,
+    prompt: String,
+    negative_prompt: String,
+    seed: u64,
+    steps: usize,
+    guidance: f32,
+    width: usize,
+    height: usize,
+    files: HashMap<String, Value>,
+    tensors: HashMap<String, Vec<(String, Vec<usize>)>>,
+    input_ids: Vec<u32>,
+    latents: Vec<f32>,
+    image: Vec<f32>,
+}
+
+fn fnv1a64(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The value of a tiny model's tensor, as the fixture script draws it:
+/// 1-D weights `1 + 0.1 g`, other 1-D tensors `0.1 g`, matrices and
+/// kernels `g / sqrt(fan_in)`, with `g = gaussian_noise(fnv1a64(name))`.
+fn fill(name: &str, shape: &[usize]) -> Vec<f32> {
+    let n = shape.iter().product();
+    let g = gaussian_noise(fnv1a64(name), n);
+    if shape.len() == 1 {
+        if name.ends_with(".weight") {
+            g.iter().map(|v| 1.0 + 0.1 * v).collect()
+        } else {
+            g.iter().map(|v| 0.1 * v).collect()
+        }
+    } else {
+        let fan_in: usize = shape[1..].iter().product();
+        let scale = (fan_in as f32).sqrt();
+        g.iter().map(|v| v / scale).collect()
+    }
+}
+
+/// A safetensors file of f32 tensors.
+fn safetensors(tensors: &[(String, Vec<usize>)]) -> Vec<u8> {
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    for (name, shape) in tensors {
+        let start = data.len();
+        data.extend(fill(name, shape).iter().flat_map(|v| v.to_le_bytes()));
+        header.insert(
+            name.clone(),
+            serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+        );
+    }
+    let json = serde_json::to_vec(&header).unwrap();
+    let mut file = (json.len() as u64).to_le_bytes().to_vec();
+    file.extend(json);
+    file.extend(data);
+    file
+}
+
+fn source(shared: &HashMap<String, Value>, case: &Case) -> FilesSource {
+    let mut files = FilesSource::new();
+    for (name, value) in shared.iter().chain(&case.files) {
+        let bytes = match value {
+            Value::String(s) => s.as_bytes().to_vec(),
+            v => serde_json::to_vec(v).unwrap(),
+        };
+        files.insert(name.clone(), bytes);
+    }
+    for (component, tensors) in &case.tensors {
+        let file = if component == "text_encoder" {
+            "text_encoder/model.safetensors".to_owned()
+        } else {
+            format!("{component}/diffusion_pytorch_model.safetensors")
+        };
+        files.insert(file, safetensors(tensors));
+    }
+    files
+}
+
+fn tiny() -> Tiny {
+    let path = root().join("fixtures/golden/diffusion_tiny.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Largest difference relative to the largest reference magnitude.
+fn relative_error(actual: &[f32], expected: &[f32]) -> f32 {
+    assert_eq!(actual.len(), expected.len());
+    let scale = expected.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-6);
+    actual
+        .iter()
+        .zip(expected)
+        .map(|(a, e)| (a - e).abs())
+        .fold(0f32, f32::max)
+        / scale
+}
+
+fn options(case: &Case) -> ImageOptions {
+    ImageOptions {
+        width: case.width,
+        height: case.height,
+        steps: case.steps,
+        guidance: case.guidance,
+        seed: case.seed,
+        negative_prompt: case.negative_prompt.clone(),
+    }
+}
+
+fn check_tiny<B: Backend + Clone>(backend: &B, label: &str) {
+    let golden = tiny();
+    for case in &golden.cases {
+        let files = source(&golden.shared_files, case);
+        let options_f32 = DiffusionLoadOptions {
+            weight_format: WeightFormat::F32,
+        };
+        let model = block_on(DiffusionModel::load(
+            &files,
+            None::<&FilesSource>,
+            backend.clone(),
+            &options_f32,
+        ))
+        .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        assert_eq!(
+            model.input_ids(&case.prompt).unwrap(),
+            case.input_ids,
+            "{}",
+            case.name
+        );
+        let opts = options(case);
+        let latents = block_on(model.denoise(&case.prompt, &opts, &mut |_| true)).unwrap();
+        let err = relative_error(&latents, &case.latents);
+        eprintln!("{label} {}: latents error {err:.2e}", case.name);
+        assert!(err < 1e-4, "{label} {}: latents error {err}", case.name);
+
+        let pixels = block_on(model.decode_values(&case.latents, case.width, case.height)).unwrap();
+        let err = relative_error(&pixels, &case.image);
+        eprintln!("{label} {}: image error {err:.2e}", case.name);
+        assert!(err < 1e-4, "{label} {}: image error {err}", case.name);
+
+        // The whole pipeline: RGBA of the right size, the same for the same
+        // seed, different for another.
+        let image = block_on(model.generate(&case.prompt, &opts, &mut |_| true)).unwrap();
+        assert_eq!(image.rgba.len(), case.width * case.height * 4);
+        let again = block_on(model.generate(&case.prompt, &opts, &mut |_| true)).unwrap();
+        assert_eq!(image, again);
+        let other = ImageOptions {
+            seed: case.seed + 1,
+            ..opts.clone()
+        };
+        let other = block_on(model.generate(&case.prompt, &other, &mut |_| true)).unwrap();
+        assert_ne!(image.rgba, other.rgba);
+    }
+}
+
+#[test]
+fn tiny_pipelines_match_diffusers() {
+    check_tiny(&CpuBackend, "cpu");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tiny_pipelines_match_diffusers_gpu() {
+    match block_on(GpuBackend::new()) {
+        Ok(gpu) => check_tiny(&gpu, "webgpu"),
+        Err(e) => eprintln!("SKIPPED: no GPU ({e})"),
+    }
+}
+
+#[test]
+fn progress_reports_phases_and_cancels() {
+    let golden = tiny();
+    let case = golden
+        .cases
+        .iter()
+        .find(|c| c.steps > 1)
+        .expect("a multi-step case");
+    let files = source(&golden.shared_files, case);
+    let model = block_on(DiffusionModel::load(
+        &files,
+        None::<&FilesSource>,
+        CpuBackend,
+        &DiffusionLoadOptions::default(),
+    ))
+    .unwrap();
+    let mut seen = Vec::new();
+    block_on(model.generate(&case.prompt, &options(case), &mut |p| {
+        seen.push(p);
+        true
+    }))
+    .unwrap();
+    let mut expected = vec![ImageProgress::Encoding];
+    expected.extend((0..case.steps).map(|step| ImageProgress::Denoising {
+        step,
+        steps: case.steps,
+    }));
+    expected.push(ImageProgress::Decoding);
+    assert_eq!(seen, expected);
+
+    let mut calls = 0;
+    let cancelled = block_on(model.generate(&case.prompt, &options(case), &mut |p| {
+        calls += 1;
+        !matches!(p, ImageProgress::Denoising { step: 1, .. })
+    }));
+    assert!(matches!(cancelled, Err(ModelError::Cancelled)));
+    assert_eq!(calls, 3);
+
+    // Sizes the UNet cannot halve are refused before any work.
+    let bad = ImageOptions {
+        width: case.width + 2,
+        ..options(case)
+    };
+    assert!(matches!(
+        block_on(model.generate(&case.prompt, &bad, &mut |_| true)),
+        Err(ModelError::State(_))
+    ));
+    assert_eq!(model.size_multiple(), 4);
+}
+
+#[derive(Deserialize)]
+struct Sdxs {
+    repo: String,
+    prompt: String,
+    seed: u64,
+    steps: usize,
+    guidance: f32,
+    width: usize,
+    height: usize,
+    input_ids: Vec<u32>,
+    latents: LatentStats,
+    context: LatentStats,
+    image_128: String,
+}
+
+#[derive(Deserialize)]
+struct LatentStats {
+    mean: f64,
+    std: f64,
+    first: Vec<f32>,
+}
+
+fn base64_decode(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in text.bytes().filter(|&c| c != b'=') {
+        let v = ALPHABET.iter().position(|&a| a == c).unwrap() as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
+/// Area downsampling of RGBA pixels into RGB, means rounded (as the
+/// fixture script does).
+fn downsample(rgba: &[u8], width: usize, height: usize, factor: usize) -> Vec<u8> {
+    let (w, h) = (width / factor, height / factor);
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                let mut sum = 0u32;
+                for dy in 0..factor {
+                    for dx in 0..factor {
+                        let i = ((y * factor + dy) * width + x * factor + dx) * 4 + c;
+                        sum += u32::from(rgba[i]);
+                    }
+                }
+                let mean = f64::from(sum) / (factor * factor) as f64;
+                out.push(mean.round_ties_even() as u8);
+            }
+        }
+    }
+    out
+}
+
+/// Peak signal-to-noise ratio of two 8-bit images, in dB.
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    let mse = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+        .sum::<f64>()
+        / a.len() as f64;
+    10.0 * (255.0 * 255.0 / mse.max(1e-12)).log10()
+}
+
+/// Generates the SDXS golden image and checks the final latents (relative
+/// error of the first 16 values below `max_latent_error`) and the image
+/// (PSNR of the 128x128 area downsample at least `min_psnr` dB).
+fn check_sdxs<B: Backend>(
+    backend: B,
+    format: WeightFormat,
+    label: &str,
+    max_latent_error: f32,
+    min_psnr: f64,
+) {
+    let Ok(bytes) = std::fs::read(root().join("fixtures/golden/diffusion_sdxs.json")) else {
+        eprintln!("SKIPPED: no fixtures/golden/diffusion_sdxs.json");
+        return;
+    };
+    let golden: Sdxs = serde_json::from_slice(&bytes).unwrap();
+    let dir = root()
+        .join("fixtures/cache")
+        .join(golden.repo.replace('/', "__"));
+    if !dir
+        .join("unet/diffusion_pytorch_model.safetensors")
+        .exists()
+    {
+        eprintln!("SKIPPED: {} is not in fixtures/cache", golden.repo);
+        return;
+    }
+    let source = LocalDirSource::new(&dir);
+    let model = block_on(DiffusionModel::load(
+        &source,
+        None::<&LocalDirSource>,
+        backend,
+        &DiffusionLoadOptions {
+            weight_format: format,
+        },
+    ))
+    .unwrap();
+    assert_eq!(model.input_ids(&golden.prompt).unwrap(), golden.input_ids);
+    let context = block_on(model.text_embeddings(&golden.prompt)).unwrap();
+    let hidden = context.len() / 77;
+    let err = relative_error(&context[hidden..hidden + 8], &golden.context.first);
+    let n = context.len() as f64;
+    let mean = context.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+    eprintln!(
+        "{label}: text embeddings mean {mean:.5} (ref {:.5}), token 1 error {err:.2e}",
+        golden.context.mean
+    );
+    let options = ImageOptions {
+        width: golden.width,
+        height: golden.height,
+        steps: golden.steps,
+        guidance: golden.guidance,
+        seed: golden.seed,
+        negative_prompt: String::new(),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
+    let latents = block_on(model.denoise(&golden.prompt, &options, &mut |_| true)).unwrap();
+    let rgba = block_on(model.decode(&latents, golden.width, golden.height)).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!(
+        "{label}: generated in {:.2} s",
+        start.elapsed().as_secs_f64()
+    );
+    let n = latents.len() as f64;
+    let mean = latents.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+    let std = (latents
+        .iter()
+        .map(|&v| (f64::from(v) - mean).powi(2))
+        .sum::<f64>()
+        / (n - 1.0))
+        .sqrt();
+    let err = relative_error(&latents[..16], &golden.latents.first);
+    eprintln!(
+        "{label}: latents mean {mean:.5} (ref {:.5}), std {std:.5} (ref {:.5}), first 16 error {err:.2e}",
+        golden.latents.mean, golden.latents.std
+    );
+    assert!(
+        err < max_latent_error,
+        "{label}: latents error {err:.2e} >= {max_latent_error:.0e}"
+    );
+    let image = webslm_models::GeneratedImage {
+        width: golden.width,
+        height: golden.height,
+        rgba,
+        seed: golden.seed,
+    };
+    let ours = downsample(&image.rgba, image.width, image.height, 4);
+    let reference = base64_decode(&golden.image_128);
+    let db = psnr(&ours, &reference);
+    eprintln!("{label}: PSNR {db:.2} dB against diffusers (128x128)");
+    assert!(db >= min_psnr, "{label}: PSNR {db:.2} dB < {min_psnr}");
+}
+
+#[test]
+fn sdxs_matches_diffusers() {
+    check_sdxs(CpuBackend, WeightFormat::F32, "sdxs cpu f32", 1e-4, 60.0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sdxs_matches_diffusers_gpu() {
+    match block_on(GpuBackend::new()) {
+        Ok(gpu) => check_sdxs(gpu, WeightFormat::F16, "sdxs webgpu f16", 1e-2, 45.0),
+        Err(e) => eprintln!("SKIPPED: no GPU ({e})"),
+    }
+}

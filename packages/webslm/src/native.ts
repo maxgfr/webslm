@@ -84,6 +84,25 @@ export interface NativeLoadArgs {
 }
 
 /** A model loaded by the native engine. */
+/** Settings of an image model load that only the native engine has. */
+export interface NativeImageLoadArgs {
+  /** Directory of a standalone autoencoder replacing the pipeline's decoder. */
+  readonly decoderDir?: string;
+  readonly threads?: number;
+}
+
+/** A text-to-image pipeline on the native engine. */
+export interface NativeImageModel {
+  info(): Record<string, unknown>;
+  generate(
+    prompt: string,
+    optionsJson: string,
+    onProgress?: ((phase: string, step: number, steps: number) => void) | null,
+    cancel?: NativeCancelToken | null,
+  ): Promise<{ width: number; height: number; seed: number; rgba: Uint8Array }>;
+  free(): void;
+}
+
 export interface NativeModel {
   info(): NativeModelInfo;
   applyAdapter(dir: string, optionsJson: string): Promise<unknown>;
@@ -112,6 +131,10 @@ export interface NativeAddon {
   buildInfo(): { version: string; target: string; kernels: string; threads: number };
   readonly NativeModel: {
     load(dir: string, optionsJson: string, args?: NativeLoadArgs | null): Promise<NativeModel>;
+  };
+  /** Absent from addons older than text-to-image support. */
+  readonly NativeImageModel?: {
+    load(dir: string, optionsJson: string, args?: NativeImageLoadArgs | null): Promise<NativeImageModel>;
   };
   readonly CancelToken: new () => NativeCancelToken;
 }

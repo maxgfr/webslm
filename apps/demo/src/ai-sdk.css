@@ -91,3 +91,22 @@
   color: var(--muted);
   font-size: 0.875rem;
 }
+
+/* The image generation page (images.html) shares these styles. */
+
+.sdk-form input[type="text"] {
+  font: inherit;
+  padding: 0.5rem 0.625rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--raised);
+  color: inherit;
+}
+
+.image-output canvas {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+}

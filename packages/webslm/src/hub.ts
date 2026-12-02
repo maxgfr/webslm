@@ -108,6 +108,63 @@ export function isAdapterListing(names: readonly string[]): boolean {
   return present.has(ADAPTER_CONFIG) && present.has(ADAPTER_WEIGHTS) && !present.has("config.json");
 }
 
+/** The pipeline description at the root of a `diffusers` repository. */
+export const MODEL_INDEX = "model_index.json";
+
+/** Components a text-to-image pipeline reads (one weight file each). */
+const PIPELINE_COMPONENTS = ["text_encoder", "unet", "vae"] as const;
+
+/** Small files of a text-to-image pipeline (`diffusion::PIPELINE_METADATA_FILES` in Rust). */
+const PIPELINE_METADATA_FILES: readonly string[] = [
+  MODEL_INDEX,
+  "scheduler/scheduler_config.json",
+  "tokenizer/vocab.json",
+  "tokenizer/merges.txt",
+  "tokenizer/tokenizer_config.json",
+  "tokenizer/special_tokens_map.json",
+  "text_encoder/config.json",
+  "unet/config.json",
+  "vae/config.json",
+];
+
+/**
+ * Weight files of a pipeline component (`""` for a standalone component at
+ * the root, such as an autoencoder), the half-precision variant first.
+ */
+function componentWeightCandidates(component: string): string[] {
+  const stem = component === "text_encoder" ? "model" : "diffusion_pytorch_model";
+  const prefix = component === "" ? "" : `${component}/`;
+  return [`${prefix}${stem}.fp16.safetensors`, `${prefix}${stem}.safetensors`];
+}
+
+/** Whether a repository file list is a `diffusers` text-to-image pipeline. */
+export function isImagePipelineListing(names: readonly string[]): boolean {
+  return names.includes(MODEL_INDEX);
+}
+
+/**
+ * The files of a `diffusers` pipeline or standalone component to download
+ * (`diffusion::needed_files` in Rust): a pipeline needs its metadata and
+ * one weight file per component, preferring half precision; a standalone
+ * autoencoder (`madebyollin/taesd`: a `config.json`, no tokenizer, and
+ * `diffusion_pytorch_model.safetensors`) its config and weights. `undefined`
+ * for other repositories; `weights` is empty when a component has none.
+ */
+export function selectDiffusionFiles(names: readonly string[]): { side: string[]; weights: string[] } | undefined {
+  const present = new Set(names);
+  const pick = (component: string) => componentWeightCandidates(component).find((f) => present.has(f));
+  if (present.has(MODEL_INDEX)) {
+    const side = PIPELINE_METADATA_FILES.filter((f) => present.has(f));
+    const weights = PIPELINE_COMPONENTS.map(pick);
+    return { side, weights: weights.every((w) => w !== undefined) ? weights : [] };
+  }
+  if (present.has("config.json") && !present.has("tokenizer.json")) {
+    const weights = pick("");
+    if (weights !== undefined) return { side: ["config.json"], weights: [weights] };
+  }
+  return undefined;
+}
+
 /** Options shared by the Hub helpers. */
 export interface HubOptions {
   /** Hub endpoint (mirrors, self-hosting). Defaults to `https://huggingface.co`. */
@@ -268,7 +325,8 @@ function parseGated(value: unknown): false | "auto" | "manual" {
  * weights (the shards named by the index, `model.safetensors`, or every
  * top-level `*.safetensors`). `index` is the parsed index when there is one.
  * With `gguf`, or for a repository without safetensors weights, the weights
- * are one GGUF file ({@link pickGgufFile}).
+ * are one GGUF file ({@link pickGgufFile}). A text-to-image pipeline gets
+ * the files {@link selectDiffusionFiles} picks.
  */
 export function selectCheckpointFiles(
   names: readonly string[],
@@ -278,6 +336,10 @@ export function selectCheckpointFiles(
   // A LoRA adapter needs only its two files.
   if (isAdapterListing(names)) return { side: [ADAPTER_CONFIG], weights: [ADAPTER_WEIGHTS] };
   const present = new Set(names);
+  if (gguf === undefined) {
+    const diffusion = selectDiffusionFiles(names);
+    if (diffusion !== undefined) return diffusion;
+  }
   const side = CHECKPOINT_SIDE_FILES.filter((f) => present.has(f));
   const hasSafetensors =
     present.has(SAFETENSORS_INDEX) || names.some((n) => !n.includes("/") && n.endsWith(".safetensors"));

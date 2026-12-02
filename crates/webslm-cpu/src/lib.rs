@@ -39,8 +39,8 @@ use std::sync::Arc;
 use webslm_core::{HostWeight, WeightFormat};
 pub use webslm_ops::Activations;
 use webslm_ops::{
-    AttentionParams, Backend, DeltaNetParams, EncoderAttentionParams, Gelu, KV_GROUP,
-    KvCacheOptions, KvDtype, Rope, Shape, reference,
+    AttentionParams, Backend, Conv2dParams, DeltaNetParams, EncoderAttentionParams, Gelu, KV_GROUP,
+    KvCacheOptions, KvDtype, Rope, Shape, Unary, reference,
 };
 
 pub mod isa;
@@ -455,6 +455,21 @@ impl CpuBackend {
         // `new` checked explicit sets and the default is always supported,
         // so the fallback is never taken.
         Kernels::get(isa, self.options.deterministic).unwrap_or(&kernels::scalar::KERNELS)
+    }
+}
+
+/// Values of the input patches a convolution gathers at once (16 MiB of
+/// f32): large images are convolved a band of output pixels at a time.
+const CONV_PATCH_VALUES: usize = 4 << 20;
+
+impl CpuBackend {
+    /// `x · Wᵀ` for `m` rows of `x` given as a slice.
+    fn matmul_rows(&self, x: &[f32], m: usize, w: &CpuWeight) -> Vec<f32> {
+        let (kernels, activations) = (self.kernels(), self.options.activations);
+        match w {
+            CpuWeight::Plain(w) => kernels::matmul_with(kernels, activations, x, m, w),
+            CpuWeight::Packed(w) => kernels::matmul_packed(kernels, activations, x, m, w),
+        }
     }
 }
 
@@ -1311,6 +1326,210 @@ impl Backend for CpuBackend {
             }
         });
         Ok(CpuTensor::new(out, [m, width]))
+    }
+
+    fn conv2d(
+        &self,
+        x: &CpuTensor,
+        weight: &CpuWeight,
+        bias: Option<&CpuTensor>,
+        p: &Conv2dParams,
+    ) -> Result<CpuTensor, CpuError> {
+        let cout = weight.rows();
+        if !p.is_valid()
+            || x.shape != [p.height * p.width, p.in_channels]
+            || weight.cols() != p.patch_len()
+            || bias.is_some_and(|b| b.shape != [1, cout])
+        {
+            return Err(shape_error(
+                "conv2d",
+                format!(
+                    "x {:?}, weight [{cout}, {}], bias {:?}, {p:?}",
+                    x.shape,
+                    weight.cols(),
+                    bias.map(|b| b.shape)
+                ),
+            ));
+        }
+        let (oh, ow) = (p.out_height(), p.out_width());
+        let (pixels, k, cin) = (oh * ow, p.patch_len(), p.in_channels);
+        let mut out = if p.kernel == 1 && p.stride == 1 && p.padding == 0 {
+            self.matmul_rows(&x.data, pixels, weight)
+        } else {
+            let band = (CONV_PATCH_VALUES / k).max(1);
+            let mut out = Vec::with_capacity(pixels * cout);
+            let mut patches = Vec::new();
+            for start in (0..pixels).step_by(band) {
+                let rows = band.min(pixels - start);
+                patches.clear();
+                patches.resize(rows * k, 0f32);
+                // im2col: each row the kernel's taps in (ky, kx, channel)
+                // order, zeros outside the image.
+                par_rows(&mut patches, k, 1, |first, chunk| {
+                    for (r, row) in chunk.chunks_exact_mut(k).enumerate() {
+                        let pixel = start + first + r;
+                        let (oy, ox) = (pixel / ow, pixel % ow);
+                        for ky in 0..p.kernel {
+                            let Some(iy) = (oy * p.stride + ky).checked_sub(p.padding) else {
+                                continue;
+                            };
+                            if iy >= p.height {
+                                continue;
+                            }
+                            for kx in 0..p.kernel {
+                                let Some(ix) = (ox * p.stride + kx).checked_sub(p.padding) else {
+                                    continue;
+                                };
+                                if ix >= p.width {
+                                    continue;
+                                }
+                                let src = (iy * p.width + ix) * cin;
+                                let dst = (ky * p.kernel + kx) * cin;
+                                row[dst..dst + cin].copy_from_slice(&x.data[src..src + cin]);
+                            }
+                        }
+                    }
+                });
+                out.extend(self.matmul_rows(&patches, rows, weight));
+            }
+            out
+        };
+        if let Some(b) = bias {
+            par_rows(&mut out, cout, 1, |_, rows| {
+                for row in rows.chunks_exact_mut(cout) {
+                    for (v, &bv) in row.iter_mut().zip(b.data.iter()) {
+                        *v += bv;
+                    }
+                }
+            });
+        }
+        Ok(CpuTensor::new(out, [pixels, cout]))
+    }
+
+    fn group_norm(
+        &self,
+        x: &CpuTensor,
+        weight: &CpuTensor,
+        bias: &CpuTensor,
+        groups: usize,
+        eps: f32,
+        silu: bool,
+    ) -> Result<CpuTensor, CpuError> {
+        let c = x.cols();
+        if groups == 0
+            || !c.is_multiple_of(groups)
+            || weight.shape != [1, c]
+            || bias.shape != [1, c]
+        {
+            return Err(shape_error(
+                "group_norm",
+                format!(
+                    "{:?} in {groups} groups, weight {:?}, bias {:?}",
+                    x.shape, weight.shape, bias.shape
+                ),
+            ));
+        }
+        let size = c / groups;
+        let n = (x.rows() * size) as f64;
+        // Two passes in f64 per group: the mean, then the biased variance.
+        let mut sums = vec![0f64; groups];
+        for row in x.data.chunks_exact(c) {
+            for (g, chunk) in row.chunks_exact(size).enumerate() {
+                sums[g] += chunk.iter().map(|&v| f64::from(v)).sum::<f64>();
+            }
+        }
+        let means: Vec<f64> = sums.iter().map(|s| s / n).collect();
+        let mut squares = vec![0f64; groups];
+        for row in x.data.chunks_exact(c) {
+            for (g, chunk) in row.chunks_exact(size).enumerate() {
+                squares[g] += chunk
+                    .iter()
+                    .map(|&v| (f64::from(v) - means[g]).powi(2))
+                    .sum::<f64>();
+            }
+        }
+        // Per channel: y = x · scale + shift.
+        let mut scale = vec![0f32; c];
+        let mut shift = vec![0f32; c];
+        for ch in 0..c {
+            let g = ch / size;
+            let inv = 1.0 / (squares[g] / n + f64::from(eps)).sqrt();
+            let s = inv * f64::from(weight.data[ch]);
+            scale[ch] = s as f32;
+            shift[ch] = (f64::from(bias.data[ch]) - means[g] * s) as f32;
+        }
+        let mut out = x.data.to_vec();
+        par_rows(&mut out, c, 4, |_, rows| {
+            for row in rows.chunks_exact_mut(c) {
+                for ((v, &s), &t) in row.iter_mut().zip(&scale).zip(&shift) {
+                    let y = *v * s + t;
+                    *v = if silu { kernels::silu(y) } else { y };
+                }
+            }
+        });
+        Ok(CpuTensor::new(out, x.shape))
+    }
+
+    fn upsample_nearest(
+        &self,
+        x: &CpuTensor,
+        height: usize,
+        width: usize,
+        factor: usize,
+    ) -> Result<CpuTensor, CpuError> {
+        let c = x.cols();
+        if factor == 0 || x.rows() != height * width {
+            return Err(shape_error(
+                "upsample_nearest",
+                format!("{:?} as a {height}x{width} image, factor {factor}", x.shape),
+            ));
+        }
+        let ow = width * factor;
+        let mut out = vec![0f32; height * factor * ow * c];
+        par_rows(&mut out, c, 1, |first, rows| {
+            for (r, row) in rows.chunks_exact_mut(c).enumerate() {
+                let pixel = first + r;
+                let (oy, ox) = (pixel / ow, pixel % ow);
+                let src = ((oy / factor) * width + ox / factor) * c;
+                row.copy_from_slice(&x.data[src..src + c]);
+            }
+        });
+        Ok(CpuTensor::new(out, [height * factor * ow, c]))
+    }
+
+    fn concat_cols(&self, parts: &[CpuTensor]) -> Result<CpuTensor, CpuError> {
+        let Some(first) = parts.first() else {
+            return Err(shape_error("concat_cols", "nothing to concatenate"));
+        };
+        let rows = first.rows();
+        if let Some(p) = parts.iter().find(|p| p.rows() != rows) {
+            return Err(shape_error(
+                "concat_cols",
+                format!("{:?} beside {rows}-row tensors", p.shape),
+            ));
+        }
+        let cols: usize = parts.iter().map(CpuTensor::cols).sum();
+        let mut data = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            for p in parts {
+                data.extend_from_slice(&p.data[r * p.cols()..(r + 1) * p.cols()]);
+            }
+        }
+        Ok(CpuTensor::new(data, [rows, cols]))
+    }
+
+    fn unary(&self, x: &CpuTensor, op: Unary) -> Result<CpuTensor, CpuError> {
+        let mut out = x.data.to_vec();
+        par_rows(&mut out, x.cols(), 8, |_, values| {
+            for v in values {
+                *v = match op {
+                    Unary::Silu => kernels::silu(*v),
+                    Unary::Relu => v.max(0.0),
+                    Unary::Tanh => libm::tanhf(*v),
+                };
+            }
+        });
+        Ok(CpuTensor::new(out, x.shape))
     }
 
     fn gated_delta_net(

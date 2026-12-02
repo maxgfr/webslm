@@ -5,7 +5,9 @@
 //! the ground truth [`conformance`](crate::conformance) checks every backend
 //! against.
 
-use crate::{AttentionParams, DeltaNetParams, EncoderAttentionParams, Gelu, Rope};
+use crate::{
+    AttentionParams, Conv2dParams, DeltaNetParams, EncoderAttentionParams, Gelu, Rope, Unary,
+};
 
 /// `x · Wᵀ` with `x: [m, k]` and `w: [n, k]`.
 pub fn matmul(x: &[f32], w: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
@@ -540,6 +542,111 @@ pub fn encoder_attention(q: &[f32], k: &[f32], v: &[f32], p: &EncoderAttentionPa
     out
 }
 
+/// 2-D convolution of a channels-last image (see
+/// [`Backend::conv2d`](crate::Backend::conv2d)), `weight` `[out, patch_len]`,
+/// in f64.
+pub fn conv2d(x: &[f32], weight: &[f32], bias: Option<&[f32]>, p: &Conv2dParams) -> Vec<f32> {
+    let (oh, ow, cin, k) = (p.out_height(), p.out_width(), p.in_channels, p.kernel);
+    let out = weight.len() / p.patch_len();
+    let mut y = vec![0f32; oh * ow * out];
+    for oy in 0..oh {
+        for ox in 0..ow {
+            for o in 0..out {
+                let mut acc = bias.map_or(0.0, |b| f64::from(b[o]));
+                for ky in 0..k {
+                    for kx in 0..k {
+                        let iy = (oy * p.stride + ky) as isize - p.padding as isize;
+                        let ix = (ox * p.stride + kx) as isize - p.padding as isize;
+                        if iy < 0 || ix < 0 || iy >= p.height as isize || ix >= p.width as isize {
+                            continue;
+                        }
+                        let px = (iy as usize * p.width + ix as usize) * cin;
+                        let wb = o * p.patch_len() + (ky * k + kx) * cin;
+                        for c in 0..cin {
+                            acc += f64::from(x[px + c]) * f64::from(weight[wb + c]);
+                        }
+                    }
+                }
+                y[(oy * ow + ox) * out + o] = acc as f32;
+            }
+        }
+    }
+    y
+}
+
+/// Group norm of a channels-last image with `weight.len()` channels, in
+/// f64.
+pub fn group_norm(
+    x: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    groups: usize,
+    eps: f32,
+    silu: bool,
+) -> Vec<f32> {
+    let c = weight.len();
+    let size = c / groups;
+    let pixels = x.len() / c;
+    let mut y = vec![0f32; x.len()];
+    for g in 0..groups {
+        let values = || (0..pixels).flat_map(move |p| (0..size).map(move |i| p * c + g * size + i));
+        let n = (pixels * size) as f64;
+        let mean = values().map(|i| f64::from(x[i])).sum::<f64>() / n;
+        let var = values()
+            .map(|i| (f64::from(x[i]) - mean).powi(2))
+            .sum::<f64>()
+            / n;
+        let inv = 1.0 / (var + f64::from(eps)).sqrt();
+        for i in values() {
+            let ch = i % c;
+            let v = (f64::from(x[i]) - mean) * inv * f64::from(weight[ch]) + f64::from(bias[ch]);
+            y[i] = if silu { v / (1.0 + (-v).exp()) } else { v } as f32;
+        }
+    }
+    y
+}
+
+/// Nearest-neighbour upsampling of a channels-last image by `factor`.
+pub fn upsample_nearest(x: &[f32], height: usize, width: usize, factor: usize) -> Vec<f32> {
+    let c = x.len() / (height * width);
+    let (oh, ow) = (height * factor, width * factor);
+    let mut y = Vec::with_capacity(oh * ow * c);
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let src = ((oy / factor) * width + ox / factor) * c;
+            y.extend_from_slice(&x[src..src + c]);
+        }
+    }
+    y
+}
+
+/// Columns of `parts` (each `(values, cols)`, the same number of rows)
+/// side by side.
+pub fn concat_cols(parts: &[(&[f32], usize)]) -> Vec<f32> {
+    let rows = parts.first().map_or(0, |(v, c)| v.len() / (*c).max(1));
+    let mut y = Vec::new();
+    for r in 0..rows {
+        for (v, c) in parts {
+            y.extend_from_slice(&v[r * c..(r + 1) * c]);
+        }
+    }
+    y
+}
+
+/// An element-wise function, in f64.
+pub fn unary(x: &[f32], op: Unary) -> Vec<f32> {
+    x.iter()
+        .map(|&v| {
+            let v = f64::from(v);
+            (match op {
+                Unary::Silu => v / (1.0 + (-v).exp()),
+                Unary::Relu => v.max(0.0),
+                Unary::Tanh => v.tanh(),
+            }) as f32
+        })
+        .collect()
+}
+
 /// The `k` largest values of each row of width `cols`, with their column
 /// indices, sorted by decreasing value then increasing index; NaN values
 /// are skipped.
@@ -725,6 +832,47 @@ mod tests {
         assert_eq!(banded.key_range(0, 4), 0..2);
         assert_eq!(banded.key_range(3, 4), 2..4);
         assert_eq!(banded.key_range(9, 4), 4..4);
+    }
+
+    #[test]
+    fn image_ops_match_hand_values() {
+        // One channel, 2x2 image, 3x3 kernel of ones with padding 1: each
+        // output sums its neighbourhood (here the whole image).
+        let p = Conv2dParams::same(2, 2, 1, 3);
+        let y = conv2d(&[1.0, 2.0, 3.0, 4.0], &[1.0; 9], Some(&[0.5]), &p);
+        assert_eq!(y, [10.5; 4]);
+        // Stride 2 picks one pixel of four.
+        let p = Conv2dParams {
+            stride: 2,
+            padding: 0,
+            ..Conv2dParams::same(2, 2, 1, 1)
+        };
+        assert_eq!((p.out_height(), p.out_width()), (1, 1));
+        assert_eq!(conv2d(&[1.0, 2.0, 3.0, 4.0], &[2.0], None, &p), [2.0]);
+        // The PyTorch layout [out, in, ky, kx] becomes [out, ky, kx, in].
+        let w = crate::conv2d_weight_layout(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], 1, 2, 2);
+        assert_eq!(w, [1.0, 5.0, 2.0, 6.0, 3.0, 7.0, 4.0, 8.0]);
+        // Two groups of one channel over two pixels.
+        let y = group_norm(
+            &[1.0, 10.0, 3.0, 30.0],
+            &[1.0, 1.0],
+            &[0.0, 1.0],
+            2,
+            0.0,
+            false,
+        );
+        assert_eq!(y, [-1.0, 0.0, 1.0, 2.0]);
+        // A 1x2 image doubled: 2x4.
+        assert_eq!(
+            upsample_nearest(&[1.0, 2.0], 1, 2, 2),
+            [1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0]
+        );
+        assert_eq!(
+            concat_cols(&[(&[1.0, 2.0], 1), (&[3.0, 4.0, 5.0, 6.0], 2)]),
+            [1.0, 3.0, 4.0, 2.0, 5.0, 6.0]
+        );
+        assert_eq!(unary(&[-1.0, 2.0], Unary::Relu), [0.0, 2.0]);
+        assert!((unary(&[1.0], Unary::Silu)[0] - 0.731_058_6).abs() < 1e-6);
     }
 
     #[test]

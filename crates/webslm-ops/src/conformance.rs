@@ -8,8 +8,8 @@
 
 use crate::reference;
 use crate::{
-    Activations, AttentionParams, Backend, DeltaNetParams, EncoderAttentionParams, Gelu,
-    HostWeight, KV_GROUP, KvCacheOptions, KvDtype, Rope, WeightFormat,
+    Activations, AttentionParams, Backend, Conv2dParams, DeltaNetParams, EncoderAttentionParams,
+    Gelu, HostWeight, KV_GROUP, KvCacheOptions, KvDtype, Rope, Unary, WeightFormat,
 };
 
 /// Deterministic pseudo-random values in `[-scale, scale]`.
@@ -76,6 +76,7 @@ pub async fn run<B: Backend>(backend: &B) -> Result<(), String> {
     check_gating(backend).await?;
     check_delta_net(backend).await?;
     check_vision(backend).await?;
+    check_image(backend).await?;
     check_top_k(backend).await?;
     check_fusions(backend).await?;
     check_block_fusions(backend).await?;
@@ -211,6 +212,188 @@ pub async fn check_vision<B: Backend>(backend: &B) -> Result<(), String> {
     )?;
     if backend.reshape(&xt, [5, 10]).is_ok() {
         return Err("reshape accepted a different number of values".to_owned());
+    }
+    Ok(())
+}
+
+/// The image generation ops: 2-D convolutions (3x3 and 1x1, strides 1
+/// and 2, with and without bias, f32 and f16 weights, outputs that do not
+/// fill a tile), group norm with and without SiLU (offset inputs, groups
+/// of 1 to 16 channels, a large image), nearest upsampling, column
+/// concatenation and the element-wise SiLU, ReLU and tanh.
+///
+/// Tolerances: convolutions `1e-4` absolute and relative against the f64
+/// reference on the stored (rounded) weights; group norm `1e-4` (f32 sums
+/// of up to 48000 values); upsampling and concatenation exact; unary
+/// functions `1e-6` absolute, `1e-5` relative.
+pub async fn check_image<B: Backend>(backend: &B) -> Result<(), String> {
+    // (height, width, in, out, kernel, stride, padding)
+    let convs = [
+        (5, 7, 3, 10, 3, 1, 1),
+        (8, 6, 16, 9, 3, 2, 1),
+        (4, 4, 20, 70, 1, 1, 0),
+        (9, 11, 4, 33, 3, 1, 1),
+        (17, 13, 40, 70, 3, 1, 1),
+        (6, 6, 8, 5, 3, 2, 0),
+    ];
+    for (i, &(height, width, cin, cout, kernel, stride, padding)) in convs.iter().enumerate() {
+        let p = Conv2dParams {
+            height,
+            width,
+            in_channels: cin,
+            kernel,
+            stride,
+            padding,
+        };
+        let seed = 90 + 3 * i as u64;
+        let x = random(height * width * cin, seed, 1.0);
+        let w = random(cout * p.patch_len(), seed + 1, 0.5);
+        let b = random(cout, seed + 2, 1.0);
+        let xt = backend
+            .tensor(&x, [height * width, cin])
+            .map_err(err("tensor"))?;
+        let bt = backend.tensor(&b, [1, cout]).map_err(err("tensor"))?;
+        for format in [WeightFormat::F32, WeightFormat::F16] {
+            if !backend.supports_format(format) {
+                continue;
+            }
+            let host =
+                HostWeight::from_f32(cout, p.patch_len(), &w, format).map_err(err("quantize"))?;
+            let wq = host.dequantize();
+            let weight = backend.upload_weight(host).map_err(err("upload"))?;
+            for bias in [Some(&bt), None] {
+                let y = backend
+                    .conv2d(&xt, &weight, bias, &p)
+                    .map_err(err("conv2d"))?;
+                let out_shape = [p.out_height() * p.out_width(), cout];
+                if backend.shape(&y) != out_shape {
+                    return Err(format!("conv2d shape {:?}", backend.shape(&y)));
+                }
+                let expected = reference::conv2d(&x, &wq, bias.map(|_| b.as_slice()), &p);
+                assert_close(
+                    &format!("conv2d {p:?} {format} bias={}", bias.is_some()),
+                    &read(backend, &y).await?,
+                    &expected,
+                    1e-4,
+                    1e-4,
+                )?;
+            }
+            let bad = Conv2dParams {
+                in_channels: cin + 1,
+                ..p
+            };
+            if backend.conv2d(&xt, &weight, None, &bad).is_ok() {
+                return Err("conv2d accepted mismatched channels".to_owned());
+            }
+        }
+    }
+
+    // (pixels, channels, groups, offset)
+    for (i, &(pixels, c, groups, offset)) in [
+        (37, 64, 32, 3.0),
+        (37, 64, 4, -2.0),
+        (5, 6, 6, 0.0),
+        (1500, 32, 2, 10.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let seed = 120 + 4 * i as u64;
+        let x: Vec<f32> = random(pixels * c, seed, 2.0)
+            .iter()
+            .map(|v| v + offset)
+            .collect();
+        let w = random(c, seed + 1, 1.0);
+        let b = random(c, seed + 2, 1.0);
+        let xt = backend.tensor(&x, [pixels, c]).map_err(err("tensor"))?;
+        let wt = backend.tensor(&w, [1, c]).map_err(err("tensor"))?;
+        let bt = backend.tensor(&b, [1, c]).map_err(err("tensor"))?;
+        for silu in [false, true] {
+            let y = backend
+                .group_norm(&xt, &wt, &bt, groups, 1e-5, silu)
+                .map_err(err("group_norm"))?;
+            assert_close(
+                &format!("group_norm {pixels}x{c} groups={groups} silu={silu}"),
+                &read(backend, &y).await?,
+                &reference::group_norm(&x, &w, &b, groups, 1e-5, silu),
+                1e-4,
+                1e-4,
+            )?;
+        }
+        if c % 5 != 0 && backend.group_norm(&xt, &wt, &bt, 5, 1e-5, false).is_ok() {
+            return Err("group_norm accepted groups that do not divide the channels".to_owned());
+        }
+    }
+
+    let (h, w, c) = (3, 5, 7);
+    let x = random(h * w * c, 140, 1.0);
+    let xt = backend.tensor(&x, [h * w, c]).map_err(err("tensor"))?;
+    let y = backend
+        .upsample_nearest(&xt, h, w, 2)
+        .map_err(err("upsample_nearest"))?;
+    if backend.shape(&y) != [4 * h * w, c] {
+        return Err(format!("upsample_nearest shape {:?}", backend.shape(&y)));
+    }
+    assert_close(
+        "upsample_nearest",
+        &read(backend, &y).await?,
+        &reference::upsample_nearest(&x, h, w, 2),
+        0.0,
+        0.0,
+    )?;
+    if backend.upsample_nearest(&xt, h, w + 1, 2).is_ok() {
+        return Err("upsample_nearest accepted a wrong image size".to_owned());
+    }
+
+    let a = random(9 * 3, 141, 1.0);
+    let b = random(9 * 64, 142, 1.0);
+    let cc = random(9 * 5, 143, 1.0);
+    let parts = [
+        backend.tensor(&a, [9, 3]).map_err(err("tensor"))?,
+        backend.tensor(&b, [9, 64]).map_err(err("tensor"))?,
+        backend.tensor(&cc, [9, 5]).map_err(err("tensor"))?,
+    ];
+    let y = backend.concat_cols(&parts).map_err(err("concat_cols"))?;
+    if backend.shape(&y) != [9, 72] {
+        return Err(format!("concat_cols shape {:?}", backend.shape(&y)));
+    }
+    assert_close(
+        "concat_cols",
+        &read(backend, &y).await?,
+        &reference::concat_cols(&[(&a, 3), (&b, 64), (&cc, 5)]),
+        0.0,
+        0.0,
+    )?;
+    // A slice concatenates too.
+    let sliced = backend.slice_rows(&parts[1], 4, 5).map_err(err("slice"))?;
+    let tail = backend.slice_rows(&parts[0], 4, 5).map_err(err("slice"))?;
+    let y = backend
+        .concat_cols(&[sliced, tail])
+        .map_err(err("concat_cols"))?;
+    assert_close(
+        "concat_cols slices",
+        &read(backend, &y).await?,
+        &reference::concat_cols(&[(&b[4 * 64..], 64), (&a[4 * 3..], 3)]),
+        0.0,
+        0.0,
+    )?;
+    let short = backend.tensor(&a[..6], [2, 3]).map_err(err("tensor"))?;
+    if backend.concat_cols(&[parts[0].clone(), short]).is_ok() {
+        return Err("concat_cols accepted different row counts".to_owned());
+    }
+
+    let mut x = random(4 * 50, 144, 6.0);
+    x.extend([100.0, -100.0, 30.0, -30.0]);
+    let xt = backend.tensor(&x, [1, x.len()]).map_err(err("tensor"))?;
+    for op in [Unary::Silu, Unary::Relu, Unary::Tanh] {
+        let y = backend.unary(&xt, op).map_err(err("unary"))?;
+        assert_close(
+            &format!("unary {op:?}"),
+            &read(backend, &y).await?,
+            &reference::unary(&x, op),
+            1e-6,
+            1e-5,
+        )?;
     }
     Ok(())
 }

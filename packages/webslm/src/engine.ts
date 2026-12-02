@@ -16,7 +16,7 @@
  * descriptions: the requests below are served the same way for both.
  */
 
-import type { WasmModel, WasmSession } from "../wasm/simd/webslm_wasm.js";
+import type { WasmImageModel, WasmModel, WasmSession } from "../wasm/simd/webslm_wasm.js";
 import { openStore, type CacheStore, type CacheWriter } from "./cache/index.js";
 import { weightCachePath } from "./cache/models.js";
 import { prepareHubCheckpoint } from "./download.js";
@@ -37,13 +37,17 @@ function ggufFileOf(source: WireSource, opened: { readonly list?: readonly strin
   const list = opened.list ?? [];
   return list.some((f) => f.endsWith(".safetensors")) ? undefined : pickGgufFile(list);
 }
+import type { ImageModelInfo } from "./image.js";
 import type {
+  ImageLoadResult,
   LoadResult,
   Request,
   WireLoadOptions,
   Response,
   WireEmbedResult,
   WireGenerationResult,
+  WireImageLoadOptions,
+  WireImageResult,
   WireLoraResult,
   WireScoreResult,
   WireSource,
@@ -52,6 +56,7 @@ import { scoreTransferables } from "./protocol.js";
 import type {
   NativeAddon,
   NativeCancelToken,
+  NativeImageModel,
   NativeModel,
   NativeModelInfo,
   NativeSession,
@@ -113,6 +118,17 @@ type ModelHandle =
   | { readonly runtime: "native"; readonly model: NativeModel; readonly addon: NativeAddon };
 
 type SessionHandle = WasmSession | NativeSession;
+
+/** A text-to-image pipeline on one of the engines. */
+type ImageHandle =
+  | { readonly runtime: "wasm"; readonly model: WasmImageModel }
+  | { readonly runtime: "native"; readonly model: NativeImageModel; readonly addon: NativeAddon };
+
+interface LoadedImageModel {
+  readonly handle: ImageHandle;
+  /** Generations run one at a time, in order. */
+  queue: Promise<unknown>;
+}
 
 interface LoadedModel {
   readonly handle: ModelHandle;
@@ -245,6 +261,7 @@ export function describeCpu(cpu: CpuInfo, activations: Activations = "quantized"
 export class Engine {
   readonly #host: EngineHost;
   readonly #models = new Map<number, LoadedModel>();
+  readonly #imageModels = new Map<number, LoadedImageModel>();
   readonly #controllers = new Map<number, AbortController>();
   readonly #pendingReads = new Map<
     number,
@@ -380,7 +397,19 @@ export class Engine {
         const value: WireEmbedResult = { data, dimensions: result.dimensions, tokens };
         return [value, [data.buffer as ArrayBuffer, tokens.buffer as ArrayBuffer]];
       }
+      case "loadImage":
+        return [await this.#loadImage(request, signal)];
+      case "generateImage": {
+        const result = await this.#generateImage(request, signal);
+        return [result, result.rgba.buffer instanceof ArrayBuffer ? [result.rgba.buffer] : []];
+      }
       case "unload": {
+        const image = this.#imageModels.get(request.model);
+        if (image !== undefined) {
+          image.handle.model.free();
+          this.#imageModels.delete(request.model);
+          return [true];
+        }
         const model = this.#models.get(request.model);
         if (model !== undefined) {
           for (const session of model.sessions.values()) session.free();
@@ -540,7 +569,7 @@ export class Engine {
     cacheDir: string | undefined,
     progress: (p: LoadProgress) => void,
     createHasher: () => Hasher,
-    target?: "adapter",
+    target?: "adapter" | "decoder",
   ): Promise<OpenedSource> {
     const sizes = new Map<string, number>();
     const hashes = new Map<string, string>();
@@ -1038,12 +1067,143 @@ export class Engine {
     });
   }
 
+  /**
+   * Loads a text-to-image pipeline (and a standalone decoder): on the
+   * native engine from the snapshot directories the download wrote, else
+   * on the WebAssembly engine. Image models are compute-bound: `auto` takes
+   * the GPU whenever there is one.
+   */
+  async #loadImage(request: Extract<Request, { type: "loadImage" }>, signal: AbortSignal): Promise<ImageLoadResult> {
+    const started = now();
+    const { options } = request;
+    const active: ActiveRequest = { id: request.id, signal };
+    const progress = (p: LoadProgress) => this.#host.post({ type: "progress", id: active.id, progress: p });
+    let native = await chooseNative(options.backend ?? "auto", request.source, options.wasmFlavour, options.cacheDir);
+    if (native.addon !== undefined && request.decoder !== undefined && request.decoder.kind !== "hub") {
+      if (options.backend === "native") {
+        throw new WebslmError("UNSUPPORTED_DEVICE", 'backend "native": the native engine loads hub decoders only');
+      }
+      native = { note: "auto: WebAssembly (the native engine loads hub decoders only)" };
+    }
+    if (native.addon !== undefined && native.addon.NativeImageModel === undefined) {
+      if (options.backend === "native") {
+        throw new WebslmError("UNSUPPORTED_DEVICE", 'backend "native": this native engine has no image models');
+      }
+      native = { note: "auto: WebAssembly (this native engine has no image models)" };
+    }
+    let handle: ImageHandle;
+    let raw: Record<string, unknown>;
+    let opened: OpenedSource;
+    const loadOptions = JSON.stringify({ format: options.quant, device: options.device ?? "auto" });
+    if (native.addon?.NativeImageModel !== undefined) {
+      const createHasher = await nodeSha256();
+      opened = await this.#openSource(active, request.source, options.cacheDir, progress, createHasher);
+      const decoder =
+        request.decoder === undefined
+          ? undefined
+          : await this.#openSource(active, request.decoder, options.cacheDir, progress, createHasher, "decoder");
+      const dir = await snapshotDirectory(opened);
+      const decoderDir = decoder === undefined ? undefined : await snapshotDirectory(decoder);
+      if (dir === undefined || (decoder !== undefined && decoderDir === undefined)) {
+        throw new WebslmError("ENGINE", "the native engine needs the model in the cache directory");
+      }
+      const model = await native.addon.NativeImageModel.load(dir, loadOptions, {
+        ...(decoderDir === undefined ? {} : { decoderDir }),
+        ...(options.threads === undefined ? {} : { threads: options.threads }),
+      });
+      handle = { runtime: "native", model, addon: native.addon };
+      raw = model.info();
+    } else {
+      const engine = await initEngineWasm({
+        ...(options.wasmFlavour === undefined ? {} : { flavour: options.wasmFlavour }),
+        ...(options.threads === undefined ? {} : { threads: options.threads }),
+      });
+      const createHasher = () => new engine.bindings.Sha256Hasher();
+      opened = await this.#openSource(active, request.source, options.cacheDir, progress, createHasher);
+      const decoder =
+        request.decoder === undefined
+          ? undefined
+          : await this.#openSource(active, request.decoder, options.cacheDir, progress, createHasher, "decoder");
+      const { source } = this.#jsSource(opened, active, progress, engine.bindings);
+      const decoderSource =
+        decoder === undefined ? undefined : this.#jsSource(decoder, active, () => {}, engine.bindings).source;
+      const model = await engine.bindings.WasmImageModel.load(source, loadOptions, decoderSource);
+      handle = { runtime: "wasm", model };
+      raw = model.info() as Record<string, unknown>;
+    }
+    if (signal.aborted) {
+      handle.model.free();
+      throw abortError(signal);
+    }
+    const info = imageModelInfo(raw, handle.runtime, opened, native.note, now() - started);
+    const id = this.#nextModel++;
+    this.#imageModels.set(id, { handle, queue: Promise.resolve() });
+    progress({ phase: "ready", loadedBytes: 0, totalBytes: 0, overallLoadedBytes: 0, overallTotalBytes: 0 });
+    return { model: id, info };
+  }
+
+  /** Generates an image, after the model's earlier generations. */
+  async #generateImage(
+    request: Extract<Request, { type: "generateImage" }>,
+    signal: AbortSignal,
+  ): Promise<WireImageResult> {
+    const model = this.#imageModels.get(request.model);
+    if (model === undefined) throw new WebslmError("DISPOSED", "this image model was unloaded");
+    const run = async (): Promise<WireImageResult> => {
+      if (signal.aborted) throw abortError(signal);
+      const started = now();
+      const options = JSON.stringify(request.options);
+      // The native engine's progress events and its result come through
+      // different queues: a successful result waits for all of them
+      // (encoding, one per step, decoding).
+      let received = 0;
+      const expected = (request.options.steps ?? 1) + 2;
+      let allReceived = () => {};
+      const done = new Promise<void>((resolve) => {
+        allReceived = resolve;
+      });
+      const onProgress = (phase: string, step: number, steps: number) => {
+        received += 1;
+        if (received >= expected) allReceived();
+        this.#host.post({
+          type: "imageProgress",
+          id: request.id,
+          phase: phase as "encoding" | "denoising" | "decoding",
+          step,
+          steps,
+        });
+        return !signal.aborted;
+      };
+      const { handle } = model;
+      let image: { width: number; height: number; seed: number; rgba: Uint8Array };
+      if (handle.runtime === "native") {
+        const cancel: NativeCancelToken = new handle.addon.CancelToken();
+        const onAbort = () => cancel.cancel();
+        signal.addEventListener("abort", onAbort, { once: true });
+        try {
+          image = await handle.model.generate(request.prompt, options, onProgress, cancel);
+          if (received < expected) await done;
+        } finally {
+          signal.removeEventListener("abort", onAbort);
+        }
+        // Node-API memory cannot be transferred to another thread.
+        image = { ...image, rgba: image.rgba.slice() };
+      } else {
+        image = (await handle.model.generate(request.prompt, options, onProgress)) as typeof image;
+      }
+      return { ...image, timeMs: now() - started };
+    };
+    const next = model.queue.then(run);
+    model.queue = next.catch(() => {});
+    return next;
+  }
+
   #remoteRead(
     requestId: number,
     path: string,
     start?: number,
     end?: number,
-    target?: "adapter",
+    target?: "adapter" | "decoder",
   ): Promise<Uint8Array | null> {
     const readId = this.#nextRead++;
     return new Promise((resolve, reject) => {
@@ -1059,6 +1219,42 @@ export class Engine {
       });
     });
   }
+}
+
+/** What `loadImage` reports, from what the engine describes. */
+function imageModelInfo(
+  raw: Record<string, unknown>,
+  runtime: "wasm" | "native",
+  opened: OpenedSource,
+  runtimeNote: string | undefined,
+  loadTimeMs: number,
+): ImageModelInfo {
+  const str = (key: string) => (typeof raw[key] === "string" ? (raw[key] as string) : undefined);
+  const device = str("device") === "cpu" ? "cpu" : runtime === "native" ? "gpu" : "webgpu";
+  const adapter = str("adapter");
+  const deviceNote = str("deviceNote");
+  const backend =
+    runtime === "native"
+      ? (adapter ?? device)
+      : device === "cpu"
+        ? "WebAssembly CPU"
+        : `WebGPU${adapter === undefined ? "" : ` (${adapter})`}`;
+  return {
+    pipeline: str("pipeline") ?? "",
+    decoder: str("decoder") === "kl" ? "kl" : "tiny",
+    scheduler: str("scheduler") ?? "",
+    sizeMultiple: typeof raw["sizeMultiple"] === "number" ? raw["sizeMultiple"] : 8,
+    device,
+    backend,
+    runtime,
+    quant: str("weightFormat") ?? "f16",
+    ...(opened.repo === undefined ? {} : { repo: opened.repo }),
+    ...(opened.revision === undefined ? {} : { revision: opened.revision }),
+    ...(deviceNote === undefined ? {} : { deviceNote }),
+    ...(runtimeNote === undefined ? {} : { runtimeNote }),
+    fromCache: opened.fromCache,
+    loadTimeMs,
+  };
 }
 
 /** `lora` with the hub repository and revision it came from, when known. */

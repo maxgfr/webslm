@@ -16,7 +16,8 @@ pub fn gguf_file_name(path: &Path) -> Option<String> {
 
 /// What to load from a local path: a GGUF file as is; a directory with
 /// safetensors weights as is; a directory with GGUF files only, its
-/// preferred one ([`pick_gguf`]); a directory with a `config.json`, as is.
+/// preferred one ([`pick_gguf`]); a directory with a `config.json` (or the
+/// `model_index.json` of a text-to-image pipeline), as is.
 pub fn resolve_local(path: &Path) -> Option<PathBuf> {
     if gguf_file_name(path).is_some() {
         return Some(path.to_path_buf());
@@ -33,10 +34,11 @@ pub fn resolve_local(path: &Path) -> Option<PathBuf> {
     let safetensors = names.iter().any(|n| n.ends_with(".safetensors"));
     match pick_gguf(&names) {
         Some(file) if !safetensors => Some(path.join(file)),
-        _ => path
-            .join("config.json")
-            .is_file()
-            .then(|| path.to_path_buf()),
+        _ => (path.join("config.json").is_file()
+            || path
+                .join(webslm_core::diffusion::MODEL_INDEX_FILE)
+                .is_file())
+        .then(|| path.to_path_buf()),
     }
 }
 
