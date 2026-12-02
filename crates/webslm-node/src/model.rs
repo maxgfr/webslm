@@ -867,7 +867,7 @@ fn load_request(
 }
 
 /// The stable code of a failed load.
-fn load_error(error: LoadError) -> BindingError {
+pub(crate) fn load_error(error: LoadError) -> BindingError {
     match error {
         LoadError::Model(e) => BindingError::from(e),
         LoadError::Adapter { source, .. } => BindingError::from(source),

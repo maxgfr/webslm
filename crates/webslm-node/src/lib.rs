@@ -21,6 +21,9 @@
 //!   [`model`]), never on the JavaScript thread; tokens stream through a
 //!   threadsafe function and a [`model::CancelToken`] stops a call.
 //!
+//! Text-to-image pipelines load as [`NativeImageModel`]s, on a thread of
+//! their own too.
+//!
 //! Errors are JavaScript `Error`s named `"WebslmError"` with the stable
 //! `code` of `webslm_bindings::error`.
 
@@ -29,9 +32,11 @@ use std::sync::OnceLock;
 use napi_derive::napi;
 use serde_json::{Value, json};
 
+pub mod image;
 pub mod model;
 pub mod reply;
 
+pub use image::NativeImageModel;
 pub use model::{CancelToken, NativeModel, NativeSession};
 
 /// Version of the Rust engine, as declared in `Cargo.toml`: the platform

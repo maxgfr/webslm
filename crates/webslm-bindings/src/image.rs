@@ -17,7 +17,7 @@ pub struct ImageLoadOptionsJs {
     /// Storage format of the weights: `"f16"` (default), `"f32"`, `"bf16"`,
     /// `"q8"`...
     pub format: Option<String>,
-    /// `"cpu"` (default), `"webgpu"` (or `"gpu"`) or `"auto"`.
+    /// `"auto"` (default), `"webgpu"` (or `"gpu"`) or `"cpu"`.
     pub device: Option<String>,
 }
 
@@ -26,10 +26,13 @@ impl ImageLoadOptionsJs {
         parse_json(json, "image load options")
     }
 
-    /// The requested device. Image models are compute-bound: `auto` picks
-    /// the GPU whenever one is available.
+    /// The requested device, `auto` when unset. Image models are
+    /// compute-bound: `auto` picks the GPU whenever one is available.
     pub fn device(&self) -> Result<Device, BindingError> {
-        crate::options::parse_device(self.device.as_deref())
+        match self.device {
+            None => Ok(Device::Auto),
+            Some(_) => crate::options::parse_device(self.device.as_deref()),
+        }
     }
 
     pub fn to_load_options(&self) -> Result<DiffusionLoadOptions, BindingError> {
@@ -221,7 +224,9 @@ mod tests {
             f32.to_load_options().unwrap().weight_format,
             WeightFormat::F32
         );
-        assert_eq!(f32.device().unwrap(), Device::Cpu);
+        assert_eq!(f32.device().unwrap(), Device::Auto);
+        let cpu = ImageLoadOptionsJs::parse(r#"{"device": "cpu"}"#).unwrap();
+        assert_eq!(cpu.device().unwrap(), Device::Cpu);
         assert!(
             ImageLoadOptionsJs::parse(r#"{"format": "f8"}"#)
                 .unwrap()
