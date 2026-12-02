@@ -40,6 +40,7 @@ use webslm_bindings::{BindingError, GenerationSink, drive};
 use webslm_core::{LocalDirSource, LoraAdapter};
 use webslm_hub::QuantizedOutcome;
 use webslm_models::{LanguageModel, Logits, Session, Step};
+use webslm_native::source::open_source;
 use webslm_native::{
     AdapterSpec, Device, LoadError, LoadRequest, Quant, QuantizedRoot, with_engine,
 };
@@ -1165,7 +1166,7 @@ impl<B: Backend + 'static> Core<B> {
         let adapter = LoraAdapter::load(LocalDirSource::new(dir)).await?;
         let report = self
             .model
-            .apply_adapter(LocalDirSource::new(&self.dir), &adapter, scale)
+            .apply_adapter(open_source(&self.dir)?, &adapter, scale)
             .await?;
         let lora = LoraInfo::from(report);
         self.set_lora(Some(&lora));
@@ -1175,10 +1176,7 @@ impl<B: Backend + 'static> Core<B> {
     }
 
     async fn remove_adapter(&self) -> Result<Reply, BindingError> {
-        let removed = self
-            .model
-            .remove_adapter(LocalDirSource::new(&self.dir))
-            .await?;
+        let removed = self.model.remove_adapter(open_source(&self.dir)?).await?;
         self.set_lora(None);
         Ok(match removed {
             Some(report) => Reply::Json(

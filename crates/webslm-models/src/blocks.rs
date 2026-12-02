@@ -5,7 +5,15 @@
 //! block).
 //!
 //! Each block is loaded from tensor names and takes every size from the
-//! safetensors header, never from `config.json`.
+//! checkpoint's headers, never from `config.json`.
+//!
+//! The blocks are public so that downstream crates build architectures
+//! webslm does not ship from them: a [`Loader`] reads and uploads weights
+//! from a [`Checkpoint`] (safetensors or GGUF) in the load format, each
+//! block's `load` takes tensor names, and its `forward` runs on any
+//! [`Backend`]. A decoder made only of these blocks needs no code at all:
+//! describe it with a [`DecoderLayout`](crate::family::DecoderLayout) (see
+//! [`crate::family`]).
 //!
 //! Projections that read the same input are stored as one matrix (query,
 //! key, value and output gate; gate and up), and each block takes the norm
@@ -34,11 +42,16 @@ use crate::error::{ModelError, Result, backend};
 ///
 /// Weight matrices go through the per-tensor pipeline of
 /// [`Checkpoint::read_weight_with`]: fetch, optional f32 transform (LoRA),
-/// conversion to `format`, then upload.
-pub(crate) struct Loader<'a, S, B> {
+/// conversion to `format`, then upload. Pre-quantized matrices already in
+/// `format` (a `Q8_0` GGUF file loaded in `Q8_0`) are uploaded as they are.
+pub struct Loader<'a, S, B> {
+    /// Where the tensors are.
     pub checkpoint: &'a Checkpoint<S>,
+    /// Where they go.
     pub backend: &'a B,
+    /// Format of the weight matrices ([`Loader::weight`]).
     pub format: WeightFormat,
+    /// Edits weight matrices in f32 before they are converted.
     pub transform: Option<&'a dyn TensorTransform>,
     /// Converted weights from an earlier load.
     pub cache: Option<&'a dyn WeightCache>,
@@ -52,7 +65,24 @@ impl<S, B> Clone for Loader<'_, S, B> {
 
 impl<S, B> Copy for Loader<'_, S, B> {}
 
-impl<S: WeightSource, B: Backend> Loader<'_, S, B> {
+impl<'a, S: WeightSource, B: Backend> Loader<'a, S, B> {
+    /// Reads from `checkpoint` into `backend`, converting matrices to
+    /// `format` (no transform, no cache).
+    pub fn new(checkpoint: &'a Checkpoint<S>, backend: &'a B, format: WeightFormat) -> Self {
+        Self {
+            checkpoint,
+            backend,
+            format,
+            transform: None,
+            cache: None,
+        }
+    }
+
+    /// The same loader with another format (e.g. for embeddings).
+    pub fn with_format(&self, format: WeightFormat) -> Self {
+        Self { format, ..*self }
+    }
+
     /// Whether the checkpoint has `name`.
     pub fn has(&self, name: &str) -> bool {
         self.checkpoint.contains(name)
@@ -88,7 +118,7 @@ impl<S: WeightSource, B: Backend> Loader<'_, S, B> {
     /// A weight matrix in host memory, converted like [`Loader::weight`]:
     /// from the weight cache when it has it, else from the checkpoint
     /// (and offered to the cache). Transformed matrices skip the cache.
-    async fn host_weight(&self, name: &str) -> Result<HostWeight> {
+    pub async fn host_weight(&self, name: &str) -> Result<HostWeight> {
         let format = self.stored_format();
         let cache = self
             .cache
@@ -280,10 +310,7 @@ pub struct Linear<B: Backend> {
 
 impl<B: Backend> Linear<B> {
     /// Loads `{prefix}.weight` and, when present, `{prefix}.bias`.
-    pub(crate) async fn load<S: WeightSource>(
-        loader: &Loader<'_, S, B>,
-        prefix: &str,
-    ) -> Result<Self> {
+    pub async fn load<S: WeightSource>(loader: &Loader<'_, S, B>, prefix: &str) -> Result<Self> {
         let name = format!("{prefix}.weight");
         let shape = loader.shape(&name)?;
         let [out_features, in_features] = shape[..] else {
@@ -382,7 +409,7 @@ impl<B: Backend> Linear<B> {
     /// zero where a part has none). Returns it with each part's output
     /// size. Each part goes through the per-tensor pipeline on its own
     /// (transforms see the original names).
-    pub(crate) async fn load_stacked<S: WeightSource>(
+    pub async fn load_stacked<S: WeightSource>(
         loader: &Loader<'_, S, B>,
         prefixes: &[String],
     ) -> Result<(Self, Vec<usize>)> {
@@ -452,19 +479,15 @@ impl<B: Backend> Linear<B> {
 
     /// `x·Wᵀ + b`, then `+ (x·Aᵀ)·Bᵀ` with an unmerged adapter (PEFT's
     /// order: the base layer, then the LoRA delta).
-    pub(crate) fn forward(&self, b: &B, x: &B::Tensor) -> Result<B::Tensor> {
+    pub fn forward(&self, b: &B, x: &B::Tensor) -> Result<B::Tensor> {
         let y = b.matmul(x, &self.weight.borrow()).map_err(backend)?;
         let y = self.with_bias(b, y)?;
         self.with_lora(b, y, |a| b.matmul(x, a))
     }
 
-    /// `self(norm(x))`.
-    pub(crate) fn forward_normed(
-        &self,
-        b: &B,
-        x: &B::Tensor,
-        norm: &RmsNorm<B>,
-    ) -> Result<B::Tensor> {
+    /// `self(norm(x))`, with the norm fused into the projection when the
+    /// backend can.
+    pub fn forward_normed(&self, b: &B, x: &B::Tensor, norm: &RmsNorm<B>) -> Result<B::Tensor> {
         let normed_matmul =
             |w: &B::Weight| b.rms_norm_matmul(x, &norm.weight, norm.eps, norm.unit_offset, w);
         let y = normed_matmul(&self.weight.borrow()).map_err(backend)?;
@@ -476,7 +499,7 @@ impl<B: Backend> Linear<B> {
     /// sandwich norm (LFM3). Without bias and norm, an unmerged adapter's
     /// delta is added last, `(residual + x·Wᵀ) + (x·Aᵀ)·Bᵀ`, which keeps
     /// the projection fused with its residual add.
-    pub(crate) fn forward_residual(
+    pub fn forward_residual(
         &self,
         b: &B,
         x: &B::Tensor,
@@ -510,7 +533,8 @@ pub struct RmsNorm<B: Backend> {
 }
 
 impl<B: Backend> RmsNorm<B> {
-    pub(crate) async fn load<S: WeightSource>(
+    /// Loads the norm weight `name` (a full tensor name).
+    pub async fn load<S: WeightSource>(
         loader: &Loader<'_, S, B>,
         name: &str,
         eps: f64,
@@ -521,7 +545,7 @@ impl<B: Backend> RmsNorm<B> {
     /// Loads a norm, applied as `1 + w` when `unit_offset` (Qwen3.5's
     /// zero-centered norms; the 1 is added once at load time, which gives
     /// the same f32 values as adding it at every call).
-    pub(crate) async fn load_with<S: WeightSource>(
+    pub async fn load_with<S: WeightSource>(
         loader: &Loader<'_, S, B>,
         name: &str,
         eps: f64,
@@ -536,29 +560,49 @@ impl<B: Backend> RmsNorm<B> {
         })
     }
 
-    pub(crate) fn forward(&self, b: &B, x: &B::Tensor) -> Result<B::Tensor> {
+    /// `x / rms(x) · w`, per row (or per head when the weight is
+    /// head-sized).
+    pub fn forward(&self, b: &B, x: &B::Tensor) -> Result<B::Tensor> {
         b.rms_norm(x, &self.weight, self.eps, self.unit_offset)
             .map_err(backend)
     }
 
     /// `norm(x) · Wᵀ` for a bare weight (a tied output projection).
-    pub(crate) fn forward_matmul(&self, b: &B, x: &B::Tensor, w: &B::Weight) -> Result<B::Tensor> {
+    pub fn forward_matmul(&self, b: &B, x: &B::Tensor, w: &B::Weight) -> Result<B::Tensor> {
         b.rms_norm_matmul(x, &self.weight, self.eps, self.unit_offset, w)
             .map_err(backend)
     }
 }
 
-/// Tensor names of an attention block, relative to the layer prefix.
-pub(crate) struct AttentionNames {
-    pub q: &'static str,
-    pub k: &'static str,
-    pub v: &'static str,
-    pub o: &'static str,
-    pub q_norm: &'static str,
-    pub k_norm: &'static str,
+/// Tensor names of an attention block, relative to the layer prefix
+/// (projections are modules: `{q}.weight`, optionally `{q}.bias`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttentionNames {
+    pub q: Cow<'static, str>,
+    pub k: Cow<'static, str>,
+    pub v: Cow<'static, str>,
+    pub o: Cow<'static, str>,
+    /// Per-head query norm, used when the checkpoint has it (with `k_norm`).
+    pub q_norm: Cow<'static, str>,
+    pub k_norm: Cow<'static, str>,
     /// Per-head output gate projection (LFM3's `self_attn.gate_proj`), used
     /// when the checkpoint has it.
-    pub gate: Option<&'static str>,
+    pub gate: Option<Cow<'static, str>>,
+}
+
+impl AttentionNames {
+    /// `self_attn.q_proj`... with Qwen3's `self_attn.q_norm` and `k_norm`.
+    pub fn llama() -> Self {
+        Self {
+            q: Cow::Borrowed("self_attn.q_proj"),
+            k: Cow::Borrowed("self_attn.k_proj"),
+            v: Cow::Borrowed("self_attn.v_proj"),
+            o: Cow::Borrowed("self_attn.o_proj"),
+            q_norm: Cow::Borrowed("self_attn.q_norm"),
+            k_norm: Cow::Borrowed("self_attn.k_norm"),
+            gate: None,
+        }
+    }
 }
 
 /// How the attention output is gated before the output projection.
@@ -595,7 +639,8 @@ pub struct Attention<B: Backend> {
 }
 
 /// Settings shared by the attention layers of a model.
-pub(crate) struct AttentionConfig {
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttentionConfig {
     /// `head_dim` from the config (or `hidden / heads`), used when no q/k
     /// norm weight gives it.
     pub head_dim: usize,
@@ -611,7 +656,10 @@ pub(crate) struct AttentionConfig {
 }
 
 impl<B: Backend> Attention<B> {
-    pub(crate) async fn load<S: WeightSource>(
+    /// Loads the projections (and norms, gate) named by `names` under the
+    /// layer `prefix`; head counts come from the weight shapes, `rope` and
+    /// `sliding_window` from the config.
+    pub async fn load<S: WeightSource>(
         loader: &Loader<'_, S, B>,
         prefix: &str,
         names: &AttentionNames,
@@ -663,7 +711,7 @@ impl<B: Backend> Attention<B> {
             let (query, gate) = (q.gather(&rows(0))?, q.gather(&rows(head_dim))?);
             (query, Some(gate), OutputGate::PerValue)
         } else {
-            let gate_prefix = names.gate.map(|g| format!("{prefix}.{g}"));
+            let gate_prefix = names.gate.as_ref().map(|g| format!("{prefix}.{g}"));
             match gate_prefix.filter(|g| loader.has(&format!("{g}.weight"))) {
                 Some(g) => (q, Some(Part::read(loader, &g).await?), OutputGate::PerHead),
                 None => (q, None, OutputGate::None),
@@ -769,7 +817,7 @@ impl<B: Backend> Attention<B> {
 
     /// A fresh cache for this layer: a ring buffer for sliding-window
     /// layers, a growing cache otherwise.
-    pub(crate) fn new_cache(&self, b: &B, capacity: usize) -> Result<B::KvCache> {
+    pub fn new_cache(&self, b: &B, capacity: usize) -> Result<B::KvCache> {
         match self.ring_slots() {
             Some(slots) => b.kv_cache_ring(self.num_kv_heads, self.head_dim, slots, capacity),
             None => b.kv_cache(self.num_kv_heads, self.head_dim, capacity),
@@ -777,9 +825,11 @@ impl<B: Backend> Attention<B> {
         .map_err(backend)
     }
 
-    /// `x + attention(norm(x))` (or `x + post_norm(attention(norm(x)))`).
+    /// `x + attention(norm(x))` (or `x + post_norm(attention(norm(x)))`)
+    /// for the rows of `x` at `positions` (`start_pos..`), appending their
+    /// keys and values to `cache`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward(
+    pub fn forward(
         &self,
         b: &B,
         x: &B::Tensor,
@@ -906,10 +956,8 @@ pub struct ShortConv<B: Backend> {
 }
 
 impl<B: Backend> ShortConv<B> {
-    pub(crate) async fn load<S: WeightSource>(
-        loader: &Loader<'_, S, B>,
-        prefix: &str,
-    ) -> Result<Self> {
+    /// Loads `{prefix}.in_proj`, `{prefix}.conv` and `{prefix}.out_proj`.
+    pub async fn load<S: WeightSource>(loader: &Loader<'_, S, B>, prefix: &str) -> Result<Self> {
         let in_proj = Linear::load(loader, &format!("{prefix}.in_proj")).await?;
         let out_proj = Linear::load(loader, &format!("{prefix}.out_proj")).await?;
         let (conv_weight, channels, kernel) =
@@ -949,7 +997,7 @@ impl<B: Backend> ShortConv<B> {
     }
 
     /// `x + conv(norm(x))` (or `x + post_norm(conv(norm(x)))`).
-    pub(crate) fn forward(
+    pub fn forward(
         &self,
         b: &B,
         x: &B::Tensor,
@@ -1002,7 +1050,7 @@ impl<B: Backend> DeltaNet<B> {
     /// (`linear_key_head_dim`): the weights give the value head size (the
     /// norm), the number of value heads (`in_proj_a`) and the total key
     /// width, but not how that width splits into heads.
-    pub(crate) async fn load<S: WeightSource>(
+    pub async fn load<S: WeightSource>(
         loader: &Loader<'_, S, B>,
         prefix: &str,
         k_head_dim: Option<usize>,
@@ -1080,7 +1128,7 @@ impl<B: Backend> DeltaNet<B> {
 
     /// `x + deltanet(norm(x))` (or `x + post_norm(deltanet(norm(x)))`);
     /// updates the convolution history and the recurrent state.
-    pub(crate) fn forward(
+    pub fn forward(
         &self,
         b: &B,
         x: &B::Tensor,
@@ -1129,7 +1177,8 @@ pub struct Mlp<B: Backend> {
 }
 
 impl<B: Backend> Mlp<B> {
-    pub(crate) async fn load<S: WeightSource>(
+    /// Loads the gate, up and down projections `{prefix}.{name}`.
+    pub async fn load<S: WeightSource>(
         loader: &Loader<'_, S, B>,
         prefix: &str,
         [gate, up, down]: [&str; 3],
@@ -1166,7 +1215,7 @@ impl<B: Backend> Mlp<B> {
     }
 
     /// `x + mlp(norm(x))` (or `x + post_norm(mlp(norm(x)))`).
-    pub(crate) fn forward(
+    pub fn forward(
         &self,
         b: &B,
         x: &B::Tensor,
@@ -1236,6 +1285,27 @@ pub struct DecoderLayer<B: Backend> {
 }
 
 impl<B: Backend> DecoderLayer<B> {
+    /// A layer from its blocks: `h = x + mixer(mixer_norm(x))`,
+    /// `out = h + mlp(mlp_norm(h))`, with the optional post norms applied
+    /// to the mixer and MLP outputs before their residual adds.
+    pub fn new(
+        mixer_norm: RmsNorm<B>,
+        mixer: Mixer<B>,
+        post_mixer_norm: Option<RmsNorm<B>>,
+        mlp_norm: RmsNorm<B>,
+        mlp: Mlp<B>,
+        post_mlp_norm: Option<RmsNorm<B>>,
+    ) -> Self {
+        Self {
+            mixer_norm,
+            mixer,
+            post_mixer_norm,
+            mlp_norm,
+            mlp,
+            post_mlp_norm,
+        }
+    }
+
     /// The token mixer.
     pub fn mixer(&self) -> &Mixer<B> {
         &self.mixer
@@ -1263,8 +1333,8 @@ impl<B: Backend> DecoderLayer<B> {
         self.post_mixer_norm.is_some()
     }
 
-    /// A fresh state for this layer.
-    pub(crate) fn new_state(&self, b: &B, capacity: usize) -> Result<LayerState<B>> {
+    /// A fresh state for this layer, holding up to `capacity` positions.
+    pub fn new_state(&self, b: &B, capacity: usize) -> Result<LayerState<B>> {
         Ok(match &self.mixer {
             Mixer::Attention(attn) => LayerState::Attention(attn.new_cache(b, capacity)?),
             Mixer::ShortConv(conv) => LayerState::Conv(
@@ -1280,7 +1350,9 @@ impl<B: Backend> DecoderLayer<B> {
         })
     }
 
-    pub(crate) fn forward(
+    /// Runs the rows of `x` (positions `positions`, the first at
+    /// `start_pos`) through the layer, updating its state.
+    pub fn forward(
         &self,
         b: &B,
         x: &B::Tensor,

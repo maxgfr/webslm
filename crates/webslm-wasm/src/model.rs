@@ -40,7 +40,7 @@ use crate::options::{
     AdapterOptionsJs, Device, ForwardOptionsJs, GenerateOptionsJs, LoadOptionsJs, parse_kwargs,
     parse_messages,
 };
-use crate::source::{JsSource, await_value};
+use crate::source::{JsSource, ModelSource, await_value};
 use crate::weight_cache::{JsWeightCache, WeightCacheOutcome};
 
 /// A loaded network on one of the backends.
@@ -71,21 +71,15 @@ pub struct WasmModel {
     adapter: Option<String>,
     /// The checkpoint the model was loaded from, read again to merge or
     /// remove a merged LoRA adapter.
-    source: JsSource,
+    source: ModelSource,
     default_session: WasmSession,
     /// What the load did with the converted-weight cache.
     weight_cache: WeightCacheOutcome,
 }
 
 /// Total number of values in the checkpoint's tensors.
-async fn count_parameters(source: &JsSource) -> Result<u64, BindingError> {
-    let checkpoint = Checkpoint::open(source).await?;
-    let names: Vec<&str> = checkpoint.tensor_names().collect();
-    Ok(names
-        .iter()
-        .filter_map(|n| checkpoint.tensor(n))
-        .map(|t| t.num_elements() as u64)
-        .sum())
+async fn count_parameters(source: &ModelSource) -> Result<u64, BindingError> {
+    Ok(Checkpoint::open(source).await?.num_parameters())
 }
 
 #[wasm_bindgen]
@@ -113,6 +107,12 @@ impl WasmModel {
     /// weights: a valid stored file serves them instead of converting the
     /// checkpoint, else they are written to it as they are converted;
     /// `info().weightCache` says which (see [`WeightCacheOutcome`]).
+    ///
+    /// `ggufFile` loads that GGUF file of the source (a source listing
+    /// GGUF files and no safetensors loads its preferred one). Without
+    /// `format`, a pre-quantized checkpoint (a `Q8_0` GGUF file, a
+    /// `webslm export` checkpoint) loads in its own format, its blocks
+    /// unchanged; weights already in the load format skip `weightCache`.
     pub async fn load(
         source: JsSource,
         options_json: String,
@@ -121,7 +121,21 @@ impl WasmModel {
     ) -> Result<WasmModel, JsValue> {
         let parsed = LoadOptionsJs::parse(&options_json)?;
         let mut options = parsed.to_load_options()?;
-        if let Some(cache) = &weight_cache {
+        let source = ModelSource::open(source, parsed.gguf_file.as_deref())
+            .await
+            .map_err(BindingError::from)?;
+        let prequantized = Checkpoint::open(&source)
+            .await
+            .map_err(BindingError::from)?
+            .prequantized_format();
+        if parsed.format.is_none()
+            && let Some(format) = prequantized
+        {
+            options.weight_format = format;
+        }
+        if let Some(cache) = &weight_cache
+            && prequantized != Some(options.weight_format)
+        {
             options.weight_cache = cache.open(options.weight_format).await;
         }
         if let Some(lora) = &lora {

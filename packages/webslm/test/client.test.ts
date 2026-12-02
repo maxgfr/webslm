@@ -284,6 +284,26 @@ describe("sources and devices", () => {
     expect(() => normalizeSource("  ")).toThrow(/empty/);
   });
 
+  it("checks GGUF sources", () => {
+    expect(normalizeSource({ hub: "org/m-GGUF", file: "m-Q8_0.gguf" })).toEqual({
+      kind: "hub",
+      repo: "org/m-GGUF",
+      file: "m-Q8_0.gguf",
+    });
+    // A GGUF file carries its configuration: no config.json needed.
+    const files = { "m.gguf": new Uint8Array(4) };
+    expect(normalizeSource({ files })).toEqual({ kind: "files", files });
+    expect(normalizeSource({ files, file: "m.gguf" })).toEqual({ kind: "files", files, file: "m.gguf" });
+    expect(() => normalizeSource({ files, file: "other.gguf" })).toThrow(/other\.gguf/);
+    expect(() => normalizeSource({ hub: "org/m", file: "model.safetensors" })).toThrow(/\.gguf/);
+    const fetchFile = async () => null;
+    expect(normalizeSource({ fetch: fetchFile, file: "m.gguf" })).toEqual({
+      kind: "fetch",
+      fetch: fetchFile,
+      file: "m.gguf",
+    });
+  });
+
   it("resolves devices", () => {
     expect(resolveDevice(undefined)).toBe("auto");
     expect(resolveDevice("auto")).toBe("auto");

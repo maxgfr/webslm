@@ -33,6 +33,7 @@ import {
   fileUrl,
   hubFetch,
   isAdapterListing,
+  isGgufFile,
   selectCheckpointFiles,
   type HubOptions,
 } from "./hub.js";
@@ -53,6 +54,11 @@ export interface HubDownloadOptions extends HubOptions {
   readonly retries?: number;
   /** Minimum delay between two progress events of the same file, in ms (default 50). */
   readonly progressIntervalMs?: number;
+  /**
+   * A GGUF file of the repository to download as the weights (a repository
+   * without safetensors weights gets its preferred one anyway).
+   */
+  readonly file?: string;
 }
 
 /** A checkpoint ready to be read from the cache. */
@@ -85,11 +91,13 @@ export async function prepareHubCheckpoint(
   const knownSha = SHA_PATTERN.test(rev) ? rev : await readRef(store, repo, rev);
   if (knownSha !== undefined) {
     const ours = await readManifest(store, repo, knownSha);
+    // A named GGUF file must be in the snapshot (another one may be).
+    const holds = (m: CacheManifest | undefined) => options.file === undefined || m?.files[options.file] !== undefined;
     const manifest =
-      ours?.complete === true && (await filesPresent(store, ours))
+      ours?.complete === true && holds(ours) && (await filesPresent(store, ours))
         ? ours
         : await readCliManifest(store, repo, knownSha);
-    if (manifest !== undefined) {
+    if (manifest !== undefined && holds(manifest)) {
       await shareWithCli(store, manifest, rev);
       emitCachedProgress(manifest, emit);
       return reader(store, manifest, true);
@@ -142,11 +150,17 @@ export async function prepareHubCheckpoint(
         throw new WebslmError("INVALID_CHECKPOINT", `invalid ${SAFETENSORS_INDEX}`, { cause: error });
       }
     }
-    const selected = selectCheckpointFiles(names, index);
+    const selected = selectCheckpointFiles(names, index, options.file);
     if (selected.weights.length === 0) {
-      throw new WebslmError("UNSUPPORTED_MODEL", `${repo}@${rev} has no safetensors weights`);
+      throw new WebslmError(
+        "UNSUPPORTED_MODEL",
+        options.file === undefined
+          ? `${repo}@${rev} has no safetensors weights or GGUF files`
+          : `${repo}@${rev} has no ${options.file}`,
+      );
     }
-    if (!names.includes("config.json") && !isAdapterListing(names)) {
+    const ggufWeights = selected.weights.some(isGgufFile);
+    if (!names.includes("config.json") && !isAdapterListing(names) && !ggufWeights) {
       throw new WebslmError("INVALID_CHECKPOINT", `${repo}@${rev} has no config.json`);
     }
     const files = [...selected.side, ...(selected.index ? [selected.index] : []), ...selected.weights];

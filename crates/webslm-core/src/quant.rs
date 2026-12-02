@@ -765,6 +765,7 @@ pub fn bytes_to_f32(dtype: Dtype, bytes: &[u8]) -> Result<Vec<f32>> {
             .iter()
             .map(|b| f64::from_le_bytes(*b) as f32)
             .collect(),
+        block if block.is_block_quantized() => crate::ggml::dequantize(block, bytes)?,
         other => {
             return Err(Error::Unsupported(format!(
                 "tensor dtype {other:?} cannot be read as floats"
@@ -800,7 +801,9 @@ pub struct HostWeight {
 }
 
 impl HostWeight {
-    /// Converts a raw safetensors tensor to `format`.
+    /// Converts a raw tensor (safetensors values, or ggml blocks for the
+    /// block dtypes) to `format`. Blocks already in `format` (a `Q8_0`
+    /// tensor loaded as `Q8_0`) are kept bit for bit.
     ///
     /// `shape` is collapsed to `[shape[0], product(rest)]` (a 1-D tensor
     /// becomes a single row). When `format` is block-quantized but `cols` is
@@ -820,19 +823,30 @@ impl HostWeight {
             [r, rest @ ..] => (*r, rest.iter().product()),
         };
         let format = format.for_cols(cols);
-        let expected = rows * cols * dtype.size_in_bytes();
-        if bytes.len() != expected {
+        let expected = dtype.bytes_for(rows * cols, cols);
+        if expected != Some(bytes.len()) {
             return Err(Error::Quantization {
                 name: name.to_owned(),
-                reason: format!(
-                    "expected {expected} bytes for shape {shape:?}, got {}",
-                    bytes.len()
-                ),
+                reason: match expected {
+                    Some(expected) => format!(
+                        "expected {expected} bytes for shape {shape:?}, got {}",
+                        bytes.len()
+                    ),
+                    None => format!("rows of {cols} values are not whole {dtype:?} blocks"),
+                },
             });
         }
         let data = match dtype {
             Dtype::BF16 => quantize_from_bf16(&bytes_to_u16(bytes), format),
             Dtype::F16 => quantize_from_f16(&bytes_to_u16(bytes), format),
+            // Pre-quantized blocks in the requested format load as they
+            // are; other formats go through f32.
+            block if block.is_block_quantized() => {
+                match crate::ggml::decode(block, bytes)?.filter(|d| d.format() == format) {
+                    Some(data) => Ok(data),
+                    None => quantize_from_f32(&bytes_to_f32(dtype, bytes)?, format),
+                }
+            }
             _ => quantize_from_f32(&bytes_to_f32(dtype, bytes)?, format),
         }
         .map_err(|e| Error::Quantization {

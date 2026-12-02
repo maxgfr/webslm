@@ -46,10 +46,11 @@ use webslm_ops::{Activations, Backend};
 use crate::Architecture;
 use crate::adapter::{AdapterMode, AdapterOptions, AdapterReport, ChainTransform};
 use crate::blocks::{
-    Attention, AttentionConfig, AttentionNames, DecoderLayer, DeltaNet, LayerState, Linear, Loader,
-    Mixer, Mlp, RmsNorm, ShortConv,
+    Attention, AttentionConfig, DecoderLayer, DeltaNet, LayerState, Linear, Loader, Mixer, Mlp,
+    RmsNorm, ShortConv,
 };
 use crate::error::{ModelError, Result, backend};
+use crate::family::DecoderLayout;
 
 /// Options for [`TextModel::load`].
 #[derive(Clone)]
@@ -177,94 +178,6 @@ pub struct ForwardOutput {
 
 pub(crate) const DEFAULT_CONTEXT: usize = 4096;
 
-/// Weight-name layout and conventions of a family. Names are relative to
-/// the model prefix (`model`, or `model.language_model` in Qwen3.5's
-/// vision-language checkpoints) and, for layers, to the layer.
-struct Family {
-    mixer_norm: &'static str,
-    mlp_norm: &'static str,
-    /// Norms of the mixer and MLP outputs (LFM3), used when present.
-    post_norms: Option<(&'static str, &'static str)>,
-    attention: AttentionNames,
-    mlp: [&'static str; 3],
-    final_norm: &'static str,
-    /// Norms are stored as `w` and applied as `1 + w` (Qwen3.5).
-    unit_offset_norms: bool,
-    /// LFM3's partial rotary layout.
-    zero_tail_rope: bool,
-    /// Query projections may carry an output gate per value (Qwen3.5).
-    gated_query: bool,
-}
-
-const LLAMA_NAMES: AttentionNames = AttentionNames {
-    q: "self_attn.q_proj",
-    k: "self_attn.k_proj",
-    v: "self_attn.v_proj",
-    o: "self_attn.o_proj",
-    q_norm: "self_attn.q_norm",
-    k_norm: "self_attn.k_norm",
-    gate: None,
-};
-
-const LLAMA_LIKE: Family = Family {
-    mixer_norm: "input_layernorm",
-    mlp_norm: "post_attention_layernorm",
-    post_norms: None,
-    attention: LLAMA_NAMES,
-    mlp: ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"],
-    final_norm: "norm.weight",
-    unit_offset_norms: false,
-    zero_tail_rope: false,
-    gated_query: false,
-};
-
-const LFM2: Family = Family {
-    mixer_norm: "operator_norm",
-    mlp_norm: "ffn_norm",
-    post_norms: None,
-    attention: AttentionNames {
-        q: "self_attn.q_proj",
-        k: "self_attn.k_proj",
-        v: "self_attn.v_proj",
-        o: "self_attn.out_proj",
-        q_norm: "self_attn.q_layernorm",
-        k_norm: "self_attn.k_layernorm",
-        gate: None,
-    },
-    mlp: ["feed_forward.w1", "feed_forward.w3", "feed_forward.w2"],
-    final_norm: "embedding_norm.weight",
-    unit_offset_norms: false,
-    zero_tail_rope: false,
-    gated_query: false,
-};
-
-const LFM3: Family = Family {
-    mixer_norm: "operator_norm",
-    mlp_norm: "ffn_norm",
-    post_norms: Some(("post_operator_norm", "post_ffn_norm")),
-    attention: AttentionNames {
-        gate: Some("self_attn.gate_proj"),
-        ..LLAMA_NAMES
-    },
-    mlp: ["feed_forward.w1", "feed_forward.w3", "feed_forward.w2"],
-    final_norm: "embedding_norm.weight",
-    unit_offset_norms: false,
-    zero_tail_rope: true,
-    gated_query: false,
-};
-
-const QWEN3_5: Family = Family {
-    mixer_norm: "input_layernorm",
-    mlp_norm: "post_attention_layernorm",
-    post_norms: None,
-    attention: LLAMA_NAMES,
-    mlp: ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"],
-    final_norm: "norm.weight",
-    unit_offset_norms: true,
-    zero_tail_rope: false,
-    gated_query: true,
-};
-
 /// Inference state of one sequence: per-layer caches and the tokens fed so
 /// far.
 pub struct State<B: Backend> {
@@ -386,20 +299,38 @@ impl<B: Backend> TextModel<B> {
                 activations: options.activations,
             });
         }
-        let architecture = Architecture::from_config(config)
-            .ok_or_else(|| ModelError::UnsupportedArchitecture(config.model_type.clone()))?;
-        let family = match architecture {
-            Architecture::Llama | Architecture::Qwen2 | Architecture::Qwen3 => &LLAMA_LIKE,
-            Architecture::Lfm2 => &LFM2,
-            Architecture::Lfm3 => &LFM3,
-            Architecture::Qwen3_5 => &QWEN3_5,
-            Architecture::SmolVlm => {
+        // A registered family wins over webslm's own.
+        let custom = crate::family::family(&config.model_type);
+        let architecture = match &custom {
+            Some(_) => Architecture::Custom,
+            None => Architecture::from_config(config)
+                .ok_or_else(|| ModelError::UnsupportedArchitecture(config.model_type.clone()))?,
+        };
+        let text = match &custom {
+            Some(family) => family.text_config(config)?,
+            None => config.text()?,
+        };
+        // Vision-language checkpoints keep the language model under
+        // `model.language_model`.
+        let prefix = if checkpoint.contains("model.language_model.embed_tokens.weight") {
+            "model.language_model"
+        } else {
+            "model"
+        };
+        let layout = match (&custom, architecture) {
+            (Some(family), _) => family.layout(config, &|name| checkpoint.contains(name))?,
+            (None, Architecture::Llama | Architecture::Qwen2 | Architecture::Qwen3) => {
+                DecoderLayout::llama(prefix)
+            }
+            (None, Architecture::Lfm2) => DecoderLayout::lfm2(prefix),
+            (None, Architecture::Lfm3) => DecoderLayout::lfm3(prefix),
+            (None, Architecture::Qwen3_5) => DecoderLayout::qwen3_5(prefix),
+            (None, Architecture::SmolVlm | Architecture::Custom) => {
                 return Err(ModelError::UnsupportedArchitecture(
                     config.model_type.clone(),
                 ));
             }
         };
-        let text = config.text()?;
         // Fail before uploading anything when the model cannot fit.
         crate::memory::estimate_memory(config, checkpoint, options)?
             .check(&backend.memory_limits(), backend.name())?;
@@ -428,14 +359,7 @@ impl<B: Backend> TextModel<B> {
             cache: options.weight_cache.as_deref(),
         };
 
-        // Vision-language checkpoints keep the language model under
-        // `model.language_model`.
-        let prefix = if loader.has("model.language_model.embed_tokens.weight") {
-            "model.language_model"
-        } else {
-            "model"
-        };
-        let embed_name = &format!("{prefix}.embed_tokens.weight");
+        let embed_name: &str = &layout.embed_tokens;
         let embed_shape = loader.shape(embed_name)?;
         let [vocab_size, hidden_size] = embed_shape[..] else {
             return Err(ModelError::Weights(format!(
@@ -446,17 +370,17 @@ impl<B: Backend> TextModel<B> {
         let attention_config = AttentionConfig {
             head_dim: text.head_dim(),
             norm_eps: text.norm_eps,
-            zero_tail_rope: family.zero_tail_rope,
-            gated_query: family.gated_query,
-            unit_offset_norms: family.unit_offset_norms,
+            zero_tail_rope: layout.zero_tail_rope,
+            gated_query: layout.gated_query,
+            unit_offset_norms: layout.unit_offset_norms,
         };
         let mut layers = Vec::with_capacity(text.num_hidden_layers);
         for (i, layer_type) in text.layer_types.iter().enumerate() {
-            let prefix = format!("{prefix}.layers.{i}");
+            let prefix = layout.layer(i);
             layers.push(
                 load_layer(
                     &loader,
-                    family,
+                    &layout,
                     &text,
                     &attention_config,
                     &prefix,
@@ -472,11 +396,12 @@ impl<B: Backend> TextModel<B> {
             ..loader
         };
         let embed_tokens = embedding_loader.weight(embed_name).await?;
-        let tied = text.tie_word_embeddings == Some(true) || !loader.has("lm_head.weight");
+        let lm_head_name = &format!("{}.weight", layout.lm_head);
+        let tied = text.tie_word_embeddings == Some(true) || !loader.has(lm_head_name);
         let lm_head = if tied {
             None
         } else {
-            let head = Linear::load(&embedding_loader, "lm_head").await?;
+            let head = Linear::load(&embedding_loader, &layout.lm_head).await?;
             if head.in_features() != hidden_size {
                 return Err(ModelError::Weights(format!(
                     "lm_head takes {} inputs, hidden size is {hidden_size}",
@@ -487,9 +412,9 @@ impl<B: Backend> TextModel<B> {
         };
         let final_norm = RmsNorm::load_with(
             &loader,
-            &format!("{prefix}.{}", family.final_norm),
+            &layout.final_norm,
             text.norm_eps,
-            family.unit_offset_norms,
+            layout.unit_offset_norms,
         )
         .await?;
         if let Some(transform) = &options.transform {
@@ -988,13 +913,13 @@ impl<B: Backend> TextModel<B> {
 
 async fn load_layer<S: WeightSource, B: Backend>(
     loader: &Loader<'_, S, B>,
-    family: &Family,
+    layout: &DecoderLayout,
     text: &TextConfig,
     attention_config: &AttentionConfig,
     prefix: &str,
     layer_type: &LayerType,
 ) -> Result<DecoderLayer<B>> {
-    let names = &family.attention;
+    let names = &layout.attention;
     let mixer = match layer_type {
         LayerType::FullAttention => Mixer::Attention(
             Attention::load(loader, prefix, names, attention_config, &text.rope, None).await?,
@@ -1011,12 +936,12 @@ async fn load_layer<S: WeightSource, B: Backend>(
             .await?,
         ),
         LayerType::Conv => {
-            Mixer::ShortConv(ShortConv::load(loader, &format!("{prefix}.conv")).await?)
+            Mixer::ShortConv(ShortConv::load(loader, &format!("{prefix}.{}", layout.conv)).await?)
         }
         LayerType::LinearAttention => Mixer::DeltaNet(
             DeltaNet::load(
                 loader,
-                &format!("{prefix}.linear_attn"),
+                &format!("{prefix}.{}", layout.linear_attention),
                 text.linear_key_head_dim,
                 text.norm_eps,
             )
@@ -1030,20 +955,21 @@ async fn load_layer<S: WeightSource, B: Backend>(
     };
     let norm = |name: &str| {
         let name = format!("{prefix}.{name}.weight");
-        async move { RmsNorm::load_with(loader, &name, text.norm_eps, family.unit_offset_norms).await }
+        async move { RmsNorm::load_with(loader, &name, text.norm_eps, layout.unit_offset_norms).await }
     };
-    let (post_mixer_norm, post_mlp_norm) = match family.post_norms {
+    let (post_mixer_norm, post_mlp_norm) = match &layout.post_norms {
         Some((mixer, mlp)) if loader.has(&format!("{prefix}.{mixer}.weight")) => {
             (Some(norm(mixer).await?), Some(norm(mlp).await?))
         }
         _ => (None, None),
     };
+    let mlp = [&layout.mlp[0], &layout.mlp[1], &layout.mlp[2]].map(|n| n.as_ref());
     Ok(DecoderLayer {
-        mixer_norm: norm(family.mixer_norm).await?,
+        mixer_norm: norm(&layout.mixer_norm).await?,
         mixer,
         post_mixer_norm,
-        mlp_norm: norm(family.mlp_norm).await?,
-        mlp: Mlp::load(loader, prefix, family.mlp).await?,
+        mlp_norm: norm(&layout.mlp_norm).await?,
+        mlp: Mlp::load(loader, prefix, mlp).await?,
         post_mlp_norm,
     })
 }

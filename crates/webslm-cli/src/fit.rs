@@ -11,8 +11,9 @@ use std::ops::Range;
 use serde::Serialize;
 use serde_json::json;
 use sift_core::platform::{MachineFacts, MemoryPressure};
-use webslm_core::hub::{RepoRef, format_bytes, format_count};
-use webslm_core::{LocalDirSource, WeightFormat, WeightSource};
+use webslm_core::gguf::GgufSource;
+use webslm_core::hub::{RepoRef, format_bytes, format_count, needed_files_for};
+use webslm_core::{WeightFormat, WeightSource};
 use webslm_hub::{Cache, HubClient, HubError};
 use webslm_models::fit::{self, AUTO_FORMATS};
 use webslm_models::{MemoryEstimate, supported_model_types};
@@ -21,7 +22,7 @@ pub use webslm_native::fit::*;
 
 use crate::CliResult;
 use crate::args::FitArgs;
-use crate::model::{is_local, open_gpu};
+use crate::model::{open_gpu, open_source, resolve_local, split_gguf_arg};
 
 /// Reads a Hub repository's files at one commit, with range requests for
 /// the safetensors headers.
@@ -98,7 +99,7 @@ struct FormatOnDevice {
 
 /// `webslm fit`.
 pub fn run(args: FitArgs) -> CliResult {
-    let (name, estimates) = estimate_repo(&args.repo, args.context)?;
+    let (name, estimates) = estimate_repo(&args.repo, args.file.as_deref(), args.context)?;
     let text = estimates.config.text()?;
     let supported = supported_model_types().contains(&estimates.config.model_type.as_str());
 
@@ -346,22 +347,36 @@ fn kv_json(e: &MemoryEstimate) -> serde_json::Value {
     })
 }
 
-/// Estimates `repo` (a local directory, a cached snapshot, or the Hub
-/// without downloading the weights) in [`FIT_FORMATS`].
-fn estimate_repo(repo: &str, context: Option<usize>) -> CliResult<(String, Estimates)> {
-    if is_local(repo) {
-        let estimates =
-            pollster::block_on(estimates(LocalDirSource::new(repo), &FIT_FORMATS, context))?;
+/// Estimates `repo` (a local directory or GGUF file, a cached snapshot, or
+/// the Hub without downloading the weights) in [`FIT_FORMATS`]. `file`
+/// names the GGUF file of the repository to estimate.
+fn estimate_repo(
+    repo: &str,
+    file: Option<&str>,
+    context: Option<usize>,
+) -> CliResult<(String, Estimates)> {
+    let path = std::path::Path::new(repo);
+    let local = match file {
+        Some(file) if path.is_dir() => Some(path.join(file)),
+        _ => resolve_local(path),
+    };
+    if let Some(local) = local {
+        let estimates = pollster::block_on(estimates(open_source(&local)?, &FIT_FORMATS, context))?;
         return Ok((repo.to_owned(), estimates));
     }
+    let (repo, named) = split_gguf_arg(repo);
+    let file = file.or(named);
     let reference: RepoRef = repo.parse()?;
     if let Some(snapshot) = Cache::from_env()?.snapshot(&reference) {
-        let estimates = pollster::block_on(estimates(
-            LocalDirSource::new(&snapshot.dir),
-            &FIT_FORMATS,
-            context,
-        ))?;
-        return Ok((reference.repo.clone(), estimates));
+        let dir = match file {
+            Some(file) => Some(snapshot.dir.join(file)).filter(|p| p.is_file()),
+            None => resolve_local(&snapshot.dir),
+        };
+        if let Some(dir) = dir {
+            let estimates =
+                pollster::block_on(estimates(open_source(&dir)?, &FIT_FORMATS, context))?;
+            return Ok((reference.repo.clone(), estimates));
+        }
     }
     let client = HubClient::from_env();
     let info = client.model_info(&reference.repo, reference.revision())?;
@@ -369,11 +384,33 @@ fn estimate_repo(repo: &str, context: Option<usize>) -> CliResult<(String, Estim
         .sha
         .clone()
         .ok_or_else(|| format!("the Hub did not resolve {reference} to a commit"))?;
+    let names: Vec<String> = info
+        .files
+        .iter()
+        .flatten()
+        .map(|f| f.name.clone())
+        .collect();
     let source = HubSource {
         client,
         repo: reference.repo.clone(),
         sha,
     };
-    let estimates = pollster::block_on(estimates(source, &FIT_FORMATS, context))?;
+    // A GGUF file (named, or the repository's only kind of weights) is
+    // read by ranges like safetensors headers.
+    let gguf = match needed_files_for(&names, file) {
+        Ok((_, webslm_core::hub::WeightFiles::Files(files)))
+            if files.len() == 1 && webslm_core::checkpoint::is_gguf_file(&files[0]) =>
+        {
+            Some(files[0].clone())
+        }
+        _ => None,
+    };
+    let estimates = match gguf {
+        Some(file) => {
+            let source = pollster::block_on(GgufSource::open(source, file))?;
+            pollster::block_on(estimates(source, &FIT_FORMATS, context))?
+        }
+        None => pollster::block_on(estimates(source, &FIT_FORMATS, context))?,
+    };
     Ok((reference.repo.clone(), estimates))
 }

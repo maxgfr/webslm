@@ -28,6 +28,7 @@ use std::process::ExitCode;
 pub mod args;
 pub mod bench;
 pub mod commands;
+pub mod export;
 pub mod fit;
 pub mod generate;
 pub mod model;

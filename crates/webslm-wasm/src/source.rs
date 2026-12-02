@@ -1,10 +1,14 @@
 //! A [`WeightSource`] backed by JavaScript functions.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use js_sys::{Array, ArrayBuffer, Function, Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
+use webslm_core::checkpoint::is_gguf_file;
+use webslm_core::gguf::GgufSource;
+use webslm_core::hub::pick_gguf;
 use webslm_core::{Error, Result, WeightSource};
 
 /// Checkpoint files served by JavaScript.
@@ -98,6 +102,51 @@ impl WeightSource for JsSource {
             reason: "list() must return an array of strings".to_owned(),
         })?;
         Ok(Some(array.iter().filter_map(|v| v.as_string()).collect()))
+    }
+}
+
+/// The checkpoint a model loads: the files JavaScript serves, or one GGUF
+/// file among them seen as a checkpoint (see [`GgufSource`]).
+#[derive(Clone)]
+pub enum ModelSource {
+    Js(JsSource),
+    Gguf(Rc<GgufSource<JsSource>>),
+}
+
+impl ModelSource {
+    /// `source` as is, or its GGUF file `gguf`. Without a name, a source
+    /// that lists GGUF files and no safetensors file runs its preferred
+    /// GGUF file.
+    pub async fn open(source: JsSource, gguf: Option<&str>) -> Result<Self> {
+        let file = match gguf {
+            Some(file) => Some(file.to_owned()),
+            None => match source.list().await? {
+                Some(names) if !names.iter().any(|n| n.ends_with(".safetensors")) => {
+                    pick_gguf(&names).filter(|f| is_gguf_file(f))
+                }
+                _ => None,
+            },
+        };
+        Ok(match file {
+            Some(file) => Self::Gguf(Rc::new(GgufSource::open(source, file).await?)),
+            None => Self::Js(source),
+        })
+    }
+}
+
+impl WeightSource for ModelSource {
+    async fn read(&self, file: &str, range: Option<Range<u64>>) -> Result<Vec<u8>> {
+        match self {
+            Self::Js(source) => source.read(file, range).await,
+            Self::Gguf(source) => source.read(file, range).await,
+        }
+    }
+
+    async fn list(&self) -> Result<Option<Vec<String>>> {
+        match self {
+            Self::Js(source) => source.list().await,
+            Self::Gguf(source) => source.list().await,
+        }
     }
 }
 

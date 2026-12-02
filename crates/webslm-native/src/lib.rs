@@ -1,7 +1,8 @@
 //! Running webslm natively: what the command-line tool (`webslm-cli`) and
 //! the Node addon (`webslm-node`) share.
 //!
-//! - [`load`]: loading a checkpoint directory on the device asked for
+//! - [`load`]: loading a checkpoint (a directory, or a GGUF file:
+//!   [`source`]) on the device asked for
 //!   (`auto | gpu | cpu`: Metal, Vulkan or DX12 through `wgpu`, or the
 //!   CPU backend), in the weight format asked for (`auto`: Q8_0 unless it
 //!   does not fit), with a LoRA adapter, the converted-weight cache of Hub
@@ -17,6 +18,7 @@
 
 pub mod fit;
 pub mod load;
+pub mod source;
 pub mod threads;
 
 pub use load::{

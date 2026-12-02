@@ -301,7 +301,28 @@ describe("snapshots of the command-line tool", () => {
       sha,
       files: [{ name: "config.json", size: 2, sha256: "ff", blob_id: null }],
     });
-    // An existing one (the command-line tool's, with blob ids) is kept.
+    // An existing one (the command-line tool's, with blob ids) keeps its
+    // entries and gains the files it lacks (another GGUF file of the commit).
+    const cli = {
+      repo: "org/m",
+      revision: "main",
+      sha,
+      files: [{ name: "config.json", size: 2, sha256: null, blob_id: "b1" }],
+      created_unix: 5,
+    };
+    await writeText(store, `org/m/${sha}/${CLI_MANIFEST_FILE}`, JSON.stringify(cli));
+    await writeCliManifest(store, manifest, "main");
+    expect(JSON.parse((await readText(store, `org/m/${sha}/${CLI_MANIFEST_FILE}`))!)).toEqual(cli);
+    await writeCliManifest(
+      store,
+      { ...manifest, files: { ...manifest.files, "m-Q4_K_M.gguf": { size: 3, complete: true } } },
+      "main",
+    );
+    expect(JSON.parse((await readText(store, `org/m/${sha}/${CLI_MANIFEST_FILE}`))!)).toEqual({
+      ...cli,
+      files: [...cli.files, { name: "m-Q4_K_M.gguf", size: 3, sha256: null, blob_id: null }],
+    });
+    // One it cannot read is left alone.
     await writeText(store, `org/m/${sha}/${CLI_MANIFEST_FILE}`, "kept");
     await writeCliManifest(store, manifest, "main");
     expect(await readText(store, `org/m/${sha}/${CLI_MANIFEST_FILE}`)).toBe("kept");

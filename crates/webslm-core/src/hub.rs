@@ -141,11 +141,11 @@ pub fn percent_encode(text: &str) -> String {
 }
 
 /// Path and query of a model search, sorted by downloads, with the fields
-/// [`ModelInfo`] reads (`config`, `safetensors`, `gated`...).
+/// [`ModelInfo`] reads (`config`, `safetensors`, `gguf`, `gated`...).
 pub fn search_path(query: &str, limit: usize) -> String {
     format!(
         "/api/models?search={}&sort=downloads&direction=-1&limit={limit}\
-         &expand[]=safetensors&expand[]=config&expand[]=gated\
+         &expand[]=safetensors&expand[]=gguf&expand[]=config&expand[]=gated\
          &expand[]=downloads&expand[]=pipeline_tag&expand[]=library_name&expand[]=tags",
         percent_encode(query)
     )
@@ -210,6 +210,18 @@ pub struct RepoFile {
     pub blob_id: Option<String>,
 }
 
+/// What the Hub API says about the GGUF files of a repository (its `gguf`
+/// field).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct GgufSummary {
+    /// `general.architecture`, e.g. `llama`.
+    pub architecture: Option<String>,
+    /// Parameter count.
+    pub parameters: Option<u64>,
+    /// Context length.
+    pub context_length: Option<u64>,
+}
+
 /// What the Hub API says about a model, from a search hit or the metadata
 /// of one revision.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
@@ -237,6 +249,8 @@ pub struct ModelInfo {
     pub library_name: Option<String>,
     /// Hub tags.
     pub tags: Vec<String>,
+    /// The repository's GGUF files, when it has some.
+    pub gguf: Option<GgufSummary>,
     /// Files of the revision, when listed.
     pub files: Option<Vec<RepoFile>>,
 }
@@ -280,12 +294,24 @@ impl ModelInfo {
                     .collect()
             })
             .unwrap_or_default();
+        let gguf = object
+            .get("gguf")
+            .and_then(Value::as_object)
+            .map(|g| GgufSummary {
+                architecture: g
+                    .get("architecture")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                parameters: g.get("total").and_then(Value::as_u64),
+                context_length: g.get("context_length").and_then(Value::as_u64),
+            });
         let parameters = safetensors
             .and_then(|s| s.get("total"))
             .and_then(Value::as_u64)
             .or_else(|| {
                 (!parameters_by_dtype.is_empty()).then(|| parameters_by_dtype.values().sum())
-            });
+            })
+            .or_else(|| gguf.as_ref().and_then(|g| g.parameters));
         let files = object
             .get("siblings")
             .and_then(Value::as_array)
@@ -331,6 +357,7 @@ impl ModelInfo {
                         .collect()
                 })
                 .unwrap_or_default(),
+            gguf,
             files,
         })
     }
@@ -371,6 +398,14 @@ impl ModelInfo {
         self.files
             .as_ref()
             .map(|files| files.iter().any(|f| f.name == name))
+    }
+
+    /// The `model_type` webslm runs the repository's GGUF files as: the
+    /// Hugging Face name of their architecture (`llama`, `qwen3`...), or the
+    /// architecture itself (for families registered by name).
+    pub fn gguf_model_type(&self) -> Option<&str> {
+        let architecture = self.gguf.as_ref()?.architecture.as_deref()?;
+        Some(crate::gguf::model::hf_model_type(architecture).unwrap_or(architecture))
     }
 }
 
@@ -435,6 +470,21 @@ pub fn check_compatibility(
     if embedding {
         out.problems.push(EMBEDDING_REASON.to_owned());
     }
+    // GGUF files of a supported architecture run whatever the rest of the
+    // repository holds.
+    let gguf_files = info.files.as_ref().map(|files| {
+        files
+            .iter()
+            .any(|f| crate::checkpoint::is_gguf_file(&f.name))
+    });
+    if let Some(model_type) = info.gguf_model_type()
+        && supported_model_types.contains(&model_type)
+        && gguf_files != Some(false)
+    {
+        out.notes.push(format!("GGUF ({model_type})"));
+        common_checks(info, embedding, max_params, &mut out);
+        return out;
+    }
     match info.model_type.as_deref() {
         None => out
             .problems
@@ -444,7 +494,8 @@ pub fn check_compatibility(
             .push(format!("model_type `{t}` is not supported yet")),
         Some(_) => {}
     }
-    let has_safetensors = info.parameters.is_some()
+    let has_safetensors = !info.parameters_by_dtype.is_empty()
+        || (info.gguf.is_none() && info.parameters.is_some())
         || info
             .files
             .as_ref()
@@ -454,13 +505,18 @@ pub fn check_compatibility(
     }
     // Pre-quantized checkpoints (MLX, GPTQ, AWQ, bitsandbytes, FP8) pack
     // their weights in integer or 8-bit float tensors webslm does not read.
-    // A few integer buffers (position ids) are fine.
+    // A few integer buffers (position ids) are fine, and so are the `I8`
+    // values of webslm's own `Q8_0` checkpoints (tagged `webslm`, see
+    // `crate::prequant`).
     let total: u64 = info.parameters_by_dtype.values().sum();
+    let webslm_q8 = info.tags.iter().any(|t| t == PREQUANT_TAG);
     let packed: Vec<&str> = info
         .parameters_by_dtype
         .iter()
         .filter(|(dtype, n)| {
-            !matches!(dtype.as_str(), "F32" | "F16" | "BF16" | "F64") && **n * 100 > total
+            !matches!(dtype.as_str(), "F32" | "F16" | "BF16" | "F64")
+                && !(webslm_q8 && dtype.as_str() == "I8")
+                && **n * 100 > total
         })
         .map(|(dtype, _)| dtype.as_str())
         .collect();
@@ -470,6 +526,27 @@ pub fn check_compatibility(
             packed.join(", ")
         ));
     }
+    if let Some(files) = &info.files {
+        for required in REQUIRED_FILES {
+            if !files.iter().any(|f| f.name == *required) {
+                out.problems.push(format!("no {required}"));
+            }
+        }
+    }
+    common_checks(info, embedding, max_params, &mut out);
+    out
+}
+
+/// Tag of the checkpoints `webslm export --quant q8` writes.
+pub const PREQUANT_TAG: &str = "webslm";
+
+/// The size limit, gating and task checks every repository gets.
+fn common_checks(
+    info: &ModelInfo,
+    embedding: bool,
+    max_params: Option<u64>,
+    out: &mut Compatibility,
+) {
     if let (Some(n), Some(max)) = (info.parameters, max_params)
         && n > max
     {
@@ -478,13 +555,6 @@ pub fn check_compatibility(
             format_count(n),
             format_count(max)
         ));
-    }
-    if let Some(files) = &info.files {
-        for required in REQUIRED_FILES {
-            if !files.iter().any(|f| f.name == *required) {
-                out.problems.push(format!("no {required}"));
-            }
-        }
     }
     if info.gated.is_gated() {
         out.notes
@@ -497,7 +567,6 @@ pub fn check_compatibility(
         out.notes
             .push(format!("pipeline `{tag}`: not trained for text generation"));
     }
-    out
 }
 
 /// Hub tasks of models that generate text.
@@ -654,7 +723,41 @@ pub enum WeightFiles {
 /// `adapter_model.safetensors`, no `config.json`) needs only those two
 /// files.
 pub fn needed_files(available: &[String]) -> Result<(Vec<String>, WeightFiles)> {
+    needed_files_for(available, None)
+}
+
+/// Like [`needed_files`], for a GGUF file: `gguf` names one, else a
+/// repository without safetensors weights runs its preferred GGUF file
+/// ([`pick_gguf`]). The weights are then that one file, and the metadata
+/// the tokenizer and template files the repository has (none is required:
+/// the GGUF metadata holds the configuration, vocabulary and template).
+pub fn needed_files_for(
+    available: &[String],
+    gguf: Option<&str>,
+) -> Result<(Vec<String>, WeightFiles)> {
     let has = |name: &str| available.iter().any(|f| f == name);
+    let has_safetensors = has(INDEX_FILE)
+        || available
+            .iter()
+            .any(|f| !f.contains('/') && f.ends_with(".safetensors"));
+    let gguf = match gguf {
+        Some(file) if !has(file) => {
+            return Err(Error::NotFound {
+                file: file.to_owned(),
+            });
+        }
+        Some(file) => Some(file.to_owned()),
+        None if !has_safetensors && !is_adapter_listing(available) => pick_gguf(available),
+        None => None,
+    };
+    if let Some(file) = gguf {
+        let metadata = METADATA_FILES
+            .iter()
+            .filter(|f| has(f))
+            .map(|f| (*f).to_owned())
+            .collect();
+        return Ok((metadata, WeightFiles::Files(vec![file])));
+    }
     if is_adapter_listing(available) {
         return Ok((
             vec![crate::lora::ADAPTER_CONFIG_FILE.to_owned()],
@@ -691,6 +794,34 @@ pub fn needed_files(available: &[String]) -> Result<(Vec<String>, WeightFiles)> 
         WeightFiles::Files(top_level)
     };
     Ok((metadata, weights))
+}
+
+/// The GGUF file webslm runs from a repository that holds several (one per
+/// quantization, usually), when none is named: `Q8_0`, else `Q4_K_M`,
+/// `Q4_0`, `Q4_K_S`, `F16`, `BF16`, else the first by name. Split files
+/// (`-00001-of-00002.gguf`) and multimodal projectors (`mmproj`) are left
+/// out.
+pub fn pick_gguf(available: &[String]) -> Option<String> {
+    let mut candidates: Vec<&String> = available
+        .iter()
+        .filter(|f| {
+            let lower = f.to_ascii_lowercase();
+            lower.ends_with(".gguf")
+                && !f.contains('/')
+                && !lower.contains("mmproj")
+                && !lower.contains("-of-0")
+        })
+        .collect();
+    candidates.sort();
+    for preferred in ["q8_0", "q4_k_m", "q4_0", "q4_k_s", "f16", "bf16"] {
+        if let Some(found) = candidates
+            .iter()
+            .find(|f| f.to_ascii_lowercase().contains(preferred))
+        {
+            return Some((*found).clone());
+        }
+    }
+    candidates.first().map(|f| (*f).clone())
 }
 
 /// Whether a repository file list is a PEFT LoRA adapter rather than a
@@ -835,6 +966,7 @@ mod tests {
         assert!(path.starts_with("/api/models?search=smol%20lm&sort=downloads"));
         assert!(path.contains("limit=50"));
         assert!(path.contains("expand[]=safetensors"));
+        assert!(path.contains("expand[]=gguf"));
         assert_eq!(
             model_info_path("Qwen/Qwen3-0.6B", "refs/pr/1"),
             "/api/models/Qwen/Qwen3-0.6B/revision/refs%2Fpr%2F1?blobs=true"
@@ -1040,6 +1172,92 @@ mod tests {
         );
         assert!(needed_files(&names(&["config.json", "tokenizer.json"])).is_err());
         assert!(needed_files(&names(&["config.json", "model.safetensors"])).is_err());
+    }
+
+    #[test]
+    fn selects_gguf_files() {
+        let gguf_repo = names(&[
+            "README.md",
+            "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+            "SmolLM2-135M-Instruct-Q8_0.gguf",
+            "SmolLM2-135M-Instruct-f16.gguf",
+            "mmproj-f16.gguf",
+        ]);
+        assert_eq!(
+            needed_files(&gguf_repo).unwrap(),
+            (
+                Vec::new(),
+                WeightFiles::Files(names(&["SmolLM2-135M-Instruct-Q8_0.gguf"]))
+            )
+        );
+        assert_eq!(
+            needed_files_for(&gguf_repo, Some("SmolLM2-135M-Instruct-f16.gguf"))
+                .unwrap()
+                .1,
+            WeightFiles::Files(names(&["SmolLM2-135M-Instruct-f16.gguf"]))
+        );
+        assert!(needed_files_for(&gguf_repo, Some("missing.gguf")).is_err());
+        // A repository with both: safetensors unless a GGUF file is named,
+        // with the tokenizer files it has.
+        let both = names(&[
+            "config.json",
+            "tokenizer.json",
+            "model.safetensors",
+            "m.q8_0.gguf",
+        ]);
+        assert_eq!(
+            needed_files(&both).unwrap().1,
+            WeightFiles::Files(names(&["model.safetensors"]))
+        );
+        assert_eq!(
+            needed_files_for(&both, Some("m.q8_0.gguf")).unwrap(),
+            (
+                names(&["config.json", "tokenizer.json"]),
+                WeightFiles::Files(names(&["m.q8_0.gguf"]))
+            )
+        );
+        assert_eq!(
+            pick_gguf(&names(&["b.gguf", "a.gguf"])).as_deref(),
+            Some("a.gguf")
+        );
+        assert_eq!(pick_gguf(&names(&["model-00001-of-00002.gguf"])), None);
+    }
+
+    #[test]
+    fn gguf_repositories_are_supported() {
+        let info = ModelInfo::from_json(&json!({
+            "id": "bartowski/SmolLM2-135M-Instruct-GGUF",
+            "gguf": {"total": 134_515_008u64, "architecture": "llama", "context_length": 8192},
+            "siblings": [{"rfilename": "SmolLM2-135M-Instruct-Q8_0.gguf"}, {"rfilename": "README.md"}]
+        }))
+        .unwrap();
+        assert_eq!(info.parameters, Some(134_515_008));
+        assert_eq!(info.gguf_model_type(), Some("llama"));
+        let verdict = check_compatibility(&info, SUPPORTED, None);
+        assert!(verdict.is_supported(), "{verdict:?}");
+        assert_eq!(verdict.notes, ["GGUF (llama)"]);
+        // Too large, or an architecture webslm does not run.
+        assert!(!check_compatibility(&info, SUPPORTED, Some(1000)).is_supported());
+        let mut gemma = info.clone();
+        gemma.gguf.as_mut().unwrap().architecture = Some("gemma3".to_owned());
+        assert!(!check_compatibility(&gemma, SUPPORTED, None).is_supported());
+        // Families registered by name (`poucet`) are passed in as is.
+        let mut custom = info;
+        custom.gguf.as_mut().unwrap().architecture = Some("poucet".to_owned());
+        assert!(check_compatibility(&custom, &["poucet"], None).is_supported());
+
+        // webslm's own Q8_0 checkpoints: I8 values are fine when tagged.
+        let q8 = ModelInfo::from_json(&json!({
+            "id": "someone/SmolLM2-135M-Instruct-q8",
+            "config": {"model_type": "llama"},
+            "tags": ["webslm", "q8_0"],
+            "safetensors": {"parameters": {"I8": 1_000_000u64, "F16": 31_250u64, "F32": 1000u64}}
+        }))
+        .unwrap();
+        assert!(check_compatibility(&q8, SUPPORTED, None).is_supported());
+        let mut untagged = q8;
+        untagged.tags.clear();
+        assert!(!check_compatibility(&untagged, SUPPORTED, None).is_supported());
     }
 
     #[test]

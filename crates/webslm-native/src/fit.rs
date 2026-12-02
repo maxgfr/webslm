@@ -19,7 +19,7 @@ use std::path::Path;
 use serde::Serialize;
 use sift_core::platform::{AccelMemory, MachineFacts};
 use webslm_core::hub::{format_bytes, format_count};
-use webslm_core::{Checkpoint, LocalDirSource, ModelConfig, WeightFormat, WeightSource};
+use webslm_core::{Checkpoint, ModelConfig, WeightFormat, WeightSource};
 use webslm_gpu::GpuBackend;
 use webslm_models::fit::{self, AUTO_FORMATS, AUTO_GPU_MIN_PARAMETERS, Candidate, FitLevel};
 use webslm_models::{LoadOptions, MemoryEstimate};
@@ -223,12 +223,7 @@ pub async fn estimates<S: WeightSource>(
 ) -> webslm_models::Result<Estimates> {
     let config = ModelConfig::from_slice(&source.read("config.json", None).await?)?;
     let checkpoint = Checkpoint::open(source).await?;
-    let parameters = checkpoint
-        .shards()
-        .iter()
-        .flat_map(|s| s.header.tensors.values())
-        .map(|t| t.shape.iter().product::<usize>() as u64)
-        .sum();
+    let parameters = checkpoint.num_parameters();
     let by_format = formats
         .iter()
         .map(|&format| {
@@ -347,8 +342,12 @@ pub fn load_plan(
         Quant::Auto => AUTO_FORMATS.to_vec(),
         Quant::Format(format) => vec![format],
     };
-    let estimates =
-        pollster::block_on(estimates(LocalDirSource::new(dir), &formats, context)).ok()?;
+    let estimates = pollster::block_on(estimates(
+        crate::source::open_source(dir).ok()?,
+        &formats,
+        context,
+    ))
+    .ok()?;
     let mut devices = Vec::new();
     if let Some(gpu) = gpu {
         devices.push(gpu_limits(gpu));
@@ -397,6 +396,7 @@ pub fn load_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use webslm_core::LocalDirSource;
 
     fn facts(ram: u64, available: Option<u64>) -> MachineFacts {
         let mut facts = MachineFacts::collect();

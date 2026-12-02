@@ -256,6 +256,32 @@ describe("prepareHubCheckpoint", () => {
     expect(seen.every((s) => s.auth === "Bearer hf_x")).toBe(true);
 
   });
+
+  it("downloads one GGUF file of a repository", async () => {
+    const files = {
+      "README.md": text("# gguf"),
+      "m-Q4_K_M.gguf": text("GGUF q4"),
+      "m-Q8_0.gguf": text("GGUF q8"),
+    };
+    const hub = fakeHub({ repo: REPO, sha: SHA, files });
+    const store = new MemoryStore();
+    // No safetensors: the preferred GGUF file, and no config.json needed.
+    const picked = await prepareHubCheckpoint(REPO, undefined, { store, fetch: hub.fetch, createHasher: nodeHasher });
+    expect([...picked.files]).toEqual(["m-Q8_0.gguf"]);
+    expect(hub.requests.some((r) => r.url.includes("Q4_K_M"))).toBe(false);
+    // A named file is downloaded even when another is cached.
+    const named = await prepareHubCheckpoint(REPO, SHA, {
+      store,
+      fetch: hub.fetch,
+      createHasher: nodeHasher,
+      file: "m-Q4_K_M.gguf",
+    });
+    expect([...named.files]).toEqual(["m-Q4_K_M.gguf"]);
+    expect(await named.read("m-Q4_K_M.gguf")).toEqual(files["m-Q4_K_M.gguf"]);
+    await expect(
+      prepareHubCheckpoint(REPO, SHA, { store, fetch: hub.fetch, file: "missing.gguf" }),
+    ).rejects.toMatchObject({ code: "UNSUPPORTED_MODEL" });
+  });
 });
 
 describe("sharing the command-line tool's cache", () => {
@@ -372,6 +398,40 @@ describe("sharing the command-line tool's cache", () => {
       expect(file.blob_id).toBeNull();
     }
     expect(readFileSync(join(root, REPO, "refs", "main"), "utf8").trim()).toBe(SHA);
+  });
+
+  it("shares GGUF files both ways", async () => {
+    const root = tempCache();
+    const gguf = { "m-Q8_0.gguf": text("GGUF q8"), "m-Q4_K_M.gguf": text("GGUF q4") };
+    // `webslm pull org/tiny` of a GGUF repository: its Q8_0 file only.
+    cliPull(root, { "m-Q8_0.gguf": gguf["m-Q8_0.gguf"] });
+    const store = await NodeFsStore.open(root);
+    for (const file of [undefined, "m-Q8_0.gguf"]) {
+      const loaded = await prepareHubCheckpoint(REPO, undefined, {
+        store,
+        fetch: failingFetch,
+        ...(file === undefined ? {} : { file }),
+      });
+      expect(loaded.fromCache).toBe(true);
+      expect([...loaded.files]).toEqual(["m-Q8_0.gguf"]);
+    }
+    // Another file of the commit is downloaded, and the command-line tool's
+    // manifest gains it, keeping its own entries.
+    const hub = fakeHub({ repo: REPO, sha: SHA, files: gguf });
+    const q4 = await prepareHubCheckpoint(REPO, undefined, {
+      store,
+      fetch: hub.fetch,
+      createHasher: nodeHasher,
+      file: "m-Q4_K_M.gguf",
+    });
+    expect([...q4.files]).toEqual(["m-Q4_K_M.gguf"]);
+    const cli = JSON.parse(readFileSync(join(root, REPO, SHA, CLI_MANIFEST_FILE), "utf8")) as {
+      files: { name: string; blob_id: string | null }[];
+    };
+    expect(cli.files.map((f) => [f.name, f.blob_id])).toEqual([
+      ["m-Q8_0.gguf", "0".repeat(40)],
+      ["m-Q4_K_M.gguf", null],
+    ]);
   });
 
   it("leaves browser stores alone", async () => {

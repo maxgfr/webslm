@@ -64,14 +64,23 @@ export type FetchFile = (
   range?: readonly [number, number],
 ) => Promise<ArrayBuffer | Uint8Array | null | undefined>;
 
-/** Where a checkpoint comes from. A plain string is a Hugging Face repository id. */
+/**
+ * Where a checkpoint comes from. A plain string is a Hugging Face repository id.
+ *
+ * `file` names a GGUF file of the source to load instead of safetensors
+ * weights (e.g. `"SmolLM2-135M-Instruct-Q8_0.gguf"`): its metadata gives
+ * the configuration, the tokenizer (unless a `tokenizer.json` sits next to
+ * it) and the chat template. A hub repository or a `files` source holding
+ * GGUF files and no safetensors loads its preferred GGUF file (Q8_0, else
+ * Q4_K_M, Q4_0...) without it; a `fetch` source needs it.
+ */
 export type ModelSource =
   /** A Hugging Face repository, downloaded once into the local cache. */
-  | { readonly hub: string; readonly revision?: string; readonly hubUrl?: string }
-  /** Files by name: `"config.json"`, `"tokenizer.json"`, `"model.safetensors"`... */
-  | { readonly files: Readonly<Record<string, FileData>> }
+  | { readonly hub: string; readonly revision?: string; readonly hubUrl?: string; readonly file?: string }
+  /** Files by name: `"config.json"`, `"tokenizer.json"`, `"model.safetensors"`, `"model.gguf"`... */
+  | { readonly files: Readonly<Record<string, FileData>>; readonly file?: string }
   /** A custom store. */
-  | { readonly fetch: FetchFile };
+  | { readonly fetch: FetchFile; readonly file?: string };
 
 /**
  * A PEFT LoRA adapter: a Hugging Face repository id (a string or

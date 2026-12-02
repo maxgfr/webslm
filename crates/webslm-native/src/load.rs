@@ -11,6 +11,8 @@ use std::rc::Rc;
 use webslm_core::checkpoint::Checkpoint;
 use webslm_core::hub::format_bytes;
 use webslm_core::{LocalDirSource, LoraAdapter, WeightCache, WeightFormat};
+
+use crate::source::{open_source, prequantized_format};
 use webslm_cpu::CpuBackend;
 use webslm_gpu::{GpuBackend, GpuOptions};
 use webslm_hub::{QuantizedOutcome, QuantizedWeights};
@@ -125,7 +127,8 @@ macro_rules! with_engine {
 /// What to load and where.
 #[derive(Debug, Clone)]
 pub struct LoadRequest {
-    /// Checkpoint directory.
+    /// Checkpoint directory, or the path of a GGUF file (whose directory
+    /// may hold its `tokenizer.json`).
     pub dir: PathBuf,
     /// Weight format, or `auto` (Q8_0 unless it does not fit in memory).
     pub format: Quant,
@@ -218,29 +221,21 @@ pub fn cpu_label() -> String {
     )
 }
 
-/// Total number of values in the checkpoint's tensors, from their headers.
+/// Total number of values in the checkpoint's tensors, from their headers
+/// (`dir` a checkpoint directory or a GGUF file).
 pub fn checkpoint_parameters(dir: &Path) -> Result<u64, ModelError> {
-    let checkpoint = pollster::block_on(Checkpoint::open(LocalDirSource::new(dir)))?;
-    Ok(checkpoint
-        .shards()
-        .iter()
-        .flat_map(|s| s.header.tensors.values())
-        .map(|t| t.shape.iter().product::<usize>() as u64)
-        .sum())
+    let checkpoint = pollster::block_on(Checkpoint::open(open_source(dir)?))?;
+    Ok(checkpoint.num_parameters())
 }
 
 /// The largest tensor of the checkpoint in bytes, as stored: what loading
 /// holds in memory next to the converted weights.
 fn largest_tensor_bytes(dir: &Path) -> u64 {
-    pollster::block_on(Checkpoint::open(LocalDirSource::new(dir)))
-        .map(|c| {
-            c.shards()
-                .iter()
-                .flat_map(|s| s.header.tensors.values())
-                .map(|t| t.data_offsets[1] - t.data_offsets[0])
-                .max()
-                .unwrap_or(0)
-        })
+    let Ok(source) = open_source(dir) else {
+        return 0;
+    };
+    pollster::block_on(Checkpoint::open(source))
+        .map(|c| c.tensors().map(|t| t.byte_len()).max().unwrap_or(0))
         .unwrap_or(0)
 }
 
@@ -287,6 +282,13 @@ pub fn load(request: &LoadRequest, report: &mut dyn FnMut(&str)) -> Result<Loade
         None => None,
     };
     let mut note = None;
+    // A pre-quantized checkpoint (a Q8_0 GGUF file, a `webslm export`)
+    // runs in its own format under `auto`: its blocks load as they are.
+    let prequantized = prequantized_format(&request.dir);
+    let requested = match (request.format, prequantized) {
+        (Quant::Auto, Some(format)) => Quant::Format(format),
+        (quant, _) => quant,
+    };
     let device = match request.device {
         Device::Cpu => Device::Cpu,
         _ if request.deterministic => {
@@ -308,12 +310,12 @@ pub fn load(request: &LoadRequest, report: &mut dyn FnMut(&str)) -> Result<Loade
     };
     let plan = load_plan(
         &request.dir,
-        request.format,
+        requested,
         request.context_length,
         device,
         gpu.as_ref(),
     );
-    let format = match (&plan, request.format) {
+    let format = match (&plan, requested) {
         (Some(plan), _) => plan.format,
         (None, Quant::Format(format)) => format,
         (None, Quant::Auto) => WeightFormat::Q8_0,
@@ -333,9 +335,12 @@ pub fn load(request: &LoadRequest, report: &mut dyn FnMut(&str)) -> Result<Loade
             format_bytes(plan.estimate.total() + transient)
         ));
     }
+    // Weights already in the load format are not converted: nothing to
+    // cache.
     let cache = request
         .quantized_dir
         .as_ref()
+        .filter(|_| prequantized != Some(format))
         .map(|root| root.for_format(format))
         .map(|(dir, key)| Rc::new(QuantizedWeights::open(&dir, &key)));
     let options = LoadOptions {
@@ -351,10 +356,10 @@ pub fn load(request: &LoadRequest, report: &mut dyn FnMut(&str)) -> Result<Loade
         weight_cache: cache.clone().map(|c| c as Rc<dyn WeightCache>),
         ..LoadOptions::default()
     };
-    let source = || LocalDirSource::new(&request.dir);
+    let source = || open_source(&request.dir).map_err(ModelError::from);
     let load_cpu = || -> Result<Engine, LoadError> {
         Ok(Engine::Cpu(pollster::block_on(LanguageModel::load(
-            source(),
+            source()?,
             CpuBackend,
             &options,
         ))?))
@@ -363,7 +368,7 @@ pub fn load(request: &LoadRequest, report: &mut dyn FnMut(&str)) -> Result<Loade
         None => (load_cpu()?, cpu_label()),
         Some(gpu) => {
             let label = gpu_label(&gpu);
-            match pollster::block_on(LanguageModel::load(source(), gpu, &options)) {
+            match pollster::block_on(LanguageModel::load(source()?, gpu, &options)) {
                 Ok(lm) => (Engine::Gpu(lm), label),
                 Err(e) if device == Device::Auto && is_gpu_failure(&e) => {
                     note = Some(format!("auto: the GPU could not hold the model ({e})"));

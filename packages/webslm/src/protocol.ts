@@ -18,10 +18,12 @@ export type WireSource =
       readonly revision?: string;
       readonly hubUrl?: string;
       readonly token?: string;
+      /** A GGUF file of the repository. */
+      readonly file?: string;
     }
-  | { readonly kind: "files"; readonly files: Readonly<Record<string, FileData>> }
+  | { readonly kind: "files"; readonly files: Readonly<Record<string, FileData>>; readonly file?: string }
   /** Reads are forwarded to the page with `read` messages. */
-  | { readonly kind: "fetch" };
+  | { readonly kind: "fetch"; readonly file?: string };
 
 export interface WireLoadOptions {
   readonly quant: string;

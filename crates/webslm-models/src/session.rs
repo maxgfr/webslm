@@ -127,7 +127,7 @@ impl<B: Backend> LanguageModel<B> {
 
         // Stop tokens: every eos id the checkpoint declares anywhere.
         let mut stop_tokens = generation_config.eos_token_ids.clone();
-        stop_tokens.extend(config.text()?.eos_token_ids);
+        stop_tokens.extend(crate::family::text_config(&config)?.eos_token_ids);
         if let Some(eos) = chat_template
             .as_ref()
             .and_then(|t| t.special_tokens().eos_token.clone())
