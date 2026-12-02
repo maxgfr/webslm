@@ -201,8 +201,10 @@ export interface LoadModelOptions {
    */
   readonly engine?: EngineHandle;
   /**
-   * Where the cache lives in Node (default `WEBSLM_CACHE_DIR` or
-   * `~/.cache/webslm`). Ignored in browsers, which use OPFS.
+   * Where the cache lives in Node (default `WEBSLM_CACHE_DIR`, else the
+   * command-line tool's cache directory: `~/Library/Caches/webslm` on macOS,
+   * `%LOCALAPPDATA%\webslm\cache` on Windows, `$XDG_CACHE_HOME/webslm` or
+   * `~/.cache/webslm` on Linux). Ignored in browsers, which use OPFS.
    */
   readonly cacheDir?: string;
   /**

@@ -1,7 +1,12 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import { MemoryStore } from "../src/cache/memory.js";
-import { filePath, readManifest } from "../src/cache/models.js";
+import { CLI_MANIFEST_FILE, filePath, readManifest } from "../src/cache/models.js";
+import { NodeFsStore } from "../src/cache/node-fs.js";
 import { CacheApiStore } from "../src/cache/cache-api.js";
 import { prepareHubCheckpoint } from "../src/download.js";
 import { WebslmError } from "../src/errors.js";
@@ -250,5 +255,129 @@ describe("prepareHubCheckpoint", () => {
     expect(seen.length).toBeGreaterThan(0);
     expect(seen.every((s) => s.auth === "Bearer hf_x")).toBe(true);
 
+  });
+});
+
+describe("sharing the command-line tool's cache", () => {
+  const dirs: string[] = [];
+  afterAll(() => {
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  });
+  const tempCache = () => {
+    const dir = mkdtempSync(join(tmpdir(), "webslm-shared-"));
+    dirs.push(dir);
+    return dir;
+  };
+  const failingFetch = (async () => {
+    throw new TypeError("offline");
+  }) as typeof fetch;
+  const checkpoint = () => {
+    const files = repoFiles();
+    delete files["README.md"];
+    return files;
+  };
+
+  /** What `webslm pull org/tiny` leaves in `root` (crates/webslm-hub/src/cache.rs). */
+  function cliPull(root: string, files: Record<string, Uint8Array>, refs: Record<string, string> = { main: SHA }) {
+    for (const [name, bytes] of Object.entries(files)) {
+      const path = join(root, REPO, SHA, name);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, bytes);
+    }
+    for (const [revision, sha] of Object.entries(refs)) {
+      const path = join(root, REPO, "refs", ...revision.split("/"));
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, sha);
+    }
+    const manifest = {
+      repo: REPO,
+      revision: "main",
+      sha: SHA,
+      files: Object.entries(files).map(([name, bytes]) => ({
+        name,
+        size: bytes.length,
+        sha256: sha256(bytes),
+        blob_id: "0".repeat(40),
+      })),
+      created_unix: 1_700_000_000,
+    };
+    writeFileSync(join(root, REPO, SHA, CLI_MANIFEST_FILE), JSON.stringify(manifest, null, 2));
+  }
+
+  it("loads a model pulled by the command-line tool without a request", async () => {
+    const root = tempCache();
+    const files = checkpoint();
+    cliPull(root, files, { main: SHA, "refs/pr/1": SHA });
+    const store = await NodeFsStore.open(root);
+
+    const loaded = await prepareHubCheckpoint(REPO, undefined, { store, fetch: failingFetch });
+    expect(loaded.fromCache).toBe(true);
+    expect([...loaded.files].sort()).toEqual(Object.keys(files).sort());
+    expect(loaded.info["model.safetensors"]?.sha256).toBe(sha256(files["model.safetensors"]!));
+    expect(await loaded.read("config.json")).toEqual(files["config.json"]);
+    // A branch with `/`, stored as directories by the command-line tool.
+    expect((await prepareHubCheckpoint(REPO, "refs/pr/1", { store, fetch: failingFetch })).sha).toBe(SHA);
+    // A sha needs no ref.
+    expect((await prepareHubCheckpoint(REPO, SHA, { store, fetch: failingFetch })).fromCache).toBe(true);
+  });
+
+  it("downloads only what a pulled snapshot lacks", async () => {
+    const root = tempCache();
+    const files = checkpoint();
+    // Pulled by sha: no `main` ref, so the revision is resolved online.
+    cliPull(root, files, {});
+    const hub = fakeHub({ repo: REPO, sha: SHA, files: repoFiles() });
+    const store = await NodeFsStore.open(root);
+    const loaded = await prepareHubCheckpoint(REPO, "main", { store, fetch: hub.fetch });
+    expect(loaded.fromCache).toBe(true);
+    expect(hub.requests.filter((r) => r.url.includes("/resolve/"))).toEqual([]);
+  });
+
+  it("ignores a pulled snapshot whose files do not match its manifest", async () => {
+    const root = tempCache();
+    const files = checkpoint();
+    cliPull(root, files);
+    rmSync(join(root, REPO, SHA, "tokenizer.json"));
+    const store = await NodeFsStore.open(root);
+    await expect(prepareHubCheckpoint(REPO, undefined, { store, fetch: failingFetch })).rejects.toThrow();
+    // Online, the files already there of the right size are kept.
+    const hub = fakeHub({ repo: REPO, sha: SHA, files: repoFiles() });
+    const loaded = await prepareHubCheckpoint(REPO, undefined, { store, fetch: hub.fetch });
+    expect(await loaded.read("tokenizer.json")).toEqual(files["tokenizer.json"]);
+    expect(hub.requests.filter((r) => r.url.includes("/resolve/")).map((r) => r.url.split("/").pop())).toEqual([
+      "tokenizer.json",
+    ]);
+  });
+
+  it("writes the command-line tool's manifest after a download", async () => {
+    const root = tempCache();
+    const hub = fakeHub({ repo: REPO, sha: SHA, files: repoFiles() });
+    const store = await NodeFsStore.open(root);
+    await prepareHubCheckpoint(REPO, undefined, { store, fetch: hub.fetch, createHasher: nodeHasher });
+
+    const cli = JSON.parse(readFileSync(join(root, REPO, SHA, CLI_MANIFEST_FILE), "utf8")) as {
+      repo: string;
+      revision: string;
+      sha: string;
+      files: { name: string; size: number; sha256: string | null; blob_id: null }[];
+      created_unix: number;
+    };
+    const files = checkpoint();
+    expect(cli).toMatchObject({ repo: REPO, revision: "main", sha: SHA });
+    expect(Number.isInteger(cli.created_unix)).toBe(true);
+    expect(cli.files.map((f) => f.name).sort()).toEqual(Object.keys(files).sort());
+    for (const file of cli.files) {
+      expect(file.size).toBe(files[file.name]!.length);
+      expect(file.sha256).toBe(sha256(files[file.name]!));
+      expect(file.blob_id).toBeNull();
+    }
+    expect(readFileSync(join(root, REPO, "refs", "main"), "utf8").trim()).toBe(SHA);
+  });
+
+  it("leaves browser stores alone", async () => {
+    const store = new MemoryStore();
+    const hub = fakeHub({ repo: REPO, sha: SHA, files: repoFiles() });
+    await prepareHubCheckpoint(REPO, undefined, { store, fetch: hub.fetch });
+    expect(await store.size(`${REPO}/${SHA}/${CLI_MANIFEST_FILE}`)).toBeUndefined();
   });
 });

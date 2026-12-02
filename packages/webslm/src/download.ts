@@ -7,13 +7,19 @@
  * read from the cache without any network request: a revision given as a
  * commit sha, or a branch already resolved once (the cached ref is reused;
  * delete the cached model to pick up new commits).
+ *
+ * In a directory store (Node) a snapshot the command-line tool pulled is used
+ * as is, and a completed download also writes the command-line tool's
+ * manifest, so `webslm pull` and the package share the files.
  */
 
 import {
   checkRepoId,
   filePath,
+  readCliManifest,
   readManifest,
   readRef,
+  writeCliManifest,
   writeManifest,
   writeRef,
   type CacheManifest,
@@ -78,8 +84,13 @@ export async function prepareHubCheckpoint(
   // Offline path: a known sha whose files are all complete.
   const knownSha = SHA_PATTERN.test(rev) ? rev : await readRef(store, repo, rev);
   if (knownSha !== undefined) {
-    const manifest = await readManifest(store, repo, knownSha);
-    if (manifest?.complete === true && (await filesPresent(store, manifest))) {
+    const ours = await readManifest(store, repo, knownSha);
+    const manifest =
+      ours?.complete === true && (await filesPresent(store, ours))
+        ? ours
+        : await readCliManifest(store, repo, knownSha);
+    if (manifest !== undefined) {
+      await shareWithCli(store, manifest, rev);
       emitCachedProgress(manifest, emit);
       return reader(store, manifest, true);
     }
@@ -93,7 +104,9 @@ export async function prepareHubCheckpoint(
 
   return withLock(`webslm:${repo}@${sha}`, async () => {
     const previous = await readManifest(store, repo, sha);
-    const done: Record<string, CachedFileInfo> = { ...previous?.files };
+    // Files the command-line tool pulled count as downloaded.
+    const pulled = await readCliManifest(store, repo, sha);
+    const done: Record<string, CachedFileInfo> = { ...previous?.files, ...pulled?.files };
     let downloaded = false;
 
     const download = async (file: string, progress: (loaded: number) => void) => {
@@ -175,6 +188,7 @@ export async function prepareHubCheckpoint(
     const manifest = manifestOf(repo, sha, manifestFiles, true);
     await writeManifest(store, manifest);
     if (rev !== sha) await writeRef(store, repo, rev, sha);
+    await shareWithCli(store, manifest, rev);
     return reader(store, manifest, !downloaded);
   });
 }
@@ -186,6 +200,19 @@ function manifestOf(
   complete: boolean,
 ): CacheManifest {
   return { version: 1, repo, sha, files, complete, updatedAt: new Date().toISOString() };
+}
+
+/**
+ * Writes the command-line tool's manifest of a complete snapshot in a
+ * directory store (where the tool may share the cache); best effort.
+ */
+async function shareWithCli(store: CacheStore, manifest: CacheManifest, revision: string): Promise<void> {
+  if (store.kind !== "fs") return;
+  try {
+    await writeCliManifest(store, manifest, revision);
+  } catch {
+    // A read-only cache: the command-line tool will pull the files itself.
+  }
 }
 
 async function filesPresent(store: CacheStore, manifest: CacheManifest): Promise<boolean> {

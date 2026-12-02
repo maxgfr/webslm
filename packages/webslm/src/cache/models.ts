@@ -2,10 +2,18 @@
  * Layout of cached checkpoints inside a {@link CacheStore}:
  *
  * ```text
- * {repo}/refs/{revision}        commit sha a revision resolved to
- * {repo}/{sha}/.webslm.json     manifest: files, sizes, hashes, completeness
- * {repo}/{sha}/{file}           checkpoint files
+ * {repo}/refs/{revision}               commit sha a revision resolved to
+ * {repo}/{sha}/.webslm.json            manifest: files, sizes, hashes, completeness
+ * {repo}/{sha}/.webslm-manifest.json   the command-line tool's manifest (complete snapshots)
+ * {repo}/{sha}/{file}                  checkpoint files
+ * {repo}/{sha}/quantized/{format}/weights.webslmq   converted weights
  * ```
+ *
+ * In Node this is the command-line tool's cache layout
+ * (crates/webslm-hub/src/cache.rs) in the same directory, so a model pulled
+ * by `webslm pull` loads without a download and the reverse: each side reads
+ * the other's manifest, and a completed download in a directory store writes
+ * the command-line tool's manifest too.
  */
 
 import { joinPath, readText, writeText, type CacheStore } from "./store.js";
@@ -53,6 +61,25 @@ export interface CachedModel {
 
 export const MANIFEST_FILE = ".webslm.json";
 
+/** The command-line tool's manifest of a complete snapshot (`MANIFEST_FILE` in crates/webslm-hub/src/cache.rs). */
+export const CLI_MANIFEST_FILE = ".webslm-manifest.json";
+
+/** The command-line tool's manifest (`Manifest` in crates/webslm-hub/src/cache.rs). */
+interface CliManifest {
+  readonly repo: string;
+  /** The revision that was asked for. */
+  readonly revision: string;
+  readonly sha: string;
+  readonly files: readonly {
+    readonly name: string;
+    readonly size: number | null;
+    readonly sha256: string | null;
+    readonly blob_id: string | null;
+  }[];
+  /** Seconds since the Unix epoch. */
+  readonly created_unix: number;
+}
+
 /** Checks a repository id and returns it normalized. */
 export function checkRepoId(repo: string): string {
   const trimmed = repo.trim().replace(/^\/+|\/+$/g, "");
@@ -64,6 +91,11 @@ export function checkRepoId(repo: string): string {
 
 export function refPath(repo: string, revision: string): string {
   return joinPath(repo, "refs", encodeURIComponent(revision));
+}
+
+/** Where the command-line tool keeps a ref: one directory per `/` of the revision. */
+function cliRefPath(repo: string, revision: string): string {
+  return joinPath(repo, "refs", ...revision.split("/").map(encodeURIComponent));
 }
 
 export function revisionDir(repo: string, sha: string): string {
@@ -91,12 +123,19 @@ export function manifestPath(repo: string, sha: string): string {
   return joinPath(repo, sha, MANIFEST_FILE);
 }
 
+export function cliManifestPath(repo: string, sha: string): string {
+  return joinPath(repo, sha, CLI_MANIFEST_FILE);
+}
+
 export async function readRef(
   store: CacheStore,
   repo: string,
   revision: string,
 ): Promise<string | undefined> {
-  const sha = (await readText(store, refPath(repo, revision)))?.trim();
+  let text = await readText(store, refPath(repo, revision));
+  // A branch with `/` pulled by the command-line tool.
+  if (text === undefined && revision.includes("/")) text = await readText(store, cliRefPath(repo, revision));
+  const sha = text?.trim();
   return sha === undefined || sha === "" ? undefined : sha;
 }
 
@@ -132,20 +171,89 @@ export async function writeManifest(store: CacheStore, manifest: CacheManifest):
   );
 }
 
+/**
+ * The snapshot `repo@sha` the command-line tool pulled, as a complete
+ * {@link CacheManifest}: `undefined` without its manifest or when a file of
+ * it is missing or has another size.
+ */
+export async function readCliManifest(
+  store: CacheStore,
+  repo: string,
+  sha: string,
+): Promise<CacheManifest | undefined> {
+  const text = await readText(store, cliManifestPath(repo, sha));
+  if (text === undefined) return undefined;
+  let parsed: CliManifest;
+  try {
+    parsed = JSON.parse(text) as CliManifest;
+  } catch {
+    return undefined;
+  }
+  if (parsed?.sha !== sha || !Array.isArray(parsed.files)) return undefined;
+  const files: Record<string, CachedFileInfo> = {};
+  for (const file of parsed.files) {
+    if (typeof file?.name !== "string") return undefined;
+    let size: number | undefined;
+    try {
+      size = await store.size(filePath(repo, sha, file.name));
+    } catch {
+      return undefined; // a name the store refuses
+    }
+    if (size === undefined || (typeof file.size === "number" && file.size !== size)) return undefined;
+    files[file.name] =
+      typeof file.sha256 === "string" ? { size, sha256: file.sha256, complete: true } : { size, complete: true };
+  }
+  const created = typeof parsed.created_unix === "number" ? parsed.created_unix * 1000 : 0;
+  return { version: 1, repo, sha, files, complete: true, updatedAt: new Date(created).toISOString() };
+}
+
+/**
+ * Writes the command-line tool's manifest of a complete snapshot, unless it
+ * has one, so that `webslm` (the command-line tool) uses the files without
+ * pulling them again.
+ */
+export async function writeCliManifest(
+  store: CacheStore,
+  manifest: CacheManifest,
+  revision: string,
+): Promise<void> {
+  const path = cliManifestPath(manifest.repo, manifest.sha);
+  if (!manifest.complete || (await store.size(path)) !== undefined) return;
+  const cli: CliManifest = {
+    repo: manifest.repo,
+    revision,
+    sha: manifest.sha,
+    files: Object.entries(manifest.files).map(([name, info]) => ({
+      name,
+      size: info.size,
+      sha256: info.sha256 ?? null,
+      blob_id: null,
+    })),
+    created_unix: Math.floor(Date.now() / 1000),
+  };
+  await writeText(store, path, JSON.stringify(cli, null, 2));
+}
+
 /** Every cached repository of `store`. */
 export async function listCachedModelsIn(store: CacheStore): Promise<CachedModel[]> {
   const entries = await store.list("");
-  const manifests = entries.filter((e) => e.path.endsWith(`/${MANIFEST_FILE}`));
+  const isManifest = (path: string) =>
+    path.endsWith(`/${MANIFEST_FILE}`) || path.endsWith(`/${CLI_MANIFEST_FILE}`);
+  // Revisions with either manifest (ours, or the command-line tool's), once each.
+  const revisionDirs = new Set(
+    entries.filter((e) => isManifest(e.path)).map((e) => e.path.slice(0, e.path.lastIndexOf("/"))),
+  );
   const byRepo = new Map<string, CachedRevision[]>();
-  for (const entry of manifests) {
-    const parts = entry.path.split("/");
-    const sha = parts[parts.length - 2];
-    const repo = parts.slice(0, -2).join("/");
+  for (const revision of [...revisionDirs].sort()) {
+    const parts = revision.split("/");
+    const sha = parts[parts.length - 1];
+    const repo = parts.slice(0, -1).join("/");
     if (sha === undefined || repo === "") continue;
     const manifest = await readManifest(store, repo, sha);
+    const complete = manifest?.complete === true || (await readCliManifest(store, repo, sha)) !== undefined;
     const dir = `${revisionDir(repo, sha)}/`;
     const files = entries
-      .filter((e) => e.path.startsWith(dir) && !e.path.endsWith(`/${MANIFEST_FILE}`))
+      .filter((e) => e.path.startsWith(dir) && !isManifest(e.path))
       .map((e) => ({ name: e.path.slice(dir.length), sizeBytes: e.size }));
     const refs: string[] = [];
     const refDir = `${repo}/refs/`;
@@ -159,7 +267,7 @@ export async function listCachedModelsIn(store: CacheStore): Promise<CachedModel
       refs,
       files,
       sizeBytes: files.reduce((n, f) => n + f.sizeBytes, 0),
-      complete: manifest?.complete === true,
+      complete,
     });
     byRepo.set(repo, revisions);
   }

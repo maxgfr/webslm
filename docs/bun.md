@@ -20,6 +20,6 @@ console.log(await ask("Name one planet of the solar system."));
 bun index.ts
 ```
 
-Bun loads the native engine through its Node-API support (webslm downloads it on first use, checks it and caches it: `CPU (native, ...)` or `GPU (native, ...)` in `info().backend`), else the WebAssembly engine runs in a worker with its thread pool (up to 8 threads, `CPU (wasm, relaxed SIMD, 8 threads)`). The cache and environment variables are those of Node: `WEBSLM_CACHE_DIR` (default `~/.cache/webslm`), `WEBSLM_OFFLINE`, `HF_ENDPOINT`; gated models take a `token` option.
+Bun loads the native engine through its Node-API support (webslm downloads it on first use, checks it and caches it: `CPU (native, ...)` or `GPU (native, ...)` in `info().backend`), else the WebAssembly engine runs in a worker with its thread pool (up to 8 threads, `CPU (wasm, relaxed SIMD, 8 threads)`). The cache and environment variables are those of Node: `WEBSLM_CACHE_DIR` (default: the command-line tool's cache, `~/Library/Caches/webslm` on macOS, `~/.cache/webslm` on Linux), `WEBSLM_OFFLINE`, `HF_ENDPOINT`; gated models take a `token` option.
 
 For an HTTP server, the [Hono example](node-servers.md#hono) runs on Bun with `export default app` in place of `serve(...)`.
