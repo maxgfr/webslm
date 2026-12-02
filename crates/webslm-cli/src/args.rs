@@ -37,6 +37,10 @@ pub enum Command {
     Info(InfoArgs),
     /// Answer one prompt, streaming the text to stdout.
     Run(RunArgs),
+    /// Generate an image from a prompt with a text-to-image model (a
+    /// diffusers pipeline such as IDKiro/sdxs-512-dreamshaper) and write it
+    /// as PNG.
+    Image(ImageArgs),
     /// Chat interactively (/reset clears the history, /exit quits).
     Chat(ChatArgs),
     /// Serve models over an OpenAI-compatible HTTP API.
@@ -484,6 +488,59 @@ pub struct FitArgs {
     pub kv: KvArgs,
 }
 
+/// `webslm image`.
+#[derive(Debug, Args)]
+pub struct ImageArgs {
+    /// Repository (`org/name[@revision]`) or local directory of a
+    /// diffusers text-to-image pipeline (`model_index.json`).
+    pub repo: String,
+    /// What the image shows.
+    pub prompt: String,
+    /// Output PNG file.
+    #[arg(short, long, value_name = "FILE.png", default_value = "image.png")]
+    pub output: std::path::PathBuf,
+    /// Denoising steps (one-step models such as SDXS use 1).
+    #[arg(long, default_value_t = 1)]
+    pub steps: usize,
+    /// Seed of the initial noise (default: random, printed).
+    #[arg(long)]
+    pub seed: Option<u64>,
+    /// Image size, `WIDTHxHEIGHT` or one number for a square.
+    #[arg(long, default_value = "512", value_parser = parse_size)]
+    pub size: (usize, usize),
+    /// Classifier-free guidance scale (0 or 1: none, for distilled models).
+    #[arg(long, default_value_t = 0.0)]
+    pub guidance: f32,
+    /// What the image should not show (with --guidance above 1).
+    #[arg(long, default_value = "")]
+    pub negative_prompt: String,
+    /// A standalone autoencoder replacing the pipeline's decoder, e.g.
+    /// madebyollin/taesd (repository or local directory).
+    #[arg(long, value_name = "REPO")]
+    pub decoder: Option<String>,
+    /// Where the model runs: auto (the GPU when there is one), gpu or cpu.
+    #[arg(long, value_enum, default_value_t = Device::Auto, env = "WEBSLM_DEVICE")]
+    pub device: Device,
+    /// Storage format of the weights.
+    #[arg(long, default_value = "f16", value_parser = parse_format)]
+    pub quant: WeightFormat,
+}
+
+/// `WIDTHxHEIGHT`, or `N` for `NxN`.
+fn parse_size(s: &str) -> Result<(usize, usize), String> {
+    let number = |v: &str| {
+        v.trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("`{s}` is not a size (e.g. 512 or 768x512)"))
+    };
+    match s.split_once(['x', 'X', '*']) {
+        Some((w, h)) => Ok((number(w)?, number(h)?)),
+        None => number(s).map(|n| (n, n)),
+    }
+}
+
 /// `webslm export`.
 #[derive(Debug, Args)]
 pub struct ExportArgs {
@@ -589,6 +646,36 @@ mod tests {
     #[test]
     fn definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_image() {
+        let cli = Cli::try_parse_from(argv(&[
+            "webslm",
+            "image",
+            "IDKiro/sdxs-512-dreamshaper",
+            "a fox",
+            "-o",
+            "fox.png",
+            "--seed",
+            "42",
+            "--size",
+            "768x512",
+            "--device",
+            "cpu",
+        ]))
+        .unwrap();
+        let Command::Image(args) = cli.command else {
+            panic!("not image");
+        };
+        assert_eq!(args.size, (768, 512));
+        assert_eq!(args.seed, Some(42));
+        assert_eq!(args.steps, 1);
+        assert_eq!(args.quant, WeightFormat::F16);
+        assert_eq!(args.output, std::path::PathBuf::from("fox.png"));
+        assert_eq!(parse_size("256"), Ok((256, 256)));
+        assert!(parse_size("0x5").is_err());
+        assert!(parse_size("big").is_err());
     }
 
     #[test]

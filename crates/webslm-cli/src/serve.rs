@@ -2,11 +2,12 @@
 //!
 //! Routes: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` and
 //! `POST /v1/completions` (both with `stream: true` server-sent events) for
-//! language models, and `POST /v1/embeddings` for encoders (BERT,
-//! ModernBERT, model2vec: `input` a string, a list of strings, or token
-//! ids; `encoding_format` `float` or `base64`). Each route answers 400 for
-//! a model of the other kind; `/v1/models` lists both, encoders with
-//! `"embedding": true` and their `dimensions`.
+//! language models, `POST /v1/embeddings` for encoders (BERT, ModernBERT,
+//! model2vec: `input` a string, a list of strings, or token ids;
+//! `encoding_format` `float` or `base64`), and `POST /v1/images/generations`
+//! for text-to-image models (diffusers pipelines, see [`images`]). Each
+//! route answers 400 for a model of another kind; `/v1/models` lists them
+//! all, encoders with `"embedding": true` and their `dimensions`.
 //!
 //! # Concurrency
 //!
@@ -64,6 +65,8 @@ use crate::model::{
     locate, locate_adapter,
 };
 use crate::{CliError, CliResult};
+
+mod images;
 
 /// Server settings.
 #[derive(Debug, Clone)]
@@ -1241,6 +1244,8 @@ impl Common {
 
 struct AppState {
     models: Vec<ModelHandle>,
+    /// Text-to-image models.
+    images: Vec<images::ImageHandle>,
     api_key: Option<String>,
     allow_media_urls: bool,
 }
@@ -1265,6 +1270,10 @@ impl AppState {
         let Some(name) = requested.filter(|n| !n.is_empty()) else {
             return match self.models.as_slice() {
                 [only] => Ok(only),
+                [] => Err(ApiError::bad_request(
+                    "this server has no text model (its models generate images: POST /v1/images/generations)",
+                    Some("model"),
+                )),
                 _ => Err(ApiError::bad_request(
                     "`model` is required when several models are served",
                     Some("model"),
@@ -1277,7 +1286,16 @@ impl AppState {
             .find(|m| m.id == name)
             .or_else(|| self.models.iter().find(|m| m.id.eq_ignore_ascii_case(name)))
             .or_else(|| self.models.iter().find(|m| short(&m.id) == short(name)))
-            .ok_or_else(|| ApiError::model_not_found(name, &self.ids()))
+            .ok_or_else(|| {
+                if self.images.iter().any(|m| m.id.eq_ignore_ascii_case(name)) {
+                    ApiError::bad_request(
+                        format!("`{name}` is a text-to-image model: POST /v1/images/generations"),
+                        Some("model"),
+                    )
+                } else {
+                    ApiError::model_not_found(name, &self.ids())
+                }
+            })
     }
 }
 
@@ -1370,7 +1388,7 @@ async fn health() -> Json<Value> {
 }
 
 async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let data: Vec<Value> = state
+    let mut data: Vec<Value> = state
         .models
         .iter()
         .map(|m| {
@@ -1393,6 +1411,7 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
             entry
         })
         .collect();
+    data.extend(images::list_entries(&state.images));
     Json(json!({"object": "list", "data": data}))
 }
 
@@ -1883,7 +1902,7 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
 async fn not_found() -> ApiError {
     ApiError {
         status: StatusCode::NOT_FOUND,
-        message: "Unknown route; this server implements /v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings and /health".to_owned(),
+        message: "Unknown route; this server implements /v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/images/generations and /health".to_owned(),
         kind: "invalid_request_error",
         param: None,
         code: Some("unknown_url"),
@@ -1897,6 +1916,7 @@ fn router(state: Arc<AppState>, cors: bool) -> Router {
         .route("/chat/completions", post(chat_completions))
         .route("/completions", post(completions))
         .route("/embeddings", post(embeddings))
+        .route("/images/generations", post(images::generations))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_api_key,
@@ -1921,8 +1941,18 @@ pub async fn start(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> CliResult<RunningServer> {
     let mut served = Vec::with_capacity(models.len());
+    let mut image_models = Vec::new();
     for spec in models {
         let opts = options.clone();
+        if webslm_native::image::is_image_pipeline(&spec.dir) {
+            let handle = tokio::task::spawn_blocking(move || {
+                images::spawn_image_model(spec, &opts).map_err(|e| e.to_string())
+            })
+            .await?
+            .map_err(CliError::from)?;
+            image_models.push(handle);
+            continue;
+        }
         let handle = tokio::task::spawn_blocking(move || {
             spawn_model(spec, &opts).map_err(|e| e.to_string())
         })
@@ -1933,9 +1963,15 @@ pub async fn start(
     let devices = served
         .iter()
         .map(|m| (m.id.clone(), m.device.clone()))
+        .chain(
+            image_models
+                .iter()
+                .map(|m| (m.id.clone(), m.device.clone())),
+        )
         .collect();
     let state = Arc::new(AppState {
         models: served,
+        images: image_models,
         api_key: options.api_key.clone().filter(|k| !k.is_empty()),
         allow_media_urls: options.allow_media_urls,
     });

@@ -5,6 +5,7 @@
 //! webslm pull <repo>[@revision]    download a model into the cache
 //! webslm ls | rm <repo> | info <repo>
 //! webslm run <repo> "prompt"       one answer, streamed to stdout
+//! webslm image <repo> "prompt"     text-to-image, written as PNG
 //! webslm chat <repo>               interactive conversation
 //! webslm serve <repo>...           OpenAI-compatible HTTP server
 //! webslm bench <repo>              prefill and decode speed, as JSON
@@ -33,6 +34,7 @@ pub mod embed;
 pub mod export;
 pub mod fit;
 pub mod generate;
+pub mod image;
 pub mod media;
 pub mod model;
 pub mod serve;
