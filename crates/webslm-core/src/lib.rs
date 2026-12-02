@@ -17,6 +17,8 @@
 //! - [`quant`]: weight formats and load-time quantization;
 //! - [`transform`]: hooks that edit weights in f32 before quantization;
 //! - [`lora`]: PEFT LoRA adapters and their merge into the weights;
+//! - [`audio`]: mono PCM, WAV decoding, resampling and Whisper's log-mel
+//!   features;
 //! - [`vision`]: decoded images and video frames, Pillow-compatible
 //!   resizing and processor settings for vision-language models;
 //! - [`diffusion`]: text-to-image pipelines in the diffusers layout
@@ -24,6 +26,7 @@
 //!
 //! It compiles for native targets and for `wasm32-unknown-unknown` alike.
 
+pub mod audio;
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
@@ -45,6 +48,7 @@ pub mod transform;
 pub mod vision;
 pub mod weight_file;
 
+pub use audio::{Audio, MelConfig, MelExtractor, MelFeatures};
 pub use chat::{ChatMessage, ChatTemplate, ContentPart, RenderOptions};
 pub use checkpoint::Checkpoint;
 pub use config::{GenerationConfig, LayerType, ModelConfig, RopeConfig, RopeScaling, TextConfig};
