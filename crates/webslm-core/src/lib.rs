@@ -18,13 +18,16 @@
 //! - [`transform`]: hooks that edit weights in f32 before quantization;
 //! - [`lora`]: PEFT LoRA adapters and their merge into the weights;
 //! - [`vision`]: decoded images and video frames, Pillow-compatible
-//!   resizing and processor settings for vision-language models.
+//!   resizing and processor settings for vision-language models;
+//! - [`diffusion`]: text-to-image pipelines in the diffusers layout
+//!   (schedulers, seeded noise, timestep embeddings, CLIP tokenizer).
 //!
 //! It compiles for native targets and for `wasm32-unknown-unknown` alike.
 
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
+pub mod diffusion;
 pub mod error;
 pub mod ggml;
 pub mod gguf;
