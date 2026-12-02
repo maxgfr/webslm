@@ -261,7 +261,7 @@ providerMetadata.webslm.images; // [{ seed, width, height, timeMs }, ...]
 Whisper checkpoints are transcription models, behind `transcribe`:
 
 ```ts
-import { experimental_transcribe as transcribe } from "ai";
+import { transcribe } from "ai";
 
 const { text, language, segments, durationInSeconds } = await transcribe({
   model: webslm.transcriptionModel("openai/whisper-tiny"),

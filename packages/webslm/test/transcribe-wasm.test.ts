@@ -144,7 +144,7 @@ describe.skipIf(flavour === undefined || checkpoint === undefined)("whisper in w
     "answers the AI SDK transcribe",
     async () => {
       const { createWebslm } = await import("../src/ai-sdk/index.js");
-      const { experimental_transcribe: transcribe } = await import("ai");
+      const { transcribe } = await import("ai");
       const provider = createWebslm({
         engine: {
           loadModel: async (_id, options) => {

@@ -61,7 +61,7 @@ function fromBase64(data: string): Uint8Array {
  *
  * ```ts
  * import { webslm } from "webslm/ai-sdk";
- * import { experimental_transcribe as transcribe } from "ai";
+ * import { transcribe } from "ai";
  *
  * const { text, language, segments } = await transcribe({
  *   model: webslm.transcriptionModel("openai/whisper-tiny"),

@@ -41,7 +41,7 @@
  * Whisper checkpoints are transcription models, behind `transcribe`:
  *
  * ```ts
- * import { experimental_transcribe as transcribe } from "ai";
+ * import { transcribe } from "ai";
  *
  * const { text } = await transcribe({
  *   model: webslm.transcriptionModel("openai/whisper-tiny"),
