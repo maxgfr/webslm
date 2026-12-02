@@ -1,5 +1,6 @@
 /** Public types of the webslm API. */
 
+import type { KvCacheType } from "./memory.js";
 import type { EngineHandle } from "./models.js";
 import type { WasmFlavour } from "./wasm-flavour.js";
 
@@ -183,6 +184,27 @@ export interface LoadModelOptions {
   readonly token?: string;
   /** Largest number of positions a session holds. Defaults to min(4096, model maximum). */
   readonly contextLength?: number;
+  /**
+   * How full-attention layers store keys and values (default `"f32"`).
+   * `"int8"` quantizes them in the KIVI layout (keys per channel, values
+   * per token, the most recent {@link LoadModelOptions.kvResidual} positions
+   * kept in f32): about 3 times less memory at 4096 positions, on the CPU
+   * and WebGPU, at a small cost in accuracy. Sliding-window and recurrent
+   * layers keep their own small states.
+   */
+  readonly kvCache?: KvCacheType;
+  /** Int8 KV cache: the most recent positions kept in f32 (default 128, rounded up to a multiple of 32). */
+  readonly kvResidual?: number;
+  /**
+   * Opt-in KV eviction: most positions a full-attention layer keeps (at
+   * least 16). Past it, the cache drops positions instead of growing: it
+   * keeps the first 4 (attention sinks), the most recent quarter of the
+   * budget, and the keys least similar to their head's mean key (KeyDiff),
+   * so generation goes on past the budget in bounded memory. Off by
+   * default; deterministic. Answers that need a detail from the middle of a
+   * long prompt may lose it.
+   */
+  readonly kvBudget?: number;
   /**
    * A PEFT LoRA adapter applied at load, in {@link LoadModelOptions.adapterMode}.
    * It can be swapped or removed later with {@link Model.applyAdapter} and
@@ -575,6 +597,32 @@ export interface WeightCacheInfo {
   readonly bytes: number;
 }
 
+/** Memory of a loaded model ({@link ModelInfo.memory}), in bytes. */
+export interface ModelMemory {
+  /** Weights in their stored formats. */
+  readonly weights: number;
+  /** KV caches and recurrent states of one session at {@link ModelMemory.contextLength} positions. */
+  readonly kvCache: number;
+  /** What one more position adds to the KV cache (0 once {@link LoadModelOptions.kvBudget} caps it). */
+  readonly kvPerToken: number;
+  /** How full-attention layers store keys and values ({@link LoadModelOptions.kvCache}). */
+  readonly kvCacheType: KvCacheType;
+  /** Positions an int8 KV cache keeps in f32. */
+  readonly kvResidual?: number;
+  /** The KV eviction budget ({@link LoadModelOptions.kvBudget}), when on. */
+  readonly kvBudget?: number;
+  /** Activations of a prefill batch. */
+  readonly scratch: number;
+  /** Weights, KV cache and scratch together. */
+  readonly total: number;
+  /** Positions {@link ModelMemory.kvCache} is sized for. */
+  readonly contextLength: number;
+  /** Bytes the device holds with good performance, when known. */
+  readonly deviceBudget?: number;
+  /** Largest single buffer the device allocates, when limited (KV caches are paged below it). */
+  readonly maxBuffer?: number;
+}
+
 /** Description of a loaded model. */
 export interface ModelInfo {
   /** Hub repository id, when loaded from the hub. */
@@ -630,6 +678,8 @@ export interface ModelInfo {
   readonly fromCache: boolean;
   /** What the load did with the converted-weight cache ({@link LoadModelOptions.weightCache}). */
   readonly weightCache: WeightCacheInfo;
+  /** Memory of the model, estimated at load: weights, KV cache and scratch, against the device's limits. */
+  readonly memory: ModelMemory;
   /** Milliseconds spent downloading and loading. */
   readonly loadTimeMs: number;
 }

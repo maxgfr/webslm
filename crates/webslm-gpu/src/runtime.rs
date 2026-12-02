@@ -798,6 +798,23 @@ impl Runtime {
 
     /// Records a copy of the first `bytes` bytes (a multiple of 4) of `src`
     /// into `dst`, in the command encoder, after the work recorded so far.
+    /// Copies `bytes` bytes from `src` at `src_offset` to `dst` at
+    /// `dst_offset` (multiples of 4).
+    pub fn copy_buffer_range(
+        &self,
+        (src, src_offset): (&wgpu::Buffer, u64),
+        (dst, dst_offset): (&wgpu::Buffer, u64),
+        bytes: u64,
+    ) {
+        if bytes == 0 {
+            return;
+        }
+        let mut rec = self.recorder.borrow_mut();
+        rec.pass = None;
+        rec.encoder
+            .copy_buffer_to_buffer(src, src_offset, dst, dst_offset, Some(bytes));
+    }
+
     pub fn copy_buffer(&self, src: &wgpu::Buffer, dst: &wgpu::Buffer, bytes: u64) {
         if bytes == 0 {
             return;

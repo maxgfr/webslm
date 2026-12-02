@@ -45,7 +45,7 @@ use webslm_core::checkpoint::Checkpoint;
 use webslm_core::{
     LayerType, ModelConfig, TensorTransform, TextConfig, WeightCache, WeightFormat, WeightSource,
 };
-use webslm_ops::{Activations, Backend};
+use webslm_ops::{Activations, Backend, KvCacheOptions};
 
 use crate::Architecture;
 use crate::adapter::{AdapterMode, AdapterOptions, AdapterReport, ChainTransform};
@@ -54,7 +54,9 @@ use crate::blocks::{
     RmsNorm, ShortConv,
 };
 use crate::error::{ModelError, Result, backend};
+use crate::eviction::{KvEviction, KvScorer};
 use crate::family::DecoderLayout;
+use crate::memory::{MemoryEstimate, MemoryReport};
 
 /// Options for [`TextModel::load`].
 #[derive(Clone)]
@@ -104,6 +106,16 @@ pub struct LoadOptions {
     /// default). `false` runs it as a text-only model, without the memory
     /// of the encoder (Qwen3.5-0.8B's is 100M parameters).
     pub vision: bool,
+    /// How full-attention layers store keys and values: f32 (the default)
+    /// or int8 in the KIVI layout
+    /// ([`KvDtype::Int8`](webslm_ops::KvDtype::Int8), about 3.5 times
+    /// smaller). Sliding-window rings stay f32. Loading fails on backends
+    /// that cannot store the requested type.
+    pub kv_cache: KvCacheOptions,
+    /// Opt-in KV eviction for full-attention layers (see
+    /// [`crate::eviction`]): their caches never hold more than
+    /// [`KvEviction::budget`] positions, whatever the context length.
+    pub kv_eviction: Option<KvEviction>,
 }
 
 impl Default for LoadOptions {
@@ -119,6 +131,8 @@ impl Default for LoadOptions {
             activations: Activations::Quantized,
             weight_cache: None,
             vision: true,
+            kv_cache: KvCacheOptions::default(),
+            kv_eviction: None,
         }
     }
 }
@@ -136,6 +150,8 @@ impl fmt::Debug for LoadOptions {
             .field("activations", &self.activations)
             .field("weight_cache", &self.weight_cache.as_ref().map(|_| "..."))
             .field("vision", &self.vision)
+            .field("kv_cache", &self.kv_cache)
+            .field("kv_eviction", &self.kv_eviction)
             .finish()
     }
 }
@@ -258,6 +274,17 @@ pub struct State<B: Backend> {
     checkpoints: Vec<StateCheckpoint<B>>,
     /// Image and video tokens of the sequence, in order.
     media: Vec<MediaSpan<B>>,
+    /// Where the last KV eviction left the full-attention caches.
+    evicted: Option<EvictionMark>,
+}
+
+/// The full-attention caches right after a KV eviction: they held `rows`
+/// positions when the sequence was `position` long; every later position
+/// is kept, so position `p >= position` sits in row `rows + p - position`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EvictionMark {
+    position: usize,
+    rows: usize,
 }
 
 /// The layers of a [`State`] that cannot rewind (convolution histories,
@@ -354,6 +381,32 @@ impl<B: Backend> State<B> {
             // The embeddings are sliced when the span is used.
         }
     }
+
+    /// Positions held by each full-attention cache: the sequence length,
+    /// or less once KV eviction dropped some ([`LoadOptions::kv_eviction`]).
+    pub fn kv_rows(&self) -> usize {
+        self.rows_at(self.len())
+    }
+
+    /// Positions evicted from each full-attention cache so far.
+    pub fn evicted(&self) -> usize {
+        self.len() - self.kv_rows()
+    }
+
+    /// The per-layer states.
+    #[cfg(test)]
+    pub(crate) fn layer_states(&self) -> &[LayerState<B>] {
+        &self.layers
+    }
+
+    /// The rows of a full-attention cache holding the first `len`
+    /// positions (`len` at or after the last eviction).
+    fn rows_at(&self, len: usize) -> usize {
+        match self.evicted {
+            Some(mark) if len >= mark.position => mark.rows + len - mark.position,
+            _ => len,
+        }
+    }
 }
 
 /// A decoder-only language model.
@@ -375,6 +428,12 @@ pub struct TextModel<B: Backend> {
     adapter_mode: AdapterMode,
     /// The adapter applied to the model.
     pub(crate) adapter: RefCell<Option<AdapterReport>>,
+    /// How full-attention caches are stored.
+    kv_cache: KvCacheOptions,
+    /// KV eviction of full-attention layers.
+    kv_eviction: Option<KvEviction>,
+    /// The memory estimate checked before loading.
+    memory: MemoryEstimate,
 }
 
 impl<B: Backend> TextModel<B> {
@@ -433,9 +492,19 @@ impl<B: Backend> TextModel<B> {
                 ));
             }
         };
+        if !backend.supports_kv_dtype(options.kv_cache.dtype) {
+            return Err(ModelError::State(format!(
+                "the {} backend cannot store {} KV caches",
+                backend.name(),
+                options.kv_cache.dtype
+            )));
+        }
+        if let Some(policy) = &options.kv_eviction {
+            policy.validate()?;
+        }
         // Fail before uploading anything when the model cannot fit.
-        crate::memory::estimate_memory(config, checkpoint, options)?
-            .check(&backend.memory_limits(), backend.name())?;
+        let memory = crate::memory::estimate_memory(config, checkpoint, options)?;
+        memory.check(&backend.memory_limits(), backend.name())?;
         let adapter_mode = options.adapter_mode;
         // An unmerged adapter is applied once the layers are loaded.
         let merge = options
@@ -547,6 +616,9 @@ impl<B: Backend> TextModel<B> {
             weights_version: Arc::new(AtomicU64::new(0)),
             adapter_mode,
             adapter: RefCell::new(None),
+            kv_cache: options.kv_cache,
+            kv_eviction: options.kv_eviction,
+            memory,
         };
         match (&options.adapter, &merge) {
             (Some(adapter), Some(merge)) => {
@@ -641,10 +713,15 @@ impl<B: Backend> TextModel<B> {
 
     /// A fresh state holding up to `capacity` positions.
     pub fn new_state_with_capacity(&self, capacity: usize) -> Result<State<B>> {
+        // With eviction, full-attention caches never hold more than the
+        // budget.
+        let rows = self
+            .kv_eviction
+            .map_or(capacity, |policy| capacity.min(policy.budget));
         let layers = self
             .layers
             .iter()
-            .map(|l| l.new_state(&self.backend, capacity))
+            .map(|l| l.new_state_with(&self.backend, rows, capacity, &self.kv_cache))
             .collect::<Result<_>>()?;
         Ok(State {
             layers,
@@ -655,7 +732,48 @@ impl<B: Backend> TextModel<B> {
             computed: 0,
             checkpoints: Vec::new(),
             media: Vec::new(),
+            evicted: None,
         })
+    }
+
+    /// How full-attention layers store their KV caches
+    /// ([`LoadOptions::kv_cache`]).
+    pub fn kv_cache_options(&self) -> KvCacheOptions {
+        self.kv_cache
+    }
+
+    /// The KV eviction policy of full-attention layers
+    /// ([`LoadOptions::kv_eviction`]).
+    pub fn kv_eviction(&self) -> Option<KvEviction> {
+        self.kv_eviction
+    }
+
+    /// The memory estimate checked before loading (see [`crate::memory`]).
+    pub fn memory_estimate(&self) -> MemoryEstimate {
+        self.memory
+    }
+
+    /// Weights, KV cache and scratch memory with the backend's limits.
+    pub fn memory_report(&self) -> MemoryReport {
+        MemoryReport {
+            estimate: self.memory,
+            kv_cache: self.kv_cache,
+            kv_budget: self.kv_eviction.map(|policy| policy.budget),
+            limits: self.backend.memory_limits(),
+        }
+    }
+
+    /// Bytes the caches of `state` hold now: KV caches as the backend
+    /// reports them ([`Backend::kv_bytes`]), `None` when it cannot tell.
+    pub fn state_kv_bytes(&self, state: &State<B>) -> Option<u64> {
+        state
+            .layers
+            .iter()
+            .map(|layer| match layer {
+                LayerState::Attention(cache) => self.backend.kv_bytes(cache),
+                _ => Some(0),
+            })
+            .sum()
     }
 
     /// An independent copy of `state` (to fork a sequence or snapshot it).
@@ -684,6 +802,7 @@ impl<B: Backend> TextModel<B> {
             model_version: Arc::clone(&state.model_version),
             checkpoints: Vec::new(),
             media: state.media.clone(),
+            evicted: state.evicted,
         })
     }
 
@@ -775,11 +894,12 @@ impl<B: Backend> TextModel<B> {
                 None => restored.push(None),
             }
         }
+        let rows = state.rows_at(checkpoint.len);
         for (layer, saved) in state.layers.iter_mut().zip(restored) {
             match (layer, saved) {
                 (layer, Some(saved)) => *layer = saved,
                 (LayerState::Attention(cache), None) => {
-                    self.backend.kv_truncate(cache, checkpoint.len);
+                    self.backend.kv_truncate(cache, rows);
                 }
                 // Layers without a copy are full-attention ones.
                 (_, None) => {}
@@ -804,6 +924,7 @@ impl<B: Backend> TextModel<B> {
         state.tokens.clear();
         state.checkpoints.clear();
         state.media.clear();
+        state.evicted = None;
         state.version = self.weights_version.load(Ordering::Acquire);
     }
 
@@ -818,6 +939,10 @@ impl<B: Backend> TextModel<B> {
     /// reset and the first `len` tokens run again, a prefill of `len`
     /// tokens without logits). Returns `false` when that recomputation
     /// fails (the state is then empty).
+    ///
+    /// With KV eviction ([`LoadOptions::kv_eviction`]), positions before
+    /// the last eviction are no longer all held: truncating before it
+    /// resets the state and returns `false` (run the tokens again).
     pub fn truncate_state(&self, state: &mut State<B>, len: usize) -> bool {
         if state.is_stale() {
             self.reset_state(state);
@@ -825,6 +950,10 @@ impl<B: Backend> TextModel<B> {
         }
         if len >= state.len() {
             return true;
+        }
+        if state.evicted.is_some_and(|mark| len < mark.position) {
+            self.reset_state(state);
+            return false;
         }
         state.truncate_media(len);
         if self.has_recurrent_state() {
@@ -858,9 +987,12 @@ impl<B: Backend> TextModel<B> {
                 .forward_tensors(state, &tokens[start..], start, &options)
                 .is_ok();
         }
-        for layer in &mut state.layers {
-            if let LayerState::Attention(cache) = layer {
-                self.backend.kv_truncate(cache, len);
+        let rows = state.rows_at(len);
+        for (layer, layer_state) in self.layers.iter().zip(&mut state.layers) {
+            if let LayerState::Attention(cache) = layer_state {
+                let ring = layer.mixer.is_recurrent();
+                self.backend
+                    .kv_truncate(cache, if ring { len } else { rows });
             }
         }
         state.tokens.truncate(len);
@@ -911,6 +1043,16 @@ impl<B: Backend> TextModel<B> {
                 "{} positions exceed the context length of {}",
                 start_pos + tokens.len(),
                 state.capacity
+            )));
+        }
+        if let Some(policy) = self.evicting()
+            && state.kv_rows() + tokens.len() > policy.budget
+        {
+            return Err(ModelError::State(format!(
+                "{} more positions exceed the KV budget of {} ({} held): make room first (TextModel::make_room), or run them through TextModel::forward_with",
+                tokens.len(),
+                policy.budget,
+                state.kv_rows()
             )));
         }
         if let Some(&index) = options
@@ -1110,19 +1252,166 @@ impl<B: Backend> TextModel<B> {
         })
     }
 
-    /// Like [`TextModel::forward_tensor`], reading the logits back.
+    /// Like [`TextModel::forward_tensor`], reading the logits back (and
+    /// evicting KV positions on the way, like [`TextModel::forward_with`]).
     pub async fn forward(
         &self,
         state: &mut State<B>,
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<Vec<f32>> {
+        if self.evicting().is_some() {
+            let output = self
+                .forward_with(state, tokens, start_pos, &ForwardOptions::default())
+                .await?;
+            return output
+                .logits
+                .ok_or_else(|| ModelError::State("no logits computed".to_owned()));
+        }
         let logits = self.forward_tensor(state, tokens, start_pos)?;
         self.backend.read(&logits).await.map_err(backend)
     }
 
     /// Like [`TextModel::forward_tensors`], reading the results back.
+    ///
+    /// With KV eviction ([`LoadOptions::kv_eviction`]), runs the tokens in
+    /// pieces that fit the budget, evicting in between
+    /// ([`TextModel::make_room`]); the results cover every token as usual.
     pub async fn forward_with(
+        &self,
+        state: &mut State<B>,
+        tokens: &[u32],
+        start_pos: usize,
+        options: &ForwardOptions,
+    ) -> Result<ForwardOutput> {
+        if self.evicting().is_none() || tokens.is_empty() {
+            return self.read_forward(state, tokens, start_pos, options).await;
+        }
+        let mut output = ForwardOutput {
+            logits: None,
+            hidden_states: options
+                .hidden_states
+                .iter()
+                .map(|&i| (i, Vec::new()))
+                .collect(),
+        };
+        let mut at = 0;
+        while at < tokens.len() {
+            let n = self.make_room(state, tokens.len() - at).await?;
+            let last = at + n == tokens.len();
+            let piece_options = ForwardOptions {
+                logits: match options.logits {
+                    Logits::Last if !last => Logits::None,
+                    logits => logits,
+                },
+                hidden_states: options.hidden_states.clone(),
+            };
+            let piece = self
+                .read_forward(state, &tokens[at..at + n], start_pos + at, &piece_options)
+                .await?;
+            if let Some(logits) = piece.logits {
+                output.logits.get_or_insert_with(Vec::new).extend(logits);
+            }
+            for ((_, all), (_, rows)) in output.hidden_states.iter_mut().zip(piece.hidden_states) {
+                all.extend(rows);
+            }
+            at += n;
+        }
+        Ok(output)
+    }
+
+    /// The eviction policy, when some layer evicts (full attention).
+    pub(crate) fn evicting(&self) -> Option<KvEviction> {
+        self.kv_eviction.filter(|_| {
+            self.layers.iter().any(|layer| match &layer.mixer {
+                Mixer::Attention(attn) => attn.sliding_window().is_none(),
+                _ => false,
+            })
+        })
+    }
+
+    /// With KV eviction ([`LoadOptions::kv_eviction`]), makes room for up
+    /// to `tokens` more positions in the full-attention caches of
+    /// `state`: when fewer than `min(tokens, step)` positions are free,
+    /// evicts down to [`KvEviction::target`] positions first. Returns how
+    /// many of the `tokens` fit now (all of them without eviction).
+    /// [`TextModel::forward_with`] and generation call it; callers of
+    /// [`TextModel::forward_tensors`] call it before each pass.
+    pub async fn make_room(&self, state: &mut State<B>, tokens: usize) -> Result<usize> {
+        let Some(policy) = self.evicting() else {
+            return Ok(tokens);
+        };
+        if state.is_stale() {
+            self.reset_state(state);
+        }
+        let free = policy.budget.saturating_sub(state.kv_rows());
+        if free >= tokens.min(policy.step) {
+            return Ok(free.min(tokens));
+        }
+        if let Err(e) = self.evict(state, &policy).await {
+            self.reset_state(state);
+            return Err(e);
+        }
+        Ok(policy.budget.saturating_sub(state.kv_rows()).min(tokens))
+    }
+
+    /// Drops positions of every full-attention cache down to the policy's
+    /// target: scores every cache first, then reads the scores back (one
+    /// submission on a GPU) and keeps what [`KvEviction::select`] picks.
+    async fn evict(&self, state: &mut State<B>, policy: &KvEviction) -> Result<()> {
+        let (rows, keep) = (state.kv_rows(), policy.target());
+        if rows <= keep {
+            return Ok(());
+        }
+        let b = &self.backend;
+        let unsupported = || {
+            ModelError::State(format!(
+                "the {} backend cannot evict KV positions",
+                b.name()
+            ))
+        };
+        let mut scored = Vec::new();
+        for (i, (layer, layer_state)) in self.layers.iter().zip(&state.layers).enumerate() {
+            if let (Mixer::Attention(attn), LayerState::Attention(cache)) =
+                (&layer.mixer, layer_state)
+                && attn.sliding_window().is_none()
+            {
+                let scores = match policy.scorer {
+                    KvScorer::KeyDiff => b.kv_key_similarity(cache),
+                }
+                .ok_or_else(unsupported)?
+                .map_err(backend)?;
+                scored.push((i, attn.num_kv_heads(), b.kv_len(cache), scores));
+            }
+        }
+        for (i, heads, len, scores) in scored {
+            let scores = b.read(&scores).await.map_err(backend)?;
+            if scores.len() != heads * len {
+                return Err(ModelError::State(format!(
+                    "{} KV scores for {heads} heads of {len} positions",
+                    scores.len()
+                )));
+            }
+            let selected = policy.select(&scores, heads, len, keep);
+            if let LayerState::Attention(cache) = &mut state.layers[i] {
+                b.kv_retain(cache, &selected)
+                    .ok_or_else(unsupported)?
+                    .map_err(backend)?;
+            }
+        }
+        let position = state.len();
+        state.evicted = Some(EvictionMark {
+            position,
+            rows: keep,
+        });
+        // Checkpoints before this point would rewind the caches to
+        // positions they no longer hold.
+        state.checkpoints.retain(|c| c.len >= position);
+        Ok(())
+    }
+
+    /// [`TextModel::forward_tensors`], reading the results back.
+    async fn read_forward(
         &self,
         state: &mut State<B>,
         tokens: &[u32],

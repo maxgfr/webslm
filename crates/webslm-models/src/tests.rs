@@ -13,6 +13,7 @@ use super::*;
 use crate::blocks::{DecoderLayer, Mixer};
 
 mod controls;
+mod kv;
 
 const HIDDEN: usize = 64;
 const HEADS: usize = 4;

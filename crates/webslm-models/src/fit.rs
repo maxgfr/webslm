@@ -122,7 +122,9 @@ pub fn decode_tokens_per_second(estimate: &MemoryEstimate, bytes_per_second: f64
 /// which grow with the context; the other caches are taken at their size
 /// in `estimate`.
 pub fn max_context(estimate: &MemoryEstimate, usable: u64, limit: usize) -> Option<usize> {
-    let fixed = estimate.total() - estimate.kv_per_token * estimate.context_length as u64;
+    let fixed = estimate
+        .total()
+        .saturating_sub(estimate.kv_per_token * estimate.context_length as u64);
     let room = (usable as f64 * 0.8) as u64;
     let free = room.checked_sub(fixed)?;
     let positions = match estimate.kv_per_token {

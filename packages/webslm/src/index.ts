@@ -89,6 +89,7 @@ export type {
   LoadProgress,
   LoraInfo,
   ModelInfo,
+  ModelMemory,
   ModelSource,
   Quant,
   ScoreOptions,
@@ -155,8 +156,10 @@ export {
 } from "./fit.js";
 export {
   estimateModelMemory,
+  kvCacheBytes,
   type EstimateFormat,
   type EstimateOptions,
+  type KvCacheType,
   type KvLayers,
   type MemoryEstimate,
 } from "./memory.js";

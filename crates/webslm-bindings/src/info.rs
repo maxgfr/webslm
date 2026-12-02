@@ -2,7 +2,7 @@
 //! serializable structs with camelCase keys.
 
 use serde::Serialize;
-use webslm_models::{AdapterReport, LanguageModel};
+use webslm_models::{AdapterReport, KvDtype, LanguageModel, MemoryReport};
 use webslm_ops::{Activations, Backend};
 
 /// Summary returned by `info()`.
@@ -47,6 +47,64 @@ pub struct ModelInfo {
     /// What a vision-language model takes besides text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vision: Option<VisionInfo>,
+    /// Memory of the model: weights, KV cache and scratch, against the
+    /// device's limits.
+    pub memory: MemoryInfo,
+}
+
+/// The memory of a loaded model, in bytes (estimated before loading, see
+/// `webslm_models::MemoryReport`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryInfo {
+    /// Weights in their stored formats.
+    pub weights: u64,
+    /// KV caches and recurrent states of one session at `contextLength`
+    /// positions.
+    pub kv_cache: u64,
+    /// What one more position adds to the KV cache (0 once KV eviction
+    /// caps it).
+    pub kv_per_token: u64,
+    /// How full-attention layers store their KV caches: `"f32"` or `"int8"`.
+    pub kv_cache_type: &'static str,
+    /// Positions an int8 KV cache keeps in f32.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_residual: Option<usize>,
+    /// Most positions a full-attention layer keeps (KV eviction).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_budget: Option<usize>,
+    /// Activations of a prefill batch.
+    pub scratch: u64,
+    /// Weights, KV cache and scratch together.
+    pub total: u64,
+    /// Positions `kvCache` is sized for.
+    pub context_length: usize,
+    /// Bytes the device holds with good performance, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_budget: Option<u64>,
+    /// Largest single buffer the device allocates, when limited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_buffer: Option<u64>,
+}
+
+impl MemoryInfo {
+    pub fn new(report: &MemoryReport) -> Self {
+        let e = &report.estimate;
+        let int8 = report.kv_cache.dtype == KvDtype::Int8;
+        Self {
+            weights: e.weights,
+            kv_cache: e.kv_cache,
+            kv_per_token: e.kv_per_token,
+            kv_cache_type: report.kv_cache.dtype.as_str(),
+            kv_residual: int8.then(|| report.kv_cache.residual_positions()),
+            kv_budget: report.kv_budget,
+            scratch: e.activations,
+            total: e.total(),
+            context_length: e.context_length,
+            device_budget: report.limits.budget,
+            max_buffer: report.limits.max_buffer,
+        }
+    }
 }
 
 /// The image and video side of a vision-language model, in
@@ -214,6 +272,7 @@ impl ModelInfo {
                 images: true,
                 videos: v.supports_video(),
             }),
+            memory: MemoryInfo::new(&net.memory_report()),
         }
     }
 }

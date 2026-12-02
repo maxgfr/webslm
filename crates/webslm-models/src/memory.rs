@@ -10,12 +10,17 @@
 //!   to decode a token, so [`MemoryEstimate::decode_bytes`] leaves them
 //!   out.
 //! - **KV cache** of one sequence at the context length: full-attention
-//!   layers keep keys and values for every position (f32); sliding-window
-//!   layers a ring of `2 × window - 1` positions; convolution histories and
+//!   layers keep keys and values for every position (f32, or int8 with
+//!   [`LoadOptions::kv_cache`], see [`KvCacheOptions::bytes`]), or at most
+//!   the budget of [`LoadOptions::kv_eviction`]; sliding-window layers a
+//!   ring of `2 × window - 1` positions (f32); convolution histories and
 //!   Gated DeltaNet states a fixed size.
 //! - **Activations** of a 512-token prefill batch: about
 //!   `512 × (6 × hidden + 3 × intermediate)` f32 values, plus one row of
 //!   logits.
+//! - **Largest buffer**: the widest activation. KV caches are split into
+//!   pages that fit the device's buffer limits, so they never need a buffer
+//!   larger than that.
 //!
 //! [`TextModel::load`](crate::TextModel::load) compares the estimate with
 //! [`Backend::memory_limits`](webslm_ops::Backend::memory_limits) and fails
@@ -23,9 +28,10 @@
 
 use webslm_core::hub::format_bytes;
 use webslm_core::{Checkpoint, LayerType, ModelConfig, TextConfig, WeightFormat, WeightSource};
-use webslm_ops::MemoryLimits;
+use webslm_ops::{KvCacheOptions, KvDtype, MemoryLimits};
 
 use crate::error::{ModelError, Result};
+use crate::eviction::KvEviction;
 use crate::text::{DEFAULT_CONTEXT, LoadOptions};
 
 /// Rows of the prefill batch the activation estimate assumes.
@@ -38,12 +44,13 @@ pub struct MemoryEstimate {
     pub weights: u64,
     /// KV caches and recurrent states of one sequence at `context_length`.
     pub kv_cache: u64,
-    /// What one more position adds to the KV cache.
+    /// What one more position adds to the KV cache (0 once KV eviction
+    /// caps it below the context length).
     pub kv_per_token: u64,
     /// Activations of a prefill batch.
     pub activations: u64,
-    /// The largest single buffer (a full-attention layer's keys at the
-    /// context length, or the widest activation).
+    /// The largest single buffer: the widest activation (KV caches are
+    /// paged below the device's limit).
     pub largest_buffer: u64,
     /// Positions the estimate assumes.
     pub context_length: usize,
@@ -57,6 +64,70 @@ pub struct MemoryEstimate {
     /// bandwidth, so `bandwidth / decode_bytes` is a ceiling on tokens per
     /// second (see [`crate::fit::decode_tokens_per_second`]).
     pub decode_bytes: u64,
+}
+
+/// The memory of a loaded model ([`TextModel::memory_report`](crate::TextModel::memory_report)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryReport {
+    /// The estimate checked before loading: weights, the KV cache of one
+    /// sequence at the context length, scratch activations.
+    pub estimate: MemoryEstimate,
+    /// How full-attention layers store their KV caches.
+    pub kv_cache: KvCacheOptions,
+    /// The KV eviction budget, when eviction is on.
+    pub kv_budget: Option<usize>,
+    /// The backend's limits (budget, largest buffer).
+    pub limits: MemoryLimits,
+}
+
+impl MemoryReport {
+    /// How full-attention layers keep their positions, e.g. `"f32"`,
+    /// `"int8 (128 positions in f32)"` or `"int8 (128 positions in f32),
+    /// eviction past 1024 positions"`.
+    pub fn describe_kv(&self) -> String {
+        let mut text = match self.kv_cache.dtype {
+            KvDtype::F32 => "f32".to_owned(),
+            KvDtype::Int8 => format!(
+                "int8 ({} positions in f32)",
+                self.kv_cache.residual_positions()
+            ),
+        };
+        if let Some(budget) = self.kv_budget {
+            text.push_str(&format!(", eviction past {budget} positions"));
+        }
+        text
+    }
+
+    /// One-line summary, e.g. `"weights 130 MB, KV cache 12 MB (int8 (128
+    /// positions in f32)) for 4096 tokens, scratch 3 MB; device budget
+    /// 10 GB, largest buffer 4 GB"`.
+    pub fn describe(&self) -> String {
+        let e = &self.estimate;
+        let mut text = format!(
+            "weights {}, KV cache {} ({}) for {} tokens, scratch {}",
+            format_bytes(e.weights),
+            format_bytes(e.kv_cache),
+            self.describe_kv(),
+            e.context_length,
+            format_bytes(e.activations),
+        );
+        let limits: Vec<String> = [
+            self.limits
+                .budget
+                .map(|b| format!("device budget {}", format_bytes(b))),
+            self.limits
+                .max_buffer
+                .map(|b| format!("largest buffer {}", format_bytes(b))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !limits.is_empty() {
+            text.push_str("; ");
+            text.push_str(&limits.join(", "));
+        }
+        text
+    }
 }
 
 /// Layers of one kind and the cache they hold.
@@ -75,7 +146,8 @@ pub struct KvLayers {
 /// - short-convolution layers (LFM2, LFM3) their last `kernel` inputs;
 /// - linear-attention layers (Gated DeltaNet) a fixed-size state.
 ///
-/// Everything is f32. Unknown layer types count as full attention.
+/// Everything is f32 but full-attention caches stored as int8. Unknown
+/// layer types count as full attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KvBreakdown {
     pub full_attention: KvLayers,
@@ -98,9 +170,28 @@ impl KvBreakdown {
 
 /// The KV cache of one sequence of `context` positions (see [`KvBreakdown`]).
 pub fn kv_cache(text: &TextConfig, context: u64) -> KvBreakdown {
-    let kv_width = (text.num_key_value_heads * text.head_dim()) as u64;
+    kv_cache_with(text, context, &KvCacheOptions::default(), None)
+}
+
+/// [`kv_cache`] with full-attention caches stored as `options` says and
+/// holding at most the budget of `eviction`.
+pub fn kv_cache_with(
+    text: &TextConfig,
+    context: u64,
+    options: &KvCacheOptions,
+    eviction: Option<&KvEviction>,
+) -> KvBreakdown {
+    let (kv_heads, head_dim) = (text.num_key_value_heads, text.head_dim());
+    let kv_width = (kv_heads * head_dim) as u64;
     let hidden = text.hidden_size as u64;
-    let full_per_token = 2 * kv_width * 4;
+    let f32_per_token = 2 * kv_width * 4;
+    let held = eviction.map_or(context, |policy| context.min(policy.budget as u64));
+    let full_bytes = options.bytes(kv_heads, head_dim, held as usize);
+    let full_per_token = match options.dtype {
+        _ if held < context => 0,
+        KvDtype::F32 => f32_per_token,
+        KvDtype::Int8 => options.bytes_per_position(kv_heads, head_dim).ceil() as u64,
+    };
     let mut kv = KvBreakdown::default();
     for layer in &text.layer_types {
         let (slot, bytes) = match layer {
@@ -108,7 +199,7 @@ pub fn kv_cache(text: &TextConfig, context: u64) -> KvBreakdown {
                 let window = text.sliding_window.map_or(context, |w| w as u64);
                 (
                     &mut kv.sliding_attention,
-                    full_per_token * (2 * window).saturating_sub(1).min(context),
+                    f32_per_token * (2 * window).saturating_sub(1).min(context),
                 )
             }
             LayerType::Conv => (
@@ -127,7 +218,7 @@ pub fn kv_cache(text: &TextConfig, context: u64) -> KvBreakdown {
             }
             _ => {
                 kv.per_token += full_per_token;
-                (&mut kv.full_attention, full_per_token * context)
+                (&mut kv.full_attention, full_bytes)
             }
         };
         slot.layers += 1;
@@ -325,18 +416,21 @@ pub fn estimate_from_shapes<'a>(
         text.max_position_embeddings
             .map_or(DEFAULT_CONTEXT, |max| max.min(DEFAULT_CONTEXT))
     }) as u64;
-    let kv = kv_cache(&text, context);
-    let kv_width = (text.num_key_value_heads * text.head_dim()) as u64;
+    let kv = kv_cache_with(
+        &text,
+        context,
+        &options.kv_cache,
+        options.kv_eviction.as_ref(),
+    );
     let hidden = text.hidden_size as u64;
     let intermediate = text.intermediate_size.map_or(4 * hidden, |i| i as u64);
     let vocab = text.vocab_size.map_or(0, |v| v as u64);
     let rows = PREFILL_ROWS.min(context.max(1));
     let activations = rows * (6 * hidden + 3 * intermediate) * 4 + vocab * 4;
-    let largest_buffer = (context * kv_width * 4)
-        .max(rows * 2 * intermediate * 4)
-        .max(rows * widest_matrix.max(hidden) * 4);
+    let largest_buffer = (rows * 2 * intermediate * 4).max(rows * widest_matrix.max(hidden) * 4);
     let kv_cache = kv.total();
-    let decode_bytes = weights - input_embedding + kv_cache - kv.per_token * context / 2;
+    // The full-attention caches at half the context, on average.
+    let decode_bytes = weights - input_embedding + kv_cache - kv.full_attention.bytes / 2;
     Ok(MemoryEstimate {
         weights: weights + vision_weights,
         kv_cache,
@@ -467,6 +561,25 @@ mod tests {
         );
         // Below the window, the ring holds the context.
         assert_eq!(kv_cache(&text, 10).sliding_attention.bytes, 2 * 32 * 4 * 10);
+
+        // Int8: per position 2 x 32 codes, 32 x 8 / 32 bytes of key scales
+        // and 8 bytes of value scales; 992 positions quantized, a ring of
+        // one group in f32.
+        let int8 = KvCacheOptions {
+            dtype: KvDtype::Int8,
+            residual: 0,
+        };
+        let kv8 = kv_cache_with(&text, 1000, &int8, None);
+        assert_eq!(kv8.per_token, 2 * 80);
+        assert_eq!(kv8.full_attention.bytes, 2 * (80 * 992 + 32 * 2 * 32 * 4));
+        assert_eq!(kv8.sliding_attention, kv.sliding_attention);
+        // Eviction caps the full-attention caches at the budget.
+        let policy = KvEviction::new(100);
+        let capped = kv_cache_with(&text, 1000, &KvCacheOptions::default(), Some(&policy));
+        assert_eq!(capped.per_token, 0);
+        assert_eq!(capped.full_attention.bytes, 2 * 2 * 32 * 4 * 100);
+        let short = kv_cache_with(&text, 50, &KvCacheOptions::default(), Some(&policy));
+        assert_eq!(short, kv_cache(&text, 50));
     }
 
     /// The cases of `fixtures/memory/estimates.json`, which the TypeScript
@@ -492,6 +605,13 @@ mod tests {
                     weight_format: case["quant"].as_str().unwrap().parse().unwrap(),
                     context_length: case["contextLength"].as_u64().map(|n| n as usize),
                     vision: case["vision"].as_bool().unwrap_or(true),
+                    kv_cache: KvCacheOptions {
+                        dtype: case["kvCache"].as_str().unwrap_or("f32").parse().unwrap(),
+                        ..KvCacheOptions::default()
+                    },
+                    kv_eviction: case["kvBudget"]
+                        .as_u64()
+                        .map(|budget| KvEviction::new(budget as usize)),
                     ..LoadOptions::default()
                 };
                 let e = estimate_from_shapes(

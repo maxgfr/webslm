@@ -76,6 +76,10 @@ pub struct ServerOptions {
     pub max_concurrent: usize,
     /// Context length of every session (`None`: model default).
     pub context_length: Option<usize>,
+    /// How full-attention layers store their KV caches, for every model.
+    pub kv_cache: webslm_models::KvCacheOptions,
+    /// Opt-in KV eviction past a budget of positions, for every model.
+    pub kv_eviction: Option<webslm_models::KvEviction>,
     /// Answer CORS preflights and allow any origin.
     pub cors: bool,
     /// Where each model runs (`auto` decides per model).
@@ -197,6 +201,8 @@ struct ModelHandle {
     adapter: Option<Value>,
     /// The device it runs on, e.g. `"cpu (avx2, 4 threads)"`.
     device: String,
+    /// The KV cache settings, as listed by `/v1/models`.
+    kv_cache: Value,
     jobs: mpsc::UnboundedSender<Job>,
 }
 
@@ -206,6 +212,7 @@ struct ReadyModel {
     defaults: CheckpointSampling,
     adapter: Option<Value>,
     device: String,
+    kv_cache: Value,
 }
 
 /// The `/v1/models` description of an adapter.
@@ -231,6 +238,8 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
         format: options.weight_format,
         activations: options.activations,
         context_length: options.context_length,
+        kv_cache: options.kv_cache,
+        kv_eviction: options.kv_eviction,
         adapter: spec.adapter.clone(),
         device: options.device,
         quantized_dir: spec.quantized_dir.clone(),
@@ -271,7 +280,15 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
             let adapter = request.adapter.as_ref();
             let local = tokio::task::LocalSet::new();
             crate::with_engine!(loaded.engine, lm => {
+                let memory = lm.model.memory_report();
+                eprintln!("{id}: memory: {}", memory.describe());
                 let _ = ready_tx.send(Ok(ReadyModel {
+                    kv_cache: json!({
+                        "type": memory.kv_cache.dtype.as_str(),
+                        "residual": (memory.kv_cache.dtype == webslm_models::KvDtype::Int8)
+                            .then(|| memory.kv_cache.residual_positions()),
+                        "budget": memory.kv_budget,
+                    }),
                     context_length: lm.model.context_length(),
                     defaults: CheckpointSampling::new(
                         Some(&id),
@@ -295,6 +312,7 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
         defaults: ready.defaults,
         adapter: ready.adapter,
         device: ready.device,
+        kv_cache: ready.kv_cache,
         jobs: jobs_tx,
     })
 }
@@ -1197,6 +1215,7 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "owned_by": "webslm",
                 "context_length": m.context_length,
                 "device": m.device,
+                "kv_cache": m.kv_cache,
             });
             if let Some(adapter) = &m.adapter {
                 entry["adapter"] = adapter.clone();
@@ -1697,6 +1716,8 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
         activations: args.activations,
         max_concurrent: args.max_concurrent as usize,
         context_length: args.ctx,
+        kv_cache: args.kv.kv_cache(),
+        kv_eviction: args.kv.kv_eviction(),
         cors: args.cors,
         device: args.device,
         allow_media_urls: args.allow_media_urls,

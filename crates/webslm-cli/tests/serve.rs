@@ -142,6 +142,8 @@ async fn start_server(
         activations: webslm_models::Activations::Quantized,
         max_concurrent: 2,
         context_length: Some(1024),
+        kv_cache: webslm_models::KvCacheOptions::default(),
+        kv_eviction: None,
         cors: false,
         device: Device::Cpu,
         allow_media_urls: false,
@@ -266,6 +268,8 @@ async fn serves_the_openai_api() {
         "HuggingFaceTB/SmolLM2-135M-Instruct"
     );
     assert_eq!(models["data"][0]["context_length"], 1024);
+    assert_eq!(models["data"][0]["kv_cache"]["type"], "f32");
+    assert!(models["data"][0]["kv_cache"]["budget"].is_null());
     assert!(
         models["data"][0]["device"]
             .as_str()

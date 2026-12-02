@@ -98,6 +98,8 @@ pub fn run(args: BenchArgs) -> CliResult {
         format: args.quant,
         activations: args.activations,
         context_length: Some(prompt_tokens + tokens + 1),
+        kv_cache: args.kv.kv_cache(),
+        kv_eviction: args.kv.kv_eviction(),
         adapter: adapter.clone(),
         device: args.device,
         quantized_dir: located.quantized_root(),

@@ -56,6 +56,15 @@ export const INFO: ModelInfo = {
   files: [],
   fromCache: true,
   weightCache: { status: "off", bytes: 0 },
+  memory: {
+    weights: 1024,
+    kvCache: 512,
+    kvPerToken: 32,
+    kvCacheType: "f32",
+    scratch: 64,
+    total: 1600,
+    contextLength: 16,
+  },
   loadTimeMs: 1,
 };
 

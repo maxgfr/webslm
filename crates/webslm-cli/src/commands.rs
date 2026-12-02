@@ -213,6 +213,8 @@ fn pull(args: PullArgs) -> CliResult {
             format: quant,
             activations: Activations::Quantized,
             context_length: Some(16),
+            kv_cache: Default::default(),
+            kv_eviction: None,
             adapter: None,
             device: Device::Cpu,
             quantized_dir: Some(quantized_dir),

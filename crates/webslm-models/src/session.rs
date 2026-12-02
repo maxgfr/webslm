@@ -644,7 +644,9 @@ impl<B: Backend> Session<B> {
     /// Keeps only the first `len` cached positions. Models with recurrent
     /// layers (see [`TextModel::has_recurrent_state`]) recompute their state
     /// for those positions, a prefill of `len` tokens; the error case is a
-    /// failure of that recomputation, which leaves the cache empty.
+    /// failure of that recomputation, which leaves the cache empty. With KV
+    /// eviction, positions before the last eviction cannot be rewound to:
+    /// the cache is emptied and an error returned.
     pub fn truncate(&mut self, len: usize) -> Result<()> {
         if self.model.model.truncate_state(&mut self.state, len) {
             Ok(())
@@ -694,8 +696,10 @@ impl<B: Backend> Session<B> {
         }
         let mut kept = tokens[..keep].to_vec();
         kept.extend_from_slice(&tokens[keep + drop..]);
+        // KV eviction may leave fewer positions than asked (see
+        // `TextModel::truncate_state`).
         let start = if self.model.model.truncate_state(&mut self.state, keep) {
-            keep
+            self.state.len()
         } else {
             self.reset();
             0
@@ -802,7 +806,9 @@ impl<B: Backend> Session<B> {
             .logits
             .unwrap_or_default();
         let first_lse = logsumexp(&last);
-        let snapshot = if model.model.has_recurrent_state() {
+        // States that cannot rewind (recurrent layers, KV eviction) are
+        // restored from a copy.
+        let snapshot = if model.model.has_recurrent_state() || model.model.kv_eviction().is_some() {
             Some(model.model.copy_state(&self.state)?)
         } else {
             None
@@ -1284,6 +1290,24 @@ impl<B: Backend> Generation<'_, B> {
                 done = stop;
             }
             let prompt = self.prompt.take().unwrap_or_default();
+            // With KV eviction, a prompt longer than the room left runs in
+            // pieces that fit the budget, the last position alone keeping
+            // its logits on the backend.
+            let rest = prompt.len() - done;
+            let room = model.model.make_room(&mut self.session.state, rest).await?;
+            if room < rest {
+                let options = ForwardOptions {
+                    logits: Logits::None,
+                    hidden_states: Vec::new(),
+                };
+                let end = prompt.len() - 1;
+                model
+                    .model
+                    .forward_with(&mut self.session.state, &prompt[done..end], done, &options)
+                    .await?;
+                done = end;
+                model.model.make_room(&mut self.session.state, 1).await?;
+            }
             let logits =
                 model
                     .model
@@ -1309,6 +1333,7 @@ impl<B: Backend> Generation<'_, B> {
                 self.session.shift_context(keep, drop).await?;
                 self.stats.dropped_tokens += drop;
             }
+            model.model.make_room(&mut self.session.state, 1).await?;
             let start = self.session.state.len();
             model
                 .model

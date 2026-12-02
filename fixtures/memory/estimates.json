@@ -102,6 +102,46 @@
             "weights": 162176
           },
           "quant": "f16"
+        },
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 2048,
+            "decodeBytes": 297616,
+            "kvCache": 419840,
+            "kvPerToken": 176,
+            "largestBuffer": 524288,
+            "weights": 87696
+          },
+          "kvCache": "int8",
+          "quant": "q8"
+        },
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 2048,
+            "decodeBytes": 153232,
+            "kvCache": 131072,
+            "kvPerToken": 0,
+            "largestBuffer": 524288,
+            "weights": 87696
+          },
+          "kvBudget": 256,
+          "quant": "q8"
+        },
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 2048,
+            "decodeBytes": 204688,
+            "kvCache": 233984,
+            "kvPerToken": 0,
+            "largestBuffer": 524288,
+            "weights": 87696
+          },
+          "kvBudget": 1000,
+          "kvCache": "int8",
+          "quant": "q8"
         }
       ],
       "config": {
@@ -301,6 +341,20 @@
             "weights": 91296
           },
           "quant": "q4"
+        },
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 4096,
+            "decodeBytes": 181264,
+            "kvCache": 84992,
+            "kvPerToken": 0,
+            "largestBuffer": 524288,
+            "weights": 143264
+          },
+          "kvBudget": 600,
+          "kvCache": "int8",
+          "quant": "q8"
         }
       ],
       "config": {
@@ -840,7 +894,7 @@
             "decodeBytes": 1286848,
             "kvCache": 2134016,
             "kvPerToken": 512,
-            "largestBuffer": 1048576,
+            "largestBuffer": 524288,
             "weights": 208208
           },
           "quant": "q8"
@@ -1466,7 +1520,7 @@
             "decodeBytes": 1286848,
             "kvCache": 2134016,
             "kvPerToken": 512,
-            "largestBuffer": 1048576,
+            "largestBuffer": 524288,
             "weights": 469840
           },
           "quant": "q8"
@@ -1478,7 +1532,7 @@
             "decodeBytes": 1211584,
             "kvCache": 2134016,
             "kvPerToken": 512,
-            "largestBuffer": 1048576,
+            "largestBuffer": 524288,
             "weights": 394576
           },
           "quant": "q4"
@@ -1490,7 +1544,7 @@
             "decodeBytes": 1810992,
             "kvCache": 2134016,
             "kvPerToken": 512,
-            "largestBuffer": 1048576,
+            "largestBuffer": 524288,
             "weights": 1686576
           },
           "quant": "f32"
@@ -1502,7 +1556,7 @@
             "decodeBytes": 1286848,
             "kvCache": 2134016,
             "kvPerToken": 512,
-            "largestBuffer": 1048576,
+            "largestBuffer": 524288,
             "weights": 208208
           },
           "quant": "q8",

@@ -350,7 +350,8 @@ impl NativeModel {
     /// `options_json` holds the load options of the WebAssembly engine
     /// (`format`, `contextLength`, `deterministic`, `activations`, `device`:
     /// `"auto"`, `"gpu"` (or `"webgpu"`) or `"cpu"`, `adapterScale`,
-    /// `adapterMode`, `vision`); `args` what only the native engine takes. Resolves to
+    /// `adapterMode`, `vision`, `kvCache`, `kvResidual`, `kvBudget`); `args`
+    /// what only the native engine takes. Resolves to
     /// the model; `info()` describes it.
     #[napi(ts_return_type = "Promise<NativeModel>")]
     pub fn load<'env>(
@@ -796,6 +797,8 @@ fn load_request(
         },
         activations: options.activations,
         context_length: options.context_length,
+        kv_cache: options.kv_cache,
+        kv_eviction: options.kv_eviction,
         adapter,
         device,
         quantized_dir,
