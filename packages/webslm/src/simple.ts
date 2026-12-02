@@ -762,8 +762,8 @@ class ChatImpl implements Chat {
  * offline cache).
  *
  * The first load downloads the checkpoint from the Hugging Face Hub into the
- * cache (OPFS in browsers, `~/.cache/webslm` in Node); later loads read it
- * from there without network.
+ * cache (OPFS in browsers, the command-line tool's cache directory in Node);
+ * later loads read it from there without network.
  *
  * ```ts
  * import { load } from "webslm";

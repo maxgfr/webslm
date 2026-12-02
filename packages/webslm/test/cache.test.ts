@@ -1,22 +1,25 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
 
 import { CacheApiStore, type CacheLike } from "../src/cache/cache-api.js";
 import { MemoryStore } from "../src/cache/memory.js";
 import {
+  CLI_MANIFEST_FILE,
   cacheBytesIn,
   checkRepoId,
   deleteCachedModelIn,
   listCachedModelsIn,
+  readCliManifest,
   readManifest,
   readRef,
+  writeCliManifest,
   writeManifest,
   writeRef,
 } from "../src/cache/models.js";
-import { NodeFsStore } from "../src/cache/node-fs.js";
+import { NodeFsStore, resolveCacheDir, type CacheDirEnvironment } from "../src/cache/node-fs.js";
 import { OpfsStore } from "../src/cache/opfs.js";
 import { pathSegments, readText, writeText, type CacheStore } from "../src/cache/store.js";
 import { FakeDirectory } from "./fake-opfs.js";
@@ -170,5 +173,137 @@ describe("cached models", () => {
     await deleteCachedModelIn(store, "org/model");
     expect(await listCachedModelsIn(store)).toEqual([]);
     expect((await store.list("")).map((e) => e.path)).toEqual(["other/thing/x"]);
+  });
+});
+
+describe("cache directory in Node (the command-line tool's)", () => {
+  const resolve = (environment: CacheDirEnvironment) =>
+    resolveCacheDir(environment, environment.platform === "win32" ? win32 : posix);
+
+  it("uses WEBSLM_CACHE_DIR everywhere", () => {
+    for (const platform of ["darwin", "linux", "win32"]) {
+      const env = { WEBSLM_CACHE_DIR: "/data/models", XDG_CACHE_HOME: "/xdg", LOCALAPPDATA: "C:\\Local" };
+      expect(resolve({ platform, env, homedir: "/home/me" })).toBe("/data/models");
+    }
+    // Empty means unset.
+    expect(resolve({ platform: "linux", env: { WEBSLM_CACHE_DIR: "" }, homedir: "/home/me" })).toBe(
+      "/home/me/.cache/webslm",
+    );
+  });
+
+  it("uses ~/Library/Caches on macOS, whatever XDG_CACHE_HOME says", () => {
+    expect(resolve({ platform: "darwin", env: {}, homedir: "/Users/me" })).toBe("/Users/me/Library/Caches/webslm");
+    expect(resolve({ platform: "darwin", env: { XDG_CACHE_HOME: "/Users/me/.cache" }, homedir: "/Users/me" })).toBe(
+      "/Users/me/Library/Caches/webslm",
+    );
+  });
+
+  it("uses an absolute XDG_CACHE_HOME, else ~/.cache, on Linux", () => {
+    expect(resolve({ platform: "linux", env: {}, homedir: "/home/me" })).toBe("/home/me/.cache/webslm");
+    expect(resolve({ platform: "linux", env: { XDG_CACHE_HOME: "/var/cache/me" }, homedir: "/home/me" })).toBe(
+      "/var/cache/me/webslm",
+    );
+    expect(resolve({ platform: "linux", env: { XDG_CACHE_HOME: "relative" }, homedir: "/home/me" })).toBe(
+      "/home/me/.cache/webslm",
+    );
+    expect(resolve({ platform: "freebsd", env: {}, homedir: "/home/me" })).toBe("/home/me/.cache/webslm");
+  });
+
+  it("uses %LOCALAPPDATA%\\webslm\\cache on Windows", () => {
+    const homedir = "C:\\Users\\me";
+    const local = { LOCALAPPDATA: "C:\\Users\\me\\AppData\\Local" };
+    expect(resolve({ platform: "win32", env: local, homedir })).toBe("C:\\Users\\me\\AppData\\Local\\webslm\\cache");
+    // Without LOCALAPPDATA, as elsewhere.
+    expect(resolve({ platform: "win32", env: {}, homedir })).toBe("C:\\Users\\me\\.cache\\webslm");
+    expect(resolve({ platform: "win32", env: { XDG_CACHE_HOME: "D:\\cache" }, homedir })).toBe("D:\\cache\\webslm");
+    // LOCALAPPDATA means nothing elsewhere.
+    expect(resolve({ platform: "linux", env: local, homedir: "/home/me" })).toBe("/home/me/.cache/webslm");
+  });
+
+  it("asks for WEBSLM_CACHE_DIR without a home directory", () => {
+    expect(() => resolve({ platform: "darwin", env: {}, homedir: undefined })).toThrow(/WEBSLM_CACHE_DIR/);
+    expect(() => resolve({ platform: "linux", env: {}, homedir: "" })).toThrow(/WEBSLM_CACHE_DIR/);
+    expect(resolve({ platform: "linux", env: { XDG_CACHE_HOME: "/xdg" }, homedir: undefined })).toBe("/xdg/webslm");
+  });
+});
+
+describe("snapshots of the command-line tool", () => {
+  it("are listed as complete with their refs, without the manifests", async () => {
+    const store = new MemoryStore();
+    const sha = "c".repeat(40);
+    await writeText(store, `org/pulled/${sha}/config.json`, "{}");
+    await writeText(store, `org/pulled/${sha}/model.safetensors`, "1234");
+    await writeText(
+      store,
+      `org/pulled/${sha}/${CLI_MANIFEST_FILE}`,
+      JSON.stringify({
+        repo: "org/pulled",
+        revision: "main",
+        sha,
+        files: [
+          { name: "config.json", size: 2, sha256: null, blob_id: null },
+          { name: "model.safetensors", size: 4, sha256: "ab", blob_id: null },
+        ],
+        created_unix: 0,
+      }),
+    );
+    await writeText(store, "org/pulled/refs/main", `${sha}\n`);
+    await writeText(store, `org/pulled/refs/refs/pr/1`, sha);
+
+    expect(await readRef(store, "org/pulled", "main")).toBe(sha);
+    expect(await readRef(store, "org/pulled", "refs/pr/1")).toBe(sha);
+    const manifest = await readCliManifest(store, "org/pulled", sha);
+    expect(manifest).toMatchObject({
+      complete: true,
+      files: { "config.json": { size: 2, complete: true }, "model.safetensors": { size: 4, sha256: "ab" } },
+    });
+
+    const [model] = await listCachedModelsIn(store);
+    expect(model?.repo).toBe("org/pulled");
+    expect(model?.revisions).toEqual([
+      {
+        sha,
+        refs: ["main", "refs/pr/1"],
+        complete: true,
+        sizeBytes: 6,
+        files: [
+          { name: "config.json", sizeBytes: 2 },
+          { name: "model.safetensors", sizeBytes: 4 },
+        ],
+      },
+    ]);
+
+    // A file of another size: not usable, listed as incomplete.
+    await writeText(store, `org/pulled/${sha}/model.safetensors`, "12");
+    expect(await readCliManifest(store, "org/pulled", sha)).toBeUndefined();
+    expect((await listCachedModelsIn(store))[0]?.revisions[0]?.complete).toBe(false);
+  });
+
+  it("get the command-line tool's manifest written once", async () => {
+    const store = new MemoryStore();
+    const sha = "d".repeat(40);
+    await writeText(store, `org/m/${sha}/config.json`, "{}");
+    const manifest = {
+      version: 1 as const,
+      repo: "org/m",
+      sha,
+      files: { "config.json": { size: 2, complete: true, sha256: "ff" } },
+      complete: true,
+      updatedAt: new Date(0).toISOString(),
+    };
+    await writeCliManifest(store, { ...manifest, complete: false }, "main");
+    expect(await store.size(`org/m/${sha}/${CLI_MANIFEST_FILE}`)).toBeUndefined();
+    await writeCliManifest(store, manifest, "main");
+    const written = await readText(store, `org/m/${sha}/${CLI_MANIFEST_FILE}`);
+    expect(JSON.parse(written!)).toMatchObject({
+      repo: "org/m",
+      revision: "main",
+      sha,
+      files: [{ name: "config.json", size: 2, sha256: "ff", blob_id: null }],
+    });
+    // An existing one (the command-line tool's, with blob ids) is kept.
+    await writeText(store, `org/m/${sha}/${CLI_MANIFEST_FILE}`, "kept");
+    await writeCliManifest(store, manifest, "main");
+    expect(await readText(store, `org/m/${sha}/${CLI_MANIFEST_FILE}`)).toBe("kept");
   });
 });

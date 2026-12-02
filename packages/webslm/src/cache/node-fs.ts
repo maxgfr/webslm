@@ -1,6 +1,6 @@
 /**
- * Directory store for Node.js: `WEBSLM_CACHE_DIR`, or `~/.cache/webslm`
- * (`$XDG_CACHE_HOME/webslm` when set).
+ * Directory store for Node.js, in the command-line tool's cache directory
+ * (see {@link resolveCacheDir}).
  */
 
 import { importNode } from "../runtime.js";
@@ -39,20 +39,65 @@ interface FsPromises {
 interface PathModule {
   join(...parts: string[]): string;
   dirname(path: string): string;
+  isAbsolute(path: string): boolean;
 }
 interface OsModule {
   homedir(): string;
+  platform(): string;
 }
 
-/** The default cache directory in Node. */
+/** What the default cache directory depends on. */
+export interface CacheDirEnvironment {
+  /** `process.platform`: `"darwin"`, `"win32"`, `"linux"`... */
+  readonly platform: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  /** The home directory; `undefined` or `""` when unknown. */
+  readonly homedir: string | undefined;
+}
+
+/**
+ * The cache directory, by the command-line tool's rules (`Cache::from_env`
+ * in crates/webslm-hub/src/cache.rs), so that both share one cache:
+ * `$WEBSLM_CACHE_DIR`, else `~/Library/Caches/webslm` on macOS,
+ * `%LOCALAPPDATA%\webslm\cache` on Windows, `$XDG_CACHE_HOME/webslm` (an
+ * absolute `XDG_CACHE_HOME`) or `~/.cache/webslm` elsewhere. `path` is the
+ * platform's path module (`node:path`, or its `win32`/`posix` flavour).
+ */
+export function resolveCacheDir(
+  environment: CacheDirEnvironment,
+  path: Pick<PathModule, "join" | "isAbsolute">,
+): string {
+  const { platform, env } = environment;
+  const custom = env.WEBSLM_CACHE_DIR;
+  if (custom) return custom;
+  const home = environment.homedir || undefined;
+  const noHome = () => new Error("cannot find the home directory; set WEBSLM_CACHE_DIR");
+  if (platform === "darwin") {
+    if (home === undefined) throw noHome();
+    return path.join(home, "Library", "Caches", "webslm");
+  }
+  const localAppData = env.LOCALAPPDATA;
+  if (platform === "win32" && localAppData) return path.join(localAppData, "webslm", "cache");
+  const xdg = env.XDG_CACHE_HOME;
+  if (xdg && path.isAbsolute(xdg)) return path.join(xdg, "webslm");
+  if (home === undefined) throw noHome();
+  return path.join(home, ".cache", "webslm");
+}
+
+/** The default cache directory in Node (see {@link resolveCacheDir}). */
 export async function defaultCacheDir(): Promise<string> {
-  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
-    ?.env;
+  const env =
+    (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
   const path = await importNode<PathModule>("path");
-  if (env?.WEBSLM_CACHE_DIR) return env.WEBSLM_CACHE_DIR;
-  if (env?.XDG_CACHE_HOME) return path.join(env.XDG_CACHE_HOME, "webslm");
+  if (env.WEBSLM_CACHE_DIR) return env.WEBSLM_CACHE_DIR;
   const os = await importNode<OsModule>("os");
-  return path.join(os.homedir(), ".cache", "webslm");
+  let homedir: string | undefined;
+  try {
+    homedir = os.homedir();
+  } catch {
+    homedir = undefined;
+  }
+  return resolveCacheDir({ platform: os.platform(), env, homedir }, path);
 }
 
 export class NodeFsStore implements CacheStore {

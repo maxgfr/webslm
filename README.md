@@ -12,7 +12,7 @@ import { ask } from "webslm";
 console.log(await ask("Write a haiku about the sea"));
 ```
 
-This runs as is in a browser bundle, a plain Node 20+ script, Bun or Deno (in Node and Bun on the [native engine](#node-on-a-server-or-the-native-server), downloaded once from the release and checked: native SIMD kernels, Metal, Vulkan or DX12) (guides for [Next.js, Vite, webpack, Node servers, Bun, Deno and CDNs](#frameworks-bundlers-and-runtimes)). The first call downloads the default model (LFM2.5 350M, about 710 MB) into a local cache (OPFS in browsers, `~/.cache/webslm` in Node); later runs load it offline. Pick another model with `ask(prompt, { model: "Qwen/Qwen3-0.6B" })`.
+This runs as is in a browser bundle, a plain Node 20+ script, Bun or Deno (in Node and Bun on the [native engine](#node-on-a-server-or-the-native-server), downloaded once from the release and checked: native SIMD kernels, Metal, Vulkan or DX12) (guides for [Next.js, Vite, webpack, Node servers, Bun, Deno and CDNs](#frameworks-bundlers-and-runtimes)). The first call downloads the default model (LFM2.5 350M, about 710 MB) into a local cache (OPFS in browsers, the [command-line tool's cache directory](#cache-and-hugging-face-tokens) in Node); later runs load it offline. Pick another model with `ask(prompt, { model: "Qwen/Qwen3-0.6B" })`.
 
 No conversion step, no custom format: webslm reads `config.json`, `tokenizer.json` and `*.safetensors` from the Hub, streaming weights with HTTP Range requests.
 
@@ -153,7 +153,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 ### Cache and Hugging Face tokens
 
-Models are stored in `$WEBSLM_CACHE_DIR`, else `~/Library/Caches/webslm` on macOS and `$XDG_CACHE_HOME/webslm` or `~/.cache/webslm` on Linux:
+Models are stored in `$WEBSLM_CACHE_DIR`, else `~/Library/Caches/webslm` on macOS, `%LOCALAPPDATA%\webslm\cache` on Windows and `$XDG_CACHE_HOME/webslm` or `~/.cache/webslm` on Linux. The npm package uses the same directory and layout in Node, Bun and Deno, so a model pulled here loads there without a download and the reverse (earlier versions of the package used `~/.cache/webslm` on macOS: see [moving that directory](packages/webslm/README.md#node-bun-and-deno)):
 
 ```text
 <cache>/<org>/<name>/<commit sha>/      config.json, tokenizer files, chat template, *.safetensors

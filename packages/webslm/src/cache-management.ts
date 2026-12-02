@@ -13,7 +13,7 @@ import { toWebslmError, WebslmError } from "./errors.js";
 export type { CachedModel, CachedRevision } from "./cache/models.js";
 
 export interface CacheOptions {
-  /** Cache directory in Node (default `WEBSLM_CACHE_DIR` or `~/.cache/webslm`). */
+  /** Cache directory in Node (default `WEBSLM_CACHE_DIR`, else the command-line tool's: `~/Library/Caches/webslm` on macOS, `~/.cache/webslm` on Linux). */
   readonly cacheDir?: string;
 }
 

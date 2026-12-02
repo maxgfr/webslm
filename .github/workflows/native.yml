@@ -8,8 +8,13 @@ name: Native addon
 # assets to the GitHub Release; webslm in Node downloads the one of its
 # platform on first use. Run it by hand to check that every platform builds.
 #
-# - macOS: both architectures on one Apple silicon runner (x86_64 is
-#   cross-compiled).
+# - macOS: both architectures in a single job on one Apple silicon runner
+#   (x86_64 is cross-compiled), so a release waits for one macOS runner
+#   only. With `cli: true` (release.yml) the same job also builds the
+#   `webslm` binaries of both architectures and uploads them as the artifact
+#   `webslm-aarch64-apple-darwin`: the whole release then needs a single
+#   macOS job. GitHub cancels a job whose runner does not start in time; see
+#   AGENTS.md (Releases) for re-running it.
 # - Linux glibc: cargo-zigbuild against glibc 2.28 (Debian 10, RHEL 8,
 #   Ubuntu 20.04 and later), on a runner of each architecture.
 # - Linux musl: in an Alpine container of each architecture, with a dynamic
@@ -22,6 +27,11 @@ on:
         description: Git ref to build (a tag for a release)
         required: true
         type: string
+      cli:
+        description: Also build the macOS `webslm` binaries in the macOS job
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       ref:
@@ -47,6 +57,84 @@ env:
   GLIBC_BASELINE: "2.28"
 
 jobs:
+  # Both macOS addons (and, for a release, both macOS binaries) in one job.
+  darwin:
+    name: Build darwin-arm64 and darwin-x64${{ inputs.cli && ' (and the CLI)' || '' }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: darwin${{ inputs.cli && '-cli' || '' }}
+
+      - name: Build the addons
+        run: |
+          cargo xtask build-native --release --target aarch64-apple-darwin
+          cargo xtask build-native --release --target x86_64-apple-darwin
+
+      # The x86_64 addon cannot load on an Apple silicon runner.
+      - name: Check the addon loads
+        run: node -e "const a = require('./target/native/darwin-arm64/webslm.node'); console.log(a.version(), a.buildInfo())"
+
+      - name: Name and compress the release assets
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          for platform in darwin-arm64 darwin-x64; do
+            mkdir -p "native-asset/${platform}"
+            gzip -9 -n -c "target/native/${platform}/webslm.node" \
+              > "native-asset/${platform}/webslm-node-${version}-${platform}.node.gz"
+          done
+          ls -lR native-asset
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: webslm-native-darwin-arm64
+          path: native-asset/darwin-arm64/*.node.gz
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: webslm-native-darwin-x64
+          path: native-asset/darwin-x64/*.node.gz
+          if-no-files-found: error
+
+      # The `webslm` binaries of release.yml, built here so that a release
+      # needs one macOS runner (same artifact as release.yml's other targets).
+      - name: Build the CLI
+        if: inputs.cli
+        run: |
+          cargo build --release --locked -p webslm-cli --target aarch64-apple-darwin
+          cargo build --release --locked -p webslm-cli --target x86_64-apple-darwin
+
+      - name: Package the CLI
+        if: inputs.cli
+        run: |
+          mkdir -p dist
+          cp target/aarch64-apple-darwin/release/webslm dist/webslm-aarch64-apple-darwin
+          cp target/x86_64-apple-darwin/release/webslm dist/webslm-x86_64-apple-darwin
+          chmod +x dist/webslm-*
+
+      - name: Smoke test the CLI
+        if: inputs.cli
+        run: |
+          dist/webslm-aarch64-apple-darwin --version
+          WEBSLM_CACHE_DIR="$RUNNER_TEMP/cache" dist/webslm-aarch64-apple-darwin ls
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.cli
+        with:
+          name: webslm-aarch64-apple-darwin
+          path: dist/webslm-*
+          if-no-files-found: error
+
   build:
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
@@ -54,14 +142,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: darwin-arm64
-            target: aarch64-apple-darwin
-            os: macos-latest
-            builder: cargo
-          - platform: darwin-x64
-            target: x86_64-apple-darwin
-            os: macos-latest
-            builder: cargo
           - platform: linux-x64-gnu
             target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
@@ -129,7 +209,6 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" target
 
       - name: Check the addon loads
-        if: matrix.platform != 'darwin-x64'
         shell: bash
         run: |
           file="target/native/${{ matrix.platform }}/webslm.node"

@@ -98,7 +98,7 @@ export async function POST(request: Request) {
 }
 ```
 
-The first request downloads the model into `WEBSLM_CACHE_DIR` (default `~/.cache/webslm`) and loads it; later requests reuse it and take turns. On a host whose file system is read-only except for a temporary directory, point `WEBSLM_CACHE_DIR` there. For an API serving many clients, `webslm serve` (native, all cores, a GPU when there is one) may suit better: see [Node servers](node-servers.md#or-the-native-server).
+The first request downloads the model into `WEBSLM_CACHE_DIR` (default: the command-line tool's cache, `~/.cache/webslm` on Linux, `~/Library/Caches/webslm` on macOS) and loads it; later requests reuse it and take turns. On a host whose file system is read-only except for a temporary directory, point `WEBSLM_CACHE_DIR` there. For an API serving many clients, `webslm serve` (native, all cores, a GPU when there is one) may suit better: see [Node servers](node-servers.md#or-the-native-server).
 
 ## AI SDK: `useChat` and `streamText`
 

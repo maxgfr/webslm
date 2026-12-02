@@ -246,8 +246,9 @@ function requestPersistentStorage(): void {
  * for await (const delta of model.chat([{ role: "user", content: "Hi!" }])) console.log(delta);
  * ```
  *
- * Hub checkpoints are downloaded once into the cache (OPFS in browsers,
- * `~/.cache/webslm` in Node) and read from it afterwards, without network.
+ * Hub checkpoints are downloaded once into the cache (OPFS in browsers, the
+ * command-line tool's cache directory in Node) and read from it afterwards,
+ * without network.
  */
 export async function loadModel(
   source: string | ModelSource,
