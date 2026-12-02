@@ -1153,7 +1153,18 @@ export class Engine {
       if (signal.aborted) throw abortError(signal);
       const started = now();
       const options = JSON.stringify(request.options);
+      // The native engine's progress events and its result come through
+      // different queues: a successful result waits for all of them
+      // (encoding, one per step, decoding).
+      let received = 0;
+      const expected = (request.options.steps ?? 1) + 2;
+      let allReceived = () => {};
+      const done = new Promise<void>((resolve) => {
+        allReceived = resolve;
+      });
       const onProgress = (phase: string, step: number, steps: number) => {
+        received += 1;
+        if (received >= expected) allReceived();
         this.#host.post({
           type: "imageProgress",
           id: request.id,
@@ -1171,6 +1182,7 @@ export class Engine {
         signal.addEventListener("abort", onAbort, { once: true });
         try {
           image = await handle.model.generate(request.prompt, options, onProgress, cancel);
+          if (received < expected) await done;
         } finally {
           signal.removeEventListener("abort", onAbort);
         }
