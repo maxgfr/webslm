@@ -74,6 +74,46 @@ copying its code. `kernels::exp` uses the polynomial and range reduction of
 Cephes' `expf` (Stephen L. Moshier, public domain / BSD-style Cephes
 license).
 
+### GGUF (ggml and llama.cpp)
+
+The GGUF reader follows ggml's GGUF specification and llama.cpp's
+conventions (MIT, the ggml and llama.cpp authors); no code is copied
+verbatim, but the files below adapt these designs and say so in a header.
+
+| webslm file | Upstream |
+| ----------- | -------- |
+| `crates/webslm-core/src/gguf/mod.rs` | `ggml/docs/gguf.md`, `gguf-py/gguf/gguf_reader.py` (file layout, metadata value types, alignment) |
+| `crates/webslm-core/src/ggml.rs` | `ggml/src/ggml-common.h` (block layouts), `ggml/src/ggml-quants.c` (`dequantize_row_q5_0`, `dequantize_row_q5_1`, `dequantize_row_q5_K`, `dequantize_row_q6_K`) |
+| `crates/webslm-core/src/gguf/model.rs` | `gguf-py/gguf/constants.py` and `tensor_mapping.py` (tensor names, metadata keys), `conversion/llama.py` (`LlamaModel.permute`, undone here), `conversion/lfm2.py` |
+| `crates/webslm-core/src/gguf/tokenizer.rs` | `gguf-py/gguf/constants.py` (`tokenizer.ggml.*` keys, token types), `src/llama-vocab.cpp` and `conversion/base.py` (pre-tokenizer names) |
+
+`scripts/fixtures/make_gguf_fixtures.py` runs llama.cpp's
+`convert_hf_to_gguf.py` at a pinned commit to make test fixtures; it is
+downloaded, not redistributed.
+
+## huggingface/transformers
+
+- Source: <https://github.com/huggingface/transformers>
+- License: Apache-2.0
+- Copyright: the Hugging Face team
+
+`crates/webslm-core/src/gguf/tokenizer.rs` builds the merges of a
+SentencePiece BPE vocabulary in the order of transformers'
+`SentencePieceExtractor.extract` (`convert_slow_tokenizer.py`), and the
+normalizer and decoder of its `LlamaConverter`; no code is copied.
+
+## maxgfr/neoteny
+
+- Source: <https://github.com/maxgfr/neoteny>
+- License: Apache-2.0
+- Copyright: maxgfr
+
+`examples/custom-architecture` ports Poucet's backbone layout and memory
+port (`crates/poucet-engine/src/model.rs`, `port.rs`, `config.rs`) to
+webslm's blocks; its test fixture `tests/fixtures/poucet_reference.json`
+holds outputs of neoteny's engine on the published `maxgfr/poucet-demo`
+file.
+
 ## coi-serviceworker
 
 - Source: <https://github.com/gzuidhof/coi-serviceworker>

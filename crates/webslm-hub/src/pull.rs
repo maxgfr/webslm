@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use webslm_core::checkpoint::INDEX_FILE;
-use webslm_core::hub::{RepoFile, RepoRef, WeightFiles, needed_files, shards_from_index};
+use webslm_core::hub::{RepoFile, RepoRef, WeightFiles, needed_files_for, shards_from_index};
 
 use crate::cache::{Cache, Manifest, PARTIAL_SUFFIX, Snapshot};
 use crate::client::{FileHeaders, HubClient};
@@ -203,23 +203,64 @@ pub fn resolve_offline(cache: &Cache, reference: &RepoRef) -> Result<Snapshot> {
         .ok_or_else(|| HubError::NotCached(reference.to_string()))
 }
 
+/// Like [`resolve_offline`], for a snapshot that holds `file` when one is
+/// named.
+fn resolve_offline_file(
+    cache: &Cache,
+    reference: &RepoRef,
+    file: Option<&str>,
+) -> Result<Snapshot> {
+    let snapshot = resolve_offline(cache, reference)?;
+    match file {
+        Some(file) if !snapshot.manifest.files.iter().any(|f| f.name == file) => {
+            Err(HubError::NotCached(format!("{reference} ({file})")))
+        }
+        _ => Ok(snapshot),
+    }
+}
+
+/// Whether a snapshot already holds what a pull wants.
+fn covers(manifest: &Manifest, wanted: &[String], weights: &WeightFiles) -> bool {
+    let has = |name: &str| manifest.files.iter().any(|f| f.name == name);
+    wanted.iter().all(|f| has(f))
+        && match weights {
+            WeightFiles::Files(files) => files.iter().all(|f| has(f)),
+            WeightFiles::FromIndex => has(INDEX_FILE),
+        }
+}
+
 /// Resolves `reference` on the Hub and downloads the files the model needs
 /// into the cache, skipping those already there. With the network down
 /// (or offline mode on), falls back to the snapshot of the last pull.
+/// A repository holding only GGUF files gets its preferred one
+/// ([`webslm_core::hub::pick_gguf`]).
 pub fn pull(
     client: &HubClient,
     cache: &Cache,
     reference: &RepoRef,
     on_event: &mut dyn FnMut(PullEvent<'_>),
 ) -> Result<Snapshot> {
+    pull_file(client, cache, reference, None, on_event)
+}
+
+/// Like [`pull`], with the GGUF file `gguf` of the repository as the
+/// weights (and its tokenizer and template files, when it has some). A
+/// snapshot can hold several such files: each pull adds its own.
+pub fn pull_file(
+    client: &HubClient,
+    cache: &Cache,
+    reference: &RepoRef,
+    gguf: Option<&str>,
+    on_event: &mut dyn FnMut(PullEvent<'_>),
+) -> Result<Snapshot> {
     if offline_mode() {
-        return resolve_offline(cache, reference);
+        return resolve_offline_file(cache, reference, gguf);
     }
     let repo = reference.repo.as_str();
     let info = match client.model_info(repo, reference.revision()) {
         Ok(info) => info,
         Err(e) if e.is_network() => {
-            return cache.snapshot(reference).ok_or(e);
+            return resolve_offline_file(cache, reference, gguf).map_err(|_| e);
         }
         Err(e) => return Err(e),
     };
@@ -227,7 +268,12 @@ pub fn pull(
         .sha
         .clone()
         .ok_or_else(|| HubError::RepoNotFound(reference.to_string()))?;
-    if let Some(manifest) = cache.manifest(repo, &sha) {
+    let listed = info.files.clone().unwrap_or_default();
+    let names: Vec<String> = listed.iter().map(|f| f.name.clone()).collect();
+    let (mut wanted, weights) = needed_files_for(&names, gguf)?;
+    if let Some(manifest) = cache.manifest(repo, &sha)
+        && covers(&manifest, &wanted, &weights)
+    {
         cache.write_ref(repo, reference.revision(), &sha)?;
         return Ok(Snapshot {
             dir: cache.snapshot_dir(repo, &sha),
@@ -235,15 +281,18 @@ pub fn pull(
         });
     }
 
-    let listed = info.files.clone().unwrap_or_default();
-    let names: Vec<String> = listed.iter().map(|f| f.name.clone()).collect();
-    let (mut wanted, weights) = needed_files(&names)?;
     let dir = cache.snapshot_dir(repo, &sha);
     let _lock = RepoLock::acquire(&cache.repo_dir(repo))?;
-    if let Some(manifest) = cache.manifest(repo, &sha) {
+    let existing = cache.manifest(repo, &sha);
+    if let Some(manifest) = existing.as_ref()
+        && covers(manifest, &wanted, &weights)
+    {
         // Another process finished the same pull while we waited.
         cache.write_ref(repo, reference.revision(), &sha)?;
-        return Ok(Snapshot { dir, manifest });
+        return Ok(Snapshot {
+            dir,
+            manifest: manifest.clone(),
+        });
     }
     fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
 
@@ -294,6 +343,14 @@ pub fn pull(
         }
     }
 
+    // Files of an earlier pull of this commit (another GGUF file) stay.
+    if let Some(existing) = existing {
+        for file in existing.files {
+            if !files.iter().any(|f| f.name == file.name) {
+                files.push(file);
+            }
+        }
+    }
     let manifest = Manifest {
         repo: repo.to_owned(),
         revision: reference.revision().to_owned(),

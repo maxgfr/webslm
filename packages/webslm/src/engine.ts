@@ -21,7 +21,22 @@ import { openStore, type CacheStore, type CacheWriter } from "./cache/index.js";
 import { weightCachePath } from "./cache/models.js";
 import { prepareHubCheckpoint } from "./download.js";
 import { WebslmError, abortError, deserializeError, serializeError } from "./errors.js";
-import { SAFETENSORS_INDEX } from "./hub.js";
+import { SAFETENSORS_INDEX, isGgufFile, pickGgufFile } from "./hub.js";
+
+/** Whether a read is of the weights (safetensors or GGUF), for progress. */
+function isWeightFile(path: string): boolean {
+  return (path.endsWith(".safetensors") && path !== SAFETENSORS_INDEX) || isGgufFile(path);
+}
+
+/**
+ * The GGUF file a source loads: the one it names, else the preferred one of
+ * a file list without safetensors weights (a GGUF repository).
+ */
+function ggufFileOf(source: WireSource, opened: { readonly list?: readonly string[] }): string | undefined {
+  if (source.file !== undefined) return source.file;
+  const list = opened.list ?? [];
+  return list.some((f) => f.endsWith(".safetensors")) ? undefined : pickGgufFile(list);
+}
 import type {
   LoadResult,
   Request,
@@ -509,7 +524,10 @@ export class Engine {
           ...(source.hubUrl === undefined ? {} : { hubUrl: source.hubUrl }),
           ...(source.token === undefined ? {} : { token: source.token }),
         };
-        const checkpoint = await prepareHubCheckpoint(source.repo, source.revision, hubOptions);
+        const checkpoint = await prepareHubCheckpoint(source.repo, source.revision, {
+          ...hubOptions,
+          ...(source.file === undefined ? {} : { file: source.file }),
+        });
         for (const [file, info] of Object.entries(checkpoint.info)) {
           sizes.set(file, info.size);
           if (info.sha256 !== undefined) hashes.set(file, info.sha256);
@@ -563,14 +581,14 @@ export class Engine {
     progress: (p: LoadProgress) => void,
     bindings: EngineWasm["bindings"],
   ): { source: InstanceType<EngineWasm["bindings"]["JsSource"]>; weightTotal: number } {
-    const weightFiles = (opened.list ?? []).filter((f) => f.endsWith(".safetensors"));
+    const weightFiles = (opened.list ?? []).filter(isWeightFile);
     const weightTotal = weightFiles.reduce((n, f) => n + (opened.sizes.get(f) ?? 0), 0);
     let weightRead = 0;
     let lastReport = 0;
     const read = async (path: string, start?: number, end?: number) => {
       if (active.signal.aborted) throw abortError(active.signal);
       const bytes = await opened.read(path, start, end);
-      if (bytes !== null && path.endsWith(".safetensors") && path !== SAFETENSORS_INDEX) {
+      if (bytes !== null && isWeightFile(path)) {
         weightRead += bytes.length;
         const t = now();
         if (t - lastReport > 50) {
@@ -691,7 +709,7 @@ export class Engine {
         adapterSource === undefined
           ? undefined
           : await this.#openSource(active, adapterSource, options.cacheDir, progress, createHasher, "adapter");
-      return this.#loadNative(native.addon, opened, adapter, options, active, started, progress);
+      return this.#loadNative(native.addon, opened, adapter, options, active, started, progress, ggufFileOf(source, opened));
     }
     const engine = await initEngineWasm({
       ...(options.wasmFlavour === undefined ? {} : { flavour: options.wasmFlavour }),
@@ -706,13 +724,19 @@ export class Engine {
         ? undefined
         : await this.#openSource(active, adapterSource, options.cacheDir, progress, wasmHasher, "adapter");
     const { source: jsSource, weightTotal } = this.#jsSource(opened, active, progress, engine.bindings);
-    const weightCache = await this.#openWeightCache(opened, options, progress, engine.bindings);
+    const gguf = ggufFileOf(source, opened);
+    // A GGUF file usually holds its weights in the format they load in: no
+    // converted-weight cache (whose files are keyed by repository).
+    const weightCache =
+      gguf === undefined ? await this.#openWeightCache(opened, options, progress, engine.bindings) : undefined;
     let wasm: WasmModel;
     try {
       wasm = await WasmModel.load(
         jsSource,
         JSON.stringify({
-          format: options.quant,
+          // `auto` on a GGUF file: the engine keeps the file's own format.
+          ...(options.quant === "auto" ? {} : { format: options.quant }),
+          ...(gguf === undefined ? {} : { ggufFile: gguf }),
           device: options.device ?? "auto",
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
           ...(options.deterministic === true ? { deterministic: true } : {}),
@@ -844,9 +868,14 @@ export class Engine {
     active: ActiveRequest,
     started: number,
     progress: (p: LoadProgress) => void,
+    gguf?: string,
   ): Promise<LoadResult> {
-    const dir = await snapshotDirectory(opened);
-    if (dir === undefined) throw new WebslmError("ENGINE", "the native engine needs the model in the cache directory");
+    const snapshot = await snapshotDirectory(opened);
+    if (snapshot === undefined) {
+      throw new WebslmError("ENGINE", "the native engine needs the model in the cache directory");
+    }
+    // A GGUF file is loaded by its path (its directory holds the tokenizer files).
+    const dir = gguf === undefined ? snapshot : await joinFsPath(snapshot, gguf);
     // Block-quantized weights only, as the WebAssembly engine keeps them
     // (float formats convert quickly).
     const cache =
@@ -855,11 +884,16 @@ export class Engine {
       (options.autoQuant === true || options.quant !== "f32") &&
       opened.repo !== undefined &&
       opened.revision !== undefined
-        ? { weightCacheDir: await joinFsPath(dir, "quantized"), weightCacheKey: `${opened.repo}@${opened.revision}` }
+        ? gguf === undefined
+          ? { weightCacheDir: await joinFsPath(dir, "quantized"), weightCacheKey: `${opened.repo}@${opened.revision}` }
+          : {
+              weightCacheDir: await joinFsPath(snapshot, "quantized", gguf),
+              weightCacheKey: `${opened.repo}@${opened.revision}/${gguf}`,
+            }
         : {};
     const adapterDir = adapter === undefined ? undefined : await adapterDirectory(adapter);
     const weightTotal = [...opened.sizes]
-      .filter(([file]) => file.endsWith(".safetensors"))
+      .filter(([file]) => isWeightFile(file))
       .reduce((n, [, size]) => n + size, 0);
     progress({ phase: "load", loadedBytes: 0, totalBytes: weightTotal, overallLoadedBytes: 0, overallTotalBytes: weightTotal });
     let model: NativeModel;

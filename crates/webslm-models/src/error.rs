@@ -59,7 +59,8 @@ pub enum ModelError {
     },
 }
 
-/// Wraps a backend error.
-pub(crate) fn backend<E: std::error::Error + Send + Sync + 'static>(e: E) -> ModelError {
+/// Wraps a backend error (for code built on the public blocks:
+/// `b.matmul(x, w).map_err(backend)?`).
+pub fn backend<E: std::error::Error + Send + Sync + 'static>(e: E) -> ModelError {
     ModelError::Backend(Box::new(e))
 }

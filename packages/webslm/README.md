@@ -273,14 +273,16 @@ await engine.terminate();
 
 ```ts
 type ModelSource =
-  | { hub: string; revision?: string; hubUrl?: string } // a plain string is a hub repo id
-  | { files: Record<string, Blob | ArrayBuffer | Uint8Array> } // "config.json", "tokenizer.json", "model.safetensors"...
-  | { fetch: (path: string, range?: [number, number]) => Promise<ArrayBuffer | Uint8Array | null> };
+  | { hub: string; revision?: string; hubUrl?: string; file?: string } // a plain string is a hub repo id
+  | { files: Record<string, Blob | ArrayBuffer | Uint8Array>; file?: string } // "config.json", "tokenizer.json", "model.safetensors", "model.gguf"...
+  | { fetch: (path: string, range?: [number, number]) => Promise<ArrayBuffer | Uint8Array | null>; file?: string };
 ```
 
 - **Hub**: the revision (default `main`) is resolved to a commit sha, every needed file is downloaded fully into the cache under `webslm/{repo}/{sha}/`, and the engine reads ranges from there. A later load of the same revision makes no request at all; delete the cached model (or pass a newer revision) to pick up new commits. Pass `token` in the options for gated or private repositories; it is only sent to `hubUrl`.
 - **Files**: bytes the page already holds (an upload, IndexedDB, a training job's output).
 - **Fetch**: a custom store. `range` is `[start, end)`. Return `null` for a missing file: optional files such as `generation_config.json` are probed.
+
+`file` names a GGUF file of the source to load instead of safetensors weights, e.g. `{ hub: "bartowski/SmolLM2-135M-Instruct-GGUF", file: "SmolLM2-135M-Instruct-Q8_0.gguf" }`: only that file (and the repository's tokenizer files, if any) is downloaded, its metadata gives the configuration, the tokenizer (unless a `tokenizer.json` sits next to it) and the chat template. A hub repository or `files` holding GGUF files and no safetensors loads its preferred GGUF file (Q8_0, else Q4_K_M, Q4_0...) without `file`; a `fetch` source needs it. A GGUF source loads in the format of its matrices unless `quant` says otherwise: a Q8_0 file runs as Q8_0 with its blocks unchanged. Checkpoints written by `webslm export --quant q8` (Q8_0 matrices stored as an `I8` and an `F16` tensor each) load the same way, at Q8_0 size. See [GGUF and pre-quantized checkpoints](../../README.md#gguf-and-pre-quantized-checkpoints) for the tensor types and architectures. `searchModels` lists GGUF repositories of supported architectures (`gguf: true`).
 
 `model.info()` lists every file read with its SHA-256, so an application can check what it runs.
 

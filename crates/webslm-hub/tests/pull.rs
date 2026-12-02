@@ -9,9 +9,11 @@ use std::sync::{Arc, Mutex};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use webslm_core::hub::RepoRef;
-use webslm_hub::{Cache, HubClient, HubError, PullEvent, pull, resolve_offline};
+use webslm_hub::{Cache, HubClient, HubError, PullEvent, pull, pull_file, resolve_offline};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const GGUF_Q8: &[u8] = b"GGUF q8 weights";
+const GGUF_Q4: &[u8] = b"GGUF q4 weights";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -107,6 +109,37 @@ fn serve(listener: TcpListener, files: Arc<Files>, log: Arc<Mutex<Log>>) {
                 "200 OK",
                 &[("content-length", body.len().to_string())],
                 body.as_bytes(),
+            );
+        } else if path == "/api/models/Org/Gguf/revision/main?blobs=true" {
+            // A repository of GGUF files only.
+            let json = serde_json::json!({
+                "id": "Org/Gguf",
+                "sha": SHA,
+                "gguf": {"architecture": "llama", "total": 1000},
+                "siblings": [
+                    {"rfilename": "README.md", "size": 3},
+                    {"rfilename": "m-Q4_K_M.gguf", "size": GGUF_Q4.len(), "blobId": blob_id(GGUF_Q4)},
+                    {"rfilename": "m-Q8_0.gguf", "size": GGUF_Q8.len(), "blobId": blob_id(GGUF_Q8)}
+                ]
+            });
+            let body = json.to_string();
+            respond(
+                &mut stream,
+                "200 OK",
+                &[("content-length", body.len().to_string())],
+                body.as_bytes(),
+            );
+        } else if let Some(file) = path.strip_prefix(&format!("/Org/Gguf/resolve/{SHA}/")) {
+            let body: &[u8] = match file {
+                "m-Q4_K_M.gguf" => GGUF_Q4,
+                "m-Q8_0.gguf" => GGUF_Q8,
+                _ => b"",
+            };
+            respond(
+                &mut stream,
+                "200 OK",
+                &[("content-length", body.len().to_string())],
+                body,
             );
         } else if path == "/api/models/Org/Missing/revision/main?blobs=true" {
             respond(
@@ -374,4 +407,57 @@ fn reads_byte_ranges() {
             .iter()
             .any(|(p, r)| p == "/cdn/weights" && r.as_deref() == Some("1000"))
     );
+}
+
+#[test]
+fn pulls_one_gguf_file_at_a_time() {
+    let hub = mock_hub(false);
+    let root = temp_cache("gguf");
+    let cache = Cache::new(&root);
+    let client = HubClient::new(&hub.url, None);
+    let reference: RepoRef = "Org/Gguf".parse().unwrap();
+    let names = |snapshot: &webslm_hub::Snapshot| -> Vec<String> {
+        let mut names: Vec<String> = snapshot
+            .manifest
+            .files
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // Without a file: the preferred one (Q8_0), nothing else.
+    let snapshot = pull(&client, &cache, &reference, &mut |_| {}).unwrap();
+    assert_eq!(names(&snapshot), ["m-Q8_0.gguf"]);
+    assert_eq!(
+        std::fs::read(snapshot.dir.join("m-Q8_0.gguf")).unwrap(),
+        GGUF_Q8
+    );
+    // Another file joins the snapshot; the first stays.
+    let snapshot = pull_file(
+        &client,
+        &cache,
+        &reference,
+        Some("m-Q4_K_M.gguf"),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(names(&snapshot), ["m-Q4_K_M.gguf", "m-Q8_0.gguf"]);
+    let before = hub.log.lock().unwrap().requests.len();
+    // Already there: only the revision is looked up.
+    pull_file(
+        &client,
+        &cache,
+        &reference,
+        Some("m-Q8_0.gguf"),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(hub.log.lock().unwrap().requests.len(), before + 1);
+    assert!(matches!(
+        pull_file(&client, &cache, &reference, Some("other.gguf"), &mut |_| {}),
+        Err(HubError::Core(_))
+    ));
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -259,7 +259,7 @@ pub fn estimate_from_shapes<'a>(
     tensors: impl IntoIterator<Item = (&'a str, &'a [usize])>,
     options: &LoadOptions,
 ) -> Result<MemoryEstimate> {
-    let text = config.text()?;
+    let text = crate::family::text_config(config)?;
     let embedding = embedding_format(options);
     // Tied checkpoints may still ship `lm_head.weight`; the loader skips it.
     let tied = text.tie_word_embeddings == Some(true);

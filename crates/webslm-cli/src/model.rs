@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::{Map, Value};
+use webslm_core::checkpoint::is_gguf_file;
 use webslm_core::hub::{RepoRef, format_bytes};
 use webslm_core::lora::{ADAPTER_CONFIG_FILE, ADAPTER_WEIGHTS_FILE};
 use webslm_core::{GenerationConfig, SamplingParams, SamplingSet, SamplingTable, WeightFormat};
@@ -17,6 +18,7 @@ pub use webslm_native::load::{
     AdapterSpec, Device, Engine, LoadRequest, Loaded, Quant, QuantizedRoot, cpu_label,
     describe_quantized, gpu_options, open_gpu,
 };
+pub use webslm_native::source::{ModelSource, gguf_file_name, resolve_local};
 
 use crate::CliResult;
 
@@ -24,9 +26,12 @@ use crate::CliResult;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Located {
     /// Name shown to the user and used as the API model id: the repository
-    /// (`org/name`), or the directory name for local checkpoints.
+    /// (`org/name`, with `/file.gguf` when a GGUF file was named), or the
+    /// directory or file name for local checkpoints.
     pub id: String,
-    /// Directory holding `config.json`, the tokenizer and the weights.
+    /// Directory holding `config.json`, the tokenizer and the weights, or
+    /// the path of a GGUF file (whose directory may hold its tokenizer):
+    /// what [`open_source`] reads.
     pub dir: PathBuf,
     /// The cache snapshot, for Hub models.
     pub snapshot: Option<Snapshot>,
@@ -41,9 +46,17 @@ impl Located {
         if std::env::var("WEBSLM_QUANT_CACHE").is_ok_and(|v| v.trim() == "0") {
             return None;
         }
-        Some(QuantizedRoot {
-            dir: snapshot.dir.join("quantized"),
-            key: format!("{}@{}", snapshot.manifest.repo, snapshot.manifest.sha),
+        let key = format!("{}@{}", snapshot.manifest.repo, snapshot.manifest.sha);
+        // Each GGUF file of a snapshot is a model of its own.
+        Some(match gguf_file_name(&self.dir) {
+            Some(file) => QuantizedRoot {
+                dir: snapshot.dir.join("quantized").join(&file),
+                key: format!("{key}/{file}"),
+            },
+            None => QuantizedRoot {
+                dir: snapshot.dir.join("quantized"),
+                key,
+            },
         })
     }
 
@@ -54,14 +67,19 @@ impl Located {
     }
 }
 
-/// Whether `arg` names a local checkpoint directory rather than a Hub
-/// repository.
+/// Whether `arg` names a local checkpoint (a directory or a GGUF file)
+/// rather than a Hub repository.
 pub fn is_local(arg: &str) -> bool {
-    let path = Path::new(arg);
-    path.is_dir() && path.join("config.json").is_file()
+    resolve_local(Path::new(arg)).is_some()
 }
 
-/// Name of a local checkpoint: its directory name.
+/// Opens a [`Located::dir`]: a checkpoint directory, or a GGUF file (with
+/// the files of its directory).
+pub fn open_source(path: &Path) -> CliResult<ModelSource> {
+    Ok(webslm_native::source::open_source(path)?)
+}
+
+/// Name of a local checkpoint: its directory or file name.
 fn local_id(dir: &Path) -> String {
     dir.canonicalize()
         .ok()
@@ -73,15 +91,44 @@ fn local_id(dir: &Path) -> String {
 /// is; a repository is taken from the cache when a previous pull recorded
 /// it (no network), and pulled otherwise.
 pub fn locate(arg: &str) -> CliResult<Located> {
-    if is_local(arg) {
-        let dir = PathBuf::from(arg);
+    locate_file(arg, None)
+}
+
+/// Splits `org/name[@revision]/file.gguf` into the repository and the file.
+pub fn split_gguf_arg(arg: &str) -> (&str, Option<&str>) {
+    if !is_gguf_file(arg) {
+        return (arg, None);
+    }
+    let mut parts = arg.splitn(3, '/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(org), Some(name), Some(file)) if !org.is_empty() && !name.is_empty() => {
+            (&arg[..org.len() + 1 + name.len()], Some(file))
+        }
+        _ => (arg, None),
+    }
+}
+
+/// Like [`locate`], with the GGUF file to run: `file` (`--file`), or the
+/// one named in `org/name/file.gguf`; a repository holding only GGUF files
+/// gets its preferred one.
+pub fn locate_file(arg: &str, file: Option<&str>) -> CliResult<Located> {
+    let path = Path::new(arg);
+    let local = match file {
+        Some(file) if path.is_dir() => Some(path.join(file)),
+        _ => resolve_local(path),
+    };
+    if let Some(dir) = local {
+        if !dir.exists() {
+            return Err(format!("{} does not exist", dir.display()).into());
+        }
         return Ok(Located {
             id: local_id(&dir),
             dir,
             snapshot: None,
         });
     }
-    locate_repo(arg)
+    let (repo, named) = split_gguf_arg(arg);
+    locate_repo(repo, file.or(named))
 }
 
 /// Whether `arg` names a local PEFT adapter directory.
@@ -105,7 +152,7 @@ pub fn locate_adapter(arg: &str, scale: f32, mode: AdapterMode) -> CliResult<Ada
             snapshot: None,
         }
     } else {
-        locate_repo(arg)?
+        locate_repo(arg, None)?
     };
     if !located.dir.join(ADAPTER_CONFIG_FILE).is_file()
         || !located.dir.join(ADAPTER_WEIGHTS_FILE).is_file()
@@ -123,22 +170,33 @@ pub fn locate_adapter(arg: &str, scale: f32, mode: AdapterMode) -> CliResult<Ada
     })
 }
 
-fn locate_repo(arg: &str) -> CliResult<Located> {
+fn locate_repo(arg: &str, file: Option<&str>) -> CliResult<Located> {
     let reference: RepoRef = arg.parse().map_err(|e| {
         if Path::new(arg).exists() {
-            format!("{arg} is not a checkpoint directory (no config.json)")
+            format!("{arg} is not a checkpoint directory (no config.json or GGUF file)")
         } else {
             format!("{e}")
         }
     })?;
     let cache = Cache::from_env()?;
-    let snapshot = match cache.snapshot(&reference) {
+    let holds = |snapshot: &Snapshot| match file {
+        Some(file) => snapshot.manifest.files.iter().any(|f| f.name == file),
+        None => true,
+    };
+    let snapshot = match cache.snapshot(&reference).filter(holds) {
         Some(snapshot) => snapshot,
-        None => pull_with_progress(&cache, &reference)?,
+        None => pull_with_progress(&cache, &reference, file)?,
+    };
+    let dir = match file {
+        Some(file) => snapshot.dir.join(file),
+        None => resolve_local(&snapshot.dir).unwrap_or_else(|| snapshot.dir.clone()),
     };
     Ok(Located {
-        id: reference.repo.clone(),
-        dir: snapshot.dir.clone(),
+        id: match file {
+            Some(file) => format!("{}/{file}", reference.repo),
+            None => reference.repo.clone(),
+        },
+        dir,
         snapshot: Some(snapshot),
     })
 }
@@ -151,53 +209,58 @@ fn bar_style() -> ProgressStyle {
     .progress_chars("=> ")
 }
 
-/// Pulls a repository into the cache, with one progress bar per file on
-/// stderr.
-pub fn pull_with_progress(cache: &Cache, reference: &RepoRef) -> CliResult<Snapshot> {
+/// Pulls a repository into the cache (with the GGUF file `file` as its
+/// weights when given), with one progress bar per file on stderr.
+pub fn pull_with_progress(
+    cache: &Cache,
+    reference: &RepoRef,
+    file: Option<&str>,
+) -> CliResult<Snapshot> {
     let client = HubClient::from_env();
     eprintln!("pulling {reference}");
     let bar: RefCell<Option<ProgressBar>> = RefCell::new(None);
-    let snapshot = webslm_hub::pull(&client, cache, reference, &mut |event| match event {
-        PullEvent::Resolved { sha, files } => {
-            eprintln!(
-                "resolved {} to {} ({files} files)",
-                reference.revision(),
-                &sha[..12]
-            );
-        }
-        PullEvent::Start {
-            file,
-            size,
-            resumed_from,
-        } => {
-            let pb = ProgressBar::new(size.unwrap_or(0));
-            pb.set_style(bar_style());
-            pb.set_message(file.to_owned());
-            pb.set_position(resumed_from);
-            pb.enable_steady_tick(Duration::from_millis(200));
-            if resumed_from > 0 {
-                pb.println(format!("resuming {file} at {}", format_bytes(resumed_from)));
+    let snapshot =
+        webslm_hub::pull_file(&client, cache, reference, file, &mut |event| match event {
+            PullEvent::Resolved { sha, files } => {
+                eprintln!(
+                    "resolved {} to {} ({files} files)",
+                    reference.revision(),
+                    &sha[..12]
+                );
             }
-            *bar.borrow_mut() = Some(pb);
-        }
-        PullEvent::Progress { bytes, .. } => {
-            if let Some(pb) = bar.borrow().as_ref() {
-                pb.set_position(bytes);
+            PullEvent::Start {
+                file,
+                size,
+                resumed_from,
+            } => {
+                let pb = ProgressBar::new(size.unwrap_or(0));
+                pb.set_style(bar_style());
+                pb.set_message(file.to_owned());
+                pb.set_position(resumed_from);
+                pb.enable_steady_tick(Duration::from_millis(200));
+                if resumed_from > 0 {
+                    pb.println(format!("resuming {file} at {}", format_bytes(resumed_from)));
+                }
+                *bar.borrow_mut() = Some(pb);
             }
-        }
-        PullEvent::Done { .. } => {
-            if let Some(pb) = bar.borrow_mut().take() {
-                pb.finish();
+            PullEvent::Progress { bytes, .. } => {
+                if let Some(pb) = bar.borrow().as_ref() {
+                    pb.set_position(bytes);
+                }
             }
-        }
-        PullEvent::Retry { file, error } => {
-            let message = format!("{file}: {error}; retrying");
-            match bar.borrow().as_ref() {
-                Some(pb) => pb.println(message),
-                None => eprintln!("{message}"),
+            PullEvent::Done { .. } => {
+                if let Some(pb) = bar.borrow_mut().take() {
+                    pb.finish();
+                }
             }
-        }
-    });
+            PullEvent::Retry { file, error } => {
+                let message = format!("{file}: {error}; retrying");
+                match bar.borrow().as_ref() {
+                    Some(pb) => pb.println(message),
+                    None => eprintln!("{message}"),
+                }
+            }
+        });
     if let Some(pb) = bar.borrow_mut().take() {
         pb.abandon();
     }
@@ -278,9 +341,10 @@ impl CheckpointSampling {
 }
 
 /// The Hub repository a command-line model argument names, `None` for a
-/// local checkpoint directory.
+/// local checkpoint.
 pub fn repo_of(arg: &str) -> Option<&str> {
-    (!is_local(arg)).then(|| arg.split('@').next().unwrap_or(arg))
+    let (repo, _) = split_gguf_arg(arg);
+    (!is_local(arg)).then(|| repo.split('@').next().unwrap_or(repo))
 }
 
 #[cfg(test)]
@@ -391,5 +455,30 @@ mod tests {
         assert!(located.snapshot.is_none());
         assert!(located.id.starts_with("webslm-cli-local-"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gguf_files_and_references() {
+        let dir = std::env::temp_dir().join(format!("webslm-cli-gguf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m-Q4_K_M.gguf"), b"GGUF").unwrap();
+        std::fs::write(dir.join("m-Q8_0.gguf"), b"GGUF").unwrap();
+        assert!(is_local(dir.to_str().unwrap()));
+        let file = dir.join("m-Q4_K_M.gguf");
+        let located = locate_file(dir.to_str().unwrap(), Some("m-Q4_K_M.gguf")).unwrap();
+        assert_eq!(
+            (located.dir, located.id),
+            (file, "m-Q4_K_M.gguf".to_owned())
+        );
+        assert!(locate_file(dir.to_str().unwrap(), Some("missing.gguf")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            split_gguf_arg("org/name@main/sub/m.Q8_0.gguf"),
+            ("org/name@main", Some("sub/m.Q8_0.gguf"))
+        );
+        assert_eq!(split_gguf_arg("org/name"), ("org/name", None));
+        assert_eq!(split_gguf_arg("m.gguf"), ("m.gguf", None));
+        assert_eq!(repo_of("org/name/m.gguf"), Some("org/name"));
     }
 }

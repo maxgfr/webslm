@@ -40,6 +40,41 @@ export const CHECKPOINT_SIDE_FILES: readonly string[] = [
 export const SAFETENSORS_INDEX = "model.safetensors.index.json";
 export const SAFETENSORS_SINGLE = "model.safetensors";
 
+/**
+ * GGUF architectures the engine runs (`general.architecture`), with the
+ * `model_type` each runs as.
+ */
+export const GGUF_ARCHITECTURES: Readonly<Record<string, string>> = {
+  llama: "llama",
+  qwen2: "qwen2",
+  qwen3: "qwen3",
+  lfm2: "lfm2",
+};
+
+/** Whether `name` is a GGUF file. */
+export function isGgufFile(name: string): boolean {
+  return name.toLowerCase().endsWith(".gguf");
+}
+
+/**
+ * The GGUF file a repository runs when none is named: Q8_0, else Q4_K_M,
+ * Q4_0, Q4_K_S, F16, BF16, else the first by name (split files and
+ * multimodal projectors left out). The engine's `pick_gguf`.
+ */
+export function pickGgufFile(names: readonly string[]): string | undefined {
+  const candidates = names
+    .filter((n) => {
+      const lower = n.toLowerCase();
+      return isGgufFile(n) && !n.includes("/") && !lower.includes("mmproj") && !lower.includes("-of-0");
+    })
+    .sort();
+  for (const preferred of ["q8_0", "q4_k_m", "q4_0", "q4_k_s", "f16", "bf16"]) {
+    const found = candidates.find((n) => n.toLowerCase().includes(preferred));
+    if (found !== undefined) return found;
+  }
+  return candidates[0];
+}
+
 /** Configuration of a PEFT LoRA adapter. */
 export const ADAPTER_CONFIG = "adapter_config.json";
 /** Weights of a PEFT LoRA adapter. */
@@ -213,15 +248,22 @@ function parseGated(value: unknown): false | "auto" | "manual" {
  * Picks the files to download: the side files the repository has, plus the
  * weights (the shards named by the index, `model.safetensors`, or every
  * top-level `*.safetensors`). `index` is the parsed index when there is one.
+ * With `gguf`, or for a repository without safetensors weights, the weights
+ * are one GGUF file ({@link pickGgufFile}).
  */
 export function selectCheckpointFiles(
   names: readonly string[],
   index?: { weight_map?: Record<string, string> },
+  gguf?: string,
 ): { side: string[]; weights: string[]; index?: string } {
   // A LoRA adapter needs only its two files.
   if (isAdapterListing(names)) return { side: [ADAPTER_CONFIG], weights: [ADAPTER_WEIGHTS] };
   const present = new Set(names);
   const side = CHECKPOINT_SIDE_FILES.filter((f) => present.has(f));
+  const hasSafetensors =
+    present.has(SAFETENSORS_INDEX) || names.some((n) => !n.includes("/") && n.endsWith(".safetensors"));
+  const ggufFile = gguf ?? (hasSafetensors ? undefined : pickGgufFile(names));
+  if (ggufFile !== undefined) return { side, weights: present.has(ggufFile) ? [ggufFile] : [] };
   if (present.has(SAFETENSORS_INDEX) && index !== undefined) {
     const weights = [...new Set(Object.values(index.weight_map ?? {}))].sort();
     return { side, weights, index: SAFETENSORS_INDEX };
@@ -248,8 +290,13 @@ export interface HubModel {
   readonly estimatedMemoryBytes?: { readonly q8: number; readonly q4: number; readonly f32: number };
   /** Whether a token with accepted terms is needed to download it. */
   readonly gated: false | "auto" | "manual";
-  /** Whether webslm can run it (architecture supported, safetensors weights, under `maxParams`). */
+  /**
+   * Whether webslm can run it (architecture supported, safetensors weights
+   * or GGUF files, under `maxParams`).
+   */
   readonly supported: boolean;
+  /** Whether it runs from its GGUF files (their architecture is supported). */
+  readonly gguf?: boolean;
   /** Why it is not supported. */
   readonly reason?: string;
   readonly downloads?: number;
@@ -274,6 +321,7 @@ interface SearchEntry {
   tags?: unknown;
   config?: { model_type?: unknown; architectures?: unknown };
   safetensors?: { total?: unknown; parameters?: Record<string, unknown> };
+  gguf?: { total?: unknown; architecture?: unknown };
 }
 
 /** Why an embedding, reranker or classifier checkpoint is refused. */
@@ -373,7 +421,7 @@ export async function searchModels(
   const maxParams = options.maxParams ?? 2e9;
   const limit = Math.max(1, Math.min(options.limit ?? 20, 100));
   const params = new URLSearchParams({ search: query.trim(), sort: "downloads", limit: String(limit) });
-  for (const field of ["safetensors", "config", "gated", "downloads", "pipeline_tag", "library_name", "tags"]) {
+  for (const field of ["safetensors", "gguf", "config", "gated", "downloads", "pipeline_tag", "library_name", "tags"]) {
     params.append("expand[]", field);
   }
   const url = `${hubBase(options.hubUrl)}/api/models?${params.toString()}`;
@@ -399,16 +447,22 @@ function toHubModel(entry: SearchEntry, maxParams: number): HubModel | undefined
     if (typeof count === "number") byDtype[dtype] = count;
   }
   const total = entry.safetensors?.total;
-  const params = typeof total === "number" ? total : undefined;
+  const ggufArchitecture = typeof entry.gguf?.architecture === "string" ? entry.gguf.architecture : undefined;
+  const ggufType = ggufArchitecture === undefined ? undefined : GGUF_ARCHITECTURES[ggufArchitecture];
+  const ggufTotal = entry.gguf?.total;
+  const params =
+    typeof total === "number" ? total : typeof ggufTotal === "number" && ggufType !== undefined ? ggufTotal : undefined;
   const embedding = isEmbeddingModel({
     repo: entry.id,
     pipelineTag: typeof entry.pipeline_tag === "string" ? entry.pipeline_tag : undefined,
     libraryName: typeof entry.library_name === "string" ? entry.library_name : undefined,
     tags: Array.isArray(entry.tags) ? entry.tags.filter((t): t is string => typeof t === "string") : undefined,
   });
-  let reason = embedding ? EMBEDDING_REASON : unsupportedReason(modelType);
+  // GGUF files of a supported architecture run whatever else the repository holds.
+  const gguf = ggufType !== undefined && SUPPORTED_MODEL_TYPES.includes(ggufType);
+  let reason = embedding ? EMBEDDING_REASON : gguf ? undefined : unsupportedReason(modelType);
   if (reason === undefined && params === undefined) reason = "no safetensors weights";
-  if (reason === undefined) reason = packedWeightsReason(byDtype);
+  if (reason === undefined && !gguf) reason = packedWeightsReason(byDtype);
   if (reason === undefined && params !== undefined && params > maxParams) {
     reason = `${formatParams(params)} parameters exceed the ${formatParams(maxParams)} limit`;
   }
@@ -420,6 +474,8 @@ function toHubModel(entry: SearchEntry, maxParams: number): HubModel | undefined
     supported: reason === undefined,
   };
   if (modelType !== undefined) model.modelType = modelType;
+  else if (gguf) model.modelType = ggufType;
+  if (gguf) model.gguf = true;
   if (architectures !== undefined) model.architectures = architectures;
   if (params !== undefined) {
     model.params = params;

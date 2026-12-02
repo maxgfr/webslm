@@ -6,7 +6,7 @@ use webslm_core::hub::{
     self, ModelInfo, RepoRef, SearchFilter, check_compatibility, estimate_memory, format_bytes,
     format_count,
 };
-use webslm_core::{LocalDirSource, ModelConfig, WeightFormat};
+use webslm_core::{ModelConfig, WeightFormat, WeightSource};
 use webslm_hub::{Cache, HubClient};
 use webslm_models::{Activations, FitLevel, LoadOptions, supported_model_types};
 use webslm_ops::Backend;
@@ -14,7 +14,8 @@ use webslm_ops::Backend;
 use crate::args::{Cli, Command, InfoArgs, PullArgs, Quant, RmArgs, SearchArgs};
 use crate::model::{
     AUTO_GPU_MIN_PARAMETERS, Device, LoadRequest, Located, checkpoint_parameters,
-    describe_quantized, is_local, load, open_gpu, pull_with_progress,
+    describe_quantized, load, locate_file, open_gpu, open_source, pull_with_progress,
+    resolve_local, split_gguf_arg,
 };
 use crate::threads::ThreadChoice;
 use crate::{CliError, CliResult, bench, configure_threads, generate, serve};
@@ -53,6 +54,10 @@ pub fn dispatch(cli: Cli) -> CliResult {
             bench::run(args)
         }
         Command::Fit(args) => crate::fit::run(args),
+        Command::Export(args) => {
+            configure_threads(cli.threads)?;
+            crate::export::run(args)
+        }
     }
 }
 
@@ -171,14 +176,20 @@ fn search_fit(hit: &hub::SearchHit, usable: Option<u64>) -> String {
 /// weights once and caches them, so the first run loads without
 /// converting.
 fn pull(args: PullArgs) -> CliResult {
-    let reference: RepoRef = args.repo.parse()?;
+    let (repo, named) = split_gguf_arg(&args.repo);
+    let file = args.file.as_deref().or(named);
+    let reference: RepoRef = repo.parse()?;
     let cache = Cache::from_env()?;
-    let snapshot = pull_with_progress(&cache, &reference)?;
+    let snapshot = pull_with_progress(&cache, &reference, file)?;
     let format = match args.quant {
         Some(Quant::Format(format)) => format,
         _ => WeightFormat::Q8_0,
     };
-    let parameters = checkpoint_parameters(&snapshot.dir).ok();
+    let weights = match file {
+        Some(file) => snapshot.dir.join(file),
+        None => resolve_local(&snapshot.dir).unwrap_or_else(|| snapshot.dir.clone()),
+    };
+    let parameters = checkpoint_parameters(&weights).ok();
     if let Some(n) = parameters {
         println!(
             "{}: {} parameters, ~{} of memory in {}",
@@ -191,7 +202,7 @@ fn pull(args: PullArgs) -> CliResult {
     if let Some(quant) = args.quant {
         let located = Located {
             id: reference.repo.clone(),
-            dir: snapshot.dir.clone(),
+            dir: weights,
             snapshot: Some(snapshot),
         };
         let Some(quantized_dir) = located.quantized_root() else {
@@ -396,10 +407,12 @@ fn print_estimate(dir: &Path, format: WeightFormat) {
         weight_format: format,
         ..LoadOptions::default()
     };
-    if let Ok(estimate) = pollster::block_on(webslm_models::memory::estimate_source(
-        LocalDirSource::new(dir),
-        &options,
-    )) {
+    let Ok(source) = open_source(dir) else {
+        return;
+    };
+    if let Ok(estimate) =
+        pollster::block_on(webslm_models::memory::estimate_source(source, &options))
+    {
         println!("  load (est.)    {format}: {}", estimate.describe());
     }
 }
@@ -412,28 +425,57 @@ fn info(args: InfoArgs, threads: &ThreadChoice) -> CliResult {
         print_devices(threads, None);
         return Ok(());
     };
-    let local_dir = if is_local(&repo) {
-        Some((repo.clone(), Path::new(&repo).to_path_buf(), None))
+    // `org/name/file.gguf` names a file of a repository, a path a local one.
+    let (repo_part, named) = if Path::new(&repo).exists() {
+        (repo.as_str(), None)
     } else {
-        let reference: RepoRef = repo.parse()?;
-        let cache = Cache::from_env()?;
-        cache
-            .snapshot(&reference)
-            .map(|s| (reference.repo.clone(), s.dir.clone(), Some(s)))
+        split_gguf_arg(&repo)
+    };
+    let file = args.file.as_deref().or(named);
+    let local_dir = match resolve_local(Path::new(&repo)) {
+        Some(dir) if file.is_none() => Some((repo.clone(), dir, None)),
+        _ if Path::new(&repo).is_dir() => {
+            let located = locate_file(&repo, file)?;
+            Some((repo.clone(), located.dir, None))
+        }
+        _ => {
+            let reference: RepoRef = repo_part.parse()?;
+            let cache = Cache::from_env()?;
+            cache.snapshot(&reference).and_then(|s| {
+                let dir = match file {
+                    Some(file) => Some(s.dir.join(file)).filter(|p| p.is_file())?,
+                    None => resolve_local(&s.dir).unwrap_or_else(|| s.dir.clone()),
+                };
+                Some((reference.repo.clone(), dir, Some(s)))
+            })
+        }
     };
     if let Some((name, dir, snapshot)) = local_dir {
-        let config = ModelConfig::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+        let source = open_source(&dir)?;
+        let config =
+            ModelConfig::from_slice(&pollster::block_on(source.read("config.json", None))?)?;
+
         match &snapshot {
             Some(s) => println!(
                 "{name} @ {} (cached in {})",
                 &s.manifest.sha[..12],
                 dir.display()
             ),
-            None => println!("{name} (local directory {})", dir.display()),
+            None => println!("{name} (local {})", dir.display()),
+        }
+        if let crate::model::ModelSource::Gguf(gguf) = &source {
+            println!(
+                "  gguf           {} (architecture {}, version {})",
+                gguf.file(),
+                gguf.gguf().architecture().unwrap_or("?"),
+                gguf.gguf().version
+            );
         }
         print_config(&config);
         let mut problems = Vec::new();
-        if !supported_model_types().contains(&config.model_type.as_str()) {
+        if !supported_model_types().contains(&config.model_type.as_str())
+            && webslm_models::family::family(&config.model_type).is_none()
+        {
             problems.push(format!(
                 "model_type `{}` is not supported yet",
                 config.model_type
@@ -479,7 +521,7 @@ fn info(args: InfoArgs, threads: &ThreadChoice) -> CliResult {
         return Ok(());
     }
 
-    let reference: RepoRef = repo.parse()?;
+    let reference: RepoRef = repo_part.parse()?;
     let client = HubClient::from_env();
     let info = client.model_info(&reference.repo, reference.revision())?;
     let sha = info.sha.clone().unwrap_or_default();
@@ -512,9 +554,15 @@ fn info(args: InfoArgs, threads: &ThreadChoice) -> CliResult {
         );
         print_memory(n);
     }
+    if let Some(gguf) = &info.gguf {
+        println!(
+            "  gguf           architecture {}",
+            gguf.architecture.as_deref().unwrap_or("?")
+        );
+    }
     if let Some(files) = &info.files {
         let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
-        if let Ok((metadata, weights)) = hub::needed_files(&names) {
+        if let Ok((metadata, weights)) = hub::needed_files_for(&names, file) {
             let mut wanted = metadata;
             match weights {
                 hub::WeightFiles::Files(f) => wanted.extend(f),
@@ -542,7 +590,10 @@ fn info(args: InfoArgs, threads: &ThreadChoice) -> CliResult {
     }
     let compatibility = check_compatibility(&info, supported_model_types(), None);
     print_support(
-        info.model_type.as_deref().unwrap_or_default(),
+        info.model_type
+            .as_deref()
+            .or(info.gguf_model_type())
+            .unwrap_or_default(),
         &compatibility.problems,
     );
     print_devices(threads, info.parameters);

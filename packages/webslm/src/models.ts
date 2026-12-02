@@ -5,7 +5,7 @@ import { EngineClient } from "./client.js";
 import { recommendedSampling, type CheckpointTraits, type SamplingDefaults } from "./curated.js";
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
 import { autoQuant, getBrowserResources, readCheckpointShapes, type CheckpointReader } from "./fit.js";
-import { checkModel } from "./hub.js";
+import { checkModel, isGgufFile } from "./hub.js";
 import type {
   LoadResult,
   Response,
@@ -124,9 +124,36 @@ export function resolveBackend(
 
 /** Normalized form of a {@link ModelSource}. */
 export type NormalizedSource =
-  | { readonly kind: "hub"; readonly repo: string; readonly revision?: string; readonly hubUrl?: string }
-  | { readonly kind: "files"; readonly files: NonNullable<Extract<ModelSource, { files: unknown }>["files"]> }
-  | { readonly kind: "fetch"; readonly fetch: FetchFile };
+  | {
+      readonly kind: "hub";
+      readonly repo: string;
+      readonly revision?: string;
+      readonly hubUrl?: string;
+      readonly file?: string;
+    }
+  | {
+      readonly kind: "files";
+      readonly files: NonNullable<Extract<ModelSource, { files: unknown }>["files"]>;
+      readonly file?: string;
+    }
+  | { readonly kind: "fetch"; readonly fetch: FetchFile; readonly file?: string };
+
+/** Checks the `file` of a source: a GGUF file name. */
+function checkGgufName(file: unknown): string | undefined {
+  if (file === undefined) return undefined;
+  if (typeof file !== "string" || !isGgufFile(file.trim())) {
+    throw new WebslmError("INVALID_ARGUMENT", "`file` must name a .gguf file");
+  }
+  return file.trim();
+}
+
+/** Whether a normalized source loads a GGUF file (named, or the only weights of `files`). */
+export function isGgufSource(source: NormalizedSource): boolean {
+  if (source.file !== undefined) return true;
+  if (source.kind !== "files") return false;
+  const names = Object.keys(source.files);
+  return names.some(isGgufFile) && !names.some((n) => n.endsWith(".safetensors"));
+}
 
 /** Checks a source and turns a repository id string into a hub source. */
 export function normalizeSource(source: string | ModelSource, revision?: string): NormalizedSource {
@@ -145,6 +172,8 @@ export function normalizeSource(source: string | ModelSource, revision?: string)
       "a model source must have exactly one of `hub`, `files` or `fetch`",
     );
   }
+  const file = checkGgufName((source as { file?: unknown }).file);
+  const withFile = file === undefined ? {} : { file };
   if ("hub" in source) {
     if (typeof source.hub !== "string" || source.hub.trim() === "") {
       throw new WebslmError("INVALID_ARGUMENT", "`hub` must be a repository id");
@@ -155,6 +184,7 @@ export function normalizeSource(source: string | ModelSource, revision?: string)
       repo: source.hub.trim(),
       ...(rev === undefined ? {} : { revision: rev }),
       ...(source.hubUrl === undefined ? {} : { hubUrl: source.hubUrl }),
+      ...withFile,
     };
   }
   if ("files" in source) {
@@ -170,15 +200,19 @@ export function normalizeSource(source: string | ModelSource, revision?: string)
         );
       }
     }
-    if (!("config.json" in files)) {
-      throw new WebslmError("INVALID_ARGUMENT", "`files` must include config.json");
+    if (file !== undefined && !(file in files)) {
+      throw new WebslmError("INVALID_ARGUMENT", `\`files\` has no "${file}"`);
     }
-    return { kind: "files", files };
+    // A GGUF file carries its configuration.
+    if (!("config.json" in files) && !Object.keys(files).some(isGgufFile)) {
+      throw new WebslmError("INVALID_ARGUMENT", "`files` must include config.json or a .gguf file");
+    }
+    return { kind: "files", files, ...withFile };
   }
   if (typeof source.fetch !== "function") {
     throw new WebslmError("INVALID_ARGUMENT", "`fetch` must be a function");
   }
-  return { kind: "fetch", fetch: source.fetch };
+  return { kind: "fetch", fetch: source.fetch, ...withFile };
 }
 
 /**
@@ -211,11 +245,12 @@ function toWire(normalized: NormalizedSource, token?: string): WireSource {
         ...(normalized.revision === undefined ? {} : { revision: normalized.revision }),
         ...(normalized.hubUrl === undefined ? {} : { hubUrl: normalized.hubUrl }),
         ...(token === undefined ? {} : { token }),
+        ...(normalized.file === undefined ? {} : { file: normalized.file }),
       };
     case "files":
-      return { kind: "files", files: normalized.files };
+      return { kind: "files", files: normalized.files, ...(normalized.file === undefined ? {} : { file: normalized.file }) };
     case "fetch":
-      return { kind: "fetch" };
+      return { kind: "fetch", ...(normalized.file === undefined ? {} : { file: normalized.file }) };
   }
 }
 
@@ -256,11 +291,13 @@ export async function loadModel(
 ): Promise<Model> {
   const device = resolveDevice(options.device);
   const backend = resolveBackend(options.backend);
-  const requested = options.quant ?? "q8";
+  const normalized = normalizeSource(source, options.revision);
+  // A GGUF file loads in its own format unless told otherwise.
+  const gguf = isGgufSource(normalized);
+  const requested = options.quant ?? (gguf ? "auto" : "q8");
   if (requested !== "auto" && !QUANTS.includes(requested)) {
     throw new WebslmError("INVALID_ARGUMENT", `quant must be one of ${QUANTS.join(", ")} or auto`);
   }
-  const normalized = normalizeSource(source, options.revision);
   const adapter = options.adapter === undefined ? undefined : normalizeAdapterSource(options.adapter);
   checkScale(options.adapterScale);
   if (options.adapterMode !== undefined && !ADAPTER_MODES.includes(options.adapterMode)) {
@@ -268,8 +305,13 @@ export async function loadModel(
   }
   if (isAborted(options.signal)) throw abortError(options.signal);
   if (normalized.kind === "hub" && !isNode()) requestPersistentStorage();
-  const { quant, note: quantNote } =
-    requested === "auto" ? await resolveAutoQuant(normalized, options) : { quant: requested, note: undefined };
+  // `auto` on a GGUF file: the engine keeps the file's own format.
+  const { quant, note: quantNote }: { quant: Quant | "auto"; note?: string | undefined } =
+    requested !== "auto"
+      ? { quant: requested, note: undefined }
+      : gguf
+        ? { quant: "auto", note: undefined }
+        : await resolveAutoQuant(normalized, options);
 
   const shared = options.engine;
   if (shared !== undefined && !(shared instanceof EngineHandle)) {

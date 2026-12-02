@@ -22,7 +22,7 @@ use webslm_models::LanguageModel;
 use webslm_ops::Backend;
 
 use crate::args::BenchArgs;
-use crate::model::{Engine, LoadRequest, load, locate, locate_adapter};
+use crate::model::{Engine, LoadRequest, load, locate_adapter, locate_file};
 use crate::{CliResult, with_engine};
 
 /// The text the prompt is made of.
@@ -83,7 +83,7 @@ pub fn measure<B: Backend>(
 
 /// `webslm bench`.
 pub fn run(args: BenchArgs) -> CliResult {
-    let located = locate(&args.repo)?;
+    let located = locate_file(&args.repo, args.file.as_deref())?;
     let prompt_tokens = args.prompt_tokens as usize;
     let tokens = args.tokens as usize;
     let adapter = args

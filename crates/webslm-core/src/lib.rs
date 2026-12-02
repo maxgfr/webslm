@@ -6,7 +6,9 @@
 //! - [`hub`]: Hugging Face Hub requests, search filtering, compatibility
 //!   checks and file selection (the host performs the HTTP);
 //! - [`safetensors`] and [`checkpoint`]: header parsing and per-tensor reads
-//!   of single-file or sharded checkpoints;
+//!   of single-file or sharded checkpoints, GGUF files ([`gguf`]) and
+//!   webslm's pre-quantized checkpoints ([`prequant`]);
+//! - [`ggml`]: ggml's block encodings;
 //! - [`config`]: `config.json` and `generation_config.json`;
 //! - [`tokenizer`]: `tokenizer.json` encoding and streaming decoding;
 //! - [`chat`]: the checkpoint's Jinja chat template;
@@ -22,9 +24,12 @@ pub mod chat;
 pub mod checkpoint;
 pub mod config;
 pub mod error;
+pub mod ggml;
+pub mod gguf;
 pub mod grammar;
 pub mod hub;
 pub mod lora;
+pub mod prequant;
 pub mod quant;
 pub mod recommended;
 pub mod safetensors;

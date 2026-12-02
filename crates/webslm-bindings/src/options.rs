@@ -37,6 +37,9 @@ pub struct LoadOptionsJs {
     /// How LoRA adapters run on the model, at load and later: `"unmerged"`
     /// (default) or `"merged"` (see `webslm_models::AdapterMode`).
     pub adapter_mode: Option<String>,
+    /// The GGUF file of the source to load (by default, a source listing
+    /// GGUF files and no safetensors runs its preferred one).
+    pub gguf_file: Option<String>,
 }
 
 /// Where a model runs.

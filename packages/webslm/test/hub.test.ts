@@ -11,6 +11,7 @@ import {
   hubHeaders,
   isAdapterListing,
   packedWeightsReason,
+  pickGgufFile,
   searchModels,
   selectCheckpointFiles,
 } from "../src/hub.js";
@@ -44,6 +45,12 @@ const SEARCH_RESULTS = [
     safetensors: { parameters: { BF16: 1_235_814_400 }, total: 1_235_814_400 },
   },
   { id: "someone/qwen-gguf", gated: false, config: { model_type: "qwen3" } },
+  {
+    id: "bartowski/SmolLM2-135M-Instruct-GGUF",
+    gated: false,
+    gguf: { total: 134_515_008, architecture: "llama", context_length: 8192 },
+  },
+  { id: "someone/gemma-gguf", gated: false, gguf: { total: 1_000_000_000, architecture: "gemma3" } },
   { id: "someone/no-config", gated: false },
 ];
 
@@ -65,7 +72,7 @@ describe("searchModels", () => {
     expect(url.searchParams.get("sort")).toBe("downloads");
     expect(url.searchParams.get("limit")).toBe("5");
     expect(url.searchParams.getAll("expand[]")).toEqual(
-      expect.arrayContaining(["safetensors", "config", "gated"]),
+      expect.arrayContaining(["safetensors", "gguf", "config", "gated"]),
     );
   });
 
@@ -88,6 +95,14 @@ describe("searchModels", () => {
     expect(byRepo["meta-llama/Llama-3.2-1B"]).toMatchObject({ supported: true, gated: "manual" });
     expect(byRepo["someone/qwen-gguf"]).toMatchObject({ supported: false, reason: "no safetensors weights" });
     expect(byRepo["someone/no-config"]?.reason).toMatch(/model_type/);
+    // GGUF files of a supported architecture run without a config.json.
+    expect(byRepo["bartowski/SmolLM2-135M-Instruct-GGUF"]).toMatchObject({
+      supported: true,
+      gguf: true,
+      modelType: "llama",
+      params: 134_515_008,
+    });
+    expect(byRepo["someone/gemma-gguf"]?.supported).toBe(false);
   });
 
   it("refuses embedding, reranker and classifier checkpoints", async () => {
@@ -113,7 +128,7 @@ describe("searchModels", () => {
       maxParams: 1e9,
       supportedOnly: true,
     });
-    expect(models.map((m) => m.repo)).toEqual(["Qwen/Qwen3-0.6B"]);
+    expect(models.map((m) => m.repo)).toEqual(["Qwen/Qwen3-0.6B", "bartowski/SmolLM2-135M-Instruct-GGUF"]);
   });
 
   it("reports HTTP failures as typed errors", async () => {
@@ -240,6 +255,24 @@ describe("hub helpers", () => {
       selectCheckpointFiles(["README.md", "adapter_config.json", "adapter_model.safetensors", "tokenizer.json"]),
     ).toEqual({ side: ["adapter_config.json"], weights: ["adapter_model.safetensors"] });
     expect(isAdapterListing(["adapter_config.json", "adapter_model.safetensors", "config.json"])).toBe(false);
+  });
+
+  it("selects GGUF files", () => {
+    const gguf = ["README.md", "m-Q4_K_M.gguf", "m-Q8_0.gguf", "m-f16.gguf", "mmproj-f16.gguf"];
+    expect(pickGgufFile(gguf)).toBe("m-Q8_0.gguf");
+    expect(pickGgufFile(["b.gguf", "a.gguf"])).toBe("a.gguf");
+    expect(pickGgufFile(["model-00001-of-00002.gguf"])).toBeUndefined();
+    // A repository of GGUF files: its preferred one, or the one named.
+    expect(selectCheckpointFiles(gguf)).toEqual({ side: [], weights: ["m-Q8_0.gguf"] });
+    expect(selectCheckpointFiles(gguf, undefined, "m-f16.gguf").weights).toEqual(["m-f16.gguf"]);
+    expect(selectCheckpointFiles(gguf, undefined, "missing.gguf").weights).toEqual([]);
+    // Next to safetensors weights, only when named, with the tokenizer files.
+    const both = ["config.json", "tokenizer.json", "model.safetensors", "m.q8_0.gguf"];
+    expect(selectCheckpointFiles(both).weights).toEqual(["model.safetensors"]);
+    expect(selectCheckpointFiles(both, undefined, "m.q8_0.gguf")).toEqual({
+      side: ["config.json", "tokenizer.json"],
+      weights: ["m.q8_0.gguf"],
+    });
   });
 
   it("formats and estimates sizes", () => {

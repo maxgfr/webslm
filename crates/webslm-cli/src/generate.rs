@@ -14,15 +14,15 @@ use webslm_ops::Backend;
 
 use crate::args::{AdapterArgs, ChatArgs, GenerationArgs, RunArgs};
 use crate::model::{
-    AdapterSpec, CheckpointSampling, LoadRequest, Loaded, describe_quantized, load, locate,
-    locate_adapter, repo_of,
+    AdapterSpec, CheckpointSampling, LoadRequest, Loaded, describe_quantized, load, locate_adapter,
+    locate_file, repo_of,
 };
 use crate::{CliResult, with_engine};
 
 /// Loads the model named on the command line (with its adapter) on the
 /// requested device and reports it on stderr.
 fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResult<Loaded> {
-    let located = locate(repo)?;
+    let located = locate_file(repo, args.file.as_deref())?;
     let adapter = adapter
         .adapter
         .as_deref()

@@ -208,28 +208,38 @@ export async function readCliManifest(
 }
 
 /**
- * Writes the command-line tool's manifest of a complete snapshot, unless it
- * has one, so that `webslm` (the command-line tool) uses the files without
- * pulling them again.
+ * Writes the command-line tool's manifest of a complete snapshot, so that
+ * `webslm` (the command-line tool) uses the files without pulling them
+ * again. A manifest it already has keeps its entries and gains the files it
+ * lacks (another GGUF file of the same commit).
  */
 export async function writeCliManifest(
   store: CacheStore,
   manifest: CacheManifest,
   revision: string,
 ): Promise<void> {
+  if (!manifest.complete) return;
   const path = cliManifestPath(manifest.repo, manifest.sha);
-  if (!manifest.complete || (await store.size(path)) !== undefined) return;
+  let existing: CliManifest | undefined;
+  if ((await store.size(path)) !== undefined) {
+    try {
+      existing = JSON.parse((await readText(store, path)) ?? "") as CliManifest;
+    } catch {
+      return; // not ours to repair
+    }
+    if (!Array.isArray(existing?.files)) return;
+  }
+  const known = new Set((existing?.files ?? []).map((f) => f.name));
+  const added = Object.entries(manifest.files)
+    .filter(([name]) => !known.has(name))
+    .map(([name, info]) => ({ name, size: info.size, sha256: info.sha256 ?? null, blob_id: null }));
+  if (existing !== undefined && added.length === 0) return;
   const cli: CliManifest = {
     repo: manifest.repo,
-    revision,
+    revision: existing?.revision ?? revision,
     sha: manifest.sha,
-    files: Object.entries(manifest.files).map(([name, info]) => ({
-      name,
-      size: info.size,
-      sha256: info.sha256 ?? null,
-      blob_id: null,
-    })),
-    created_unix: Math.floor(Date.now() / 1000),
+    files: [...(existing?.files ?? []), ...added],
+    created_unix: existing?.created_unix ?? Math.floor(Date.now() / 1000),
   };
   await writeText(store, path, JSON.stringify(cli, null, 2));
 }

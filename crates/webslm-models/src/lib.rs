@@ -12,7 +12,9 @@
 //! - [`LanguageModel`] and [`Session`]: tokenizer, chat template, sampling
 //!   and streaming generation with KV-cache reuse across turns, forking and
 //!   context shifting;
-//! - [`controls`]: logits processors, thinking budget, loop detection.
+//! - [`controls`]: logits processors, thinking budget, loop detection;
+//! - [`family`]: decoder families registered at run time (custom
+//!   architectures built from the public [`blocks`]).
 //!
 //! [`WeightFormat`]: webslm_core::WeightFormat
 
@@ -22,6 +24,7 @@ pub mod adapter;
 pub mod blocks;
 pub mod controls;
 pub mod error;
+pub mod family;
 pub mod fit;
 pub mod memory;
 pub mod session;
@@ -30,6 +33,7 @@ pub mod text;
 pub use adapter::{AdapterMode, AdapterOptions, AdapterReport};
 pub use controls::{ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget};
 pub use error::{ModelError, Result};
+pub use family::{DecoderLayout, ModelFamily, register_family};
 pub use fit::FitLevel;
 pub use memory::{KvBreakdown, MemoryEstimate, estimate_from_shapes, estimate_memory};
 pub use session::{
@@ -60,6 +64,9 @@ pub enum Architecture {
     Qwen3_5,
     /// SmolVLM vision-language models (`model_type: "idefics3"` or `"smolvlm"`).
     SmolVlm,
+    /// A family registered with [`register_family`] (never returned by
+    /// [`Architecture::from_model_type`]).
+    Custom,
 }
 
 impl Architecture {
@@ -103,13 +110,21 @@ impl Architecture {
     pub const fn is_implemented(self) -> bool {
         matches!(
             self,
-            Self::Llama | Self::Qwen2 | Self::Qwen3 | Self::Lfm2 | Self::Lfm3 | Self::Qwen3_5
+            Self::Llama
+                | Self::Qwen2
+                | Self::Qwen3
+                | Self::Lfm2
+                | Self::Lfm3
+                | Self::Qwen3_5
+                | Self::Custom
         )
     }
 }
 
 /// The `config.json` `model_type` values this build can load and run, the
-/// single list hub search and compatibility checks filter on.
+/// single list hub search and compatibility checks filter on. Families
+/// registered at run time are listed by
+/// [`family::registered_model_types`].
 pub fn supported_model_types() -> &'static [&'static str] {
     &[
         "llama",

@@ -47,6 +47,11 @@ pub enum Command {
     /// and what `--quant auto` and `--device auto` pick. Reads only
     /// config.json and the safetensors headers.
     Fit(FitArgs),
+    /// Write a checkpoint whose matrices are stored in Q8_0 (an I8 values
+    /// tensor and an F16 scales tensor each), which downloads at Q8_0 size
+    /// and loads without being quantized again; from a repository, a
+    /// directory or a GGUF file.
+    Export(ExportArgs),
 }
 
 /// Weight format (or `auto`) and device (`--device auto|gpu|cpu`), shared
@@ -83,6 +88,10 @@ pub struct PullArgs {
     /// without converting.
     #[arg(long, value_parser = parse_quant)]
     pub quant: Option<Quant>,
+    /// Download this GGUF file of the repository as the weights (also
+    /// written `org/name/file.gguf`).
+    #[arg(long, value_name = "FILE.gguf")]
+    pub file: Option<String>,
 }
 
 /// `webslm rm`.
@@ -95,17 +104,26 @@ pub struct RmArgs {
 /// `webslm info`.
 #[derive(Debug, Args)]
 pub struct InfoArgs {
-    /// Repository (`org/name[@revision]`) or local directory; without one,
+    /// Repository (`org/name[@revision]`, or `org/name/file.gguf`), local directory or GGUF file; without one,
     /// only the devices are shown.
     pub repo: Option<String>,
     /// Weight format for the memory estimate and the device choice.
     #[arg(long, default_value = "q8", value_parser = parse_format)]
     pub quant: WeightFormat,
+    /// The GGUF file of the repository or directory (also written
+    /// `org/name/file.gguf`).
+    #[arg(long, value_name = "FILE.gguf")]
+    pub file: Option<String>,
 }
 
 /// Loading and sampling options shared by `run` and `chat`.
 #[derive(Debug, Clone, Args)]
 pub struct GenerationArgs {
+    /// The GGUF file of the repository or directory to run (also written
+    /// `org/name/file.gguf`; a repository holding only GGUF files runs its
+    /// Q8_0 file, else Q4_K_M, Q4_0...).
+    #[arg(long, value_name = "FILE.gguf")]
+    pub file: Option<String>,
     /// System message.
     #[arg(long)]
     pub system: Option<String>,
@@ -232,7 +250,7 @@ pub struct AdapterArgs {
 /// `webslm run`.
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Repository (`org/name[@revision]`) or local directory.
+    /// Repository (`org/name[@revision]`, or `org/name/file.gguf`), local directory or GGUF file.
     pub repo: String,
     /// The user message (or the text to continue with --raw).
     pub prompt: String,
@@ -248,7 +266,7 @@ pub struct RunArgs {
 /// `webslm chat`.
 #[derive(Debug, Args)]
 pub struct ChatArgs {
-    /// Repository (`org/name[@revision]`) or local directory.
+    /// Repository (`org/name[@revision]`, or `org/name/file.gguf`), local directory or GGUF file.
     pub repo: String,
     #[command(flatten)]
     pub generation: GenerationArgs,
@@ -320,7 +338,7 @@ pub struct ServeArgs {
 /// `webslm bench`.
 #[derive(Debug, Args)]
 pub struct BenchArgs {
-    /// Repository (`org/name[@revision]`) or local directory.
+    /// Repository (`org/name[@revision]`, or `org/name/file.gguf`), local directory or GGUF file.
     pub repo: String,
     /// Weight format: q8, q4, f32, f16, bf16 or auto.
     #[arg(long, default_value = "q8", value_parser = parse_quant)]
@@ -344,6 +362,10 @@ pub struct BenchArgs {
     /// directory name).
     #[arg(long)]
     pub label: Option<String>,
+    /// The GGUF file of the repository or directory to run (also written
+    /// `org/name/file.gguf`).
+    #[arg(long, value_name = "FILE.gguf")]
+    pub file: Option<String>,
     #[command(flatten)]
     pub adapter: AdapterArgs,
 }
@@ -351,7 +373,7 @@ pub struct BenchArgs {
 /// `webslm fit`.
 #[derive(Debug, Args)]
 pub struct FitArgs {
-    /// Repository (`org/name[@revision]`) or local directory. Nothing is
+    /// Repository (`org/name[@revision]`, or `org/name/file.gguf`), local directory or GGUF file. Nothing is
     /// downloaded: only config.json and the safetensors headers are read.
     pub repo: String,
     /// Context length the KV cache is sized for (default: 4096, capped by
@@ -365,6 +387,28 @@ pub struct FitArgs {
     /// Print JSON instead of a table.
     #[arg(long)]
     pub json: bool,
+    /// The GGUF file of the repository or directory to estimate (also
+    /// written `org/name/file.gguf`).
+    #[arg(long, value_name = "FILE.gguf")]
+    pub file: Option<String>,
+}
+
+/// `webslm export`.
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Repository (`org/name[@revision]`, or `org/name/file.gguf`), local
+    /// directory or GGUF file.
+    pub repo: String,
+    /// Format of the exported matrices (q8 only).
+    #[arg(long, default_value = "q8", value_parser = parse_format)]
+    pub quant: WeightFormat,
+    /// Output directory (model.safetensors, config.json, tokenizer files,
+    /// README.md).
+    #[arg(short, long, value_name = "DIR")]
+    pub output: std::path::PathBuf,
+    /// The GGUF file of the repository or directory to export.
+    #[arg(long, value_name = "FILE.gguf")]
+    pub file: Option<String>,
 }
 
 fn parse_quant(s: &str) -> Result<Quant, String> {
