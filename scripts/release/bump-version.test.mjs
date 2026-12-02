@@ -23,13 +23,16 @@ const currentVersion = () => JSON.parse(read(ROOT, "packages/webslm/package.json
 /** A copy of the versioned files and the crate manifests. */
 function copyRepo() {
   const root = mkdtempSync(join(tmpdir(), "webslm-bump-"));
-  const crates = workspaceCrateDirs();
+  const crates = [...workspaceCrateDirs(), ...UNRELEASED_CRATES];
   for (const file of [...VERSIONED_FILES, ...crates.map((dir) => `${dir}/Cargo.toml`)]) {
     mkdirSync(dirname(join(root, file)), { recursive: true });
     cpSync(join(ROOT, file), join(root, file));
   }
   return root;
 }
+
+/** Workspace members with a version of their own, which the bump leaves alone. */
+const UNRELEASED_CRATES = ["examples/custom-architecture"];
 
 function workspaceCrateDirs() {
   const crates = readdirSync(join(ROOT, "crates"), { withFileTypes: true })
@@ -48,6 +51,7 @@ test("every workspace crate inherits the workspace version", () => {
   const crates = workspaceCrates(ROOT);
   assert.equal(crates.length, workspaceCrateDirs().length);
   assert.ok(crates.includes("webslm-wasm") && crates.includes("xtask"));
+  assert.ok(!crates.includes("webslm-example-custom-architecture"));
 });
 
 test("bumps Cargo, npm, the peer range and the pinned docs, then back without a diff", () => {

@@ -1,7 +1,8 @@
 [package]
 name = "webslm-example-custom-architecture"
 description = "A custom architecture on webslm's public API: neoteny's Poucet (a llama backbone with its own GGUF layout and a memory port) loaded from its Q8_0 GGUF file."
-version.workspace = true
+# Not released: a fixed version, left alone by scripts/release/bump-version.mjs.
+version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

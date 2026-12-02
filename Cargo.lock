@@ -2679,7 +2679,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-example-custom-architecture"
-version = "0.4.0"
+version = "0.0.0"
 dependencies = [
  "pollster",
  "serde",
