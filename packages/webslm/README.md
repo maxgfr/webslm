@@ -131,6 +131,39 @@ A `ChatMessage`'s `content` is always a string, so code that renders `message.co
 
 Images and videos sent to a text-only model are an `INVALID_ARGUMENT` error. The load option `vision: false` loads a vision-language checkpoint as a text-only model, without the memory of its vision encoder (100M parameters for Qwen3.5-0.8B). Memory estimates (`fitModel`, `quant: "auto"`) count the encoder unless `vision: false`. The prefix cache tells images apart by their pixels, so a follow-up about the same image only runs the new tokens.
 
+## Image generation
+
+Small text-to-image models run from their original `diffusers` checkpoints (`model_index.json` and its component folders), on WebGPU when there is one (the native GPU in Node) and on the CPU otherwise.
+
+```ts
+import { generateImage, loadImageModel } from "webslm";
+
+// DEFAULT_IMAGE_MODEL (IDKiro/sdxs-512-dreamshaper: one step, 1.8 GB), loaded once and kept.
+const image = await generateImage("a lighthouse on a cliff at dusk, oil painting", { seed: 42 });
+canvas.getContext("2d")!.putImageData(image.toImageData(), 0, 0);
+
+const model = await loadImageModel("IDKiro/sdxs-512-dreamshaper", {
+  device: "auto", // the GPU whenever there is one
+  quant: "f16", // or "f32", "q8"
+  onProgress: (p) => console.log(p.phase, p.overallLoadedBytes, p.overallTotalBytes),
+});
+const fox = await model.generate("a red fox in the snow", {
+  size: 512, // or "768x512", or width and height (multiples of info().sizeMultiple)
+  steps: 1,
+  seed: 7, // random when omitted; fox.seed reports it
+  onProgress: (p) => console.log(p.phase, p.step, p.steps), // "encoding", "denoising", "decoding"
+  signal, // stops before the next step
+});
+fox.data; // Uint8ClampedArray, RGBA
+await fox.toImageBitmap();
+await fox.toPng(); // Uint8Array, also toBlob()
+await model.unload();
+```
+
+`loadImageModel(source, options)` takes a Hub id or a `files` / `fetch` [source](#sources), `device`, `backend`, `quant`, `decoder` (a standalone autoencoder replacing the pipeline's own, e.g. `"madebyollin/taesd"`), `revision`, `token`, `cacheDir`, `worker`, `engine`, `signal` and `onProgress`. `generate(prompt, options)` takes `width` / `height` / `size`, `steps` (default 1), `guidance` (classifier-free guidance, default 0; above 1 the model also runs on `negativePrompt`), `seed`, `onProgress` and `signal`; a model runs its generations one after the other. `info()` reports the pipeline and scheduler classes, the decoder (`"tiny"` or `"kl"`), `sizeMultiple`, the device and backend, and the weight format. `generateImage(prompt, { model, ...options })` loads `model` (a repository id, default `DEFAULT_IMAGE_MODEL`, or a loaded `ImageModel`) on first use and keeps it; `unloadAll()` (or `unloadImageModels()`) frees it. `encodePng(width, height, rgba)` encodes pixels as PNG.
+
+The AI SDK provider has `webslm.imageModel(id)` for `generateImage` from `ai` (see [AI SDK](#ai-sdk)).
+
 ## React
 
 ```tsx
@@ -204,6 +237,26 @@ console.log(cosineSimilarity(embeddings[0], embeddings[1]), usage.tokens);
 ```
 
 `webslm.embeddingModel(modelId, settings)` takes the load options too, and `pooling`, `normalize` (instead of the model's, also per call in `providerOptions.webslm`) and `maxEmbeddingsPerCall` (default 256: `embedMany` splits longer lists). `dimensions` other than the model's own come back as an `unsupported` warning; `usage.tokens` counts the tokens read. A language model id rejects with `UNSUPPORTED_TASK`.
+
+Text-to-image models come from `webslm.imageModel(id, settings)` (see [image generation](#image-generation)), an image model of specification v4 for `generateImage` from `ai`:
+
+```ts
+import { generateImage } from "ai";
+import { webslm } from "webslm/ai-sdk";
+
+const { images, providerMetadata } = await generateImage({
+  model: webslm.imageModel("IDKiro/sdxs-512-dreamshaper"),
+  prompt: "a red fox in the snow",
+  n: 2, // generated one after the other, seeds `seed` and `seed + 1`
+  seed: 7,
+  size: "512x512", // or aspectRatio: "16:9" (the longer side 512 pixels)
+  providerOptions: { webslm: { steps: 1, guidance: 0, negativePrompt: "blur" } },
+});
+images[0].uint8Array; // PNG
+providerMetadata.webslm.images; // [{ seed, width, height, timeMs }, ...]
+```
+
+`settings` are the load options of `loadImageModel` and the defaults `steps`, `guidance` and `negativePrompt`; image models of one id and the same load options share the loaded model. Image files and masks (editing) are not supported (an `unsupported` warning). `createWebslm({ imageEngine })` replaces what loads them.
 
 `CURATED_MODELS` (also exported by `webslm`) lists checkpoints known to run well, with the sampling their model cards recommend, for a model picker; `searchModels` finds others on the Hub. `ai` and `@ai-sdk/provider` are optional peer dependencies: the main `webslm` entry does not need them. The demo's [AI SDK page](https://maxgfr.github.io/webslm/ai-sdk.html) (`apps/demo/src/ai-sdk.ts`) is a complete example.
 

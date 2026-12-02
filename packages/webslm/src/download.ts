@@ -34,6 +34,7 @@ import {
   hubFetch,
   isAdapterListing,
   isGgufFile,
+  isImagePipelineListing,
   selectCheckpointFiles,
   type HubOptions,
 } from "./hub.js";
@@ -160,7 +161,7 @@ export async function prepareHubCheckpoint(
       );
     }
     const ggufWeights = selected.weights.some(isGgufFile);
-    if (!names.includes("config.json") && !isAdapterListing(names) && !ggufWeights) {
+    if (!names.includes("config.json") && !isAdapterListing(names) && !isImagePipelineListing(names) && !ggufWeights) {
       throw new WebslmError("INVALID_CHECKPOINT", `${repo}@${rev} has no config.json`);
     }
     const files = [...selected.side, ...(selected.index ? [selected.index] : []), ...selected.weights];

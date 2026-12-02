@@ -10,7 +10,8 @@
  *
  * The simple API is {@link load}, {@link ask}, {@link stream} and
  * {@link LLM.chat}; {@link loadModel}, {@link Model} and {@link Session} are
- * the advanced layer it is built on.
+ * the advanced layer it is built on. Text-to-image models have
+ * {@link generateImage} and {@link loadImageModel}.
  *
  * @packageDocumentation
  */
@@ -38,6 +39,22 @@ export {
   type SharedStreamOptions,
   type TextStream,
 } from "./simple.js";
+export {
+  DEFAULT_IMAGE_MODEL,
+  encodePng,
+  GeneratedImage,
+  generateImage,
+  ImageModel,
+  loadImageModel,
+  unloadImageModels,
+  type GenerateImageOptions,
+  type ImageGenerationOptions,
+  type ImageModelInfo,
+  type ImagePhase,
+  type ImageProgress,
+  type ImageQuant,
+  type LoadImageModelOptions,
+} from "./image.js";
 export {
   detectCapabilities,
   getWebGpuAdapterSummary,

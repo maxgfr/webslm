@@ -39,6 +39,10 @@ export interface RequestHooks {
   readonly onRead?: FetchFile;
   /** Serves reads of a `fetch` LoRA adapter source. */
   readonly onAdapterRead?: FetchFile;
+  /** Serves reads of a `fetch` image decoder source. */
+  readonly onDecoderRead?: FetchFile;
+  /** Progress of an image generation. */
+  readonly onImageProgress?: (progress: Extract<Response, { type: "imageProgress" }>) => void;
   readonly signal?: AbortSignal;
   readonly transfer?: Transferable[];
 }
@@ -135,9 +139,16 @@ export class EngineClient {
       case "prefill":
         pending.hooks.onPrefill?.(message.done, message.total);
         break;
+      case "imageProgress":
+        pending.hooks.onImageProgress?.(message);
+        break;
       case "read":
         void this.#serveRead(
-          message.target === "adapter" ? pending.hooks.onAdapterRead : pending.hooks.onRead,
+          message.target === "adapter"
+            ? pending.hooks.onAdapterRead
+            : message.target === "decoder"
+              ? pending.hooks.onDecoderRead
+              : pending.hooks.onRead,
           message,
         );
         break;

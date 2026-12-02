@@ -208,8 +208,8 @@ export function normalizeSource(source: string | ModelSource, revision?: string)
     if (file !== undefined && !(file in files)) {
       throw new WebslmError("INVALID_ARGUMENT", `\`files\` has no "${file}"`);
     }
-    // A GGUF file carries its configuration.
-    if (!("config.json" in files) && !Object.keys(files).some(isGgufFile)) {
+    // A GGUF file carries its configuration; a text-to-image pipeline has a model_index.json.
+    if (!("config.json" in files) && !("model_index.json" in files) && !Object.keys(files).some(isGgufFile)) {
       throw new WebslmError("INVALID_ARGUMENT", "`files` must include config.json or a .gguf file");
     }
     return { kind: "files", files, ...withFile };
@@ -240,8 +240,8 @@ export function normalizeAdapterSource(source: AdapterSource, revision?: string)
   return normalizeSource(source, revision);
 }
 
-/** The form of a normalized source posted to the engine. */
-function toWire(normalized: NormalizedSource, token?: string): WireSource {
+/** @internal The form of a normalized source posted to the engine. */
+export function toWire(normalized: NormalizedSource, token?: string): WireSource {
   switch (normalized.kind) {
     case "hub":
       return {

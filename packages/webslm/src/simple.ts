@@ -7,6 +7,7 @@
 import { AsyncQueue } from "./async-queue.js";
 import { recommendedSampling } from "./curated.js";
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
+import { unloadImageModels } from "./image.js";
 import { loadModel, type Model, type Session } from "./models.js";
 import type {
   ChatMessage,
@@ -900,9 +901,15 @@ export function stream(prompt: string, options: SharedStreamOptions = {}): TextS
   }, rest);
 }
 
-/** Unloads every model loaded by the module-level {@link ask} and {@link stream}. */
+/**
+ * Unloads every model loaded by the module-level {@link ask} and
+ * {@link stream} (and by `generateImage`).
+ */
 export async function unloadAll(): Promise<void> {
   const pending = [...shared.values()];
   shared.clear();
-  await Promise.all(pending.map((p) => p.then((llm) => llm.unload(), () => {})));
+  await Promise.all([
+    ...pending.map((p) => p.then((llm) => llm.unload(), () => {})),
+    unloadImageModels(),
+  ]);
 }

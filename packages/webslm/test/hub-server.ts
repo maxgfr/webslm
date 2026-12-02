@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { sep } from "node:path";
 
 /** A running stand-in and its base URL (the `hubUrl` of a source). */
 export interface HubServer {
@@ -17,7 +18,10 @@ export interface HubServer {
  * does: the revision API, and `resolve` downloads with Range requests.
  */
 export function serveCheckpoint(dir: string, repo: string, sha: string): Promise<HubServer> {
-  const names = readdirSync(dir).filter((name) => statSync(dir + name).isFile());
+  // Files of subfolders too (a diffusers pipeline), named with `/`.
+  const names = readdirSync(dir, { recursive: true, encoding: "utf8" })
+    .map((name) => name.split(sep).join("/"))
+    .filter((name) => statSync(dir + name).isFile());
   const revision = {
     id: repo,
     sha,
