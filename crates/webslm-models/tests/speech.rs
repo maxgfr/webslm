@@ -23,9 +23,6 @@ use webslm_ops::Backend;
 /// Largest difference of an encoder state to the reference, relative to
 /// the largest magnitude of its row.
 const RTOL: f64 = 1e-4;
-/// The same bar for the GPU (other summation orders, an `erf`
-/// approximation).
-const GPU_RTOL: f64 = 1e-3;
 
 #[derive(Deserialize)]
 struct Encoder {
@@ -290,6 +287,10 @@ fn whisper_options() {
 mod gpu {
     use super::*;
     use webslm_gpu::GpuBackend;
+
+    /// [`RTOL`] for the GPU (other summation orders, an `erf`
+    /// approximation).
+    const GPU_RTOL: f64 = 1e-3;
 
     fn run_gpu(key: &str) {
         let golden = golden(key);
