@@ -2748,7 +2748,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-bindings"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "js-sys",
  "serde",
@@ -2762,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2788,7 +2788,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "crc32fast",
  "fancy-regex",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-cpu"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "libm",
  "pollster",
@@ -2832,7 +2832,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-gpu"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "libm",
  "objc2-metal",
@@ -2846,7 +2846,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-hub"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "memmap2",
  "serde",
@@ -2860,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-models"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "half",
  "png",
@@ -2877,7 +2877,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-native"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "clap",
  "pollster",
@@ -2895,7 +2895,7 @@ dependencies = [
 
 [[package]]
 name = "webslm-node"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "napi",
  "napi-build",
@@ -2915,14 +2915,14 @@ dependencies = [
 
 [[package]]
 name = "webslm-ops"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "webslm-core",
 ]
 
 [[package]]
 name = "webslm-wasm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "js-sys",
  "serde",
@@ -3314,7 +3314,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "yoke"
