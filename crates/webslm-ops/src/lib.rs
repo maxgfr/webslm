@@ -39,7 +39,11 @@
 //! layers of text encoders such as ModernBERT), and
 //! reshapes (pixel shuffles and patch merges are reshapes of rows put in
 //! the right order on the host); patch embedding is a matmul of patches
-//! flattened on the host.
+//! flattened on the host. Image generation (diffusion UNets and their
+//! autoencoders) adds 2-D convolutions, group norm, nearest-neighbour
+//! upsampling, column concatenation and element-wise SiLU, ReLU and tanh
+//! over images stored channels last (`[height * width, channels]`, one row
+//! per pixel).
 
 use std::future::Future;
 
@@ -229,6 +233,93 @@ impl EncoderAttentionParams {
             None => 0..keys,
         }
     }
+}
+
+/// Geometry of [`Backend::conv2d`]: a square kernel over an image stored
+/// channels last, `[height * width, in_channels]` with pixel `(y, x)` in
+/// row `y * width + x`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Conv2dParams {
+    /// Input height in pixels.
+    pub height: usize,
+    /// Input width in pixels.
+    pub width: usize,
+    /// Input channels (the columns of the input).
+    pub in_channels: usize,
+    /// Kernel size (the kernel is `kernel x kernel`).
+    pub kernel: usize,
+    /// Step between two output pixels, in input pixels.
+    pub stride: usize,
+    /// Zero padding added on every side.
+    pub padding: usize,
+}
+
+impl Conv2dParams {
+    /// A stride-1 convolution that keeps the size (`padding = kernel / 2`).
+    pub fn same(height: usize, width: usize, in_channels: usize, kernel: usize) -> Self {
+        Self {
+            height,
+            width,
+            in_channels,
+            kernel,
+            stride: 1,
+            padding: kernel / 2,
+        }
+    }
+
+    /// Whether the geometry yields at least one output pixel.
+    pub fn is_valid(&self) -> bool {
+        self.kernel > 0
+            && self.stride > 0
+            && self.in_channels > 0
+            && self.height + 2 * self.padding >= self.kernel
+            && self.width + 2 * self.padding >= self.kernel
+    }
+
+    /// Output height (valid geometries only).
+    pub fn out_height(&self) -> usize {
+        (self.height + 2 * self.padding - self.kernel) / self.stride + 1
+    }
+
+    /// Output width (valid geometries only).
+    pub fn out_width(&self) -> usize {
+        (self.width + 2 * self.padding - self.kernel) / self.stride + 1
+    }
+
+    /// Values of one input patch, the columns of the weight:
+    /// `kernel * kernel * in_channels`.
+    pub fn patch_len(&self) -> usize {
+        self.kernel * self.kernel * self.in_channels
+    }
+}
+
+/// Reorders a PyTorch convolution weight, `[out, in, kernel, kernel]`
+/// row-major, into the layout of [`Backend::conv2d`]: `[out, kernel *
+/// kernel * in]`, tap `(ky, kx)` of input channel `c` at column
+/// `(ky * kernel + kx) * in + c`.
+pub fn conv2d_weight_layout(values: &[f32], out: usize, inputs: usize, kernel: usize) -> Vec<f32> {
+    let taps = kernel * kernel;
+    debug_assert_eq!(values.len(), out * inputs * taps);
+    let mut w = vec![0f32; values.len()];
+    for o in 0..out {
+        for c in 0..inputs {
+            for t in 0..taps {
+                w[o * taps * inputs + t * inputs + c] = values[(o * inputs + c) * taps + t];
+            }
+        }
+    }
+    w
+}
+
+/// The element-wise function of [`Backend::unary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unary {
+    /// `x · sigmoid(x)`.
+    Silu,
+    /// `max(x, 0)`.
+    Relu,
+    /// `tanh(x)`.
+    Tanh,
 }
 
 /// Precision of the activations multiplied against block-quantized weights
@@ -773,6 +864,58 @@ pub trait Backend {
         v: &Self::Tensor,
         params: &EncoderAttentionParams,
     ) -> Result<Self::Tensor, Self::Error>;
+
+    // ---- Image generation -------------------------------------------------
+    //
+    // Images are stored channels last: `[height * width, channels]`, pixel
+    // `(y, x)` in row `y * width + x`.
+
+    /// 2-D convolution of `x` (`[height * width, in_channels]`, see
+    /// [`Conv2dParams`]) with `weight` (`[out_channels, kernel * kernel *
+    /// in_channels]`, laid out by [`conv2d_weight_layout`]) plus `bias`
+    /// (`[1, out_channels]`): `[out_height * out_width, out_channels]`.
+    /// Pixels outside the image read as zero.
+    fn conv2d(
+        &self,
+        x: &Self::Tensor,
+        weight: &Self::Weight,
+        bias: Option<&Self::Tensor>,
+        params: &Conv2dParams,
+    ) -> Result<Self::Tensor, Self::Error>;
+
+    /// Group normalization of an image (`[pixels, channels]`): the channels
+    /// split into `groups` runs of consecutive channels, each normalized
+    /// over all its values (every pixel, every channel of the group) with
+    /// the biased variance, then scaled by `weight` and shifted by `bias`
+    /// (both `[1, channels]`), and followed by a SiLU when `silu` is set.
+    fn group_norm(
+        &self,
+        x: &Self::Tensor,
+        weight: &Self::Tensor,
+        bias: &Self::Tensor,
+        groups: usize,
+        eps: f32,
+        silu: bool,
+    ) -> Result<Self::Tensor, Self::Error>;
+
+    /// Nearest-neighbour upsampling of an image (`[height * width,
+    /// channels]`) by an integer `factor` along both axes: output pixel
+    /// `(y, x)` is input pixel `(y / factor, x / factor)`.
+    fn upsample_nearest(
+        &self,
+        x: &Self::Tensor,
+        height: usize,
+        width: usize,
+        factor: usize,
+    ) -> Result<Self::Tensor, Self::Error>;
+
+    /// Puts tensors with the same number of rows side by side, columns of
+    /// `parts[0]` first (channel concatenation of images). `parts` must
+    /// not be empty.
+    fn concat_cols(&self, parts: &[Self::Tensor]) -> Result<Self::Tensor, Self::Error>;
+
+    /// An element-wise function of every value.
+    fn unary(&self, x: &Self::Tensor, op: Unary) -> Result<Self::Tensor, Self::Error>;
 
     /// The Gated DeltaNet recurrence (Qwen3.5 linear attention) over `m` new
     /// positions.

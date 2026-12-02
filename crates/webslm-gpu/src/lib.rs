@@ -30,15 +30,19 @@
 //!   strided copies (slices, KV appends); two-pass top-k, so greedy decoding
 //!   reads back one token id instead of the vocabulary's logits; for
 //!   vision encoders, LayerNorm, GELU and bidirectional attention (the
-//!   flash attention kernel without its causal bound).
+//!   flash attention kernel without its causal bound); for image
+//!   generation, 2-D convolutions as implicit matrix products (the
+//!   register-tiled matmul gathering its input patches on the fly), group
+//!   norm in three passes (split statistics, merge, apply with an optional
+//!   SiLU), nearest upsampling, column concatenation, SiLU, ReLU and tanh.
 
 use std::future::Future;
 use std::rc::Rc;
 
 use webslm_core::{HostWeight, WeightFormat};
 use webslm_ops::{
-    AttentionParams, Backend, DeltaNetParams, EncoderAttentionParams, Gelu, KvCacheOptions,
-    KvDtype, Rope, Shape,
+    AttentionParams, Backend, Conv2dParams, DeltaNetParams, EncoderAttentionParams, Gelu,
+    KvCacheOptions, KvDtype, Rope, Shape, Unary,
 };
 
 mod kv;
@@ -235,6 +239,11 @@ const GELU_ERF: &str = "let a = abs(x) * 0.70710678;
 const GELU_TANH: &str = "let u = clamp(0.7978846 * (x + 0.044715 * x * x * x), -15.0, 15.0);
     return 0.5 * x * (2.0 - 2.0 / (exp(2.0 * u) + 1.0));";
 
+/// tanh written with `exp` of a clamped argument (no overflow, and the
+/// same values on every WebGPU implementation).
+const TANH: &str = "let u = clamp(x, -15.0, 15.0);
+    return 1.0 - 2.0 / (exp(2.0 * u) + 1.0);";
+
 /// Rows per workgroup of the matrix-vector kernel.
 const MATVEC_ROWS: u32 = 16;
 
@@ -412,6 +421,9 @@ impl GpuBackend {
             // `b` is `a` itself for the unary GELUs.
             "gelu_erf" => GELU_ERF,
             "gelu_tanh" => GELU_TANH,
+            "silu" => "return x / (1.0 + exp(-x));",
+            "relu" => "return max(x, 0.0);",
+            "tanh" => TANH,
             _ => "return x / (1.0 + exp(-x)) * z;",
         };
         let kernel = self.kernel(
@@ -1767,6 +1779,276 @@ impl Backend for GpuBackend {
             [1, h as u32, m as u32],
         );
         Ok(y)
+    }
+
+    fn conv2d(
+        &self,
+        x: &GpuTensor,
+        w: &GpuWeight,
+        bias: Option<&GpuTensor>,
+        p: &Conv2dParams,
+    ) -> Result<GpuTensor, GpuError> {
+        let cout = w.rows;
+        if !p.is_valid()
+            || x.shape != [p.height * p.width, p.in_channels]
+            || w.cols != p.patch_len()
+            || bias.is_some_and(|b| b.shape != [1, cout])
+        {
+            return Err(shape_error(
+                "conv2d",
+                format!(
+                    "x {:?}, weight [{cout}, {}], bias {:?}, {p:?}",
+                    x.shape,
+                    w.cols,
+                    bias.map(|b| b.shape)
+                ),
+            ));
+        }
+        let (oh, ow) = (p.out_height(), p.out_width());
+        let m = oh * ow;
+        let y = self.output([m, cout]);
+        if m == 0 || cout == 0 {
+            return Ok(y);
+        }
+        let (tm, tk) = (4, 32);
+        let tile = 16 * tm;
+        let kernel = self.kernel(
+            &format!("conv2d_{}", w.format),
+            include_str!("shaders/conv2d.wgsl"),
+            &[Read, Read, Write, Read, Uniform],
+            &[
+                ("TM", tm.to_string()),
+                ("TK", tk.to_string()),
+                ("FORMAT", format_source(w.format)),
+            ],
+        );
+        let m_tiles = m.div_ceil(tile);
+        if m_tiles > self.rt.limits.max_compute_workgroups_per_dimension as usize {
+            return Err(GpuError::Unsupported(format!(
+                "{m} output pixels in one convolution"
+            )));
+        }
+        let geometry = [
+            to_u32("conv2d", p.height)?,
+            to_u32("conv2d", p.width)?,
+            to_u32("conv2d", p.in_channels)?,
+            to_u32("conv2d", ow)?,
+            to_u32("conv2d", p.kernel)?,
+            to_u32("conv2d", p.stride)?,
+            to_u32("conv2d", p.padding)?,
+            u32::from(bias.is_some()),
+        ];
+        for chunk in &w.chunks {
+            let mut words = vec![
+                to_u32("conv2d", m)?,
+                chunk.rows as u32,
+                w.cols as u32,
+                w.padded_cols as u32,
+                w.row_words,
+                w.blocks,
+                chunk.scale_off,
+                chunk.row0 as u32,
+                cout as u32,
+            ];
+            words.extend(geometry);
+            words.extend([0, 0, 0]);
+            let params = self.params(&words);
+            self.rt.dispatch(
+                &kernel,
+                &[
+                    Bind::Buffer(&chunk.buffer),
+                    x.bind(),
+                    y.bind(),
+                    // Without a bias, x is bound in its place (never read).
+                    bias.map_or(x.bind(), GpuTensor::bind),
+                    Bind::Arena(params),
+                ],
+                [chunk.rows.div_ceil(tile) as u32, m_tiles as u32, 1],
+            );
+        }
+        Ok(y)
+    }
+
+    fn group_norm(
+        &self,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        bias: &GpuTensor,
+        groups: usize,
+        eps: f32,
+        silu: bool,
+    ) -> Result<GpuTensor, GpuError> {
+        let c = x.cols();
+        if groups == 0
+            || !c.is_multiple_of(groups)
+            || weight.shape != [1, c]
+            || bias.shape != [1, c]
+        {
+            return Err(shape_error(
+                "group_norm",
+                format!(
+                    "{:?} in {groups} groups, weight {:?}, bias {:?}",
+                    x.shape, weight.shape, bias.shape
+                ),
+            ));
+        }
+        let y = self.output(x.shape);
+        let pixels = x.rows();
+        if pixels == 0 || c == 0 {
+            return Ok(y);
+        }
+        let size = c / groups;
+        // About 4096 values per split, at most 65535 splits.
+        let max_groups = self.rt.limits.max_compute_workgroups_per_dimension as usize;
+        let per_split = (4096 / size).max(1).max(pixels.div_ceil(max_groups));
+        let splits = pixels.div_ceil(per_split);
+        if groups > max_groups {
+            return Err(GpuError::Unsupported(format!("{groups} groups")));
+        }
+        let stats = self.rt.alloc((groups * splits * 3 * 4) as u64);
+        let kernel = self.kernel(
+            "group_norm_stats",
+            include_str!("shaders/group_norm_stats.wgsl"),
+            &[Read, Write, Uniform],
+            &[],
+        );
+        let p = self.params(&[
+            to_u32("group_norm", pixels)?,
+            to_u32("group_norm", c)?,
+            to_u32("group_norm", size)?,
+            to_u32("group_norm", per_split)?,
+            to_u32("group_norm", splits)?,
+            0,
+            0,
+            0,
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[x.bind(), Bind::Buffer(stats.buffer()), Bind::Arena(p)],
+            [splits as u32, groups as u32, 1],
+        );
+        let norm = self.rt.alloc((groups * 2 * 4) as u64);
+        let kernel = self.kernel(
+            "group_norm_merge",
+            include_str!("shaders/group_norm_merge.wgsl"),
+            &[Read, Write, Uniform],
+            &[],
+        );
+        let p = self.params(&[groups as u32, splits as u32, eps.to_bits(), 0]);
+        self.rt.dispatch(
+            &kernel,
+            &[
+                Bind::Buffer(stats.buffer()),
+                Bind::Buffer(norm.buffer()),
+                Bind::Arena(p),
+            ],
+            [groups.div_ceil(64) as u32, 1, 1],
+        );
+        let kernel = self.kernel(
+            "group_norm",
+            include_str!("shaders/group_norm.wgsl"),
+            &[Read, Read, Read, Read, Write, Uniform],
+            &[],
+        );
+        let n = x.len();
+        let p = self.params(&[
+            to_u32("group_norm", n)?,
+            c as u32,
+            size as u32,
+            u32::from(silu),
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[
+                x.bind(),
+                Bind::Buffer(norm.buffer()),
+                weight.bind(),
+                bias.bind(),
+                y.bind(),
+                Bind::Arena(p),
+            ],
+            self.rt.grid(n.div_ceil(256) as u64),
+        );
+        Ok(y)
+    }
+
+    fn upsample_nearest(
+        &self,
+        x: &GpuTensor,
+        height: usize,
+        width: usize,
+        factor: usize,
+    ) -> Result<GpuTensor, GpuError> {
+        let c = x.cols();
+        if factor == 0 || x.rows() != height * width {
+            return Err(shape_error(
+                "upsample_nearest",
+                format!("{:?} as a {height}x{width} image, factor {factor}", x.shape),
+            ));
+        }
+        let y = self.output([height * width * factor * factor, c]);
+        let n = y.len();
+        if n == 0 {
+            return Ok(y);
+        }
+        let kernel = self.kernel(
+            "upsample",
+            include_str!("shaders/upsample.wgsl"),
+            &[Read, Write, Uniform],
+            &[],
+        );
+        let p = self.params(&[
+            to_u32("upsample_nearest", n)?,
+            c as u32,
+            width as u32,
+            factor as u32,
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[x.bind(), y.bind(), Bind::Arena(p)],
+            self.rt.grid(n.div_ceil(256) as u64),
+        );
+        Ok(y)
+    }
+
+    fn concat_cols(&self, parts: &[GpuTensor]) -> Result<GpuTensor, GpuError> {
+        let Some(first) = parts.first() else {
+            return Err(shape_error("concat_cols", "nothing to concatenate"));
+        };
+        let rows = first.rows();
+        if let Some(p) = parts.iter().find(|p| p.rows() != rows) {
+            return Err(shape_error(
+                "concat_cols",
+                format!("{:?} beside {rows}-row tensors", p.shape),
+            ));
+        }
+        if let [only] = parts {
+            return Ok(only.clone());
+        }
+        let cols: usize = parts.iter().map(GpuTensor::cols).sum();
+        let y = self.output([rows, cols]);
+        let mut off = 0;
+        for p in parts {
+            self.copy(
+                p.bind(),
+                y.bind(),
+                rows,
+                p.cols(),
+                (p.cols(), 0),
+                (cols, off),
+            )?;
+            off += p.cols();
+        }
+        Ok(y)
+    }
+
+    fn unary(&self, x: &GpuTensor, op: Unary) -> Result<GpuTensor, GpuError> {
+        let name = match op {
+            Unary::Silu => "silu",
+            Unary::Relu => "relu",
+            Unary::Tanh => "tanh",
+        };
+        self.binary(name, x, x)
     }
 
     fn gated_delta_net(

@@ -51,6 +51,7 @@ header saying so.
 | ----------- | ------------- |
 | `crates/webslm-gpu/src/shaders/matvec.wgsl` | `mul_mat_vec.wgsl` (rows per workgroup, workgroup reduction) |
 | `crates/webslm-gpu/src/shaders/matmul.wgsl` | `mul_mat_reg_tile.wgsl` (register-tiled matmul) |
+| `crates/webslm-gpu/src/shaders/conv2d.wgsl` | `mul_mat_reg_tile.wgsl` (the register-tiled matmul of `matmul.wgsl`, with im2col loads) |
 | `crates/webslm-gpu/src/shaders/attention.wgsl`, `attention_reduce.wgsl` | `flash_attn_vec_split.wgsl`, `flash_attn_vec_reduce.wgsl` (split-K flash decoding) |
 | `crates/webslm-gpu/src/shaders/rms_norm.wgsl` | `rms_norm_mul.wgsl` |
 | `crates/webslm-gpu/src/shaders/formats.wgsl` | `mul_mat_vec_acc.tmpl` (in-register `Q4_K` decoding) |
