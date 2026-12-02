@@ -11,8 +11,8 @@ name: Release
 # The release needs a single macOS runner: native.yml's macOS job (`cli:
 # true`) builds the Node addons and the `webslm` binaries of both macOS
 # architectures. GitHub cancels a job whose runner does not start in time;
-# `gh run rerun <run id> --failed` runs it again with the jobs that depend on
-# it (see AGENTS.md, Releases).
+# release-retry.yml then runs `gh run rerun <run id> --failed`, which runs it
+# again with the jobs that depend on it (see AGENTS.md, Releases).
 #
 # semantic-release.yml calls it with the tag it just released: a tag pushed
 # with GITHUB_TOKEN starts no workflow, so the `push` trigger only fires for a
