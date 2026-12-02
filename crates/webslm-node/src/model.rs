@@ -20,7 +20,9 @@
 //! loads through the same [`NativeModel::load`] and answers
 //! [`NativeModel::embed`]; the calls of language models reject on it with
 //! `UNSUPPORTED_TASK`, and `embed` rejects the same way on a language
-//! model.
+//! model. A speech recognition checkpoint (Whisper, see
+//! `webslm_models::supported_speech_types`) answers
+//! [`NativeModel::transcribe`] the same way.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -29,7 +31,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use napi::bindgen_prelude::{FnArgs, Function, Object, Uint8Array, Uint32Array};
+use napi::Either;
+use napi::bindgen_prelude::{Float32Array, FnArgs, Function, Object, Uint8Array, Uint32Array};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::{Env, Status};
 use napi_derive::napi;
@@ -42,10 +45,13 @@ use webslm_bindings::options::{
     AdapterOptionsJs, Device as DeviceJs, EmbedOptionsJs, ForwardOptionsJs, GenerateOptionsJs,
     LoadOptionsJs, parse_kwargs, parse_messages, parse_texts,
 };
-use webslm_bindings::{BindingError, GenerationSink, drive, parse_media, wrong_task};
+use webslm_bindings::speech::{TranscribeOptionsJs, decode_audio_file};
+use webslm_bindings::{
+    BindingError, GenerationSink, ModelKind, drive, parse_media, unsupported_call, wrong_task,
+};
 use webslm_core::{LocalDirSource, LoraAdapter};
 use webslm_hub::QuantizedOutcome;
-use webslm_models::{EncoderModel, LanguageModel, Logits, Session, Step};
+use webslm_models::{EncoderModel, LanguageModel, Logits, Session, SpeechModel, Step};
 use webslm_native::source::open_source;
 use webslm_native::{
     AdapterSpec, Device, LoadError, LoadRequest, Quant, QuantizedRoot, with_engine,
@@ -112,6 +118,10 @@ type Sessions<B> = RefCell<HashMap<u32, (Slot<B>, Arc<AtomicUsize>)>>;
 type DeltaFn = ThreadsafeFunction<DeltaEvent, (), DeltaArgs, Status, false>;
 /// `onPrefill(done, total)`.
 type PrefillFn = ThreadsafeFunction<PrefillArgs, (), PrefillArgs, Status, false>;
+/// The `onText(text)` callback of `transcribe`, as JavaScript passes it.
+type TextCallback<'a> = Function<'a, String, ()>;
+/// `onText(text)`.
+type TextFn = ThreadsafeFunction<String, (), String, Status, false>;
 
 /// One token, as passed to `onDelta`.
 pub struct DeltaEvent {
@@ -198,6 +208,21 @@ enum Command {
         options_json: String,
         reply: Responder,
     },
+    Transcribe {
+        audio: AudioInput,
+        options_json: String,
+        on_text: Option<TextFn>,
+        cancel: Option<CancelToken>,
+        reply: Responder,
+    },
+}
+
+/// The audio of a `transcribe` call.
+enum AudioInput {
+    /// Mono PCM samples (at the options' `sampleRate`, 16 kHz by default).
+    Pcm(Vec<f32>),
+    /// The bytes of a WAV file.
+    File(Vec<u8>),
 }
 
 enum Input {
@@ -294,7 +319,8 @@ impl Command {
             | Command::Tokenize { reply, .. }
             | Command::Detokenize { reply, .. }
             | Command::RenderChat { reply, .. }
-            | Command::Embed { reply, .. } => Some(reply),
+            | Command::Embed { reply, .. }
+            | Command::Transcribe { reply, .. } => Some(reply),
             Command::DisposeSession { .. } => None,
         }
     }
@@ -317,6 +343,7 @@ impl Command {
             Command::Detokenize { .. } => "detokenize",
             Command::RenderChat { .. } => "renderChat",
             Command::Embed { .. } => "embed",
+            Command::Transcribe { .. } => "transcribe",
         }
     }
 }
@@ -583,6 +610,45 @@ impl NativeModel {
         })
     }
 
+    /// Transcribes speech with a speech recognition model (Whisper).
+    /// `audio` is mono PCM (`Float32Array`, at `sampleRate`, 16 kHz by
+    /// default) or the bytes of a WAV file (`Uint8Array`); `options_json`
+    /// `{ language?, task?: "transcribe" | "translate", maxNewTokens?,
+    /// sampleRate? }`. `on_text(text)` receives the text as it is
+    /// generated; `cancel` stops the transcription (`stopped: true`).
+    /// Resolves to `{ text, language, duration, segments, tokens, stopped }`.
+    /// Rejects with `UNSUPPORTED_TASK` on other models.
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    pub fn transcribe<'env>(
+        &self,
+        env: &'env Env,
+        audio: Either<Float32Array, Uint8Array>,
+        options_json: String,
+        on_text: Option<TextCallback<'_>>,
+        cancel: Option<&CancelToken>,
+    ) -> napi::Result<Object<'env>> {
+        let audio = match audio {
+            Either::A(pcm) => AudioInput::Pcm(pcm.to_vec()),
+            Either::B(bytes) => AudioInput::File(bytes.to_vec()),
+        };
+        let on_text = match on_text {
+            Some(f) => Some(
+                f.build_threadsafe_function::<String>()
+                    .callee_handled::<false>()
+                    .build()?,
+            ),
+            None => None,
+        };
+        let cancel = cancel.cloned();
+        call(env, self.shared(), |_, reply| Command::Transcribe {
+            audio,
+            options_json,
+            on_text,
+            cancel,
+            reply,
+        })
+    }
+
     /// Releases the model: its thread stops once the calls already sent and
     /// the sessions still open are done.
     #[napi]
@@ -818,9 +884,11 @@ fn load_request(
     // `format: "auto"`: Q8_0 unless it does not fit, decided against this
     // machine's memory and GPU (as `--quant auto` does).
     let auto_format = parsed.format.as_deref() == Some("auto")
-        // An encoder without `format` loads in f32 (see `load_encoder`).
+        // An encoder or a speech model without `format` loads in f32 (see
+        // `load_encoder`).
         || ((parsed.format.is_none() || parsed.default_format)
-            && webslm_native::is_encoder(std::path::Path::new(dir)));
+            && (webslm_native::is_encoder(std::path::Path::new(dir))
+                || webslm_native::is_speech(std::path::Path::new(dir))));
     if auto_format {
         parsed.format = None;
     }
@@ -921,6 +989,9 @@ fn spawn_model(request: LoadRequest, threads: Option<usize>, reply: Responder) {
             crate::configure_threads(threads);
             if webslm_native::is_encoder(&request.dir) {
                 return run_encoder(&request, reply);
+            }
+            if webslm_native::is_speech(&request.dir) {
+                return run_speech(&request, reply);
             }
             // GPU devices are not `Send`: the model is loaded on the thread
             // that runs it.
@@ -1092,7 +1163,150 @@ async fn run_encoder_command<B: Backend>(encoder: &EncoderModel<B>, command: Com
         other => {
             let name = other.name();
             if let Some(reply) = other.into_responder() {
-                reply.reject(wrong_task(name, true));
+                reply.reject(match name {
+                    "transcribe" => unsupported_call(name, ModelKind::Encoder),
+                    _ => wrong_task(name, true),
+                });
+            }
+        }
+    }
+}
+
+/// Loads the speech model of `request` on this thread and serves its
+/// commands (`transcribe`, `tokenize`, `detokenize`; the others reject
+/// with `UNSUPPORTED_TASK`) until every JavaScript object of the model is
+/// released.
+fn run_speech(request: &LoadRequest, reply: Responder) {
+    let loaded = match webslm_native::load_speech(request) {
+        Ok(loaded) => loaded,
+        Err(e) => return reply.reject(load_error(e)),
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread().build() {
+        Ok(rt) => rt,
+        Err(e) => return reply.reject(BindingError::new(ENGINE, e.to_string())),
+    };
+    let (commands, mut receiver) = mpsc::unbounded_channel();
+    let shared = Arc::new(Shared {
+        commands,
+        next_session: AtomicU32::new(DEFAULT_SESSION + 1),
+    });
+    let info = Arc::new(Mutex::new(Value::Null));
+    webslm_native::with_speech!(loaded.engine, model => {
+        let mut description = describe_speech(&model);
+        description.device_note = loaded.note.clone();
+        let backend: &dyn std::any::Any = model.backend();
+        if let Some(gpu) = backend.downcast_ref::<webslm_gpu::GpuBackend>() {
+            let adapter = gpu.adapter_info();
+            description.adapter = Some(format!("{} ({:?})", adapter.name, adapter.backend));
+        }
+        publish_info(&info, &description);
+        let default_session = NativeSession::new(&shared, DEFAULT_SESSION);
+        reply.resolve(Reply::Model(NativeModel {
+            shared: Some(shared),
+            info,
+            default_session,
+        }));
+        let model = Rc::new(model);
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            while let Some(command) = receiver.recv().await {
+                let model = Rc::clone(&model);
+                tokio::task::spawn_local(async move { run_speech_command(&model, command).await });
+            }
+        });
+        runtime.block_on(local);
+    });
+}
+
+/// The description of a speech model (the caller adds what the load
+/// decided).
+fn describe_speech<B: Backend + 'static>(model: &SpeechModel<B>) -> ModelInfo {
+    let any: &dyn std::any::Any = model.backend();
+    match any.downcast_ref::<webslm_cpu::CpuBackend>() {
+        Some(cpu) => {
+            let mut info = ModelInfo::speech(
+                model,
+                (
+                    cpu.isa().name(),
+                    cpu.is_deterministic(),
+                    webslm_cpu::num_threads(),
+                ),
+            );
+            info.activations = cpu.activations().as_str();
+            info
+        }
+        None => {
+            let mut info = ModelInfo::speech(model, ("gpu", false, 1));
+            info.activations = Activations::F32.as_str();
+            info
+        }
+    }
+}
+
+/// One command sent to a speech model.
+async fn run_speech_command<B: Backend>(model: &SpeechModel<B>, command: Command) {
+    match command {
+        Command::Transcribe {
+            audio,
+            options_json,
+            on_text,
+            cancel,
+            reply,
+        } => {
+            let result = async {
+                let options = TranscribeOptionsJs::parse(&options_json)?;
+                let audio = match audio {
+                    AudioInput::Pcm(samples) => options.pcm(samples)?,
+                    AudioInput::File(bytes) => decode_audio_file(&bytes)?,
+                };
+                let cancel = cancel.unwrap_or_default();
+                if cancel.cancelled() {
+                    return Err(BindingError::new(
+                        ABORTED,
+                        "the transcription was cancelled",
+                    ));
+                }
+                let result = webslm_bindings::speech::transcribe(model, &audio, &options, |text| {
+                    if let Some(f) = &on_text {
+                        f.call(text.to_owned(), ThreadsafeFunctionCallMode::NonBlocking);
+                    }
+                    !cancel.cancelled()
+                })
+                .await?;
+                serde_json::to_value(result)
+                    .map(Reply::Json)
+                    .map_err(|e| BindingError::new(ENGINE, e.to_string()))
+            }
+            .await;
+            reply.settle(result);
+        }
+        Command::Tokenize {
+            text,
+            add_special_tokens,
+            reply,
+        } => reply.settle(
+            model
+                .tokenizer()
+                .encode(&text, add_special_tokens)
+                .map(Reply::Ids)
+                .map_err(BindingError::from),
+        ),
+        Command::Detokenize {
+            ids,
+            skip_special_tokens,
+            reply,
+        } => reply.settle(
+            model
+                .tokenizer()
+                .decode(&ids, skip_special_tokens)
+                .map(Reply::Text)
+                .map_err(BindingError::from),
+        ),
+        Command::Reset { reply, .. } => reply.resolve(Reply::Unit),
+        other => {
+            let name = other.name();
+            if let Some(reply) = other.into_responder() {
+                reply.reject(unsupported_call(name, ModelKind::Speech));
             }
         }
     }
@@ -1364,6 +1578,9 @@ impl<B: Backend + 'static> Core<B> {
                 reply.settle(result);
             }
             Command::Embed { reply, .. } => reply.reject(wrong_task("embed", false)),
+            Command::Transcribe { reply, .. } => {
+                reply.reject(unsupported_call("transcribe", ModelKind::Language))
+            }
         }
     }
 

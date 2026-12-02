@@ -262,7 +262,9 @@ jobs:
       # Whisper against transformers: encoder states, greedy tokens and
       # text (detected language, translation, 30 s windows).
       - name: Speech tests
-        run: cargo test --release --locked -p webslm-models --test speech -- --nocapture
+        run: |
+          cargo test --release --locked -p webslm-models --test speech -- --nocapture
+          cargo test --release --locked -p webslm-cli --test serve_transcriptions
 
       # The `webslm` binary the server tests built, for the examples job
       # (the official `openai` client against `webslm serve`).

@@ -4,10 +4,15 @@
 //! `POST /v1/completions` (both with `stream: true` server-sent events) for
 //! language models, `POST /v1/embeddings` for encoders (BERT, ModernBERT,
 //! model2vec: `input` a string, a list of strings, or token ids;
-//! `encoding_format` `float` or `base64`), and `POST /v1/images/generations`
-//! for text-to-image models (diffusers pipelines, see [`images`]). Each
-//! route answers 400 for a model of another kind; `/v1/models` lists them
-//! all, encoders with `"embedding": true` and their `dimensions`.
+//! `encoding_format` `float` or `base64`), `POST /v1/images/generations`
+//! for text-to-image models (diffusers pipelines, see [`images`]), and
+//! `POST /v1/audio/transcriptions` and `/v1/audio/translations` for speech
+//! recognition models (Whisper: OpenAI's multipart form, `file`, `model`,
+//! `language`, `response_format` `json`, `text`, `verbose_json`, `srt` or
+//! `vtt`; WAV files natively, other formats through ffmpeg). Each route
+//! answers 400 for a model of another kind; `/v1/models` lists them all,
+//! encoders with `"embedding": true` and their `dimensions`, speech models
+//! with `"transcription": true`.
 //!
 //! # Concurrency
 //!
@@ -41,7 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -55,7 +60,8 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use webslm_core::{ChatMessage, GenerationConfig, JsonGrammar, Media, SamplingParams, Tokenizer};
 use webslm_models::{
     EmbedOptions, Embeddings, EncoderModel, FinishReason, GenerateOptions, LanguageModel,
-    LoopDetection, MediaOptions, Session, ThinkingBudget,
+    LoopDetection, MediaOptions, Session, SpeechModel, Task, ThinkingBudget, TranscribeOptions,
+    Transcription,
 };
 use webslm_ops::Backend;
 
@@ -210,6 +216,13 @@ enum EmbedInput {
     Tokens(Vec<Vec<u32>>),
 }
 
+/// What a transcription request sends to a speech model's thread.
+struct TranscribeJob {
+    audio: webslm_core::Audio,
+    options: TranscribeOptions,
+    reply: oneshot::Sender<Result<Transcription, ApiError>>,
+}
+
 /// Where a model thread takes its work.
 enum Worker {
     Language(mpsc::UnboundedSender<Job>),
@@ -218,6 +231,27 @@ enum Worker {
         jobs: mpsc::UnboundedSender<EmbedJob>,
         dimensions: usize,
     },
+    /// A speech recognition model.
+    Speech(mpsc::UnboundedSender<TranscribeJob>),
+}
+
+impl Worker {
+    /// The route a model of this kind answers, for errors.
+    fn route(&self) -> &'static str {
+        match self {
+            Self::Language(_) => "/v1/chat/completions",
+            Self::Encoder { .. } => "/v1/embeddings",
+            Self::Speech(_) => "/v1/audio/transcriptions",
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Language(_) => "a language model",
+            Self::Encoder { .. } => "an embedding model",
+            Self::Speech(_) => "a speech recognition model",
+        }
+    }
 }
 
 /// The handle HTTP handlers use to reach a model thread.
@@ -266,6 +300,9 @@ fn adapter_json<B: Backend>(spec: Option<&AdapterSpec>, lm: &LanguageModel<B>) -
 fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandle> {
     if webslm_native::is_encoder(&spec.dir) {
         return spawn_encoder(spec, options);
+    }
+    if webslm_native::is_speech(&spec.dir) {
+        return spawn_speech(spec, options);
     }
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<ReadyModel, String>>();
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<Job>();
@@ -447,6 +484,113 @@ fn spawn_encoder(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHan
             dimensions: ready.dimensions.unwrap_or(0),
         },
     })
+}
+
+/// Loads the speech model of `spec` on a new thread and serves its
+/// transcription requests there, one at a time. The adapter, context
+/// length and KV cache options of `serve` do not apply.
+fn spawn_speech(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandle> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<ReadyModel, String>>();
+    let (jobs_tx, mut jobs_rx) = mpsc::unbounded_channel::<TranscribeJob>();
+    if spec.adapter.is_some() {
+        eprintln!(
+            "{}: a speech recognition model, served without the adapter",
+            spec.id
+        );
+    }
+    let request = LoadRequest {
+        dir: spec.dir.clone(),
+        format: options.weight_format,
+        activations: options.activations,
+        context_length: None,
+        kv_cache: webslm_models::KvCacheOptions::default(),
+        kv_eviction: None,
+        adapter: None,
+        device: options.device,
+        quantized_dir: None,
+        deterministic: false,
+        vision: false,
+    };
+    let id = spec.id.clone();
+    std::thread::Builder::new()
+        .name(format!("model {}", spec.id))
+        .spawn(move || {
+            let loaded = match webslm_native::load_speech(&request) {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+            if let Some(note) = &loaded.note {
+                eprintln!("{id}: {note}");
+            }
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+            let device = format!("{} ({})", loaded.device, loaded.format.as_str());
+            webslm_native::with_speech!(loaded.engine, model => {
+                let _ = ready_tx.send(Ok(ReadyModel {
+                    context_length: model.decoder().max_positions(),
+                    defaults: CheckpointSampling::new(
+                        None,
+                        &model.config.model_type,
+                        &GenerationConfig::default(),
+                    ),
+                    adapter: None,
+                    device,
+                    kv_cache: Value::Null,
+                    dimensions: None,
+                }));
+                runtime.block_on(async {
+                    while let Some(job) = jobs_rx.recv().await {
+                        // A client gone while waiting: skip its request.
+                        if job.reply.is_closed() {
+                            continue;
+                        }
+                        let result = transcribe(&model, &job).await;
+                        let _ = job.reply.send(result);
+                    }
+                });
+            });
+        })?;
+    let ready = ready_rx
+        .recv()
+        .map_err(|_| format!("the thread loading {} stopped", spec.id))?
+        .map_err(|e| format!("cannot load {}: {e}", spec.id))?;
+    Ok(ModelHandle {
+        id: spec.id,
+        created: unix_now(),
+        context_length: ready.context_length,
+        defaults: ready.defaults,
+        adapter: None,
+        device: ready.device,
+        kv_cache: Value::Null,
+        worker: Worker::Speech(jobs_tx),
+    })
+}
+
+/// Transcribes the audio of `job`; a client that disconnects stops it.
+async fn transcribe<B: Backend>(
+    model: &SpeechModel<B>,
+    job: &TranscribeJob,
+) -> Result<Transcription, ApiError> {
+    model
+        .transcribe(&job.audio, &job.options, |_| !job.reply.is_closed())
+        .await
+        .map_err(|e| match e {
+            webslm_models::ModelError::UnsupportedTask(message) => {
+                ApiError::bad_request(message, Some("language"))
+            }
+            other => ApiError::internal(other),
+        })
 }
 
 /// The embeddings of `input`, with the model's pooling and normalization.
@@ -1408,6 +1552,9 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
                 entry["embedding"] = json!(true);
                 entry["dimensions"] = json!(dimensions);
             }
+            if let Worker::Speech(_) = &m.worker {
+                entry["transcription"] = json!(true);
+            }
             entry
         })
         .collect();
@@ -1502,7 +1649,12 @@ async fn respond(
     let want_logprobs = options.logprobs.is_some();
     let Worker::Language(jobs) = &model.worker else {
         return Err(ApiError::bad_request(
-            format!("`{}` is an embedding model: use /v1/embeddings", model.id),
+            format!(
+                "`{}` is {}: use {}",
+                model.id,
+                model.worker.kind(),
+                model.worker.route()
+            ),
             Some("model"),
         ));
     };
@@ -1899,10 +2051,286 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
     result.unwrap_or_else(IntoResponse::into_response)
 }
 
+/// One part of a `multipart/form-data` body.
+#[derive(Debug, PartialEq)]
+struct FormPart {
+    name: String,
+    filename: Option<String>,
+    data: Vec<u8>,
+}
+
+/// The boundary of a `multipart/form-data` content type.
+fn multipart_boundary(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let (kind, params) = value.split_once(';')?;
+    if !kind.trim().eq_ignore_ascii_case("multipart/form-data") {
+        return None;
+    }
+    params.split(';').find_map(|p| {
+        let (key, value) = p.trim().split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("boundary")
+            .then(|| value.trim().trim_matches('"').to_owned())
+    })
+}
+
+/// The value of `key="..."` in a `Content-Disposition` header.
+fn disposition_param(header: &str, key: &str) -> Option<String> {
+    header.split(';').find_map(|p| {
+        let (k, v) = p.trim().split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case(key)
+            .then(|| v.trim().trim_matches('"').to_owned())
+    })
+}
+
+/// The parts of a `multipart/form-data` body (RFC 7578).
+fn parse_multipart(body: &[u8], boundary: &str) -> Result<Vec<FormPart>, String> {
+    let delimiter = format!("--{boundary}");
+    let find = |haystack: &[u8], needle: &[u8], from: usize| -> Option<usize> {
+        haystack
+            .get(from..)?
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|i| i + from)
+    };
+    let mut at = find(body, delimiter.as_bytes(), 0).ok_or("no multipart boundary in the body")?;
+    let mut parts = Vec::new();
+    loop {
+        at += delimiter.len();
+        if body.get(at..at + 2) == Some(b"--") {
+            return Ok(parts);
+        }
+        // The line break after the boundary.
+        at = find(body, b"\r\n", at).ok_or("truncated multipart body")? + 2;
+        let headers_end = find(body, b"\r\n\r\n", at).ok_or("truncated multipart headers")?;
+        let headers = String::from_utf8_lossy(&body[at..headers_end]);
+        let content = headers_end + 4;
+        let next = find(body, format!("\r\n{delimiter}").as_bytes(), content)
+            .ok_or("unterminated multipart part")?;
+        let disposition = headers
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-disposition")
+                    .then_some(value)
+            })
+            .ok_or("a multipart part without Content-Disposition")?;
+        parts.push(FormPart {
+            name: disposition_param(disposition, "name").unwrap_or_default(),
+            filename: disposition_param(disposition, "filename"),
+            data: body[content..next].to_vec(),
+        });
+        at = next + 2;
+    }
+}
+
+/// `response_format` of the audio routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioFormat {
+    Json,
+    Text,
+    VerboseJson,
+    Srt,
+    Vtt,
+}
+
+impl AudioFormat {
+    fn parse(s: &str) -> Result<Self, ApiError> {
+        match s {
+            "json" => Ok(Self::Json),
+            "text" => Ok(Self::Text),
+            "verbose_json" => Ok(Self::VerboseJson),
+            "srt" => Ok(Self::Srt),
+            "vtt" => Ok(Self::Vtt),
+            other => Err(ApiError::bad_request(
+                format!(
+                    "`response_format` `{other}`: expected json, text, verbose_json, srt or vtt"
+                ),
+                Some("response_format"),
+            )),
+        }
+    }
+}
+
+/// `seconds` as a subtitle timestamp, `hh:mm:ss,mmm` (`.` before the
+/// milliseconds for WebVTT).
+fn subtitle_time(seconds: f64, separator: char) -> String {
+    let ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    format!(
+        "{:02}:{:02}:{:02}{separator}{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+
+/// A transcription in the `response_format` asked for.
+fn audio_response(result: &Transcription, task: Task, format: AudioFormat) -> Response {
+    let text_response =
+        |body: String, mime: &'static str| ([(header::CONTENT_TYPE, mime)], body).into_response();
+    let segments = result.segments.iter().filter(|s| !s.text.trim().is_empty());
+    match format {
+        AudioFormat::Json => Json(json!({
+            "text": result.text,
+            "usage": {"type": "duration", "seconds": result.duration.ceil() as u64},
+        }))
+        .into_response(),
+        AudioFormat::Text => {
+            text_response(format!("{}\n", result.text), "text/plain; charset=utf-8")
+        }
+        AudioFormat::VerboseJson => {
+            let segments: Vec<Value> = result
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(id, s)| {
+                    json!({
+                        "id": id, "seek": (s.start * 100.0).round() as u64,
+                        "start": s.start, "end": s.end, "text": s.text, "tokens": s.tokens,
+                        "temperature": 0.0,
+                    })
+                })
+                .collect();
+            let language = result
+                .language
+                .as_deref()
+                .map(|code| webslm_models::speech::language_name(code).unwrap_or(code))
+                .unwrap_or("english");
+            Json(json!({
+                "task": task.as_str(),
+                "language": language,
+                "duration": result.duration,
+                "text": result.text,
+                "segments": segments,
+                "usage": {"type": "duration", "seconds": result.duration.ceil() as u64},
+            }))
+            .into_response()
+        }
+        AudioFormat::Srt => {
+            let body: String = segments
+                .enumerate()
+                .map(|(i, s)| {
+                    format!(
+                        "{}\n{} --> {}\n{}\n\n",
+                        i + 1,
+                        subtitle_time(s.start, ','),
+                        subtitle_time(s.end, ','),
+                        s.text.trim()
+                    )
+                })
+                .collect();
+            text_response(body, "application/x-subrip; charset=utf-8")
+        }
+        AudioFormat::Vtt => {
+            let body: String = segments
+                .map(|s| {
+                    format!(
+                        "{} --> {}\n{}\n\n",
+                        subtitle_time(s.start, '.'),
+                        subtitle_time(s.end, '.'),
+                        s.text.trim()
+                    )
+                })
+                .collect();
+            text_response(format!("WEBVTT\n\n{body}"), "text/vtt; charset=utf-8")
+        }
+    }
+}
+
+/// `/v1/audio/transcriptions`.
+async fn transcriptions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    audio_route(&state, &headers, &body, Task::Transcribe)
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
+}
+
+/// `/v1/audio/translations`: speech in any language to English text.
+async fn translations(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    audio_route(&state, &headers, &body, Task::Translate)
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
+}
+
+/// Reads OpenAI's multipart form (`file`, `model`, `language`,
+/// `response_format`; `prompt` and `temperature` are accepted and
+/// ignored), runs the speech model and shapes its answer.
+async fn audio_route(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &[u8],
+    task: Task,
+) -> Result<Response, ApiError> {
+    let boundary = multipart_boundary(headers).ok_or_else(|| {
+        ApiError::bad_request(
+            "Expected a multipart/form-data body with a `file` field",
+            Some("file"),
+        )
+    })?;
+    let parts = parse_multipart(body, &boundary)
+        .map_err(|e| ApiError::bad_request(format!("Invalid multipart body: {e}"), None))?;
+    let field = |name: &str| {
+        parts
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| String::from_utf8_lossy(&p.data).trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let file = parts
+        .iter()
+        .find(|p| p.name == "file")
+        .ok_or_else(|| ApiError::bad_request("`file` is required", Some("file")))?;
+    let format = AudioFormat::parse(field("response_format").as_deref().unwrap_or("json"))?;
+    let model = state.find(field("model").as_deref())?;
+    let Worker::Speech(jobs) = &model.worker else {
+        return Err(ApiError::bad_request(
+            format!(
+                "`{}` is {}, not a speech recognition model: use {}",
+                model.id,
+                model.worker.kind(),
+                model.worker.route()
+            ),
+            Some("model"),
+        ));
+    };
+    let name = file.filename.clone().unwrap_or_else(|| "file".to_owned());
+    let data = file.data.clone();
+    let audio = tokio::task::spawn_blocking(move || crate::media::decode_audio(&data, &name))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::bad_request(e, Some("file")))?;
+    let options = TranscribeOptions {
+        language: field("language"),
+        task,
+        max_new_tokens: None,
+    };
+    let (reply, answer) = oneshot::channel();
+    jobs.send(TranscribeJob {
+        audio,
+        options,
+        reply,
+    })
+    .map_err(|_| ApiError::internal("the model thread has stopped"))?;
+    let result = answer
+        .await
+        .map_err(|_| ApiError::internal("the model thread has stopped"))??;
+    Ok(audio_response(&result, task, format))
+}
+
 async fn not_found() -> ApiError {
     ApiError {
         status: StatusCode::NOT_FOUND,
-        message: "Unknown route; this server implements /v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/images/generations and /health".to_owned(),
+        message: "Unknown route; this server implements /v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/images/generations, /v1/audio/transcriptions, /v1/audio/translations and /health".to_owned(),
         kind: "invalid_request_error",
         param: None,
         code: Some("unknown_url"),
@@ -1917,6 +2345,14 @@ fn router(state: Arc<AppState>, cors: bool) -> Router {
         .route("/completions", post(completions))
         .route("/embeddings", post(embeddings))
         .route("/images/generations", post(images::generations))
+        .route(
+            "/audio/transcriptions",
+            post(transcriptions).layer(DefaultBodyLimit::max(crate::media::MAX_AUDIO_BYTES)),
+        )
+        .route(
+            "/audio/translations",
+            post(translations).layer(DefaultBodyLimit::max(crate::media::MAX_AUDIO_BYTES)),
+        )
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_api_key,
@@ -2094,6 +2530,58 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_multipart_forms() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "multipart/form-data; boundary=\"XyZ\"".parse().unwrap(),
+        );
+        assert_eq!(multipart_boundary(&headers).as_deref(), Some("XyZ"));
+        let body =
+            b"preamble\r\n--XyZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n\
+--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
+        let parts = parse_multipart(body, "XyZ").unwrap();
+        assert_eq!(
+            parts,
+            vec![
+                FormPart {
+                    name: "model".to_owned(),
+                    filename: None,
+                    data: b"m".to_vec()
+                },
+                FormPart {
+                    name: "file".to_owned(),
+                    filename: Some("a.wav".to_owned()),
+                    data: b"RI\r\nFF".to_vec()
+                },
+            ]
+        );
+        assert!(
+            parse_multipart(
+                b"--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx",
+                "XyZ"
+            )
+            .is_err()
+        );
+        assert!(parse_multipart(b"no boundary", "XyZ").is_err());
+        headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        assert_eq!(multipart_boundary(&headers), None);
+    }
+
+    #[test]
+    fn formats_subtitle_times() {
+        assert_eq!(subtitle_time(0.0, ','), "00:00:00,000");
+        assert_eq!(subtitle_time(3723.4567, ','), "01:02:03,457");
+        assert_eq!(subtitle_time(30.0, '.'), "00:00:30.000");
+        assert!(AudioFormat::parse("srt").is_ok());
+        assert_eq!(
+            AudioFormat::parse("mp3").unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
+    }
 
     #[test]
     fn errors_have_the_openai_shape() {

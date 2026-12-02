@@ -61,6 +61,38 @@ pub enum Command {
     /// JSON: one vector per text, pooled and normalized as the model's
     /// sentence-transformers settings say.
     Embed(EmbedArgs),
+    /// Transcribe (or translate into English) speech with a Whisper model:
+    /// WAV files natively, other formats through ffmpeg. Prints the text
+    /// as it is recognized, or JSON with `--json`.
+    Transcribe(TranscribeArgs),
+}
+
+/// `webslm transcribe`.
+#[derive(Debug, Args)]
+pub struct TranscribeArgs {
+    /// Repository (`org/name[@revision]`) or local directory of a speech
+    /// recognition model (Whisper).
+    pub repo: String,
+    /// The audio file: WAV, or any format ffmpeg reads.
+    pub file: std::path::PathBuf,
+    /// The spoken language, e.g. en, fr, or english (default: detected).
+    #[arg(long)]
+    pub language: Option<String>,
+    /// transcribe, or translate (into English).
+    #[arg(long, default_value = "transcribe", value_parser = parse_task)]
+    pub task: webslm_models::Task,
+    /// Print `{ text, language, duration, segments }` as JSON instead of
+    /// streaming the text.
+    #[arg(long)]
+    pub json: bool,
+    /// Weight format: auto (f32 for speech models), q8, q4, f32, f16 or
+    /// bf16.
+    #[arg(long, alias = "format", default_value = "auto", value_parser = parse_quant)]
+    pub quant: Quant,
+    /// Where the model runs: auto (the CPU for models up to 100M
+    /// parameters), gpu or cpu.
+    #[arg(long, value_enum, default_value_t = Device::Auto, env = "WEBSLM_DEVICE")]
+    pub device: Device,
 }
 
 /// `webslm embed`.
@@ -564,6 +596,10 @@ fn parse_quant(s: &str) -> Result<Quant, String> {
 }
 
 fn parse_pooling(s: &str) -> Result<webslm_models::Pooling, String> {
+    s.parse()
+}
+
+fn parse_task(s: &str) -> Result<webslm_models::Task, String> {
     s.parse()
 }
 

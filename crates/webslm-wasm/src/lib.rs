@@ -15,7 +15,7 @@
 //!   `generate` returning RGBA pixels);
 //! - [`Sha256Hasher`]: incremental SHA-256, used to hash downloaded files;
 //! - [`version`], [`supported_model_types`], [`supported_encoder_types`],
-//!   [`parse_safetensors_header`].
+//!   [`supported_speech_types`], [`parse_safetensors_header`].
 //!
 //! Errors are JavaScript `Error`s named `"WebslmError"` with a stable
 //! `code` (see [`error`]). Options, error codes, model descriptions and the
@@ -116,6 +116,16 @@ pub fn supported_model_types() -> Vec<String> {
 #[wasm_bindgen(js_name = supportedEncoderTypes)]
 pub fn supported_encoder_types() -> Vec<String> {
     webslm_models::supported_encoder_types()
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+/// `model_type` values of the speech recognition models this build runs
+/// (models whose `WasmModel` answers `transcribe`).
+#[wasm_bindgen(js_name = supportedSpeechTypes)]
+pub fn supported_speech_types() -> Vec<String> {
+    webslm_models::supported_speech_types()
         .iter()
         .map(|s| (*s).to_owned())
         .collect()

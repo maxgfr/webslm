@@ -66,6 +66,10 @@ pub fn dispatch(cli: Cli) -> CliResult {
             configure_threads(cli.threads)?;
             crate::embed::run(args)
         }
+        Command::Transcribe(args) => {
+            configure_threads(cli.threads)?;
+            crate::transcribe::run(args)
+        }
     }
 }
 
@@ -345,12 +349,15 @@ fn print_support(model_type: &str, problems: &[String]) {
     } else {
         println!("  supported      no: {}", problems.join("; "));
     }
-    if !supported_model_types().contains(&model_type) && !webslm_models::is_encoder_type(model_type)
+    if !supported_model_types().contains(&model_type)
+        && !webslm_models::is_encoder_type(model_type)
+        && !webslm_models::is_speech_type(model_type)
     {
         println!(
-            "  (webslm runs model_type {}, and embeds with {})",
+            "  (webslm runs model_type {}, embeds with {} and transcribes with {})",
             supported_model_types().join(", "),
-            webslm_models::supported_encoder_types().join(", ")
+            webslm_models::supported_encoder_types().join(", "),
+            webslm_models::supported_speech_types().join(", ")
         );
     }
 }
@@ -488,6 +495,7 @@ fn info(args: InfoArgs, threads: &ThreadChoice) -> CliResult {
         let mut problems = Vec::new();
         if !supported_model_types().contains(&config.model_type.as_str())
             && !webslm_models::is_encoder_type(&config.model_type)
+            && !webslm_models::is_speech_type(&config.model_type)
             && webslm_models::family::family(&config.model_type).is_none()
         {
             problems.push(format!(
