@@ -262,6 +262,22 @@ function checkScale(scale: number | undefined): void {
   }
 }
 
+const KV_CACHE_TYPES: readonly string[] = ["f32", "int8"];
+/** Smallest `kvBudget` (`MIN_KV_BUDGET` in Rust). */
+const MIN_KV_BUDGET = 16;
+
+function checkKvOptions(options: LoadModelOptions): void {
+  if (options.kvCache !== undefined && !KV_CACHE_TYPES.includes(options.kvCache)) {
+    throw new WebslmError("INVALID_ARGUMENT", `kvCache must be one of ${KV_CACHE_TYPES.join(", ")}`);
+  }
+  if (options.kvResidual !== undefined && !(Number.isInteger(options.kvResidual) && options.kvResidual >= 0)) {
+    throw new WebslmError("INVALID_ARGUMENT", "kvResidual must be a non-negative integer");
+  }
+  if (options.kvBudget !== undefined && !(Number.isInteger(options.kvBudget) && options.kvBudget >= MIN_KV_BUDGET)) {
+    throw new WebslmError("INVALID_ARGUMENT", `kvBudget must be an integer of at least ${MIN_KV_BUDGET}`);
+  }
+}
+
 let persistRequested = false;
 
 /** Asks the browser to keep the cache under storage pressure (once per page). */
@@ -305,6 +321,7 @@ export async function loadModel(
   if (options.adapterMode !== undefined && !ADAPTER_MODES.includes(options.adapterMode)) {
     throw new WebslmError("INVALID_ARGUMENT", `adapterMode must be one of ${ADAPTER_MODES.join(", ")}`);
   }
+  checkKvOptions(options);
   if (isAborted(options.signal)) throw abortError(options.signal);
   if (normalized.kind === "hub" && !isNode()) requestPersistentStorage();
   // `auto` on a GGUF file: the engine keeps the file's own format.
@@ -335,6 +352,9 @@ export async function loadModel(
           ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
           ...(options.adapterMode === undefined ? {} : { adapterMode: options.adapterMode }),
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
+          ...(options.kvCache === undefined ? {} : { kvCache: options.kvCache }),
+          ...(options.kvResidual === undefined ? {} : { kvResidual: options.kvResidual }),
+          ...(options.kvBudget === undefined ? {} : { kvBudget: options.kvBudget }),
           ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
           ...(options.weightCache === false ? { weightCache: false } : {}),
           ...(options.deterministic === true ? { deterministic: true } : {}),
@@ -393,7 +413,7 @@ export async function resolveAutoQuant(
     } else {
       shapes = await readCheckpointShapes(checkpointReader(source));
     }
-    return autoQuant(shapes, resources, options.contextLength, options.vision);
+    return autoQuant(shapes, resources, options.contextLength, options.vision, options);
   } catch (error) {
     if (isAborted(options.signal)) throw abortError(options.signal);
     const message = error instanceof Error ? error.message : String(error);

@@ -35,6 +35,8 @@ fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResu
         format: args.quant,
         activations: args.activations,
         context_length: args.ctx,
+        kv_cache: args.kv.kv_cache(),
+        kv_eviction: args.kv.kv_eviction(),
         adapter: adapter.clone(),
         device: args.device,
         quantized_dir: located.quantized_root(),
@@ -57,6 +59,7 @@ fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResu
             lm.model.weight_format(),
             loaded.device,
         );
+        eprintln!("memory: {}", lm.model.memory_report().describe());
         if let Some(spec) = &adapter {
             report_adapter(spec, lm);
         }

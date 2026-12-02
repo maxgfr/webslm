@@ -16,7 +16,7 @@ use webslm_core::hub::{RepoRef, format_bytes, format_count, needed_files_for};
 use webslm_core::{WeightFormat, WeightSource};
 use webslm_hub::{Cache, HubClient, HubError};
 use webslm_models::fit::{self, AUTO_FORMATS};
-use webslm_models::{MemoryEstimate, supported_model_types};
+use webslm_models::{LoadOptions, MemoryEstimate, supported_model_types};
 
 pub use webslm_native::fit::*;
 
@@ -99,7 +99,13 @@ struct FormatOnDevice {
 
 /// `webslm fit`.
 pub fn run(args: FitArgs) -> CliResult {
-    let (name, estimates) = estimate_repo(&args.repo, args.file.as_deref(), args.context)?;
+    let base = LoadOptions {
+        context_length: args.context,
+        kv_cache: args.kv.kv_cache(),
+        kv_eviction: args.kv.kv_eviction(),
+        ..LoadOptions::default()
+    };
+    let (name, estimates) = estimate_repo(&args.repo, args.file.as_deref(), &base)?;
     let text = estimates.config.text()?;
     let supported = supported_model_types().contains(&estimates.config.model_type.as_str());
 
@@ -353,7 +359,7 @@ fn kv_json(e: &MemoryEstimate) -> serde_json::Value {
 fn estimate_repo(
     repo: &str,
     file: Option<&str>,
-    context: Option<usize>,
+    base: &LoadOptions,
 ) -> CliResult<(String, Estimates)> {
     let path = std::path::Path::new(repo);
     let local = match file {
@@ -361,7 +367,8 @@ fn estimate_repo(
         _ => resolve_local(path),
     };
     if let Some(local) = local {
-        let estimates = pollster::block_on(estimates(open_source(&local)?, &FIT_FORMATS, context))?;
+        let estimates =
+            pollster::block_on(estimates_with(open_source(&local)?, &FIT_FORMATS, base))?;
         return Ok((repo.to_owned(), estimates));
     }
     let (repo, named) = split_gguf_arg(repo);
@@ -374,7 +381,7 @@ fn estimate_repo(
         };
         if let Some(dir) = dir {
             let estimates =
-                pollster::block_on(estimates(open_source(&dir)?, &FIT_FORMATS, context))?;
+                pollster::block_on(estimates_with(open_source(&dir)?, &FIT_FORMATS, base))?;
             return Ok((reference.repo.clone(), estimates));
         }
     }
@@ -408,9 +415,9 @@ fn estimate_repo(
     let estimates = match gguf {
         Some(file) => {
             let source = pollster::block_on(GgufSource::open(source, file))?;
-            pollster::block_on(estimates(source, &FIT_FORMATS, context))?
+            pollster::block_on(estimates_with(source, &FIT_FORMATS, base))?
         }
-        None => pollster::block_on(estimates(source, &FIT_FORMATS, context))?,
+        None => pollster::block_on(estimates_with(source, &FIT_FORMATS, base))?,
     };
     Ok((reference.repo.clone(), estimates))
 }

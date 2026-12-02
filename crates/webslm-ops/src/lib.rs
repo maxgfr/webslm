@@ -271,8 +271,144 @@ pub struct MemoryLimits {
     /// Where [`MemoryLimits::budget`] comes from, for error messages, e.g.
     /// `"Metal recommendedMaxWorkingSetSize"`.
     pub budget_source: Option<String>,
-    /// Largest single buffer the device can allocate.
+    /// Largest single buffer the device can allocate (and bind). KV caches
+    /// are split into pages below it, so a long context never needs a
+    /// larger buffer.
     pub max_buffer: Option<u64>,
+}
+
+/// Positions an int8 KV cache quantizes together: keys get one scale and
+/// minimum per channel over a group of this many positions.
+pub const KV_GROUP: usize = 32;
+
+/// Most recent positions an int8 KV cache keeps in f32 by default (KIVI's
+/// residual length).
+pub const DEFAULT_KV_RESIDUAL: usize = 128;
+
+/// How a KV cache stores keys and values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KvDtype {
+    /// f32, as computed.
+    #[default]
+    F32,
+    /// 8 bits per value in the KIVI layout (arXiv 2402.02750): keys are
+    /// quantized per channel (one minimum and scale per channel over each
+    /// group of [`KV_GROUP`] positions: keys have outlier channels),
+    /// values per position (one minimum and scale per position and head);
+    /// the most recent positions stay in f32 (see
+    /// [`KvCacheOptions::residual`]). About 3.4 times smaller than f32 at
+    /// a head size of 64, 3.6 times at 128.
+    ///
+    /// Each value is stored as `q = floor((x - min) · 255 / (max - min) +
+    /// 0.5)` clamped to `0..=255` and read back as `min + q · (max - min)
+    /// / 255`, in f32 ([`reference::KiviCache`] is the ground truth).
+    Int8,
+}
+
+impl KvDtype {
+    /// `"f32"` or `"int8"`, as [`str::parse`] reads it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::Int8 => "int8",
+        }
+    }
+}
+
+impl std::fmt::Display for KvDtype {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for KvDtype {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "f32" => Ok(Self::F32),
+            "int8" | "i8" | "q8" => Ok(Self::Int8),
+            other => Err(format!("KV cache type `{other}` (expected f32 or int8)")),
+        }
+    }
+}
+
+/// Storage of a KV cache ([`Backend::kv_cache_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KvCacheOptions {
+    /// How keys and values are stored.
+    pub dtype: KvDtype,
+    /// [`KvDtype::Int8`] only: the most recent positions kept in f32,
+    /// rounded up to a multiple of [`KV_GROUP`]. Positions are quantized
+    /// a group at a time, once at least `residual` newer positions follow
+    /// the group, so between `residual` and `residual + KV_GROUP - 1` of
+    /// the latest positions are f32.
+    pub residual: usize,
+}
+
+impl Default for KvCacheOptions {
+    fn default() -> Self {
+        Self {
+            dtype: KvDtype::F32,
+            residual: DEFAULT_KV_RESIDUAL,
+        }
+    }
+}
+
+impl KvCacheOptions {
+    /// An int8 cache with the default residual.
+    pub fn int8() -> Self {
+        Self {
+            dtype: KvDtype::Int8,
+            ..Self::default()
+        }
+    }
+
+    /// [`KvCacheOptions::residual`] rounded up to a multiple of
+    /// [`KV_GROUP`].
+    pub fn residual_positions(&self) -> usize {
+        self.residual.next_multiple_of(KV_GROUP)
+    }
+
+    /// Positions quantized in an int8 cache holding `len` positions (all
+    /// appended in order): whole groups followed by at least
+    /// [`KvCacheOptions::residual_positions`] newer positions. 0 for f32.
+    pub fn quantized_len(&self, len: usize) -> usize {
+        match self.dtype {
+            KvDtype::F32 => 0,
+            KvDtype::Int8 => len.saturating_sub(self.residual_positions()) / KV_GROUP * KV_GROUP,
+        }
+    }
+
+    /// Bytes of keys and values (with their scales) of one quantized
+    /// position, or of one f32 position, for `num_kv_heads` heads of
+    /// `head_dim` (a group's key scales spread over its positions).
+    pub fn bytes_per_position(&self, num_kv_heads: usize, head_dim: usize) -> f64 {
+        let width = (num_kv_heads * head_dim) as f64;
+        match self.dtype {
+            KvDtype::F32 => 2.0 * width * 4.0,
+            // Two bytes per channel; per channel and group a key minimum
+            // and scale; per position and head a value minimum and scale.
+            KvDtype::Int8 => {
+                2.0 * width + width * 8.0 / KV_GROUP as f64 + num_kv_heads as f64 * 8.0
+            }
+        }
+    }
+
+    /// Bytes of a cache holding `positions` positions: the quantized ones
+    /// and the f32 residual (a ring of `residual + KV_GROUP` positions).
+    pub fn bytes(&self, num_kv_heads: usize, head_dim: usize, positions: usize) -> u64 {
+        let f32_position = 2 * num_kv_heads * head_dim * 4;
+        match self.dtype {
+            KvDtype::F32 => (positions * f32_position) as u64,
+            KvDtype::Int8 => {
+                let quantized = self.quantized_len(positions);
+                let ring = (self.residual_positions() + KV_GROUP).min(positions);
+                (self.bytes_per_position(num_kv_heads, head_dim) * quantized as f64).ceil() as u64
+                    + (ring * f32_position) as u64
+            }
+        }
+    }
 }
 
 /// A compute backend able to run model graphs.
@@ -445,10 +581,72 @@ pub trait Backend {
         self.kv_cache(num_kv_heads, head_dim, capacity)
     }
 
+    /// Whether [`Backend::kv_cache_with`] can store caches as `dtype`
+    /// (loaders refuse other requests). The default only stores f32.
+    fn supports_kv_dtype(&self, dtype: KvDtype) -> bool {
+        dtype == KvDtype::F32
+    }
+
+    /// An empty KV cache like [`Backend::kv_cache`], stored as `options`
+    /// says (see [`KvDtype`]). Only called with a dtype the backend
+    /// supports ([`Backend::supports_kv_dtype`]); the default, for
+    /// backends that only store f32, is [`Backend::kv_cache`].
+    fn kv_cache_with(
+        &self,
+        num_kv_heads: usize,
+        head_dim: usize,
+        capacity: usize,
+        options: &KvCacheOptions,
+    ) -> Result<Self::KvCache, Self::Error> {
+        let _ = options;
+        self.kv_cache(num_kv_heads, head_dim, capacity)
+    }
+
+    /// Bytes `cache` holds in memory now, for memory reports (a GPU counts
+    /// its allocated buffers, which grow ahead of the positions held).
+    /// `None` when the backend does not know, the default.
+    fn kv_bytes(&self, cache: &Self::KvCache) -> Option<u64> {
+        let _ = cache;
+        None
+    }
+
+    /// KeyDiff scores (arXiv 2504.15364) of every position held: for each
+    /// KV head, the cosine similarity between each key and the mean key of
+    /// that head over the cache, as a `[num_kv_heads, kv_len]` tensor
+    /// ([`reference::key_similarity`]). Keys close to the mean add little
+    /// to the attention output; eviction drops them first. `None` when the
+    /// backend cannot score caches (the default), or for a ring buffer.
+    fn kv_key_similarity(
+        &self,
+        cache: &Self::KvCache,
+    ) -> Option<Result<Self::Tensor, Self::Error>> {
+        let _ = cache;
+        None
+    }
+
+    /// Keeps, for each KV head, the positions listed in `rows` (one run of
+    /// `rows.len() / num_kv_heads` strictly increasing indices below
+    /// [`kv_len`](Backend::kv_len) per head, head 0 first) and drops the
+    /// others: [`kv_len`](Backend::kv_len) becomes the run length, and
+    /// attention sees the kept positions in order. Heads may keep different
+    /// positions. An int8 cache requantizes what it keeps as if appended
+    /// anew (positions read back as stored). `None` when the backend cannot
+    /// evict (the default), or for a ring buffer.
+    fn kv_retain(
+        &self,
+        cache: &mut Self::KvCache,
+        rows: &[u32],
+    ) -> Option<Result<(), Self::Error>> {
+        let _ = (cache, rows);
+        None
+    }
+
     /// Number of positions held.
     fn kv_len(&self, cache: &Self::KvCache) -> usize;
 
     /// Forgets every position from `len` on (no-op if already shorter).
+    /// An int8 cache keeps the positions it had quantized as stored: those
+    /// that move back into its f32 residual hold their quantized values.
     fn kv_truncate(&self, cache: &mut Self::KvCache, len: usize);
 
     /// An independent copy of `cache` (same positions and capacity), used

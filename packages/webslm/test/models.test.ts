@@ -14,6 +14,14 @@ describe("loadModel", () => {
       code: "INVALID_ARGUMENT",
     });
     await expect(loadModel({ files: {} })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    for (const options of [
+      { kvCache: "int4" as "int8" },
+      { kvResidual: -1 },
+      { kvBudget: 8 },
+      { kvBudget: 100.5 },
+    ]) {
+      await expect(loadModel("org/m", options)).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    }
     await expect(loadModel("org/m", { adapterMode: "fused" as "merged" })).rejects.toMatchObject({
       code: "INVALID_ARGUMENT",
     });

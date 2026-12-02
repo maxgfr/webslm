@@ -7,7 +7,8 @@
 //! - [`TextModel`]: the network, loaded tensor by tensor from a checkpoint
 //!   with weights converted to the requested [`WeightFormat`]
 //!   (`TextModel::forward` handles prefill and decode alike);
-//! - [`State`]: KV caches, convolution histories and recurrent states of one
+//! - [`State`]: KV caches (f32 or int8, optionally bounded by KV eviction,
+//!   see [`eviction`]), convolution histories and recurrent states of one
 //!   sequence;
 //! - [`LanguageModel`] and [`Session`]: tokenizer, chat template, sampling
 //!   and streaming generation with KV-cache reuse across turns, forking and
@@ -26,6 +27,7 @@ pub mod adapter;
 pub mod blocks;
 pub mod controls;
 pub mod error;
+pub mod eviction;
 pub mod family;
 pub mod fit;
 pub mod memory;
@@ -36,9 +38,12 @@ pub mod vision;
 pub use adapter::{AdapterMode, AdapterOptions, AdapterReport};
 pub use controls::{ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget};
 pub use error::{ModelError, Result};
+pub use eviction::{KvEviction, KvScorer};
 pub use family::{DecoderLayout, ModelFamily, register_family};
 pub use fit::FitLevel;
-pub use memory::{KvBreakdown, MemoryEstimate, estimate_from_shapes, estimate_memory};
+pub use memory::{
+    KvBreakdown, MemoryEstimate, MemoryReport, estimate_from_shapes, estimate_memory,
+};
 pub use session::{
     FinishReason, GenerateOptions, Generation, GenerationOutput, GenerationStats, LanguageModel,
     MediaPrompt, Session, Snapshot, Step,
@@ -47,7 +52,7 @@ pub use text::{
     ForwardOptions, ForwardOutput, ForwardTensors, LoadOptions, Logits, MediaSpan, State, TextModel,
 };
 pub use vision::{MediaKind, MediaOptions, PreparedMedia, VisionModel};
-pub use webslm_ops::Activations;
+pub use webslm_ops::{Activations, KvCacheOptions, KvDtype};
 
 /// Architecture families, keyed by Hugging Face `model_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

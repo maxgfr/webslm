@@ -59,6 +59,8 @@ use webslm_gpu::GpuBackend;
 use webslm_models::{
     Activations, AdapterMode, AdapterOptions, ForwardOptions, LanguageModel, LoadOptions, Logits,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use webslm_models::{KvCacheOptions, KvDtype, KvEviction};
 use webslm_ops::Backend;
 
 const ATOL: f32 = 1e-3;
@@ -1183,5 +1185,136 @@ fn smollm2_lora_q8_f32_activations_match_f32_gpu() {
         );
         assert!(unmerged <= 1e-3, "{name}: {unmerged}");
         assert!(merged > 10.0 * unmerged, "{name}: merged {merged}");
+    }
+}
+
+/// Loads SmolLM2-135M in f32 on `backend` with `kv_cache` and `kv_eviction`.
+#[cfg(not(target_arch = "wasm32"))]
+fn smollm2_with_kv<B: Backend>(
+    backend: B,
+    kv_cache: KvCacheOptions,
+    kv_eviction: Option<KvEviction>,
+) -> Option<(Golden, Rc<LanguageModel<B>>)> {
+    let golden = golden("smollm2");
+    let dir = checkpoint("smollm2", &golden)?;
+    let options = LoadOptions {
+        weight_format: WeightFormat::F32,
+        context_length: Some(2048),
+        kv_cache,
+        kv_eviction,
+        ..LoadOptions::default()
+    };
+    let lm = block_on(LanguageModel::load(
+        LocalDirSource::new(dir),
+        backend,
+        &options,
+    ))
+    .expect("load model");
+    Some((golden, Rc::new(lm)))
+}
+
+/// Int8 KV caches on SmolLM2-135M's golden cases (33 to 67 prompt tokens,
+/// 32 greedy tokens): with the default residual of 128 positions nothing
+/// is quantized and the greedy tokens are the golden ones; with 32 and 0,
+/// every group of 32 positions behind the residual is quantized and the
+/// logits move by the reported error (native only, like [`run_cases`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_int8_kv_cache<B: Backend>(backend: impl Fn() -> Option<B>) {
+    let Some((golden, exact)) =
+        backend().and_then(|b| smollm2_with_kv(b, KvCacheOptions::default(), None))
+    else {
+        return;
+    };
+    let expected = run_cases(&golden, &exact);
+    drop(exact);
+    for residual in [128, 32, 0] {
+        let Some(b) = backend() else { return };
+        let options = KvCacheOptions {
+            dtype: KvDtype::Int8,
+            residual,
+        };
+        let (_, lm) = smollm2_with_kv(b, options, None).expect("checkpoint");
+        let got = run_cases(&golden, &lm);
+        let mut same_greedy = 0;
+        let mut worst = 0f32;
+        for ((case, (logits, greedy)), (expected_logits, expected_greedy)) in
+            golden.cases.iter().zip(&got).zip(&expected)
+        {
+            let diff = max_abs_diff(logits, expected_logits);
+            worst = worst.max(diff);
+            let agree = greedy
+                .iter()
+                .zip(expected_greedy)
+                .take_while(|(a, b)| a == b)
+                .count();
+            same_greedy += usize::from(greedy == expected_greedy);
+            eprintln!(
+                "{} int8 KV (residual {residual}) {}: prompt logits max |diff| {diff:.3e}, {agree}/32 greedy tokens before the first change",
+                lm.model.backend().name(),
+                case.name
+            );
+            if residual >= 128 {
+                assert_eq!(greedy, &case.greedy_ids, "{}", case.name);
+            }
+        }
+        eprintln!(
+            "{} int8 KV (residual {residual}): {same_greedy}/{} cases with the f32-cache greedy tokens, prompt logits within {worst:.3e}",
+            lm.model.backend().name(),
+            golden.cases.len()
+        );
+        // Quantized keys and values move the logits a little, never far.
+        assert!(worst < 1.0, "residual {residual}: {worst}");
+    }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn smollm2_int8_kv_cache() {
+    assert_int8_kv_cache(|| Some(CpuBackend));
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn smollm2_int8_kv_cache_gpu() {
+    assert_int8_kv_cache(gpu_backend);
+}
+
+/// KV eviction on SmolLM2-135M's golden cases: a budget above every
+/// sequence (99 positions at most) changes nothing; smaller ones keep
+/// generating, and the greedy tokens are reported against the full cache.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn smollm2_kv_eviction() {
+    let Some((golden, full)) = smollm2_with_kv(CpuBackend, KvCacheOptions::default(), None) else {
+        return;
+    };
+    let expected = run_cases(&golden, &full);
+    drop(full);
+    for budget in [128, 64, 32] {
+        let (_, lm) = smollm2_with_kv(
+            CpuBackend,
+            KvCacheOptions::default(),
+            Some(KvEviction::new(budget)),
+        )
+        .expect("checkpoint");
+        let got = run_cases(&golden, &lm);
+        for ((case, (_, greedy)), (_, expected_greedy)) in
+            golden.cases.iter().zip(&got).zip(&expected)
+        {
+            let agree = greedy
+                .iter()
+                .zip(expected_greedy)
+                .take_while(|(a, b)| a == b)
+                .count();
+            eprintln!(
+                "KV budget {budget} {} ({} prompt tokens): {agree}/32 greedy tokens before the first change",
+                case.name,
+                case.input_ids.len()
+            );
+            assert_eq!(greedy.len(), 32);
+            if budget >= case.input_ids.len() + 32 {
+                assert_eq!(greedy, expected_greedy, "{}", case.name);
+            }
+        }
     }
 }

@@ -3,7 +3,8 @@
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value};
 use webslm_core::WeightFormat;
-use webslm_models::{Activations, AdapterMode};
+use webslm_models::eviction::MIN_KV_BUDGET;
+use webslm_models::{Activations, AdapterMode, KvCacheOptions, KvDtype, KvEviction};
 
 /// Run small language models from Hugging Face checkpoints, on the CPU or
 /// the GPU.
@@ -215,6 +216,44 @@ pub struct GenerationArgs {
     /// Most frames sampled from the video.
     #[arg(long, value_name = "N", default_value_t = crate::media::DEFAULT_MAX_FRAMES)]
     pub max_frames: usize,
+    #[command(flatten)]
+    pub kv: KvArgs,
+}
+
+/// How full-attention layers keep their KV caches (`run`, `chat`, `serve`,
+/// `bench`, `fit`).
+#[derive(Debug, Clone, Args)]
+pub struct KvArgs {
+    /// KV cache storage: f32, or int8 (keys quantized per channel, values
+    /// per token, the most recent positions kept in f32; about 3 times
+    /// smaller at 4096 positions).
+    #[arg(long, default_value = "f32", value_parser = parse_kv_dtype, env = "WEBSLM_KV_CACHE")]
+    pub kv_cache: KvDtype,
+    /// Most recent positions an int8 KV cache keeps in f32 (rounded up to
+    /// a multiple of 32).
+    #[arg(long, value_name = "N", default_value_t = KvCacheOptions::default().residual)]
+    pub kv_residual: usize,
+    /// Most positions a full-attention layer keeps (at least 16): past it,
+    /// the cache drops positions instead of growing, keeping the first
+    /// ones, the most recent quarter and the most distinct keys (KeyDiff).
+    /// Off by default.
+    #[arg(long, value_name = "N", value_parser = parse_kv_budget, env = "WEBSLM_KV_BUDGET")]
+    pub kv_budget: Option<usize>,
+}
+
+impl KvArgs {
+    /// The KV cache layout asked for.
+    pub fn kv_cache(&self) -> KvCacheOptions {
+        KvCacheOptions {
+            dtype: self.kv_cache,
+            residual: self.kv_residual,
+        }
+    }
+
+    /// The eviction policy asked for, if any.
+    pub fn kv_eviction(&self) -> Option<KvEviction> {
+        self.kv_budget.map(KvEviction::new)
+    }
 }
 
 impl GenerationArgs {
@@ -329,6 +368,8 @@ pub struct ServeArgs {
     /// addresses only). Without it, only data: URLs are taken.
     #[arg(long, env = "WEBSLM_ALLOW_MEDIA_URLS", value_parser = clap::builder::FalseyValueParser::new())]
     pub allow_media_urls: bool,
+    #[command(flatten)]
+    pub kv: KvArgs,
     /// PEFT LoRA adapter applied to every served model: a repository
     /// (`org/name[@revision]`) or a local directory.
     #[arg(long, env = "WEBSLM_ADAPTER", value_name = "REPO|DIR")]
@@ -387,6 +428,8 @@ pub struct BenchArgs {
     pub file: Option<String>,
     #[command(flatten)]
     pub adapter: AdapterArgs,
+    #[command(flatten)]
+    pub kv: KvArgs,
 }
 
 /// `webslm fit`.
@@ -410,6 +453,8 @@ pub struct FitArgs {
     /// written `org/name/file.gguf`).
     #[arg(long, value_name = "FILE.gguf")]
     pub file: Option<String>,
+    #[command(flatten)]
+    pub kv: KvArgs,
 }
 
 /// `webslm export`.
@@ -444,6 +489,18 @@ fn parse_activations(s: &str) -> Result<Activations, String> {
 
 fn parse_adapter_mode(s: &str) -> Result<AdapterMode, String> {
     s.parse()
+}
+
+fn parse_kv_dtype(s: &str) -> Result<KvDtype, String> {
+    s.parse()
+}
+
+fn parse_kv_budget(s: &str) -> Result<usize, String> {
+    let budget: usize = s.parse().map_err(|e| format!("{e}"))?;
+    KvEviction::new(budget)
+        .validate()
+        .map(|()| budget)
+        .map_err(|_| format!("a KV budget of at least {MIN_KV_BUDGET} positions"))
 }
 
 fn parse_count(s: &str) -> Result<u64, String> {

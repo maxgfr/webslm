@@ -67,6 +67,43 @@ fn passes_the_conformance_suite() {
     block_on(webslm_ops::conformance::run(&b)).unwrap();
 }
 
+/// KV caches of several pages (4 KiB each: 32 positions of the suite's
+/// caches) attend, append, rewind, copy and evict like one buffer.
+#[test]
+fn passes_the_conformance_suite_with_small_kv_pages() {
+    let Some(b) = gpu(&GpuOptions {
+        max_kv_page_bytes: Some(4096),
+        ..GpuOptions::default()
+    }) else {
+        return;
+    };
+    block_on(webslm_ops::conformance::run(&b)).unwrap();
+}
+
+/// A long int8 cache takes about a third of the f32 one, pages included.
+#[test]
+fn int8_kv_caches_take_a_third_of_f32_ones() {
+    let Some(b) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    let (kvh, d, len) = (2, 64, 4096);
+    let rows = random(512 * kvh * d, 5, 1.0);
+    let chunk = b.tensor(&rows, [512, kvh * d]).unwrap();
+    let mut bytes = Vec::new();
+    for options in [
+        webslm_ops::KvCacheOptions::default(),
+        webslm_ops::KvCacheOptions::int8(),
+    ] {
+        let mut cache = b.kv_cache_with(kvh, d, len, &options).unwrap();
+        for _ in 0..len / 512 {
+            b.kv_append(&mut cache, &chunk, &chunk).unwrap();
+        }
+        assert_eq!(b.kv_len(&cache), len);
+        bytes.push(b.kv_bytes(&cache).unwrap());
+    }
+    assert!(bytes[1] * 5 < bytes[0] * 2, "{bytes:?}");
+}
+
 /// The kernels always multiply decoded weights by f32 activations: both
 /// settings are accepted and pass the f32-activation checks.
 #[test]

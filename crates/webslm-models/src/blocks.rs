@@ -34,7 +34,7 @@ use webslm_core::checkpoint::Checkpoint;
 use webslm_core::{
     HostWeight, RopeConfig, TensorTransform, WeightCache, WeightFormat, WeightSource,
 };
-use webslm_ops::{AttentionParams, Backend, DeltaNetParams, Rope};
+use webslm_ops::{AttentionParams, Backend, DeltaNetParams, KvCacheOptions, Rope};
 
 use crate::error::{ModelError, Result, backend};
 
@@ -876,9 +876,23 @@ impl<B: Backend> Attention<B> {
     /// A fresh cache for this layer: a ring buffer for sliding-window
     /// layers, a growing cache otherwise.
     pub fn new_cache(&self, b: &B, capacity: usize) -> Result<B::KvCache> {
+        self.new_cache_with(b, capacity, &KvCacheOptions::default())
+    }
+
+    /// Like [`Attention::new_cache`], storing a full-attention cache as
+    /// `options` says (sliding-window rings stay f32).
+    pub fn new_cache_with(
+        &self,
+        b: &B,
+        capacity: usize,
+        options: &KvCacheOptions,
+    ) -> Result<B::KvCache> {
         match self.ring_slots() {
             Some(slots) => b.kv_cache_ring(self.num_kv_heads, self.head_dim, slots, capacity),
-            None => b.kv_cache(self.num_kv_heads, self.head_dim, capacity),
+            None if *options == KvCacheOptions::default() => {
+                b.kv_cache(self.num_kv_heads, self.head_dim, capacity)
+            }
+            None => b.kv_cache_with(self.num_kv_heads, self.head_dim, capacity, options),
         }
         .map_err(backend)
     }
@@ -976,12 +990,16 @@ impl<B: Backend> Attention<B> {
             _ => b.attention_inputs(q, k, v, None, &positions, &self.rope, cache),
         }
         .map_err(backend)?;
+        // The cache row of the first query: its position, unless KV
+        // eviction dropped earlier positions.
+        let first_row = b.kv_len(cache).saturating_sub(b.shape(&q)[0]);
+        debug_assert!(first_row <= start_pos);
         let params = AttentionParams {
             num_heads: self.num_heads,
             num_kv_heads: self.num_kv_heads,
             head_dim: self.head_dim,
             scale: 1.0 / (self.head_dim as f32).sqrt(),
-            start_pos,
+            start_pos: first_row,
             sliding_window: self.sliding_window,
         };
         b.attention(&q, cache, &params).map_err(backend)
@@ -1409,8 +1427,24 @@ impl<B: Backend> DecoderLayer<B> {
 
     /// A fresh state for this layer, holding up to `capacity` positions.
     pub fn new_state(&self, b: &B, capacity: usize) -> Result<LayerState<B>> {
+        self.new_state_with(b, capacity, capacity, &KvCacheOptions::default())
+    }
+
+    /// Like [`DecoderLayer::new_state`], with a full-attention cache of
+    /// `rows` positions stored as `options` says (KV eviction holds fewer
+    /// rows than the context's `capacity` positions).
+    pub fn new_state_with(
+        &self,
+        b: &B,
+        rows: usize,
+        capacity: usize,
+        options: &KvCacheOptions,
+    ) -> Result<LayerState<B>> {
         Ok(match &self.mixer {
-            Mixer::Attention(attn) => LayerState::Attention(attn.new_cache(b, capacity)?),
+            Mixer::Attention(attn) => LayerState::Attention(match attn.sliding_window() {
+                Some(_) => attn.new_cache(b, capacity)?,
+                None => attn.new_cache_with(b, rows, options)?,
+            }),
             Mixer::ShortConv(conv) => LayerState::Conv(
                 b.conv_state(conv.channels(), conv.kernel())
                     .map_err(backend)?,

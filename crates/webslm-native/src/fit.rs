@@ -221,6 +221,20 @@ pub async fn estimates<S: WeightSource>(
     formats: &[WeightFormat],
     context: Option<usize>,
 ) -> webslm_models::Result<Estimates> {
+    let base = LoadOptions {
+        context_length: context,
+        ..LoadOptions::default()
+    };
+    estimates_with(source, formats, &base).await
+}
+
+/// Like [`estimates`], with the context length and KV cache settings
+/// (`kv_cache`, `kv_eviction`) of `base`.
+pub async fn estimates_with<S: WeightSource>(
+    source: S,
+    formats: &[WeightFormat],
+    base: &LoadOptions,
+) -> webslm_models::Result<Estimates> {
     let config = ModelConfig::from_slice(&source.read("config.json", None).await?)?;
     let checkpoint = Checkpoint::open(source).await?;
     let parameters = checkpoint.num_parameters();
@@ -229,7 +243,9 @@ pub async fn estimates<S: WeightSource>(
         .map(|&format| {
             let options = LoadOptions {
                 weight_format: format,
-                context_length: context,
+                context_length: base.context_length,
+                kv_cache: base.kv_cache,
+                kv_eviction: base.kv_eviction,
                 ..LoadOptions::default()
             };
             webslm_models::estimate_memory(&config, &checkpoint, &options).map(|e| (format, e))
@@ -329,12 +345,13 @@ pub struct LoadPlan {
 
 /// The format and device a load uses: `quant` (`auto`: Q8_0 unless it
 /// does not fit, then the 4-bit format) on the devices `device` allows
-/// (`gpu` is the GPU `--device auto` or `gpu` opened, if any). `None`
-/// when the checkpoint cannot be estimated (the load reports why).
+/// (`gpu` is the GPU `--device auto` or `gpu` opened, if any), at the
+/// context length and with the KV cache settings of `base`. `None` when
+/// the checkpoint cannot be estimated (the load reports why).
 pub fn load_plan(
     dir: &Path,
     quant: Quant,
-    context: Option<usize>,
+    base: &LoadOptions,
     device: Device,
     gpu: Option<&GpuBackend>,
 ) -> Option<LoadPlan> {
@@ -342,10 +359,10 @@ pub fn load_plan(
         Quant::Auto => AUTO_FORMATS.to_vec(),
         Quant::Format(format) => vec![format],
     };
-    let estimates = pollster::block_on(estimates(
+    let estimates = pollster::block_on(estimates_with(
         crate::source::open_source(dir).ok()?,
         &formats,
-        context,
+        base,
     ))
     .ok()?;
     let mut devices = Vec::new();
@@ -597,7 +614,11 @@ mod tests {
             device(Target::Cpu, Some(256 << 20)).level(q8),
             FitLevel::TooBig
         );
-        let plan = load_plan(&dir, Quant::Auto, Some(512), Device::Cpu, None).unwrap();
+        let base = LoadOptions {
+            context_length: Some(512),
+            ..LoadOptions::default()
+        };
+        let plan = load_plan(&dir, Quant::Auto, &base, Device::Cpu, None).unwrap();
         assert_eq!(plan.target, Target::Cpu);
         assert_eq!(plan.estimate.context_length, 512);
     }

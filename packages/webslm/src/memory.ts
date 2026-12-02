@@ -2,11 +2,12 @@
  * Memory a model needs, estimated from its `config.json` and safetensors
  * headers before downloading it: a port of the Rust estimate
  * (`crates/webslm-models/src/memory.rs`). Weights in the load format, the
- * KV cache layer by layer (full attention grows with the context,
- * sliding-window layers keep a ring of `2 × window - 1` positions,
- * convolution and linear-attention layers a fixed state) and the
- * activations of a 512-token prefill. Both implementations are checked
- * against the same cases (`fixtures/memory/estimates.json`).
+ * KV cache layer by layer (full attention grows with the context, in f32
+ * or int8, up to the KV eviction budget; sliding-window layers keep a ring
+ * of `2 × window - 1` positions, convolution and linear-attention layers a
+ * fixed state) and the activations of a 512-token prefill. Both
+ * implementations are checked against the same cases
+ * (`fixtures/memory/estimates.json`).
  */
 
 import { WebslmError } from "./errors.js";
@@ -29,11 +30,11 @@ export interface MemoryEstimate {
   readonly weights: number;
   /** KV caches and recurrent states of one sequence at `contextLength`. */
   readonly kvCache: number;
-  /** What one more position adds to the KV cache. */
+  /** What one more position adds to the KV cache (0 once KV eviction caps it below the context). */
   readonly kvPerToken: number;
   /** Activations of a prefill batch. */
   readonly activations: number;
-  /** The largest single buffer (WebGPU binds each buffer whole). */
+  /** The largest single buffer: the widest activation (KV caches are paged below the device's limit). */
   readonly largestBuffer: number;
   /** Positions the estimate assumes. */
   readonly contextLength: number;
@@ -53,6 +54,9 @@ export interface MemoryEstimate {
   };
 }
 
+/** How full-attention layers store keys and values (`kvCache` load option). */
+export type KvCacheType = "f32" | "int8";
+
 export interface EstimateOptions {
   /** Weight format (default `"q8"`). */
   readonly quant?: EstimateFormat;
@@ -63,6 +67,45 @@ export interface EstimateOptions {
    * (default `true`, as the load option `vision`).
    */
   readonly vision?: boolean;
+  /** KV cache storage of full-attention layers (default `"f32"`). */
+  readonly kvCache?: KvCacheType;
+  /** Int8 KV cache: the most recent positions kept in f32 (default 128). */
+  readonly kvResidual?: number;
+  /** KV eviction: most positions a full-attention layer holds. */
+  readonly kvBudget?: number;
+}
+
+/** Positions an int8 KV cache quantizes together. */
+const KV_GROUP = 32;
+/** Most recent positions an int8 KV cache keeps in f32 by default. */
+const DEFAULT_KV_RESIDUAL = 128;
+
+/**
+ * Bytes of one full-attention cache holding `positions` positions: f32, or
+ * int8 in the KIVI layout (8-bit codes, a minimum and scale per channel
+ * and group of 32 positions for keys, per position and head for values,
+ * and an f32 ring of `residual + 32` positions). `KvCacheOptions::bytes`
+ * in Rust.
+ */
+export function kvCacheBytes(
+  kvHeads: number,
+  headDim: number,
+  positions: number,
+  type: KvCacheType = "f32",
+  residual: number = DEFAULT_KV_RESIDUAL,
+): number {
+  const f32Position = 2 * kvHeads * headDim * 4;
+  if (type === "f32") return positions * f32Position;
+  const residualPositions = Math.ceil(residual / KV_GROUP) * KV_GROUP;
+  const quantized = Math.floor(Math.max(positions - residualPositions, 0) / KV_GROUP) * KV_GROUP;
+  const ring = Math.min(residualPositions + KV_GROUP, positions);
+  return Math.ceil(int8BytesPerPosition(kvHeads, headDim) * quantized) + ring * f32Position;
+}
+
+/** Bytes of one quantized position of an int8 KV cache. */
+function int8BytesPerPosition(kvHeads: number, headDim: number): number {
+  const width = kvHeads * headDim;
+  return 2 * width + (width * 8) / KV_GROUP + kvHeads * 8;
 }
 
 /** Rows of the prefill batch the activation estimate assumes. */
@@ -316,7 +359,25 @@ export function estimateModelMemory(
     options.contextLength ?? Math.min(text.maxPositionEmbeddings ?? DEFAULT_CONTEXT, DEFAULT_CONTEXT);
   const kvWidth = text.numKeyValueHeads * text.headDim;
   const hidden = text.hiddenSize;
-  const fullPerToken = 2 * kvWidth * 4;
+  const f32PerToken = 2 * kvWidth * 4;
+  const kvType = options.kvCache ?? "f32";
+  if (kvType !== "f32" && kvType !== "int8") {
+    throw new WebslmError("INVALID_ARGUMENT", "kvCache must be f32 or int8");
+  }
+  const held = options.kvBudget === undefined ? context : Math.min(context, options.kvBudget);
+  const fullBytes = kvCacheBytes(
+    text.numKeyValueHeads,
+    text.headDim,
+    held,
+    kvType,
+    options.kvResidual ?? DEFAULT_KV_RESIDUAL,
+  );
+  const fullPerToken =
+    held < context
+      ? 0
+      : kvType === "f32"
+        ? f32PerToken
+        : Math.ceil(int8BytesPerPosition(text.numKeyValueHeads, text.headDim));
   const kv = {
     fullAttention: { layers: 0, bytes: 0 },
     slidingAttention: { layers: 0, bytes: 0 },
@@ -329,7 +390,7 @@ export function estimateModelMemory(
       case "sliding": {
         const window = text.slidingWindow ?? context;
         kv.slidingAttention.layers += 1;
-        kv.slidingAttention.bytes += fullPerToken * Math.min(Math.max(2 * window - 1, 0), context);
+        kv.slidingAttention.bytes += f32PerToken * Math.min(Math.max(2 * window - 1, 0), context);
         break;
       }
       case "conv":
@@ -346,7 +407,7 @@ export function estimateModelMemory(
       case "full":
         kvPerToken += fullPerToken;
         kv.fullAttention.layers += 1;
-        kv.fullAttention.bytes += fullPerToken * context;
+        kv.fullAttention.bytes += fullBytes;
         break;
     }
   }
@@ -356,13 +417,10 @@ export function estimateModelMemory(
   const vocab = text.vocabSize ?? 0;
   const rows = Math.min(PREFILL_ROWS, Math.max(context, 1));
   const activations = rows * (6 * hidden + 3 * intermediate) * 4 + vocab * 4;
-  const largestBuffer = Math.max(
-    context * kvWidth * 4,
-    rows * 2 * intermediate * 4,
-    rows * Math.max(widestMatrix, hidden) * 4,
-  );
-  // The vision encoder is not read to decode a token.
-  const decodeBytes = weights - inputEmbedding + kvCache - Math.floor((kvPerToken * context) / 2);
+  const largestBuffer = Math.max(rows * 2 * intermediate * 4, rows * Math.max(widestMatrix, hidden) * 4);
+  // The full-attention caches at half the context, on average; the vision
+  // encoder is not read to decode a token.
+  const decodeBytes = weights - inputEmbedding + kvCache - Math.floor(kv.fullAttention.bytes / 2);
   const allWeights = weights + visionWeights;
   return {
     quant,

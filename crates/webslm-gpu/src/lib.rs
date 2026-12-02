@@ -37,13 +37,16 @@ use std::rc::Rc;
 
 use webslm_core::{HostWeight, WeightFormat};
 use webslm_ops::{
-    AttentionParams, Backend, DeltaNetParams, EncoderAttentionParams, Gelu, Rope, Shape,
+    AttentionParams, Backend, DeltaNetParams, EncoderAttentionParams, Gelu, KvCacheOptions,
+    KvDtype, Rope, Shape,
 };
 
+mod kv;
 pub mod memory;
 pub mod runtime;
 pub mod weights;
 
+pub use kv::GpuKvCache;
 use runtime::{ArenaSlice, Bind, Kind, PooledBuffer, Runtime};
 pub use weights::GpuWeight;
 pub use wgpu;
@@ -149,6 +152,10 @@ pub struct GpuOptions {
     /// Bytes of GPU memory a model may use, replacing the estimate of
     /// [`memory::budget`] (to leave room for other work, or in tests).
     pub memory_budget: Option<u64>,
+    /// Largest KV cache page in bytes. Defaults to (and is capped by) the
+    /// device's storage binding and buffer limits; tests lower it to
+    /// exercise caches of several pages.
+    pub max_kv_page_bytes: Option<u64>,
 }
 
 /// An activation tensor: row-major f32, a range of a pooled storage buffer.
@@ -183,34 +190,6 @@ impl GpuTensor {
     }
 }
 
-/// Keys and values of one attention layer, `[len, kv_heads * head_dim]`,
-/// in buffers that grow (by doubling, up to `capacity`) as positions are
-/// appended; or, for a ring buffer ([`Backend::kv_cache_ring`]), the last
-/// `slots` positions in buffers of `slots` rows (position `p` in row
-/// `p % slots`).
-#[derive(Debug)]
-pub struct GpuKvCache {
-    width: usize,
-    capacity: usize,
-    allocated: usize,
-    len: usize,
-    /// Ring size, 0 for a cache that keeps every position.
-    slots: usize,
-    keys: Option<PooledBuffer>,
-    values: Option<PooledBuffer>,
-}
-
-impl GpuKvCache {
-    /// The row holding position `pos`.
-    fn row(&self, pos: usize) -> usize {
-        if self.slots > 0 {
-            pos % self.slots
-        } else {
-            pos
-        }
-    }
-}
-
 /// The last `kernel - 1` inputs of a causal convolution, oldest first.
 #[derive(Debug)]
 pub struct GpuConvState {
@@ -224,6 +203,8 @@ pub struct GpuConvState {
 pub struct GpuBackend {
     rt: Rc<Runtime>,
     limits: webslm_ops::MemoryLimits,
+    /// Largest KV cache page in bytes.
+    kv_page_bytes: u64,
 }
 
 impl std::fmt::Debug for GpuBackend {
@@ -313,9 +294,14 @@ impl GpuBackend {
     ) -> Result<Self, GpuError> {
         let rt = Runtime::new(adapter, options.max_weight_chunk_bytes).await?;
         let limits = memory::limits(adapter, &rt, options.memory_budget);
+        let max_buffer = limits.max_buffer.unwrap_or(u64::MAX);
+        let kv_page_bytes = options
+            .max_kv_page_bytes
+            .map_or(max_buffer, |bytes| bytes.min(max_buffer));
         Ok(Self {
             rt: Rc::new(rt),
             limits,
+            kv_page_bytes,
         })
     }
 
@@ -500,41 +486,6 @@ impl GpuBackend {
             table.extend_from_slice(&sin);
         }
         self.rt.stage(&f32_bytes(&table))
-    }
-
-    /// Makes room for `needed` positions in `cache` (a ring buffer is
-    /// allocated whole, once).
-    fn kv_reserve(&self, cache: &mut GpuKvCache, needed: usize) -> Result<(), GpuError> {
-        let needed = if cache.slots > 0 { cache.slots } else { needed };
-        if needed <= cache.allocated && cache.keys.is_some() {
-            return Ok(());
-        }
-        let rows = (cache.allocated * 2)
-            .max(needed)
-            .max(64)
-            .min(cache.capacity.max(needed));
-        let bytes = (rows * cache.width * 4) as u64;
-        let keys = self.rt.alloc(bytes);
-        let values = self.rt.alloc(bytes);
-        if cache.len > 0
-            && let (Some(old_k), Some(old_v)) = (&cache.keys, &cache.values)
-        {
-            let n = cache.len * cache.width;
-            for (old, new) in [(old_k, &keys), (old_v, &values)] {
-                self.copy(
-                    Bind::Buffer(old.buffer()),
-                    Bind::Buffer(new.buffer()),
-                    1,
-                    n,
-                    (n, 0),
-                    (n, 0),
-                )?;
-            }
-        }
-        cache.keys = Some(keys);
-        cache.values = Some(values);
-        cache.allocated = rows;
-        Ok(())
     }
 
     /// Single-row top-k on the GPU: one candidate list per workgroup, then
@@ -1060,7 +1011,8 @@ impl Backend for GpuBackend {
             && k.offset == q.offset + q.len() as u64 * 4
             && v.offset == k.offset + k.len() as u64 * 4
             && cache.len < cache.capacity
-            && rope.check(positions, 1);
+            && rope.check(positions, 1)
+            && self.kv_fused_ready(cache)?;
         if !fused {
             let (q, k) = match head_norms {
                 Some((qn, kn, eps)) => (
@@ -1074,11 +1026,10 @@ impl Backend for GpuBackend {
             self.kv_append(cache, &k, v)?;
             return Ok(q);
         }
-        let row = cache.row(cache.len);
-        self.kv_reserve(cache, cache.len + 1)?;
-        let (Some(keys), Some(values)) = (&cache.keys, &cache.values) else {
+        let Some((row, page)) = cache.fused_target() else {
             return Err(GpuError::Unsupported("unallocated KV cache".to_owned()));
         };
+        let (keys, values) = (&page.keys, &page.values);
         let (heads, kv_heads) = (q.cols() / d, k.cols() / d);
         let q_out = self.output(q.shape);
         let half = rope.rotary_dim / 2;
@@ -1306,19 +1257,28 @@ impl Backend for GpuBackend {
         head_dim: usize,
         capacity: usize,
     ) -> Result<GpuKvCache, GpuError> {
-        let width = num_kv_heads * head_dim;
-        if width == 0 {
-            return Err(shape_error("kv_cache", "zero-sized heads"));
-        }
-        Ok(GpuKvCache {
-            width,
+        self.new_kv_cache(
+            (num_kv_heads, head_dim),
             capacity,
-            allocated: 0,
-            len: 0,
-            slots: 0,
-            keys: None,
-            values: None,
-        })
+            0,
+            &KvCacheOptions::default(),
+        )
+    }
+
+    fn supports_kv_dtype(&self, dtype: KvDtype) -> bool {
+        // Int8 is checked per layer (head sizes that are a multiple of 4,
+        // up to 256) when the cache is made.
+        matches!(dtype, KvDtype::F32 | KvDtype::Int8)
+    }
+
+    fn kv_cache_with(
+        &self,
+        num_kv_heads: usize,
+        head_dim: usize,
+        capacity: usize,
+        options: &KvCacheOptions,
+    ) -> Result<GpuKvCache, GpuError> {
+        self.new_kv_cache((num_kv_heads, head_dim), capacity, 0, options)
     }
 
     fn kv_cache_ring(
@@ -1328,15 +1288,17 @@ impl Backend for GpuBackend {
         slots: usize,
         capacity: usize,
     ) -> Result<GpuKvCache, GpuError> {
-        let mut cache = self.kv_cache(num_kv_heads, head_dim, capacity)?;
         if slots == 0 {
             return Err(shape_error("kv_cache_ring", "a ring of 0 slots"));
         }
         // A ring as large as the capacity is a plain cache.
-        if slots < capacity {
-            cache.slots = slots;
-        }
-        Ok(cache)
+        let slots = if slots < capacity { slots } else { 0 };
+        self.new_kv_cache(
+            (num_kv_heads, head_dim),
+            capacity,
+            slots,
+            &KvCacheOptions::default(),
+        )
     }
 
     fn kv_len(&self, cache: &GpuKvCache) -> usize {
@@ -1344,38 +1306,23 @@ impl Backend for GpuBackend {
     }
 
     fn kv_truncate(&self, cache: &mut GpuKvCache, len: usize) {
-        cache.len = cache.len.min(len);
+        self.kv_truncate_impl(cache, len);
     }
 
     fn kv_copy(&self, cache: &GpuKvCache) -> Option<Result<GpuKvCache, GpuError>> {
-        let mut copy = GpuKvCache {
-            width: cache.width,
-            capacity: cache.capacity,
-            allocated: 0,
-            len: 0,
-            slots: cache.slots,
-            keys: None,
-            values: None,
-        };
-        if cache.len > 0 {
-            if let Err(e) = self.kv_reserve(&mut copy, cache.len) {
-                return Some(Err(e));
-            }
-            // A ring holds at most `slots` rows, wherever the wrap is.
-            let rows = if cache.slots > 0 {
-                cache.len.min(cache.slots)
-            } else {
-                cache.len
-            };
-            let bytes = (rows * cache.width * 4) as u64;
-            for (src, dst) in [(&cache.keys, &copy.keys), (&cache.values, &copy.values)] {
-                if let (Some(src), Some(dst)) = (src, dst) {
-                    self.rt.copy_buffer(src.buffer(), dst.buffer(), bytes);
-                }
-            }
-            copy.len = cache.len;
-        }
-        Some(Ok(copy))
+        Some(Ok(self.kv_copy_impl(cache)))
+    }
+
+    fn kv_bytes(&self, cache: &GpuKvCache) -> Option<u64> {
+        Some(self.kv_bytes_impl(cache))
+    }
+
+    fn kv_key_similarity(&self, cache: &GpuKvCache) -> Option<Result<GpuTensor, GpuError>> {
+        Some(self.kv_similarity(cache))
+    }
+
+    fn kv_retain(&self, cache: &mut GpuKvCache, rows: &[u32]) -> Option<Result<(), GpuError>> {
+        Some(self.kv_retain_impl(cache, rows))
     }
 
     fn kv_append(
@@ -1403,55 +1350,11 @@ impl Backend for GpuBackend {
         if k.rows() == 0 {
             return Ok(());
         }
-        self.kv_reserve(cache, end)?;
-        if cache.slots > 0 {
-            // Only the last `slots` rows survive; write them in at most two
-            // runs of consecutive rows (before and after the wrap).
-            let w = cache.width;
-            let skip = k.rows().saturating_sub(cache.slots);
-            let mut src_row = skip;
-            while src_row < k.rows() {
-                let slot = cache.row(cache.len + src_row);
-                let run = (cache.slots - slot).min(k.rows() - src_row);
-                if let (Some(keys), Some(values)) = (&cache.keys, &cache.values) {
-                    for (src, dst) in [(k, keys), (v, values)] {
-                        self.copy(
-                            src.bind(),
-                            Bind::Buffer(dst.buffer()),
-                            1,
-                            run * w,
-                            (run * w, src_row * w),
-                            (run * w, slot * w),
-                        )?;
-                    }
-                }
-                src_row += run;
-            }
-            cache.len = end;
-            return Ok(());
+        if cache.is_f32() {
+            self.kv_append_f32(cache, k, v)
+        } else {
+            self.kv_append_int8(cache, k, v)
         }
-        let n = k.len();
-        let off = cache.len * cache.width;
-        if let (Some(keys), Some(values)) = (&cache.keys, &cache.values) {
-            self.copy(
-                k.bind(),
-                Bind::Buffer(keys.buffer()),
-                1,
-                n,
-                (n, 0),
-                (n, off),
-            )?;
-            self.copy(
-                v.bind(),
-                Bind::Buffer(values.buffer()),
-                1,
-                n,
-                (n, 0),
-                (n, off),
-            )?;
-        }
-        cache.len = end;
-        Ok(())
     }
 
     fn attention(
@@ -1498,10 +1401,21 @@ impl Backend for GpuBackend {
                 ));
             }
         }
-        let y = self.output(q.shape);
-        let (Some(keys), Some(values)) = (&cache.keys, &cache.values) else {
-            return Ok(y);
+        if cache.len == 0 {
+            return Ok(self.output(q.shape));
+        }
+        let max_dim = self.rt.limits.max_compute_workgroups_per_dimension as usize;
+        if m > max_dim {
+            return Err(GpuError::Unsupported(format!(
+                "{m} queries in one attention"
+            )));
+        }
+        // Several pages or int8: attend segment by segment.
+        let Some(page) = cache.single_page() else {
+            return self.paged_attention(q, cache, p);
         };
+        let (keys, values) = (&page.keys, &page.values);
+        let y = self.output(q.shape);
         let total = cache.len;
         // Decode over a short cache: one pass, a workgroup of 256 threads
         // per head (`attention_decode.wgsl`).
@@ -1545,12 +1459,6 @@ impl Backend for GpuBackend {
             total.max(1)
         };
         let splits = total.div_ceil(keys_per_split).max(1);
-        let max_dim = self.rt.limits.max_compute_workgroups_per_dimension as usize;
-        if m > max_dim {
-            return Err(GpuError::Unsupported(format!(
-                "{m} queries in one attention"
-            )));
-        }
         let direct = splits == 1;
         let partial = if direct {
             y.buf.clone()

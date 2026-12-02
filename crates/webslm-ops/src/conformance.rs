@@ -9,7 +9,7 @@
 use crate::reference;
 use crate::{
     Activations, AttentionParams, Backend, DeltaNetParams, EncoderAttentionParams, Gelu,
-    HostWeight, Rope, WeightFormat,
+    HostWeight, KV_GROUP, KvCacheOptions, KvDtype, Rope, WeightFormat,
 };
 
 /// Deterministic pseudo-random values in `[-scale, scale]`.
@@ -69,6 +69,8 @@ pub async fn run<B: Backend>(backend: &B) -> Result<(), String> {
     check_rope(backend).await?;
     check_attention(backend).await?;
     check_ring_attention(backend).await?;
+    check_kv_layouts(backend).await?;
+    check_kv_eviction(backend).await?;
     check_conv(backend).await?;
     check_slicing(backend).await?;
     check_gating(backend).await?;
@@ -698,6 +700,365 @@ pub async fn check_attention<B: Backend>(backend: &B) -> Result<(), String> {
         backend.kv_truncate(&mut cache, 2);
         if backend.kv_len(&cache) != 2 {
             return Err("kv_len after truncate".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// The cache layouts a backend supports, for the KV checks: f32, then
+/// int8 with no residual and with one group of residual.
+fn kv_layouts<B: Backend>(backend: &B) -> Vec<KvCacheOptions> {
+    let mut layouts = vec![KvCacheOptions::default()];
+    if backend.supports_kv_dtype(KvDtype::Int8) {
+        for residual in [0, KV_GROUP] {
+            layouts.push(KvCacheOptions {
+                dtype: KvDtype::Int8,
+                residual,
+            });
+        }
+    }
+    layouts
+}
+
+/// What a backend's cache of layout `options` should hold.
+enum RefCache {
+    F32 { keys: Vec<f32>, values: Vec<f32> },
+    Int8(reference::KiviCache),
+}
+
+impl RefCache {
+    fn new(options: &KvCacheOptions, kvh: usize, d: usize) -> Self {
+        match options.dtype {
+            KvDtype::F32 => Self::F32 {
+                keys: Vec::new(),
+                values: Vec::new(),
+            },
+            KvDtype::Int8 => Self::Int8(reference::KiviCache::new(kvh, d, options.residual)),
+        }
+    }
+
+    fn append(&mut self, k: &[f32], v: &[f32]) {
+        match self {
+            Self::F32 { keys, values } => {
+                keys.extend_from_slice(k);
+                values.extend_from_slice(v);
+            }
+            Self::Int8(cache) => cache.append(k, v),
+        }
+    }
+
+    fn truncate(&mut self, len: usize, width: usize) {
+        match self {
+            Self::F32 { keys, values } => {
+                keys.truncate(len * width);
+                values.truncate(len * width);
+            }
+            Self::Int8(cache) => cache.truncate(len),
+        }
+    }
+
+    fn retain(&mut self, rows: &[u32], kvh: usize, d: usize) {
+        match self {
+            Self::F32 { keys, values } => {
+                (*keys, *values) = reference::retain_rows(keys, values, kvh, d, rows);
+            }
+            Self::Int8(cache) => cache.retain(rows),
+        }
+    }
+
+    fn keys(&self) -> &[f32] {
+        match self {
+            Self::F32 { keys, .. } => keys,
+            Self::Int8(cache) => cache.keys(),
+        }
+    }
+
+    fn values(&self) -> &[f32] {
+        match self {
+            Self::F32 { values, .. } => values,
+            Self::Int8(cache) => cache.values(),
+        }
+    }
+}
+
+/// Tolerance of attention over a cache of layout `options`. Int8 codes are
+/// computed in f32 on every backend; a GPU may fuse a multiply-add and
+/// round a value sitting on a code boundary the other way (one step,
+/// `range / 255`), which moves an output by far less than `1e-3`.
+fn kv_tolerance(options: &KvCacheOptions) -> (f32, f32) {
+    match options.dtype {
+        KvDtype::F32 => (1e-5, 1e-4),
+        KvDtype::Int8 => (1e-3, 1e-3),
+    }
+}
+
+/// Appends `k`/`v` rows `start..start + len` to both caches, then checks
+/// the attention of queries at those positions against the reference.
+#[allow(clippy::too_many_arguments)]
+async fn kv_step<B: Backend>(
+    backend: &B,
+    what: &str,
+    cache: &mut B::KvCache,
+    expected_cache: &mut RefCache,
+    options: &KvCacheOptions,
+    (q, k, v): (&[f32], &[f32], &[f32]),
+    (h, kvh, d): (usize, usize, usize),
+    (start, len): (usize, usize),
+) -> Result<(), String> {
+    let w = kvh * d;
+    let rows = |x: &[f32], cols: usize| x[start * cols..][..len * cols].to_vec();
+    let (qs, ks, vs) = (rows(q, h * d), rows(k, w), rows(v, w));
+    let t = |x: &[f32], cols: usize| backend.tensor(x, [len, cols]).map_err(err("tensor"));
+    backend
+        .kv_append(cache, &t(&ks, w)?, &t(&vs, w)?)
+        .map_err(err("kv_append"))?;
+    expected_cache.append(&ks, &vs);
+    let at = backend.kv_len(cache) - len;
+    let params = AttentionParams {
+        num_heads: h,
+        num_kv_heads: kvh,
+        head_dim: d,
+        scale: 1.0 / (d as f32).sqrt(),
+        start_pos: at,
+        sliding_window: None,
+    };
+    let y = backend
+        .attention(&t(&qs, h * d)?, cache, &params)
+        .map_err(err("attention"))?;
+    let expected =
+        reference::attention(&qs, expected_cache.keys(), expected_cache.values(), &params);
+    let (atol, rtol) = kv_tolerance(options);
+    assert_close(
+        &format!("{what} ({}) at {at}+{len}", options.dtype),
+        &read(backend, &y).await?,
+        &expected,
+        atol,
+        rtol,
+    )
+}
+
+/// KV caches of every supported layout ([`Backend::kv_cache_with`]):
+/// prefills and decodes across int8 group boundaries, truncation into the
+/// quantized positions, copies, and [`Backend::kv_bytes`]. Int8 caches
+/// are checked against [`reference::KiviCache`], and loosely against f32
+/// attention (quantization error stays small).
+pub async fn check_kv_layouts<B: Backend>(backend: &B) -> Result<(), String> {
+    let (h, kvh, d) = (4, 2, 16);
+    let w = kvh * d;
+    let total = 160;
+    let q = random(total * h * d, 71, 1.0);
+    let k = random(total * w, 72, 1.0);
+    let v = random(total * w, 73, 1.0);
+    let schedule = [
+        (0, 40),
+        (40, 1),
+        (41, 1),
+        (42, 30),
+        (72, 1),
+        (73, 33),
+        (106, 2),
+    ];
+    let mut f32_bytes = None;
+    for options in kv_layouts(backend) {
+        let mut cache = backend
+            .kv_cache_with(kvh, d, 256, &options)
+            .map_err(err("kv_cache_with"))?;
+        let mut expected = RefCache::new(&options, kvh, d);
+        for (start, len) in schedule {
+            kv_step(
+                backend,
+                "kv layouts",
+                &mut cache,
+                &mut expected,
+                &options,
+                (&q, &k, &v),
+                (h, kvh, d),
+                (start, len),
+            )
+            .await?;
+        }
+        let len = backend.kv_len(&cache);
+        if len != 108 {
+            return Err(format!("kv layouts ({}): kv_len {len}", options.dtype));
+        }
+        // Int8 attention stays close to f32 attention.
+        if options.dtype == KvDtype::Int8 {
+            let params = AttentionParams {
+                num_heads: h,
+                num_kv_heads: kvh,
+                head_dim: d,
+                scale: 1.0 / (d as f32).sqrt(),
+                start_pos: len - 1,
+                sliding_window: None,
+            };
+            let qs = &q[(len - 1) * h * d..][..h * d];
+            let qt = backend.tensor(qs, [1, h * d]).map_err(err("tensor"))?;
+            let y = backend
+                .attention(&qt, &cache, &params)
+                .map_err(err("attention"))?;
+            let exact = reference::attention(qs, &k[..len * w], &v[..len * w], &params);
+            assert_close(
+                &format!("int8 attention against f32 (residual {})", options.residual),
+                &read(backend, &y).await?,
+                &exact,
+                0.02,
+                0.0,
+            )?;
+        }
+        match (backend.kv_bytes(&cache), options.dtype) {
+            (Some(bytes), KvDtype::F32) => f32_bytes = Some(bytes),
+            // Allocation granularity (GPU pages, pooled buffers) blurs the
+            // ratio for a cache this small: int8 must only take less.
+            (Some(bytes), KvDtype::Int8)
+                if options.residual == 0 && f32_bytes.is_some_and(|f| bytes >= f) =>
+            {
+                return Err(format!(
+                    "kv_bytes: int8 cache of {len} positions takes {bytes} bytes, f32 {f32_bytes:?}"
+                ));
+            }
+            _ => {}
+        }
+        // A copy attends like the original, and is independent of it.
+        if let Some(copy) = backend.kv_copy(&cache) {
+            let mut copy = copy.map_err(err("kv_copy"))?;
+            let mut expected_copy = match &expected {
+                RefCache::F32 { keys, values } => RefCache::F32 {
+                    keys: keys.clone(),
+                    values: values.clone(),
+                },
+                RefCache::Int8(c) => RefCache::Int8(c.clone()),
+            };
+            kv_step(
+                backend,
+                "kv copy",
+                &mut copy,
+                &mut expected_copy,
+                &options,
+                (&q, &k, &v),
+                (h, kvh, d),
+                (108, 40),
+            )
+            .await?;
+        }
+        // Back into the quantized positions (the first 64 are quantized
+        // with no residual), then forward again.
+        backend.kv_truncate(&mut cache, 50);
+        expected.truncate(50, w);
+        if backend.kv_len(&cache) != 50 {
+            return Err(format!(
+                "kv layouts ({}): kv_len after truncate",
+                options.dtype
+            ));
+        }
+        for (start, len) in [(50, 1), (51, 20), (71, 1)] {
+            kv_step(
+                backend,
+                "kv after truncate",
+                &mut cache,
+                &mut expected,
+                &options,
+                (&q, &k, &v),
+                (h, kvh, d),
+                (start, len),
+            )
+            .await?;
+        }
+        backend.kv_truncate(&mut cache, 0);
+        expected.truncate(0, w);
+        kv_step(
+            backend,
+            "kv after reset",
+            &mut cache,
+            &mut expected,
+            &options,
+            (&q, &k, &v),
+            (h, kvh, d),
+            (0, 3),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// [`Backend::kv_key_similarity`] and [`Backend::kv_retain`] (eviction),
+/// for every supported layout; skipped when the backend has neither.
+pub async fn check_kv_eviction<B: Backend>(backend: &B) -> Result<(), String> {
+    let (h, kvh, d) = (4, 2, 16);
+    let w = kvh * d;
+    let total = 120;
+    let q = random(total * h * d, 81, 1.0);
+    // Keys with a shared offset, so that the mean key is far from zero.
+    let k: Vec<f32> = random(total * w, 82, 1.0)
+        .iter()
+        .enumerate()
+        .map(|(i, x)| x + if i % 3 == 0 { 0.8 } else { 0.0 })
+        .collect();
+    let v = random(total * w, 83, 1.0);
+    for options in kv_layouts(backend) {
+        let mut cache = backend
+            .kv_cache_with(kvh, d, 256, &options)
+            .map_err(err("kv_cache_with"))?;
+        let mut expected = RefCache::new(&options, kvh, d);
+        for (start, len) in [(0, 64), (64, 1), (65, 5)] {
+            kv_step(
+                backend,
+                "eviction fill",
+                &mut cache,
+                &mut expected,
+                &options,
+                (&q, &k, &v),
+                (h, kvh, d),
+                (start, len),
+            )
+            .await?;
+        }
+        let len = backend.kv_len(&cache);
+        if let Some(scores) = backend.kv_key_similarity(&cache) {
+            let scores = scores.map_err(err("kv_key_similarity"))?;
+            if backend.shape(&scores) != [kvh, len] {
+                return Err(format!(
+                    "kv_key_similarity shape {:?}, expected [{kvh}, {len}]",
+                    backend.shape(&scores)
+                ));
+            }
+            assert_close(
+                &format!("kv_key_similarity ({})", options.dtype),
+                &read(backend, &scores).await?,
+                &reference::key_similarity(expected.keys(), kvh, d),
+                1e-4,
+                1e-4,
+            )?;
+        }
+        // Head 0 keeps every third position, head 1 the first and last
+        // ones: 24 each.
+        let head0 = (0..len as u32).step_by(3).take(24);
+        let head1 = (0..12).chain(len as u32 - 12..len as u32);
+        let rows: Vec<u32> = head0.chain(head1).collect();
+        let Some(retained) = backend.kv_retain(&mut cache, &rows) else {
+            continue;
+        };
+        retained.map_err(err("kv_retain"))?;
+        expected.retain(&rows, kvh, d);
+        if backend.kv_len(&cache) != 24 {
+            return Err(format!(
+                "kv_retain ({}): kv_len {}",
+                options.dtype,
+                backend.kv_len(&cache)
+            ));
+        }
+        // Positions appended after the eviction see the kept ones.
+        for (start, len) in [(70, 1), (71, 40), (111, 1)] {
+            kv_step(
+                backend,
+                "after kv_retain",
+                &mut cache,
+                &mut expected,
+                &options,
+                (&q, &k, &v),
+                (h, kvh, d),
+                (start, len),
+            )
+            .await?;
         }
     }
     Ok(())

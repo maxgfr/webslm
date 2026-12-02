@@ -8,7 +8,7 @@
 
 import { WebslmError } from "./errors.js";
 import { checkModel, type CheckModelOptions, type ModelCheck } from "./hub.js";
-import { estimateModelMemory, textConfig, type MemoryEstimate } from "./memory.js";
+import { estimateModelMemory, textConfig, type EstimateOptions, type MemoryEstimate } from "./memory.js";
 import type { Quant } from "./types.js";
 
 /**
@@ -149,7 +149,7 @@ export function fitLevel(estimate: MemoryEstimate, device: DeviceLimits): FitLev
  * 80% of `usable`, or undefined when even a short one does not fit.
  */
 export function maxContextLength(estimate: MemoryEstimate, usable: number, limit: number): number | undefined {
-  const fixed = estimate.total - estimate.kvPerToken * estimate.contextLength;
+  const fixed = Math.max(estimate.total - estimate.kvPerToken * estimate.contextLength, 0);
   const free = Math.floor(usable * 0.8) - fixed;
   if (free < 0) return undefined;
   const positions = estimate.kvPerToken === 0 ? limit : Math.min(Math.floor(free / estimate.kvPerToken), limit);
@@ -410,12 +410,16 @@ export function autoQuant(
   resources: BrowserResources,
   contextLength?: number,
   vision?: boolean,
+  kv: Pick<EstimateOptions, "kvCache" | "kvResidual" | "kvBudget"> = {},
 ): { readonly quant: Quant; readonly note?: string } {
   const estimates = AUTO_QUANTS.map((quant) =>
     estimateModelMemory(shapes.config, shapes.tensors, {
       quant,
       ...(contextLength === undefined ? {} : { contextLength }),
       ...(vision === undefined ? {} : { vision }),
+      ...(kv.kvCache === undefined ? {} : { kvCache: kv.kvCache }),
+      ...(kv.kvResidual === undefined ? {} : { kvResidual: kv.kvResidual }),
+      ...(kv.kvBudget === undefined ? {} : { kvBudget: kv.kvBudget }),
     }),
   );
   const all = deviceLimits(resources);

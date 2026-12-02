@@ -17,7 +17,8 @@ use webslm_cpu::CpuBackend;
 use webslm_gpu::{GpuBackend, GpuOptions};
 use webslm_hub::{QuantizedOutcome, QuantizedWeights};
 use webslm_models::{
-    Activations, AdapterMode, AdapterOptions, LanguageModel, LoadOptions, ModelError,
+    Activations, AdapterMode, AdapterOptions, KvCacheOptions, KvEviction, LanguageModel,
+    LoadOptions, ModelError,
 };
 
 use crate::fit::{Target, auto_gpu, load_plan};
@@ -136,6 +137,10 @@ pub struct LoadRequest {
     pub activations: Activations,
     /// Context length (`None`: the model's default).
     pub context_length: Option<usize>,
+    /// How full-attention layers store their KV caches (f32 by default).
+    pub kv_cache: KvCacheOptions,
+    /// Opt-in KV eviction past a budget of positions.
+    pub kv_eviction: Option<KvEviction>,
     /// LoRA adapter applied at load.
     pub adapter: Option<AdapterSpec>,
     /// Device to run on.
@@ -314,7 +319,12 @@ pub fn load(request: &LoadRequest, report: &mut dyn FnMut(&str)) -> Result<Loade
     let plan = load_plan(
         &request.dir,
         requested,
-        request.context_length,
+        &LoadOptions {
+            context_length: request.context_length,
+            kv_cache: request.kv_cache,
+            kv_eviction: request.kv_eviction,
+            ..LoadOptions::default()
+        },
         device,
         gpu.as_ref(),
     );
@@ -350,6 +360,8 @@ pub fn load(request: &LoadRequest, report: &mut dyn FnMut(&str)) -> Result<Loade
         weight_format: format,
         activations: request.activations,
         context_length: request.context_length,
+        kv_cache: request.kv_cache,
+        kv_eviction: request.kv_eviction,
         deterministic: request.deterministic,
         vision: request.vision,
         adapter,
@@ -475,6 +487,8 @@ mod tests {
             format: Quant::Format(WeightFormat::Q8_0),
             activations: Activations::Quantized,
             context_length: Some(64),
+            kv_cache: KvCacheOptions::default(),
+            kv_eviction: None,
             adapter: None,
             device: Device::Gpu,
             quantized_dir: None,

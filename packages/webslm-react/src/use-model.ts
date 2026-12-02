@@ -16,7 +16,8 @@ export interface UseModelResult {
 /**
  * Loads a model and unloads it when the source changes or the component
  * unmounts. Pass `null` to load nothing. Changing `quant`, `device`,
- * `revision`, `contextLength` or `worker` reloads; `onProgress` may change
+ * `revision`, `contextLength`, `kvCache`, `kvResidual`, `kvBudget` or
+ * `worker` reloads; `onProgress` may change
  * freely. For simple `ask`/`stream`/`chat` calls, see `useLLM`.
  *
  * ```tsx

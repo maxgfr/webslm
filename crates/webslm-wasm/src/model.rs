@@ -89,7 +89,8 @@ impl WasmModel {
     /// contextLength?: number, deterministic?: boolean,
     /// activations?: "quantized" | "f32", device?: "cpu" | "webgpu" | "auto",
     /// adapterScale?: number, adapterMode?: "unmerged" | "merged",
-    /// vision?: boolean }` (`vision: false` skips the vision encoder of a
+    /// vision?: boolean, kvCache?: "f32" | "int8", kvResidual?: number,
+    /// kvBudget?: number }` (`vision: false` skips the vision encoder of a
     /// vision-language checkpoint).
     ///
     /// `device` defaults to `"cpu"`. `"auto"` picks WebGPU when an adapter

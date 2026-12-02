@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use webslm_core::{ChatMessage, GenerationConfig, JsonGrammar, SamplingParams, WeightFormat};
 use webslm_models::{
-    Activations, AdapterMode, ContextShift, ForwardOptions, GenerateOptions, LoadOptions, Logits,
-    LoopDetection, ThinkingBudget,
+    Activations, AdapterMode, ContextShift, ForwardOptions, GenerateOptions, KvCacheOptions,
+    KvDtype, KvEviction, LoadOptions, Logits, LoopDetection, ThinkingBudget,
 };
 
 use crate::error::BindingError;
@@ -43,6 +43,14 @@ pub struct LoadOptionsJs {
     /// `false` loads a vision-language checkpoint without its vision
     /// encoder, as a text-only model (default `true`).
     pub vision: Option<bool>,
+    /// KV cache storage of full-attention layers: `"f32"` (default) or
+    /// `"int8"` (see `webslm_models::KvDtype`).
+    pub kv_cache: Option<String>,
+    /// Most recent positions an int8 KV cache keeps in f32 (default 128).
+    pub kv_residual: Option<usize>,
+    /// Most positions a full-attention layer keeps before it evicts some
+    /// (see `webslm_models::KvEviction`); off when unset.
+    pub kv_budget: Option<usize>,
 }
 
 /// Where a model runs.
@@ -102,6 +110,21 @@ impl LoadOptionsJs {
                 .map_err(BindingError::invalid_argument)?,
             None => AdapterMode::default(),
         };
+        let mut kv_cache = KvCacheOptions::default();
+        if let Some(dtype) = &self.kv_cache {
+            kv_cache.dtype = dtype
+                .parse::<KvDtype>()
+                .map_err(BindingError::invalid_argument)?;
+        }
+        if let Some(residual) = self.kv_residual {
+            kv_cache.residual = residual;
+        }
+        let kv_eviction = self.kv_budget.map(KvEviction::new);
+        if let Some(policy) = &kv_eviction {
+            policy
+                .validate()
+                .map_err(|e| BindingError::invalid_argument(format!("kvBudget: {e}")))?;
+        }
         Ok(LoadOptions {
             weight_format,
             context_length: self.context_length,
@@ -109,6 +132,8 @@ impl LoadOptionsJs {
             activations,
             adapter_mode,
             vision: self.vision.unwrap_or(true),
+            kv_cache,
+            kv_eviction,
             ..LoadOptions::default()
         })
     }
@@ -462,6 +487,21 @@ mod tests {
                 .is_err()
         );
         assert!(LoadOptionsJs::parse(r#"{"bogus":1}"#).is_err());
+        let o = LoadOptionsJs::parse(r#"{"kvCache":"int8","kvResidual":64,"kvBudget":512}"#)
+            .unwrap()
+            .to_load_options()
+            .unwrap();
+        assert_eq!(o.kv_cache.dtype, KvDtype::Int8);
+        assert_eq!(o.kv_cache.residual, 64);
+        assert_eq!(o.kv_eviction, Some(KvEviction::new(512)));
+        for bad in [r#"{"kvCache":"int4"}"#, r#"{"kvBudget":4}"#] {
+            assert!(
+                LoadOptionsJs::parse(bad)
+                    .unwrap()
+                    .to_load_options()
+                    .is_err()
+            );
+        }
     }
 
     #[test]

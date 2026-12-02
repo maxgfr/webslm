@@ -8,6 +8,7 @@
 
 import type { SerializedError } from "./errors.js";
 import type { Activations, AdapterMode, Backend, FileData, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
+import type { KvCacheType } from "./memory.js";
 import type { WasmFlavour } from "./wasm-flavour.js";
 
 /** A model source in a form that can be posted to a worker. */
@@ -38,6 +39,9 @@ export interface WireLoadOptions {
   /** `"auto"` (default), `"native"` or `"wasm"`. */
   readonly backend?: Backend;
   readonly contextLength?: number;
+  readonly kvCache?: KvCacheType;
+  readonly kvResidual?: number;
+  readonly kvBudget?: number;
   /** Scale of the adapter of a `load` request. */
   readonly adapterScale?: number;
   readonly adapterMode?: AdapterMode;

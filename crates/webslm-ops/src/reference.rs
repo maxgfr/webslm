@@ -129,6 +129,216 @@ pub fn attention(q: &[f32], k: &[f32], v: &[f32], p: &AttentionParams) -> Vec<f3
     out
 }
 
+/// Minimum, maximum and `255 / (max - min)` (0 when all values are equal)
+/// of the values of an int8 KV group (see
+/// [`KvDtype::Int8`](crate::KvDtype::Int8)).
+pub fn u8_range(values: impl Iterator<Item = f32>) -> (f32, f32) {
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for v in values {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    if lo > hi {
+        return (0.0, 0.0);
+    }
+    (lo, hi - lo)
+}
+
+/// The 8-bit code of `x` in a group of minimum `min` and range `range`
+/// (`max - min`), as every backend computes it in f32.
+pub fn u8_code(x: f32, min: f32, range: f32) -> u8 {
+    if range > 0.0 {
+        let inv = 255.0 / range;
+        ((x - min) * inv + 0.5).floor().clamp(0.0, 255.0) as u8
+    } else {
+        0
+    }
+}
+
+/// The value an 8-bit code stands for: `min + q · range / 255`.
+pub fn u8_value(q: u8, min: f32, range: f32) -> f32 {
+    min + f32::from(q) * (range / 255.0)
+}
+
+/// Ground truth of an int8 KV cache ([`KvDtype::Int8`](crate::KvDtype::Int8)):
+/// the keys and values attention sees, `[len, num_kv_heads * head_dim]`,
+/// quantized positions holding the values their codes stand for.
+#[derive(Debug, Clone)]
+pub struct KiviCache {
+    num_kv_heads: usize,
+    head_dim: usize,
+    residual: usize,
+    keys: Vec<f32>,
+    values: Vec<f32>,
+    quantized: usize,
+}
+
+impl KiviCache {
+    /// An empty cache; `residual` is rounded up to a multiple of
+    /// [`KV_GROUP`](crate::KV_GROUP).
+    pub fn new(num_kv_heads: usize, head_dim: usize, residual: usize) -> Self {
+        Self {
+            num_kv_heads,
+            head_dim,
+            residual: residual.next_multiple_of(crate::KV_GROUP),
+            keys: Vec::new(),
+            values: Vec::new(),
+            quantized: 0,
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.num_kv_heads * self.head_dim
+    }
+
+    /// Positions held.
+    pub fn len(&self) -> usize {
+        self.keys.len() / self.width()
+    }
+
+    /// Whether no position is held.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Positions held quantized (the first ones).
+    pub fn quantized(&self) -> usize {
+        self.quantized
+    }
+
+    /// The keys attention sees.
+    pub fn keys(&self) -> &[f32] {
+        &self.keys
+    }
+
+    /// The values attention sees.
+    pub fn values(&self) -> &[f32] {
+        &self.values
+    }
+
+    /// Appends positions, then quantizes every group followed by at least
+    /// `residual` newer positions.
+    pub fn append(&mut self, k: &[f32], v: &[f32]) {
+        self.keys.extend_from_slice(k);
+        self.values.extend_from_slice(v);
+        let group = crate::KV_GROUP;
+        while self.len() >= self.quantized + self.residual + group {
+            self.quantize_group(self.quantized);
+            self.quantized += group;
+        }
+    }
+
+    /// Keys per channel over the group, values per position and head.
+    fn quantize_group(&mut self, first: usize) {
+        let (w, d, group) = (self.width(), self.head_dim, crate::KV_GROUP);
+        for c in 0..w {
+            let rows = first..first + group;
+            let (min, range) = u8_range(rows.clone().map(|r| self.keys[r * w + c]));
+            for r in rows {
+                let x = &mut self.keys[r * w + c];
+                *x = u8_value(u8_code(*x, min, range), min, range);
+            }
+        }
+        for r in first..first + group {
+            for head in self.values[r * w..][..w].chunks_exact_mut(d) {
+                let (min, range) = u8_range(head.iter().copied());
+                for x in head {
+                    *x = u8_value(u8_code(*x, min, range), min, range);
+                }
+            }
+        }
+    }
+
+    /// Forgets the positions from `len` on; quantized positions moving back
+    /// into the residual keep their quantized values.
+    pub fn truncate(&mut self, len: usize) {
+        let len = len.min(self.len());
+        self.keys.truncate(len * self.width());
+        self.values.truncate(len * self.width());
+        if len < self.quantized {
+            self.quantized = len / crate::KV_GROUP * crate::KV_GROUP;
+        }
+    }
+
+    /// [`Backend::kv_retain`](crate::Backend::kv_retain): gathers the rows
+    /// each head keeps, then appends them to an empty cache.
+    pub fn retain(&mut self, rows: &[u32]) {
+        let (keys, values) = retain_rows(
+            &self.keys,
+            &self.values,
+            self.num_kv_heads,
+            self.head_dim,
+            rows,
+        );
+        self.keys.clear();
+        self.values.clear();
+        self.quantized = 0;
+        self.append(&keys, &values);
+    }
+}
+
+/// The keys and values (`[len, num_kv_heads * head_dim]`) that
+/// [`Backend::kv_retain`](crate::Backend::kv_retain) keeps: for each head,
+/// its run of `rows.len() / num_kv_heads` row indices.
+pub fn retain_rows(
+    keys: &[f32],
+    values: &[f32],
+    num_kv_heads: usize,
+    head_dim: usize,
+    rows: &[u32],
+) -> (Vec<f32>, Vec<f32>) {
+    let (w, d) = (num_kv_heads * head_dim, head_dim);
+    let keep = rows.len() / num_kv_heads;
+    let mut k = vec![0f32; keep * w];
+    let mut v = vec![0f32; keep * w];
+    for (head, run) in rows
+        .chunks_exact(keep.max(1))
+        .enumerate()
+        .take(num_kv_heads)
+    {
+        for (i, &row) in run.iter().enumerate() {
+            let (src, dst) = (row as usize * w + head * d, i * w + head * d);
+            k[dst..dst + d].copy_from_slice(&keys[src..src + d]);
+            v[dst..dst + d].copy_from_slice(&values[src..src + d]);
+        }
+    }
+    (k, v)
+}
+
+/// KeyDiff scores ([`Backend::kv_key_similarity`](crate::Backend::kv_key_similarity))
+/// of `keys` (`[len, num_kv_heads * head_dim]`): `[num_kv_heads, len]`,
+/// the cosine similarity of each key with its head's mean key (0 when
+/// either is zero), in f64.
+pub fn key_similarity(keys: &[f32], num_kv_heads: usize, head_dim: usize) -> Vec<f32> {
+    let (w, d) = (num_kv_heads * head_dim, head_dim);
+    let len = keys.len() / w;
+    let mut out = vec![0f32; num_kv_heads * len];
+    for head in 0..num_kv_heads {
+        let row = |j: usize| &keys[j * w + head * d..][..d];
+        let mut mean = vec![0f64; d];
+        for j in 0..len {
+            for (m, &x) in mean.iter_mut().zip(row(j)) {
+                *m += f64::from(x);
+            }
+        }
+        let mean_norm = mean.iter().map(|m| m * m).sum::<f64>().sqrt();
+        for j in 0..len {
+            let (mut dot, mut norm) = (0f64, 0f64);
+            for (m, &x) in mean.iter().zip(row(j)) {
+                dot += m * f64::from(x);
+                norm += f64::from(x) * f64::from(x);
+            }
+            let denom = norm.sqrt() * mean_norm;
+            out[head * len + j] = if denom > 0.0 {
+                (dot / denom) as f32
+            } else {
+                0.0
+            };
+        }
+    }
+    out
+}
+
 /// Depthwise causal conv1d of `x` (`[m, channels]`) with `weight`
 /// (`[channels, kernel]`), given the previous `kernel - 1` inputs
 /// (`history`, oldest first). Returns the output and the new history.
@@ -367,6 +577,55 @@ mod tests {
         assert_eq!(top_k(&x, 3, 1), [vec![(1, 3.0)], vec![(0, 3.0)]]);
         // Fewer candidates than k: every non-NaN value.
         assert_eq!(top_k(&[f32::NAN, 2.0], 2, 5), [vec![(1, 2.0)]]);
+    }
+
+    #[test]
+    fn kivi_cache_quantizes_whole_groups_behind_the_residual() {
+        let (kvh, d, g) = (2, 4, crate::KV_GROUP);
+        let w = kvh * d;
+        let k: Vec<f32> = (0..100 * w)
+            .map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0)
+            .collect();
+        let v: Vec<f32> = k.iter().map(|x| -x).collect();
+        let mut cache = KiviCache::new(kvh, d, 1);
+        // The residual rounds up to one group.
+        cache.append(&k[..2 * g * w], &v[..2 * g * w]);
+        assert_eq!(cache.quantized(), g);
+        cache.append(&k[2 * g * w..], &v[2 * g * w..]);
+        assert_eq!((cache.len(), cache.quantized()), (100, 64));
+        // Quantized values are within half a step of the originals, f32
+        // positions exact.
+        for (i, (&a, &b)) in cache.keys().iter().zip(&k).enumerate() {
+            let tolerance = if i < 64 * w {
+                2.0 / 255.0 / 2.0 + 1e-6
+            } else {
+                0.0
+            };
+            assert!((a - b).abs() <= tolerance, "key {i}: {a} vs {b}");
+        }
+        assert!(cache.keys()[..64 * w] != k[..64 * w]);
+        assert_eq!(cache.values()[64 * w..], v[64 * w..]);
+        // Truncating into the quantized positions keeps them as stored.
+        let stored = cache.keys()[..40 * w].to_vec();
+        cache.truncate(40);
+        assert_eq!((cache.len(), cache.quantized()), (40, g));
+        assert_eq!(cache.keys(), stored);
+        assert_eq!(u8_code(0.5, 0.0, 0.0), 0);
+        assert_eq!(u8_code(1.0, -1.0, 2.0), 255);
+        assert!((u8_value(255, -1.0, 2.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn key_similarity_and_retain() {
+        // Head 0: keys along x, one along y; head 1 all zero.
+        let keys = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let s = key_similarity(&keys, 2, 2);
+        assert!((s[0] - s[1]).abs() < 1e-6 && s[2] < s[0]);
+        assert_eq!(s[3..], [0.0; 3]);
+        let values: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        let (k, v) = retain_rows(&keys, &values, 2, 2, &[0, 2, 1, 2]);
+        assert_eq!(k, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(v, [0.0, 1.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
     }
 
     #[test]

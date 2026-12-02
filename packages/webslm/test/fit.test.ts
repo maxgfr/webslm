@@ -16,7 +16,14 @@ import {
   type BrowserResources,
 } from "../src/fit.js";
 import { checkModel } from "../src/hub.js";
-import { estimateModelMemory, matrixBytes, type EstimateFormat, type MemoryEstimate } from "../src/memory.js";
+import {
+  estimateModelMemory,
+  kvCacheBytes,
+  matrixBytes,
+  type EstimateFormat,
+  type KvCacheType,
+  type MemoryEstimate,
+} from "../src/memory.js";
 import { resolveAutoQuant } from "../src/models.js";
 import { fakeHub, safetensorsFile, text } from "./helpers.js";
 
@@ -26,6 +33,8 @@ interface FixtureCase {
   readonly quant: EstimateFormat;
   readonly contextLength?: number;
   readonly vision?: boolean;
+  readonly kvCache?: KvCacheType;
+  readonly kvBudget?: number;
   readonly expected: Record<string, number>;
 }
 
@@ -49,6 +58,8 @@ describe("estimateModelMemory", () => {
           quant: c.quant,
           ...(c.contextLength === undefined ? {} : { contextLength: c.contextLength }),
           ...(c.vision === undefined ? {} : { vision: c.vision }),
+          ...(c.kvCache === undefined ? {} : { kvCache: c.kvCache }),
+          ...(c.kvBudget === undefined ? {} : { kvBudget: c.kvBudget }),
         });
         expect(
           {
@@ -60,7 +71,7 @@ describe("estimateModelMemory", () => {
             contextLength: e.contextLength,
             decodeBytes: e.decodeBytes,
           },
-          `${model.name} ${c.quant} ${c.contextLength ?? "default"}`,
+          `${model.name} ${c.quant} ${c.contextLength ?? "default"} ${c.kvCache ?? "f32"} ${c.kvBudget ?? "-"}`,
         ).toEqual(c.expected);
         expect(e.total).toBe(e.weights + e.kvCache + e.activations);
         checked += 1;
@@ -89,6 +100,19 @@ describe("estimateModelMemory", () => {
     expect(e.kvLayers.slidingAttention).toEqual({ layers: 1, bytes: 2 * 32 * 4 * 31 });
     expect(e.kvLayers.conv).toEqual({ layers: 1, bytes: 64 * 3 * 4 * 7 });
     expect(e.kvLayers.linearAttention.layers).toBe(1);
+
+    // Int8 (KIVI): 2 x 32 codes, 8 bytes of key scales and 8 of value
+    // scales per position; 992 positions quantized, one f32 group.
+    const int8 = estimateModelMemory(config, {}, { contextLength: 1000, kvCache: "int8", kvResidual: 0 });
+    expect(int8.kvPerToken).toBe(80);
+    expect(int8.kvLayers.fullAttention.bytes).toBe(80 * 992 + 32 * 2 * 32 * 4);
+    expect(int8.kvLayers.slidingAttention).toEqual(e.kvLayers.slidingAttention);
+    expect(kvCacheBytes(1, 32, 1000, "int8", 0)).toBe(int8.kvLayers.fullAttention.bytes);
+    // Eviction caps full attention at the budget.
+    const capped = estimateModelMemory(config, {}, { contextLength: 1000, kvBudget: 100 });
+    expect(capped.kvPerToken).toBe(0);
+    expect(capped.kvLayers.fullAttention.bytes).toBe(2 * 32 * 4 * 100);
+    expect(() => estimateModelMemory(config, {}, { kvCache: "q4" as KvCacheType })).toThrow(/kvCache/);
   });
 
   it("stores matrices whose rows are not whole blocks in f32", () => {
