@@ -483,7 +483,8 @@ impl WasmModel {
     /// `{ language?: string, task?: "transcribe" | "translate",
     /// maxNewTokens?: number, sampleRate?: number }` (no language: detected).
     /// `on_text(text)` receives the text as it is generated and stops the
-    /// transcription by returning `false`. Resolves to `{ text, language,
+    /// transcription by returning `false` (or a promise resolving to
+    /// `false`). Resolves to `{ text, language,
     /// duration, segments: [{ id, start, end, text, tokens }], tokens,
     /// stopped }`. Rejects with `UNSUPPORTED_TASK` on other models.
     pub fn transcribe(
@@ -510,9 +511,13 @@ impl WasmModel {
             };
             let mut failure = None;
             let result = with_speech!(&model, m => {
-                webslm_bindings::speech::transcribe(m, &audio, &options, |text| {
+                webslm_bindings::speech::transcribe(m, &audio, &options, async |text: &str| {
                     let Some(f) = &on_text else { return true };
-                    match f.call1(&JsValue::NULL, &JsValue::from_str(text)) {
+                    let verdict = match f.call1(&JsValue::NULL, &JsValue::from_str(text)) {
+                        Ok(verdict) => await_value(verdict).await,
+                        Err(e) => Err(e),
+                    };
+                    match verdict {
                         Ok(verdict) => verdict != JsValue::FALSE,
                         Err(e) => {
                             failure = Some(e);

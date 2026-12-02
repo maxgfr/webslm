@@ -16,6 +16,8 @@ export interface WasmExports {
   supportedModelTypes(): string[];
   /** `model_type` values of the encoders the engine embeds with. */
   supportedEncoderTypes(): string[];
+  /** `model_type` values of the speech recognition models the engine transcribes with. */
+  supportedSpeechTypes(): string[];
   /** Parses a safetensors header (see `parseSafetensorsHeader`). */
   parseSafetensorsHeader(bytes: Uint8Array): unknown;
   /** Incremental SHA-256 (`finish()` returns the hex digest and resets). */

@@ -616,8 +616,9 @@ impl NativeModel {
     /// `{ language?, task?: "transcribe" | "translate", maxNewTokens?,
     /// sampleRate? }`. `on_text(text)` receives the text as it is
     /// generated; `cancel` stops the transcription (`stopped: true`).
-    /// Resolves to `{ text, language, duration, segments, tokens, stopped }`.
-    /// Rejects with `UNSUPPORTED_TASK` on other models.
+    /// Resolves to `{ text, language, duration, segments, tokens, stopped,
+    /// pieces }`, `pieces` the number of `on_text` calls (they can arrive
+    /// after the result). Rejects with `UNSUPPORTED_TASK` on other models.
     #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
     pub fn transcribe<'env>(
         &self,
@@ -1266,16 +1267,26 @@ async fn run_speech_command<B: Backend>(model: &SpeechModel<B>, command: Command
                         "the transcription was cancelled",
                     ));
                 }
-                let result = webslm_bindings::speech::transcribe(model, &audio, &options, |text| {
-                    if let Some(f) = &on_text {
-                        f.call(text.to_owned(), ThreadsafeFunctionCallMode::NonBlocking);
-                    }
-                    !cancel.cancelled()
-                })
+                // The pieces of text sent, so that the caller can wait for
+                // them all (they and the result travel on different queues).
+                let mut pieces = 0usize;
+                let result = webslm_bindings::speech::transcribe(
+                    model,
+                    &audio,
+                    &options,
+                    async |text: &str| {
+                        if let Some(f) = &on_text {
+                            f.call(text.to_owned(), ThreadsafeFunctionCallMode::NonBlocking);
+                            pieces += 1;
+                        }
+                        !cancel.cancelled()
+                    },
+                )
                 .await?;
-                serde_json::to_value(result)
-                    .map(Reply::Json)
-                    .map_err(|e| BindingError::new(ENGINE, e.to_string()))
+                let mut value = serde_json::to_value(result)
+                    .map_err(|e| BindingError::new(ENGINE, e.to_string()))?;
+                value["pieces"] = pieces.into();
+                Ok(Reply::Json(value))
             }
             .await;
             reply.settle(result);

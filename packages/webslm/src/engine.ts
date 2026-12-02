@@ -45,6 +45,7 @@ import type {
   WireLoadOptions,
   Response,
   WireEmbedResult,
+  WireTranscription,
   WireGenerationResult,
   WireImageLoadOptions,
   WireImageResult,
@@ -403,6 +404,8 @@ export class Engine {
         const result = await this.#generateImage(request, signal);
         return [result, result.rgba.buffer instanceof ArrayBuffer ? [result.rgba.buffer] : []];
       }
+      case "transcribe":
+        return [await this.#transcribe(request, signal)];
       case "unload": {
         const image = this.#imageModels.get(request.model);
         if (image !== undefined) {
@@ -485,6 +488,54 @@ export class Engine {
       "timeToFirstTokenMs" | "tokensPerSecond"
     >;
     return withTimings(summary, started, first, last);
+  }
+
+  /**
+   * Transcribes speech: pieces of text stream as `delta` messages (`token`
+   * -1), and the signal stops the transcription before its next token.
+   */
+  async #transcribe(request: Extract<Request, { type: "transcribe" }>, signal: AbortSignal): Promise<WireTranscription> {
+    const { handle } = this.#model(request.model);
+    const options = JSON.stringify(request.options);
+    const post = (text: string) => this.#host.post({ type: "delta", id: request.id, text, token: -1 });
+    if (handle.runtime === "wasm") {
+      const onText = async (text: string): Promise<boolean> => {
+        post(text);
+        // Let `abort` messages in before the next token.
+        await yieldToEventLoop();
+        return !signal.aborted;
+      };
+      return (await handle.model.transcribe(request.audio, options, onText)) as WireTranscription;
+    }
+    if (handle.model.transcribe === undefined) {
+      throw new WebslmError("UNSUPPORTED_TASK", "this build of the native engine cannot transcribe");
+    }
+    const cancel: NativeCancelToken = new handle.addon.CancelToken();
+    const onAbort = () => cancel.cancel();
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) cancel.cancel();
+    // The result and the text come through different queues: wait for
+    // every piece the result counts.
+    let received = 0;
+    let expected = Number.POSITIVE_INFINITY;
+    let allReceived = () => {};
+    const done = new Promise<void>((resolve) => {
+      allReceived = resolve;
+    });
+    const onText = (text: string) => {
+      post(text);
+      received += 1;
+      if (received >= expected) allReceived();
+    };
+    try {
+      const { pieces, ...result } = (await handle.model.transcribe(request.audio, options, onText, cancel)) as
+        WireTranscription & { pieces: number };
+      expected = pieces;
+      if (received < expected) await done;
+      return result;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 
   /**

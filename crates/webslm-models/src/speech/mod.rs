@@ -577,14 +577,15 @@ impl<B: Backend> SpeechModel<B> {
     /// Generates greedily from `prompt` over encoder states `states` until
     /// `<|endoftext|>`, the decoder's positions run out, or
     /// `max_new_tokens`. `on_token` sees every token and stops the
-    /// generation by returning `false`. Returns the tokens and whether
-    /// `on_token` stopped it.
+    /// generation by returning `false` (it is awaited, so that a host can
+    /// yield to its event loop between tokens). Returns the tokens and
+    /// whether `on_token` stopped it.
     pub async fn generate(
         &self,
         states: &B::Tensor,
         prompt: &[u32],
         max_new_tokens: Option<usize>,
-        mut on_token: impl FnMut(u32) -> Result<bool>,
+        mut on_token: impl AsyncFnMut(u32) -> Result<bool>,
     ) -> Result<(Vec<u32>, bool)> {
         let b = &self.backend;
         let limit = self
@@ -611,7 +612,7 @@ impl<B: Backend> SpeechModel<B> {
                 return Ok((tokens, false));
             }
             tokens.push(id);
-            if !on_token(id)? {
+            if !on_token(id).await? {
                 return Ok((tokens, true));
             }
             if tokens.len() >= limit {
@@ -640,6 +641,19 @@ impl<B: Backend> SpeechModel<B> {
         audio: &Audio,
         options: &TranscribeOptions,
         mut on_text: impl FnMut(&str) -> bool,
+    ) -> Result<Transcription> {
+        self.transcribe_with(audio, options, async |text: &str| on_text(text))
+            .await
+    }
+
+    /// [`transcribe`](Self::transcribe) with an asynchronous callback,
+    /// awaited after every piece of text (a host yields to its event loop
+    /// there, to see a cancellation).
+    pub async fn transcribe_with(
+        &self,
+        audio: &Audio,
+        options: &TranscribeOptions,
+        mut on_text: impl AsyncFnMut(&str) -> bool,
     ) -> Result<Transcription> {
         let rate = self.sample_rate();
         let resampled;
@@ -688,12 +702,12 @@ impl<B: Backend> SpeechModel<B> {
             let prompt = self.prompt(language.as_deref(), options.task)?;
             let timestamp_begin = self.rules.timestamp_begin();
             let (tokens, halted) = self
-                .generate(&states, &prompt, options.max_new_tokens, |id| {
+                .generate(&states, &prompt, options.max_new_tokens, async |id| {
                     if id >= timestamp_begin {
                         return Ok(true);
                     }
                     let delta = decoder.push(&self.tokenizer, id)?;
-                    Ok(delta.is_empty() || on_text(&delta))
+                    Ok(delta.is_empty() || on_text(&delta).await)
                 })
                 .await?;
             let start = (i * window) as f64 / f64::from(rate);
@@ -710,7 +724,7 @@ impl<B: Backend> SpeechModel<B> {
         }
         let rest = decoder.flush(&self.tokenizer)?;
         if !rest.is_empty() && !stopped {
-            on_text(&rest);
+            on_text(&rest).await;
         }
         let text: String = segments.iter().map(|s| s.text.as_str()).collect();
         Ok(Transcription {

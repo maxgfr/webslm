@@ -258,6 +258,19 @@ providerMetadata.webslm.images; // [{ seed, width, height, timeMs }, ...]
 
 `settings` are the load options of `loadImageModel` and the defaults `steps`, `guidance` and `negativePrompt`; image models of one id and the same load options share the loaded model. Image files and masks (editing) are not supported (an `unsupported` warning). `createWebslm({ imageEngine })` replaces what loads them.
 
+Whisper checkpoints are transcription models, behind `transcribe`:
+
+```ts
+import { experimental_transcribe as transcribe } from "ai";
+
+const { text, language, segments, durationInSeconds } = await transcribe({
+  model: webslm.transcriptionModel("openai/whisper-tiny"),
+  audio: await fetch("/speech.mp3").then((r) => r.arrayBuffer()),
+});
+```
+
+`webslm.transcriptionModel(modelId, settings)` takes the load options too, and `language`, `task` (`"transcribe"` or `"translate"`) and `maxNewTokens` (also per call in `providerOptions.webslm`). Segments are the 30 s windows; word timestamps come back as an `unsupported` warning. Other model ids reject with `UNSUPPORTED_TASK`.
+
 `CURATED_MODELS` (also exported by `webslm`) lists checkpoints known to run well, with the sampling their model cards recommend, for a model picker; `searchModels` finds others on the Hub. `ai` and `@ai-sdk/provider` are optional peer dependencies: the main `webslm` entry does not need them. The demo's [AI SDK page](https://maxgfr.github.io/webslm/ai-sdk.html) (`apps/demo/src/ai-sdk.ts`) is a complete example.
 
 ## Embeddings
@@ -274,6 +287,24 @@ model.info().embedding; // { dimensions: 384, pooling: ["mean"], normalize: true
 ```
 
 Vectors are pooled and normalized as the checkpoint's sentence-transformers files say (mean pooling and no normalization for a plain checkpoint); `embed(texts, { pooling, normalize })` overrides both for one call (`"cls"`, `"mean"`, `"max"`, `"mean_sqrt_len_tokens"`, `"weightedmean"`, `"lasttoken"`). `vectors` are views on one `Float32Array` (`data`), and `tokens` counts the tokens read from each text: texts longer than `maxLength` are cut. Without `quant`, an encoder loads in f32 (`quant: "q8"` moves the vectors by about 1e-3), on the CPU under `device: "auto"`. The embeddings match sentence-transformers and model2vec within 1.3e-6 of the largest value, in the WebAssembly engine, natively and on the GPU (see the [repository README](../../README.md#embeddings)). `chat`, `generate`, sessions and adapters reject on an encoder with `UNSUPPORTED_TASK`, and `embed` on a language model; `searchModels` and `checkModel` mark embedding models with `embedding: true` (supported when their `model_type` is one of `ENCODER_MODEL_TYPES`).
+
+## Speech recognition
+
+Whisper checkpoints (`openai/whisper-tiny`, `whisper-tiny.en`, `whisper-base`...) load with `loadModel` and answer `transcribe`: the text, its language, and one segment per 30 s window.
+
+```ts
+import { loadModel } from "webslm";
+
+const model = await loadModel("openai/whisper-tiny");
+const recording = await fetch("/speech.webm").then((r) => r.blob()); // or a File, an ArrayBuffer, a Uint8Array
+const { text, language, duration, segments } = await model.transcribe(recording, {
+  onToken: (piece) => output.append(piece), // the text as it is generated
+});
+await model.transcribe(samples, { sampleRate: 48000, language: "fr", task: "translate" }); // PCM, into English
+model.info().speech; // { sampleRate: 16000, melBins: 80, windowSeconds: 30, multilingual: true, languages: ["en", "zh", ...] }
+```
+
+`audio` is mono PCM (`Float32Array`, at `sampleRate`, 16 kHz by default; other rates are resampled) or an audio file (`ArrayBuffer`, `Uint8Array` or `Blob`). WAV files are decoded by the engine everywhere; in a page, other formats (MP3, Ogg, WebM, M4A, whatever the browser plays) are decoded with Web Audio (`OfflineAudioContext`, at 16 kHz, mixed down to mono; `decodeAudio(file)` does it alone). In Node, pass PCM or WAV, and convert other formats with ffmpeg (`ffmpeg -i in.mp3 -ac 1 -ar 16000 out.wav`). `language` is a code (`"en"`), an English name (`"french"`) or a token (`"<|fr|>"`), detected from the first window when absent (English-only checkpoints take English only); `task: "translate"` translates into English; `maxNewTokens` caps each window; `signal` stops the transcription (`ABORTED`). Without `quant`, a speech model loads in f32. The greedy tokens are those of `transformers` exactly, in the WebAssembly engine, natively and on the GPU (see the [repository README](../../README.md#speech-recognition)). Other calls reject on a speech model with `UNSUPPORTED_TASK`, and `transcribe` on other models; `searchModels` and `checkModel` mark Whisper repositories with `speech: true` (`SPEECH_MODEL_TYPES`).
 
 ## Advanced API
 

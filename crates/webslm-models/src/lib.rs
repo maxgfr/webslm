@@ -184,6 +184,7 @@ pub fn architectures() -> webslm_core::hub::Architectures<'static> {
     webslm_core::hub::Architectures {
         generative: supported_model_types(),
         encoders: supported_encoder_types(),
+        speech: supported_speech_types(),
     }
 }
 
