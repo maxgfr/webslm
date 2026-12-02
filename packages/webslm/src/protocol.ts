@@ -45,6 +45,7 @@ export interface WireLoadOptions {
   /** `false` turns the converted-weight cache off. */
   readonly weightCache?: boolean;
   readonly deterministic?: boolean;
+  readonly vision?: boolean;
   readonly activations?: Activations;
   readonly wasmFlavour?: WasmFlavour;
   readonly threads?: number;
@@ -73,11 +74,34 @@ export interface WireGenerateOptions {
   readonly thinkingBudget?: number;
   readonly loopDetection?: boolean;
   readonly contextShift?: boolean | { readonly keep?: number };
+  readonly media?: {
+    readonly maxFrames?: number;
+    readonly fps?: number;
+    readonly longestEdge?: number;
+    readonly processor?: Readonly<Record<string, unknown>>;
+  };
 }
 
 export interface WireMessage {
   readonly role: string;
-  readonly content: string;
+  /** Text, or parts whose images and videos travel in {@link WireMedia}. */
+  readonly content: string | readonly WirePart[];
+}
+
+/** A content part as the engine reads it. */
+export type WirePart =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "image" }
+  | { readonly type: "video" };
+
+/**
+ * The images and videos of a `chat` request, one per image or video part
+ * in order: `meta` is a JSON array describing each (see `media.ts`),
+ * `data` their pixels or image files back to back.
+ */
+export interface WireMedia {
+  readonly meta: string;
+  readonly data: Uint8Array;
 }
 
 type WithId<T> = T & { readonly id: number };
@@ -102,6 +126,7 @@ export type Request = WithId<
       readonly model: number;
       readonly session?: number;
       readonly messages: readonly WireMessage[];
+      readonly media?: WireMedia;
       readonly options: WireGenerateOptions;
     }
   | {

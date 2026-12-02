@@ -42,6 +42,7 @@ const LFM2 = SETS["lfm2"]!;
 const LFM3 = SETS["lfm3"]!;
 const QWEN3 = SETS["qwen3"]!;
 const QWEN3_5 = SETS["qwen3_5"]!;
+const LFM2_VL = SETS["lfm2_vl"]!;
 
 /**
  * Checkpoints validated against `transformers`, smallest first: the first
@@ -75,6 +76,14 @@ export const CURATED_MODELS: readonly CuratedModel[] = [
     sizeBytes: 708_984_464,
     note: "Best small model here; follows a conversation well.",
     sampling: LFM2,
+  },
+  {
+    repo: "LiquidAI/LFM2.5-VL-450M",
+    name: "LFM2.5-VL 450M",
+    params: "450M",
+    sizeBytes: 897_484_568,
+    note: "Sees images: attach a picture and ask about it.",
+    sampling: LFM2_VL,
   },
   {
     repo: "Qwen/Qwen3-0.6B",

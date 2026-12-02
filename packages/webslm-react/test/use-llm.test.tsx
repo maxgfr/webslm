@@ -1,6 +1,6 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Chat, ChatOptions, LLM, TextStream } from "webslm";
+import type { Chat, ChatMessage, ChatOptions, LLM, TextStream } from "webslm";
 
 const { load } = vi.hoisted(() => ({ load: vi.fn() }));
 
@@ -31,7 +31,7 @@ function fakeLLM() {
     stream: vi.fn((prompt: string) => textStream(["answer", ` to ${prompt}`])),
     chat: vi.fn((options: ChatOptions = {}) => {
       chats.push(options);
-      const history: { role: string; content: string }[] = [...(options.messages ?? [])];
+      const history: ChatMessage[] = [...(options.messages ?? [])];
       const chat = {
         system: options.system,
         get history() {

@@ -232,6 +232,12 @@ export interface LoadModelOptions {
    */
   readonly deterministic?: boolean;
   /**
+   * `false` loads a vision-language checkpoint without its vision encoder,
+   * as a text-only model, to save its memory (Qwen3.5-0.8B's encoder has
+   * 100M parameters). Default `true`.
+   */
+  readonly vision?: boolean;
+  /**
    * WebAssembly build to run (advanced; defaults to the fastest one the
    * environment supports: `"threads"` when the page is cross-origin
    * isolated or in Node, `"relaxed"` with relaxed SIMD, else `"simd"`). Each
@@ -270,7 +276,84 @@ export interface CpuInfo {
 
 export interface ChatMessage {
   readonly role: "system" | "user" | "assistant" | (string & {});
-  readonly content: string;
+  /**
+   * Text, or parts mixing text with images and videos for vision-language
+   * models (`info().vision`).
+   */
+  readonly content: string | readonly ContentPart[];
+}
+
+/** One part of a message's content. */
+export type ContentPart =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "image"; readonly image: ImageInput }
+  | { readonly type: "video"; readonly video: VideoInput };
+
+/**
+ * Decoded RGBA pixels, row by row (`channels`: 4 by default; 3 for RGB, 1
+ * for gray).
+ */
+export interface RawImage {
+  readonly data: Uint8Array | Uint8ClampedArray;
+  readonly width: number;
+  readonly height: number;
+  readonly channels?: 1 | 3 | 4;
+}
+
+/**
+ * An image: a URL (`https:`, `data:`, `blob:`), the bytes of a PNG, JPEG,
+ * WebP or GIF file, a `Blob`, an `ImageBitmap`, `ImageData`, an image,
+ * canvas or video element (its current frame), or decoded pixels. In Node,
+ * image files are decoded by the native engine; the WebAssembly engine
+ * takes pixels there.
+ */
+export type ImageInput =
+  | string
+  | URL
+  | Uint8Array
+  | ArrayBuffer
+  | Blob
+  | ImageBitmap
+  | ImageData
+  | HTMLImageElement
+  | HTMLCanvasElement
+  | HTMLVideoElement
+  | OffscreenCanvas
+  | RawImage;
+
+/** Frames of a video, already sampled. */
+export interface VideoFrames {
+  readonly frames: readonly ImageInput[];
+  /** Frames per second of `frames` (the timestamps are `i / fps`). */
+  readonly fps?: number;
+  /** Time of each frame in seconds (in place of `fps`). */
+  readonly timestamps?: readonly number[];
+  /** Length of the whole video in seconds. */
+  readonly duration?: number;
+}
+
+/**
+ * A video: a `<video>` element, a URL or a `Blob` (sampled in the browser
+ * by seeking a `<video>` element, see {@link MediaOptions}), or frames.
+ */
+export type VideoInput = HTMLVideoElement | string | URL | Blob | VideoFrames;
+
+/** How the images and videos of a conversation are read. */
+export interface MediaOptions {
+  /** Most frames sampled from a video (default 32). */
+  readonly maxFrames?: number;
+  /** Frames sampled per second of video (default 2; the model's processor may keep fewer). */
+  readonly fps?: number;
+  /**
+   * Longest image side the processor scales images to, in place of the
+   * checkpoint's (SmolVLM): smaller values give fewer tiles and tokens.
+   */
+  readonly longestEdge?: number;
+  /**
+   * Processor settings replacing the checkpoint's (`preprocessor_config.json`
+   * keys, e.g. `{ max_image_tokens: 64 }` for LFM2-VL).
+   */
+  readonly processor?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -336,6 +419,8 @@ export interface GenerateOptions {
    * with `"context_full"`.
    */
   readonly contextShift?: boolean | { readonly keep?: number };
+  /** How the images and videos of the messages are read (vision-language models). */
+  readonly media?: MediaOptions;
   /**
    * Called with every generated token. Returning `false` stops the
    * generation right there (`finishReason: "aborted"`): the output ends
@@ -515,6 +600,11 @@ export interface ModelInfo {
   readonly tiesEmbeddings: boolean;
   readonly hasRecurrentState: boolean;
   readonly hasChatTemplate: boolean;
+  /**
+   * What a vision-language model takes besides text: images, and videos
+   * when its processor samples them (absent for text models).
+   */
+  readonly vision?: { readonly images: boolean; readonly videos: boolean };
   readonly stopTokens: readonly number[];
   readonly tokenizer: { readonly vocabSize: number; readonly stopTokenStrings: readonly string[] };
   /** Sampling defaults from the checkpoint's `generation_config.json` (empty when it has none). */

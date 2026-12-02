@@ -18,6 +18,10 @@
 //!
 //! [`State`] holds the per-layer KV caches, convolution histories and
 //! recurrent states, so one model can serve several independent sessions.
+//! It also holds the embeddings of the image and video tokens of its
+//! sequence ([`MediaSpan`], see [`TextModel::add_media`]): those rows of
+//! the input come from a vision encoder instead of the embedding matrix,
+//! and keep them to recompute the sequence after a rewind.
 //! Full-attention caches grow with the sequence; sliding-window caches,
 //! convolution histories and DeltaNet states have a fixed size.
 //!
@@ -96,6 +100,10 @@ pub struct LoadOptions {
     /// format, read instead of converting again; weights converted now are
     /// offered to it. Matrices a transform or adapter edits skip it.
     pub weight_cache: Option<Rc<dyn WeightCache>>,
+    /// Load the vision encoder of a vision-language checkpoint (the
+    /// default). `false` runs it as a text-only model, without the memory
+    /// of the encoder (Qwen3.5-0.8B's is 100M parameters).
+    pub vision: bool,
 }
 
 impl Default for LoadOptions {
@@ -110,6 +118,7 @@ impl Default for LoadOptions {
             deterministic: false,
             activations: Activations::Quantized,
             weight_cache: None,
+            vision: true,
         }
     }
 }
@@ -126,6 +135,7 @@ impl fmt::Debug for LoadOptions {
             .field("deterministic", &self.deterministic)
             .field("activations", &self.activations)
             .field("weight_cache", &self.weight_cache.as_ref().map(|_| "..."))
+            .field("vision", &self.vision)
             .finish()
     }
 }
@@ -178,6 +188,59 @@ pub struct ForwardOutput {
 
 pub(crate) const DEFAULT_CONTEXT: usize = 4096;
 
+/// A run of image or video tokens whose input embeddings come from a
+/// vision encoder (see [`TextModel::add_media`]).
+pub struct MediaSpan<B: Backend> {
+    /// Position of the first token in the sequence.
+    pub start: usize,
+    /// Number of tokens.
+    pub len: usize,
+    /// Fingerprint of the content (the image, the frames, and which run of
+    /// it this is): the same tokens with another key are another input.
+    pub key: u64,
+    /// `[len, hidden_size]` rows replacing the embeddings of the tokens.
+    pub embeddings: B::Tensor,
+    /// Multimodal RoPE positions of the tokens (three axes, axis-major:
+    /// `positions[axis * len + i]`), for models with M-RoPE; `None` places
+    /// the tokens like text.
+    pub positions: Option<Vec<u32>>,
+    /// What the span adds to the positions of the tokens after it (an
+    /// M-RoPE image of `h x w` tokens advances positions by `max(h, w)`,
+    /// not by `h * w`).
+    pub delta: i64,
+}
+
+impl<B: Backend> Clone for MediaSpan<B> {
+    fn clone(&self) -> Self {
+        Self {
+            start: self.start,
+            len: self.len,
+            key: self.key,
+            embeddings: self.embeddings.clone(),
+            positions: self.positions.clone(),
+            delta: self.delta,
+        }
+    }
+}
+
+impl<B: Backend> MediaSpan<B> {
+    /// Position one past the last token.
+    pub fn end(&self) -> usize {
+        self.start + self.len
+    }
+}
+
+impl<B: Backend> std::fmt::Debug for MediaSpan<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaSpan")
+            .field("start", &self.start)
+            .field("len", &self.len)
+            .field("key", &self.key)
+            .field("delta", &self.delta)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Inference state of one sequence: per-layer caches and the tokens fed so
 /// far.
 pub struct State<B: Backend> {
@@ -193,6 +256,8 @@ pub struct State<B: Backend> {
     /// Copies of the layers that cannot rewind, at earlier positions,
     /// shortest first (see [`TextModel::checkpoint_state`]).
     checkpoints: Vec<StateCheckpoint<B>>,
+    /// Image and video tokens of the sequence, in order.
+    media: Vec<MediaSpan<B>>,
 }
 
 /// The layers of a [`State`] that cannot rewind (convolution histories,
@@ -258,6 +323,37 @@ impl<B: Backend> State<B> {
         }
         self.checkpoints.iter().map(|c| c.len).collect()
     }
+
+    /// The image and video tokens of the sequence (see
+    /// [`TextModel::add_media`]), in order; spans added ahead of the
+    /// tokens they cover are included.
+    pub fn media(&self) -> &[MediaSpan<B>] {
+        if self.is_stale() { &[] } else { &self.media }
+    }
+
+    /// Drops the media spans that start at or after `len` (registered
+    /// ahead of tokens that never ran).
+    pub(crate) fn forget_media_from(&mut self, len: usize) {
+        self.media.retain(|m| m.start < len);
+    }
+
+    /// Forgets the media spans starting at or after `len` and cuts the one
+    /// crossing it.
+    fn truncate_media(&mut self, len: usize) {
+        self.media.retain(|m| m.start < len);
+        if let Some(last) = self.media.last_mut()
+            && last.end() > len
+        {
+            let keep = len - last.start;
+            last.positions = last.positions.as_ref().map(|p| {
+                (0..3)
+                    .flat_map(|axis| p[axis * last.len..][..keep].to_vec())
+                    .collect()
+            });
+            last.len = keep;
+            // The embeddings are sliced when the span is used.
+        }
+    }
 }
 
 /// A decoder-only language model.
@@ -311,21 +407,27 @@ impl<B: Backend> TextModel<B> {
             None => config.text()?,
         };
         // Vision-language checkpoints keep the language model under
-        // `model.language_model`.
+        // `model.language_model` (SmolVLM: `model.text_model`).
         let prefix = if checkpoint.contains("model.language_model.embed_tokens.weight") {
             "model.language_model"
+        } else if checkpoint.contains("model.text_model.embed_tokens.weight") {
+            "model.text_model"
         } else {
             "model"
         };
         let layout = match (&custom, architecture) {
             (Some(family), _) => family.layout(config, &|name| checkpoint.contains(name))?,
-            (None, Architecture::Llama | Architecture::Qwen2 | Architecture::Qwen3) => {
-                DecoderLayout::llama(prefix)
-            }
-            (None, Architecture::Lfm2) => DecoderLayout::lfm2(prefix),
+            (
+                None,
+                Architecture::Llama
+                | Architecture::Qwen2
+                | Architecture::Qwen3
+                | Architecture::SmolVlm,
+            ) => DecoderLayout::llama(prefix),
+            (None, Architecture::Lfm2 | Architecture::Lfm2Vl) => DecoderLayout::lfm2(prefix),
             (None, Architecture::Lfm3) => DecoderLayout::lfm3(prefix),
             (None, Architecture::Qwen3_5) => DecoderLayout::qwen3_5(prefix),
-            (None, Architecture::SmolVlm | Architecture::Custom) => {
+            (None, Architecture::Custom) => {
                 return Err(ModelError::UnsupportedArchitecture(
                     config.model_type.clone(),
                 ));
@@ -552,6 +654,7 @@ impl<B: Backend> TextModel<B> {
             model_version: Arc::clone(&self.weights_version),
             computed: 0,
             checkpoints: Vec::new(),
+            media: Vec::new(),
         })
     }
 
@@ -580,6 +683,7 @@ impl<B: Backend> TextModel<B> {
             version: state.version,
             model_version: Arc::clone(&state.model_version),
             checkpoints: Vec::new(),
+            media: state.media.clone(),
         })
     }
 
@@ -699,6 +803,7 @@ impl<B: Backend> TextModel<B> {
         }
         state.tokens.clear();
         state.checkpoints.clear();
+        state.media.clear();
         state.version = self.weights_version.load(Ordering::Acquire);
     }
 
@@ -721,8 +826,12 @@ impl<B: Backend> TextModel<B> {
         if len >= state.len() {
             return true;
         }
+        state.truncate_media(len);
         if self.has_recurrent_state() {
             let tokens = state.tokens[..len].to_vec();
+            // Image and video embeddings survive the reset below: the
+            // recomputation splices them in again.
+            let media = state.media.clone();
             state.checkpoints.retain(|c| c.len <= len);
             let mut start = 0;
             if let Some(checkpoint) = state.checkpoints.pop() {
@@ -737,6 +846,7 @@ impl<B: Backend> TextModel<B> {
             if start == 0 {
                 self.reset_state(state);
             }
+            state.media = media;
             if tokens.len() == start {
                 return true;
             }
@@ -828,6 +938,132 @@ impl<B: Backend> TextModel<B> {
         }
     }
 
+    /// Whether attention layers rotate with multimodal RoPE (three
+    /// position axes).
+    pub fn uses_mrope(&self) -> bool {
+        self.layers.iter().any(|l| match &l.mixer {
+            Mixer::Attention(attn) => attn.rope().axes() > 1,
+            _ => false,
+        })
+    }
+
+    /// Registers the embeddings of a run of image or video tokens ahead of
+    /// the forward pass that reaches them: positions `span.start..` of the
+    /// sequence then take `span.embeddings` as their input instead of the
+    /// embedding matrix's rows (the tokens themselves, the image token id
+    /// repeated, are still fed as usual). The span must start at or after
+    /// the state's length and after the spans already held.
+    pub fn add_media(&self, state: &mut State<B>, span: MediaSpan<B>) -> Result<()> {
+        if state.is_stale() {
+            self.reset_state(state);
+        }
+        let shape = self.backend.shape(&span.embeddings);
+        let after = state.media.last().map_or(0, MediaSpan::end);
+        if span.len == 0
+            || span.start < state.len()
+            || span.start < after
+            || shape != [span.len, self.hidden_size]
+            || span
+                .positions
+                .as_ref()
+                .is_some_and(|p| p.len() != 3 * span.len)
+        {
+            return Err(ModelError::State(format!(
+                "media span of {} tokens at {} with embeddings {shape:?} does not fit after {} positions (hidden size {})",
+                span.len,
+                span.start,
+                state.len().max(after),
+                self.hidden_size
+            )));
+        }
+        state.media.push(span);
+        Ok(())
+    }
+
+    /// The position of the text token at `index` of `state`'s sequence:
+    /// `index` plus the shifts of the media spans before it.
+    fn text_position(state: &State<B>, index: usize) -> i64 {
+        index as i64
+            + state
+                .media
+                .iter()
+                .filter(|m| m.end() <= index)
+                .map(|m| m.delta)
+                .sum::<i64>()
+    }
+
+    /// RoPE positions of rows `start..start + n`: one per row, or three
+    /// per row (axis-major) when a span in the range carries M-RoPE
+    /// positions.
+    fn positions(state: &State<B>, start: usize, n: usize) -> Vec<u32> {
+        let spans: Vec<&MediaSpan<B>> = state
+            .media
+            .iter()
+            .filter(|m| m.start < start + n && m.end() > start)
+            .collect();
+        let text = |i: usize| Self::text_position(state, i).max(0) as u32;
+        if !spans.iter().any(|m| m.positions.is_some()) {
+            return (start..start + n).map(text).collect();
+        }
+        let mut out = vec![0u32; 3 * n];
+        for row in 0..n {
+            let i = start + row;
+            let span = spans.iter().find(|m| m.start <= i && i < m.end());
+            for axis in 0..3 {
+                out[axis * n + row] = match span.and_then(|m| m.positions.as_ref().map(|p| (m, p)))
+                {
+                    Some((m, p)) => p[axis * m.len + (i - m.start)],
+                    None => text(i),
+                };
+            }
+        }
+        out
+    }
+
+    /// The input rows of positions `start..start + tokens.len()`: token
+    /// embeddings, with the rows of media spans spliced in.
+    fn input_embeddings(
+        &self,
+        state: &State<B>,
+        tokens: &[u32],
+        start: usize,
+    ) -> Result<B::Tensor> {
+        let b = &self.backend;
+        let end = start + tokens.len();
+        let spans: Vec<&MediaSpan<B>> = state
+            .media
+            .iter()
+            .filter(|m| m.start < end && m.end() > start)
+            .collect();
+        if spans.is_empty() {
+            return b.embedding(&self.embed_tokens, tokens).map_err(backend);
+        }
+        let mut parts = Vec::with_capacity(2 * spans.len() + 1);
+        let mut at = start;
+        for m in spans {
+            let lo = m.start.max(start);
+            if lo > at {
+                parts.push(
+                    b.embedding(&self.embed_tokens, &tokens[at - start..lo - start])
+                        .map_err(backend)?,
+                );
+            }
+            let hi = m.end().min(end);
+            parts.push(
+                b.slice_rows(&m.embeddings, lo - m.start, hi - lo)
+                    .map_err(backend)?,
+            );
+            at = hi;
+        }
+        if at < end {
+            parts.push(
+                b.embedding(&self.embed_tokens, &tokens[at - start..])
+                    .map_err(backend)?,
+            );
+        }
+        b.concat_rows(&parts).map_err(backend)
+    }
+
     fn run_layers(
         &self,
         state: &mut State<B>,
@@ -836,10 +1072,8 @@ impl<B: Backend> TextModel<B> {
         options: &ForwardOptions,
     ) -> Result<ForwardTensors<B>> {
         let b = &self.backend;
-        let positions: Vec<u32> = (start_pos..start_pos + tokens.len())
-            .map(|p| p as u32)
-            .collect();
-        let mut h = b.embedding(&self.embed_tokens, tokens).map_err(backend)?;
+        let positions = Self::positions(state, start_pos, tokens.len());
+        let mut h = self.input_embeddings(state, tokens, start_pos)?;
         // Index 0 is the embedding output, index i the output of layer i - 1.
         let mut kept: Vec<(usize, B::Tensor)> = Vec::new();
         if options.hidden_states.contains(&0) {

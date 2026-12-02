@@ -1,0 +1,296 @@
+//! Images and videos for vision-language models: image files decoded with
+//! the `image` crate (PNG, JPEG, WebP, GIF), videos sampled with `ffmpeg`,
+//! and the `image_url` / `video_url` content parts of the server (`data:`
+//! URLs, and `http(s):` URLs with `--allow-media-urls`, fetched from public
+//! addresses only: see [`webslm_hub::fetch_public_url`]).
+
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use base64::Engine as _;
+use webslm_core::{Image, Video};
+
+/// Largest image or video the server downloads or decodes from a data URL.
+pub const MAX_MEDIA_BYTES: u64 = 64 << 20;
+
+/// Video frames sampled per second when none is asked for (the models'
+/// processors keep at most this many: SmolVLM 1, Qwen3.5 2).
+pub const DEFAULT_VIDEO_FPS: f64 = 2.0;
+
+/// Most frames sampled from a video when none is asked for.
+pub const DEFAULT_MAX_FRAMES: usize = 32;
+
+/// Longest side of the sampled frames: the processors scale frames down
+/// further, and full-size frames would take hundreds of megabytes.
+pub const VIDEO_CAPTURE_EDGE: u32 = 768;
+
+/// An image file.
+pub fn load_image(path: &Path) -> Result<Image, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Image::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The flag that lets `webslm serve` fetch `http(s):` media URLs.
+pub const ALLOW_MEDIA_URLS_FLAG: &str = "--allow-media-urls";
+
+/// Whether `url` is fetched over the network (`http:` or `https:`).
+pub fn is_remote_url(url: &str) -> bool {
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// The bytes behind a `data:` URL (base64 or percent-encoded), or, when
+/// `allow_remote`, an `http(s):` URL on a public address.
+pub fn url_bytes(url: &str, allow_remote: bool) -> Result<Vec<u8>, String> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (header, data) = rest
+            .split_once(',')
+            .ok_or_else(|| "a data URL needs a comma before its data".to_owned())?;
+        let bytes = if header.ends_with(";base64") {
+            base64::engine::general_purpose::STANDARD
+                .decode(data.trim())
+                .map_err(|e| format!("invalid base64 in the data URL: {e}"))?
+        } else {
+            percent_decode(data)
+        };
+        if bytes.len() as u64 > MAX_MEDIA_BYTES {
+            return Err(format!(
+                "the data URL holds more than {} MiB",
+                MAX_MEDIA_BYTES >> 20
+            ));
+        }
+        return Ok(bytes);
+    }
+    if is_remote_url(url) {
+        if !allow_remote {
+            return Err(remote_refused());
+        }
+        return webslm_hub::fetch_public_url(url, MAX_MEDIA_BYTES).map_err(|e| e.to_string());
+    }
+    Err(format!(
+        "unsupported URL `{}` (expected a data: or http(s): URL)",
+        url.chars().take(48).collect::<String>()
+    ))
+}
+
+/// Why an `http(s):` media URL is refused by default.
+pub fn remote_refused() -> String {
+    format!(
+        "media URLs are fetched only when the server runs with {ALLOW_MEDIA_URLS_FLAG} (or WEBSLM_ALLOW_MEDIA_URLS=1); send the image or video as a data: URL"
+    )
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The image of an `image_url` part.
+pub fn image_from_url(url: &str, allow_remote: bool) -> Result<Image, String> {
+    Image::decode(&url_bytes(url, allow_remote)?).map_err(|e| e.to_string())
+}
+
+/// What `ffprobe` tells about a video.
+struct Probe {
+    width: u32,
+    height: u32,
+    duration: f64,
+}
+
+fn probe(path: &Path) -> Result<Probe, String> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height:format=duration",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("videos are sampled with ffmpeg; running ffprobe failed: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "ffprobe cannot read {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("unexpected ffprobe output: {e}"))?;
+    let stream = &json["streams"][0];
+    let dim = |key: &str| stream[key].as_u64().and_then(|v| u32::try_from(v).ok());
+    let (Some(width), Some(height)) = (dim("width"), dim("height")) else {
+        return Err(format!("{} has no video stream", path.display()));
+    };
+    let duration = json["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    Ok(Probe {
+        width,
+        height,
+        duration,
+    })
+}
+
+/// Frame size with the longest side at most [`VIDEO_CAPTURE_EDGE`], even
+/// sides.
+fn capture_size(width: u32, height: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= VIDEO_CAPTURE_EDGE {
+        return (width.max(2) & !1, height.max(2) & !1);
+    }
+    let scale = f64::from(VIDEO_CAPTURE_EDGE) / f64::from(longest);
+    let even = |v: u32| ((f64::from(v) * scale).round() as u32).max(2) & !1;
+    (even(width), even(height))
+}
+
+/// Samples a video file with `ffmpeg`: `fps` frames per second (fewer when
+/// that would exceed `max_frames`, spread over the whole video), scaled to
+/// at most [`VIDEO_CAPTURE_EDGE`] pixels.
+pub fn load_video(path: &Path, fps: f64, max_frames: usize) -> Result<Video, String> {
+    if !(fps > 0.0 && fps.is_finite()) || max_frames == 0 {
+        return Err("the video frame rate and frame count must be positive".to_owned());
+    }
+    let info = probe(path)?;
+    let duration = info.duration;
+    let rate = if duration > 0.0 && duration * fps > max_frames as f64 {
+        max_frames as f64 / duration
+    } else {
+        fps
+    };
+    let (w, h) = capture_size(info.width, info.height);
+    let mut child = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args([
+            "-vf",
+            &format!("fps={rate},scale={w}:{h}:flags=bicubic"),
+            "-frames:v",
+            &max_frames.to_string(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("videos are sampled with ffmpeg; running it failed: {e}"))?;
+    let mut raw = Vec::new();
+    child
+        .stdout
+        .take()
+        .ok_or("ffmpeg has no output")?
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "ffmpeg cannot read {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let frame = (w as usize) * (h as usize) * 3;
+    let frames: Vec<Image> = raw
+        .chunks_exact(frame)
+        .map(|f| Image::from_rgb(w, h, f.to_vec()))
+        .collect::<webslm_core::Result<_>>()
+        .map_err(|e| e.to_string())?;
+    if frames.is_empty() {
+        return Err(format!("no frame could be read from {}", path.display()));
+    }
+    // `fps=` emits the frame of each 1/rate slot, from the start.
+    let timestamps = (0..frames.len()).map(|i| i as f64 / rate).collect();
+    let duration = (duration > 0.0).then_some(duration);
+    Video::new(frames, timestamps, duration).map_err(|e| e.to_string())
+}
+
+/// Samples the video behind a `data:` or `http(s):` URL (written to a
+/// temporary file for `ffmpeg`).
+pub fn video_from_url(
+    url: &str,
+    allow_remote: bool,
+    fps: f64,
+    max_frames: usize,
+) -> Result<Video, String> {
+    let bytes = url_bytes(url, allow_remote)?;
+    let path = std::env::temp_dir().join(format!(
+        "webslm-video-{}-{:x}",
+        std::process::id(),
+        bytes
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b))
+                .wrapping_mul(0x0000_0100_0000_01b3))
+    ));
+    std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let video = load_video(&path, fps, max_frames);
+    let _ = std::fs::remove_file(&path);
+    video
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 2x1 PNG: a red and a green pixel.
+    fn png() -> Vec<u8> {
+        let image = image::RgbImage::from_raw(2, 1, vec![255, 0, 0, 0, 255, 0]).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn decodes_data_urls() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png());
+        let image = image_from_url(&format!("data:image/png;base64,{b64}"), false).unwrap();
+        assert_eq!((image.width(), image.height()), (2, 1));
+        assert_eq!(image.rgb(), [255, 0, 0, 0, 255, 0]);
+        assert_eq!(url_bytes("data:text/plain,a%20b", false).unwrap(), b"a b");
+        assert!(url_bytes("file:///etc/passwd", true).is_err());
+        assert!(url_bytes("data:image/png;base64", false).is_err());
+    }
+
+    #[test]
+    fn remote_urls_are_off_by_default() {
+        for url in ["https://example.com/a.png", "HTTP://example.com/a.png"] {
+            assert!(is_remote_url(url));
+            let error = url_bytes(url, false).unwrap_err();
+            assert!(error.contains(ALLOW_MEDIA_URLS_FLAG), "{error}");
+        }
+        assert!(!is_remote_url("data:image/png;base64,AAAA"));
+        // Allowed, internal addresses are still refused (before connecting).
+        let error = url_bytes("http://127.0.0.1:9/a.png", true).unwrap_err();
+        assert!(error.contains("non-public"), "{error}");
+    }
+
+    #[test]
+    fn capture_keeps_even_sides_under_the_cap() {
+        assert_eq!(capture_size(320, 240), (320, 240));
+        assert_eq!(capture_size(1920, 1080), (768, 432));
+        assert_eq!(capture_size(1081, 1921), (432, 768));
+    }
+}

@@ -33,8 +33,11 @@
 //! over a KV cache (optional sliding window, over a ring buffer of the last
 //! positions), depthwise causal conv1d with a rolling state, the Gated
 //! DeltaNet recurrence (Qwen3.5 linear attention), and column/row slicing
-//! and row concatenation. Later milestones add GELU and LayerNorm, and image
-//! patch embedding.
+//! and row concatenation. Vision encoders add LayerNorm, GELU (exact and
+//! tanh), bidirectional multi-head attention over a block of rows, and
+//! reshapes (pixel shuffles and patch merges are reshapes of rows put in
+//! the right order on the host); patch embedding is a matmul of patches
+//! flattened on the host.
 
 use std::future::Future;
 
@@ -176,6 +179,39 @@ pub struct AttentionParams {
     /// `j > p - window` (the last `window` positions, itself included), as
     /// in `transformers`' sliding-window attention.
     pub sliding_window: Option<usize>,
+}
+
+/// The GELU variant of [`Backend::gelu`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Gelu {
+    /// `x · Φ(x)` with the exact error function (`nn.GELU()`, `"gelu"`).
+    Erf,
+    /// `0.5 x (1 + tanh(√(2/π) (x + 0.044715 x³)))` (`"gelu_pytorch_tanh"`,
+    /// `"gelu_new"`).
+    Tanh,
+}
+
+impl Gelu {
+    /// The variant of a Hugging Face `hidden_act` name, `None` for other
+    /// activations.
+    pub fn from_hidden_act(name: &str) -> Option<Self> {
+        match name {
+            "gelu" | "gelu_python" => Some(Self::Erf),
+            "gelu_pytorch_tanh" | "gelu_new" | "gelu_fast" => Some(Self::Tanh),
+            _ => None,
+        }
+    }
+}
+
+/// Parameters of [`Backend::encoder_attention`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EncoderAttentionParams {
+    /// Number of heads (queries, keys and values alike).
+    pub num_heads: usize,
+    /// Size of one head.
+    pub head_dim: usize,
+    /// Multiplier of the dot products, usually `1 / sqrt(head_dim)`.
+    pub scale: f32,
 }
 
 /// Precision of the activations multiplied against block-quantized weights
@@ -488,6 +524,38 @@ pub trait Backend {
     /// Stacks tensors with the same number of columns, rows of `parts[0]`
     /// first. `parts` must not be empty.
     fn concat_rows(&self, parts: &[Self::Tensor]) -> Result<Self::Tensor, Self::Error>;
+
+    /// The same values, row-major, seen as `shape` (`rows * cols` must not
+    /// change): `[n, d]` as `[n / s, s * d]` puts each run of `s`
+    /// consecutive rows side by side (pixel shuffles, patch merges).
+    fn reshape(&self, x: &Self::Tensor, shape: Shape) -> Result<Self::Tensor, Self::Error>;
+
+    // ---- Vision encoders --------------------------------------------------
+
+    /// LayerNorm of each row: `(x - mean) / sqrt(var + eps) · w + b`, the
+    /// biased variance over the row, `weight` and `bias` `[1, cols]`.
+    fn layer_norm(
+        &self,
+        x: &Self::Tensor,
+        weight: &Self::Tensor,
+        bias: Option<&Self::Tensor>,
+        eps: f32,
+    ) -> Result<Self::Tensor, Self::Error>;
+
+    /// GELU of every value.
+    fn gelu(&self, x: &Self::Tensor, kind: Gelu) -> Result<Self::Tensor, Self::Error>;
+
+    /// Bidirectional multi-head attention of `q` over `k` and `v` (all
+    /// `[rows, num_heads * head_dim]`, heads as contiguous column blocks):
+    /// every row sees every row, `softmax(q kᵀ · scale) v` per head. Vision
+    /// encoders call it once per image (or frame).
+    fn encoder_attention(
+        &self,
+        q: &Self::Tensor,
+        k: &Self::Tensor,
+        v: &Self::Tensor,
+        params: &EncoderAttentionParams,
+    ) -> Result<Self::Tensor, Self::Error>;
 
     /// The Gated DeltaNet recurrence (Qwen3.5 linear attention) over `m` new
     /// positions.

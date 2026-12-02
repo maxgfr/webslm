@@ -21,8 +21,11 @@ export interface UseChatOptions extends Omit<GenerateOptions, "signal"> {
 export interface UseChatResult {
   /** The conversation so far, without the answer being streamed. */
   readonly messages: readonly ChatMessage[];
-  /** Sends a user message and streams the answer. Ignored while generating. */
-  send(content: string): void;
+  /**
+   * Sends a user message and streams the answer. Ignored while generating.
+   * Content parts send images and videos to vision-language models.
+   */
+  send(content: ChatMessage["content"]): void;
   /** Stops the current answer; the text so far is kept as the assistant message. */
   stop(): void;
   /** Starts a new conversation. */
@@ -74,7 +77,7 @@ export function useChat(model: Model | undefined, options: UseChatOptions = {}):
   }, [model]);
 
   const send = useCallback(
-    (content: string) => {
+    (content: ChatMessage["content"]) => {
       if (model === undefined || streamRef.current !== undefined) return;
       const { system, initialMessages, onFinish, onError, ...generate } = optionsRef.current;
       void initialMessages;

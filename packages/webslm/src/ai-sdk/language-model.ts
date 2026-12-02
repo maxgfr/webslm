@@ -26,7 +26,7 @@ import type {
 } from "../types.js";
 import { abortReason, type LoadedModel, type ModelSlot, raceAbort } from "./loader.js";
 import { type OutputMode, prepareOutput, thinkingBudgetOf, toolCallId } from "./output.js";
-import { convertPrompt, promptText } from "./prompt.js";
+import { contentText, convertPrompt, promptText } from "./prompt.js";
 
 /**
  * Defaults of every call of a model. A call's own settings (`temperature`,
@@ -132,7 +132,7 @@ function thinkOf(
 function withSystem(messages: ChatMessage[], instruction: string): ChatMessage[] {
   const first = messages[0];
   if (first?.role === "system") {
-    return [{ role: "system", content: `${first.content}\n\n${instruction}` }, ...messages.slice(1)];
+    return [{ role: "system", content: `${contentText(first.content)}\n\n${instruction}` }, ...messages.slice(1)];
   }
   return [{ role: "system", content: instruction }, ...messages];
 }
@@ -287,7 +287,10 @@ export class WebslmLanguageModel implements LanguageModelV4 {
   readonly specificationVersion = "v4";
   readonly provider = PROVIDER;
   readonly modelId: string;
-  /** Text-only models: no URL is read by the model itself. */
+  /**
+   * No URL is read by the model itself: the AI SDK downloads image and
+   * video URLs and passes their bytes (vision-language models).
+   */
   readonly supportedUrls: Record<string, RegExp[]> = {};
   readonly #slot: ModelSlot;
   readonly #settings: WebslmModelSettings;

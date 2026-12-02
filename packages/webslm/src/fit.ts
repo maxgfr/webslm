@@ -409,11 +409,13 @@ export function autoQuant(
   shapes: CheckpointShapes,
   resources: BrowserResources,
   contextLength?: number,
+  vision?: boolean,
 ): { readonly quant: Quant; readonly note?: string } {
   const estimates = AUTO_QUANTS.map((quant) =>
     estimateModelMemory(shapes.config, shapes.tensors, {
       quant,
       ...(contextLength === undefined ? {} : { contextLength }),
+      ...(vision === undefined ? {} : { vision }),
     }),
   );
   const all = deviceLimits(resources);

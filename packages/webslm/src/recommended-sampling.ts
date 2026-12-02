@@ -39,7 +39,7 @@ export interface SamplingTable {
 // Each model card: SmolLM2 (its usage example), LFM2.5 and LFM3
 // ("generation parameters", LFM3's "general" set), Qwen3 (best practices,
 // thinking and non-thinking), Qwen3.5 (the settings its benchmarks used in
-// each mode).
+// each mode), LFM2.5-VL (its text generation parameters).
 export const RECOMMENDED_SAMPLING: SamplingTable = {
   sets: {
     smollm2: {
@@ -61,6 +61,9 @@ export const RECOMMENDED_SAMPLING: SamplingTable = {
       answer: { temperature: 0.7, topK: 20, topP: 0.8, minP: 0, presencePenalty: 1.5 },
       thinking: { temperature: 0.6, topK: 20, topP: 0.95, minP: 0, presencePenalty: 1.5 },
     },
+    lfm2_vl: {
+      answer: { temperature: 0.1, minP: 0.15, repetitionPenalty: 1.05 },
+    },
   },
   repos: {
     "HuggingFaceTB/SmolLM2-135M-Instruct": "smollm2",
@@ -69,6 +72,7 @@ export const RECOMMENDED_SAMPLING: SamplingTable = {
     "Qwen/Qwen3-0.6B": "qwen3",
     "Qwen/Qwen3.5-0.8B": "qwen3_5",
     "LiquidAI/LFM3-1.7B": "lfm3",
+    "LiquidAI/LFM2.5-VL-450M": "lfm2_vl",
   },
   modelTypes: {
     lfm2: "lfm2",
@@ -76,6 +80,7 @@ export const RECOMMENDED_SAMPLING: SamplingTable = {
     qwen3: "qwen3",
     qwen3_5: "qwen3_5",
     qwen3_5_text: "qwen3_5",
+    lfm2_vl: "lfm2_vl",
   },
 };
 

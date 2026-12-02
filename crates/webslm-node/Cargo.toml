@@ -16,7 +16,8 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-webslm-bindings.workspace = true
+# `decode`: image files in `chatWithMedia`.
+webslm-bindings = { workspace = true, features = ["decode"] }
 webslm-core.workspace = true
 webslm-cpu.workspace = true
 webslm-gpu.workspace = true

@@ -66,6 +66,8 @@ webslm run Qwen/Qwen3-0.6B "Explain RoPE in two sentences." --no-think
 webslm run HuggingFaceTB/SmolLM2-360M-Instruct "Write a haiku about the sea." \
   --system "You are a poet." --max-tokens 64 --temperature 0.7 --seed 1 --quant q4
 webslm chat LiquidAI/LFM2.5-350M       # interactive; /reset clears the history, /exit quits
+webslm run HuggingFaceTB/SmolVLM2-256M-Video-Instruct "What is in this picture?" --image photo.jpg
+webslm run Qwen/Qwen3.5-0.8B "What happens in this clip?" --video clip.mp4 --video-fps 1 --max-frames 16
 webslm run ./my-checkpoint "Hello"     # a local directory works anywhere a repo id does
 webslm run ./model-Q8_0.gguf "Hello"   # so does a GGUF file
 webslm run bartowski/SmolLM2-135M-Instruct-GGUF "Hi"   # a GGUF repository: its Q8_0 file
@@ -76,7 +78,7 @@ webslm run Qwen/Qwen3-0.6B "Hi" --device cpu   # auto (default), gpu or cpu
 webslm bench Qwen/Qwen3-0.6B --quant q4 --threads 4   # prefill / decode tokens/s, one JSON line
 ```
 
-`run` streams the answer to stdout and prints the memory estimate, the device, load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults are those the model card recommends for the models webslm lists (see [multi-turn chat](#multi-turn-chat)), else the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them, and `--temperature 0` decodes greedily without the recommended settings. `webslm serve` applies the same defaults to requests that set no sampling. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `auto` (default: `q8`, or `q4` when `q8` does not fit in memory, see [`webslm fit`](#will-it-fit-webslm-fit)), `q8`, `q4` (4-bit blocks of 16 values; `q4_0`, `q4_1` and `q4_k` select ggml's formats), `f32`, `f16` or `bf16` (`bench` defaults to `q8`). `--activations f32` keeps activations in f32 against quantized weights (see [f32 activations](#cpu-backend); `run`, `chat`, `serve` and `bench`). Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_5` (and `qwen3_5_text`), `lfm2`, `lfm3`. `--no-think` turns off the thinking phase of the reasoning models (Qwen3 and LFM3 think by default, Qwen3.5 only when asked: `--template-arg enable_thinking=true`).
+`run` streams the answer to stdout and prints the memory estimate, the device, load time, prefill and decode speeds to stderr. Models are pulled on first use, then loaded from the cache without any network access. Sampling defaults are those the model card recommends for the models webslm lists (see [multi-turn chat](#multi-turn-chat)), else the checkpoint's `generation_config.json` (greedy when it does not ask for sampling); `--temperature`, `--top-k`, `--top-p`, `--min-p`, `--repetition-penalty` and `--seed` override them, and `--temperature 0` decodes greedily without the recommended settings. `webslm serve` applies the same defaults to requests that set no sampling. `--quant` picks the weight format the BF16 checkpoint is converted to at load time: `auto` (default: `q8`, or `q4` when `q8` does not fit in memory, see [`webslm fit`](#will-it-fit-webslm-fit)), `q8`, `q4` (4-bit blocks of 16 values; `q4_0`, `q4_1` and `q4_k` select ggml's formats), `f32`, `f16` or `bf16` (`bench` defaults to `q8`). `--activations f32` keeps activations in f32 against quantized weights (see [f32 activations](#cpu-backend); `run`, `chat`, `serve` and `bench`). Supported architectures (`model_type`): `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_5` (and `qwen3_5_text`), `lfm2`, `lfm3`, and the vision-language `idefics3` / `smolvlm` and `lfm2_vl`. `--no-think` turns off the thinking phase of the reasoning models (Qwen3 and LFM3 think by default, Qwen3.5 only when asked: `--template-arg enable_thinking=true`). Vision-language models (`idefics3` / `smolvlm`, `lfm2_vl`, and Qwen3.5's own vision encoder) take `--image FILE` (PNG, JPEG, WebP or GIF; repeatable) and `--video FILE` (sampled with `ffmpeg`, which must be installed, at `--video-fps` frames per second, default 2, and at most `--max-frames`, default 32); in `webslm chat`, `/image FILE` and `/video FILE` attach to the next message. See [images and video](#images-and-video).
 
 ### Devices and GPU memory
 
@@ -115,10 +117,10 @@ An adapter repository is pulled like a model (only its two files). The configura
 ```sh
 webslm serve HuggingFaceTB/SmolLM2-360M-Instruct Qwen/Qwen3-0.6B \
   [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--quant q8] [--activations f32] [--threads N] [--device auto] \
-  [--max-concurrent 4] [--ctx 4096] [--cors] [--adapter <repo|dir> [--adapter-scale 1] [--adapter-mode unmerged]]
+  [--max-concurrent 4] [--ctx 4096] [--cors] [--allow-media-urls] [--adapter <repo|dir> [--adapter-scale 1] [--adapter-mode unmerged]]
 ```
 
-Routes: `GET /v1/models` (each model with its `context_length` and the `device` it runs on), `POST /v1/chat/completions`, `POST /v1/completions` (both with `stream: true` server-sent events ending with `data: [DONE]`, and `usage`), `GET /health`. `POST /v1/embeddings` answers `501 Not Implemented` (code `not_implemented`) until webslm runs embedding models (#17). Requests accept `model`, `messages`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `logprobs` / `top_logprobs` (chat: `logprobs: true` and up to 20 alternatives; completions: `logprobs: n`), `response_format` (`json_object`, or `json_schema` with the schema subset below), `n` (1 only), `stream_options.include_usage`, and the extras `top_k`, `min_p`, `repetition_penalty`, `stop_token_ids`, `thinking_budget` (close `<think>` after N tokens), `loop_detection` and `chat_template_kwargs` (e.g. `{"enable_thinking": false}`). Errors use the OpenAI error shape. With `--api-key` (or `WEBSLM_API_KEY`), `/v1` routes require `Authorization: Bearer <key>`; `--cors` allows browser clients from any origin. SIGINT or SIGTERM stops accepting connections and lets running requests finish. `--adapter` (or `WEBSLM_ADAPTER`, with `WEBSLM_ADAPTER_SCALE` and `WEBSLM_ADAPTER_MODE`) applies a LoRA adapter to every served model; `/v1/models` lists it under each model's `adapter` (`id`, `scale`, `rank`, `modules`, `mode`).
+Routes: `GET /v1/models` (each model with its `context_length` and the `device` it runs on), `POST /v1/chat/completions`, `POST /v1/completions` (both with `stream: true` server-sent events ending with `data: [DONE]`, and `usage`), `GET /health`. `POST /v1/embeddings` answers `501 Not Implemented` (code `not_implemented`) until webslm runs embedding models (#17). Requests accept `model`, `messages`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`, `presence_penalty`, `frequency_penalty`, `logprobs` / `top_logprobs` (chat: `logprobs: true` and up to 20 alternatives; completions: `logprobs: n`), `response_format` (`json_object`, or `json_schema` with the schema subset below), `n` (1 only), `stream_options.include_usage`, and the extras `top_k`, `min_p`, `repetition_penalty`, `stop_token_ids`, `thinking_budget` (close `<think>` after N tokens), `loop_detection` and `chat_template_kwargs` (e.g. `{"enable_thinking": false}`). Message content can be a string or an array of `text`, `image_url` and `video_url` parts (an extension, as in vLLM) holding `data:` URLs, up to 64 MiB (videos are sampled with `ffmpeg` at 2 frames per second, at most 32). `http(s):` URLs are refused (400, `invalid_request_error`) unless the server runs with `--allow-media-urls` (or `WEBSLM_ALLOW_MEDIA_URLS=1`): a server that fetches URLs its clients choose can be pointed at the network it runs in. With the flag, the server fetches them without the Hugging Face token or a proxy, and only from public addresses: the host is resolved once, loopback, private (RFC 1918, `fc00::/7`), link-local (`169.254.0.0/16`, cloud metadata services included, `fe80::/10`), unspecified, CGNAT (`100.64.0.0/10`) and other reserved addresses are dropped, and the connection goes to one of the addresses checked; each redirect (at most 5) is checked the same way. Ports are not restricted, and a public host can still serve anything it likes: allow URLs only for clients you trust. Errors use the OpenAI error shape. With `--api-key` (or `WEBSLM_API_KEY`), `/v1` routes require `Authorization: Bearer <key>`; `--cors` allows browser clients from any origin. SIGINT or SIGTERM stops accepting connections and lets running requests finish. `--adapter` (or `WEBSLM_ADAPTER`, with `WEBSLM_ADAPTER_SCALE` and `WEBSLM_ADAPTER_MODE`) applies a LoRA adapter to every served model; `/v1/models` lists it under each model's `adapter` (`id`, `scale`, `rank`, `modules`, `mode`).
 
 Each model runs on its own thread, on the device `--device` picks for it (with `auto`, a small model may stay on the CPU while a larger one uses the GPU). Requests to a model are taken in FIFO order and up to `--max-concurrent` generations run at once, interleaved token by token; later requests wait. A client that disconnects cancels its generation. Each generation reuses the KV cache of an earlier request when it shares a prompt prefix, so a multi-turn conversation only prefills its new turn (models with recurrent layers too: see [multi-turn chat](#multi-turn-chat)).
 
@@ -231,6 +233,36 @@ What the model sees is what `transformers` sees: `fixtures/golden/chat_templates
 
 The curated models (`CURATED_MODELS`) sample as their model cards recommend unless a call says otherwise, in the npm package, `webslm run`, `webslm chat` and `webslm serve` alike (the checkpoints of SmolLM2, LFM2.5 and Qwen3.5 ship no sampling settings, so they would decode greedily): SmolLM2 temperature 0.2 and top-p 0.9, LFM2.5 0.1 with top-k 50 and repetition penalty 1.05, LFM3 0.1 with top-k 50 and repetition penalty 1.1, Qwen3 0.7 / top-p 0.8 / top-k 20 when answering directly and 0.6 / 0.95 / 20 when thinking, Qwen3.5 the same with a presence penalty of 1.5. Other checkpoints of these families (`model_type` `qwen3`, `qwen3_5`, `lfm2`, `lfm3`) get their family's settings when their `generation_config.json` does not ask for sampling; everything else uses its `generation_config.json`. `temperature: 0` (`--temperature 0`) decodes greedily without them. The table is `crates/webslm-core/src/recommended_sampling.json` (`webslm_core::recommended_sampling` in Rust, `recommendedSampling(repo, think)` in TypeScript, whose tests check it matches the file).
 
+## Images and video
+
+Vision-language models read images and videos given as message parts. SmolVLM and SmolVLM2 (`idefics3` / `smolvlm`: SigLIP, image splitting into 512-pixel tiles plus a global view, pixel shuffle), LFM2-VL / LFM2.5-VL (`lfm2_vl`: SigLIP2 NaFlex at the image's own aspect ratio, tiles plus a thumbnail for large images) and Qwen3.5 (`qwen3_5`, which has a vision encoder of its own: 2x2 patch merging and 3-axis M-RoPE positions) run images; SmolVLM2 and Qwen3.5 also run videos, sampled to frames as their processors do. `info().vision` tells what a loaded model takes (`{ images, videos }`, or `undefined` for a text-only model).
+
+```ts
+import { ask, load } from "webslm";
+
+console.log(await ask("What is in this picture?", {
+  model: "HuggingFaceTB/SmolVLM2-256M-Video-Instruct",
+  images: ["https://example.com/cat.jpg"],
+}));
+
+const llm = await load("Qwen/Qwen3.5-0.8B");
+console.log(await llm.ask("What happens in this clip?", {
+  video: document.querySelector("video")!,
+  media: { fps: 1, maxFrames: 16 },
+}));
+const chat = llm.chat();
+await chat.send("Describe this chart.", { images: [file] }); // a File from an <input type="file">
+console.log(await chat.send("Which bar is the tallest?")); // the image stays in the conversation
+```
+
+Messages can also carry the parts themselves (`model.chat(messages)`, `useChat`): `content: [{ type: "image", image }, { type: "text", text: "..." }]`, with `{ type: "video", video }` for a video.
+
+An image is a URL (`data:`, `blob:`, `http(s):`), bytes or a `Blob` of a PNG, JPEG, WebP or GIF file, an `ImageBitmap`, `ImageData`, an `<img>`, `<canvas>` or `<video>` element, an `OffscreenCanvas`, or raw pixels `{ data, width, height, channels }`. Browsers decode files with `createImageBitmap`; in Node the native engine decodes them, and the WebAssembly engine takes pixels. A video is a `<video>` element, a URL or a `Blob` (sampled by seeking a `<video>` element, so in browsers), or frames `{ frames, fps }` / `{ frames, timestamps, duration }` anywhere. `media` sets the sampling (`fps`, default 2, `maxFrames`, default 32) and overrides processor settings (`longestEdge`, or `processor: { max_image_tokens: 64 }` with the keys of the checkpoint's `preprocessor_config.json`). Transparent pixels are composited on white, as `transformers` does. The load option `vision: false` (Rust: `LoadOptions::vision`) loads the checkpoint as a text-only model, without its vision encoder's memory (Qwen3.5-0.8B's has 100M parameters). Memory estimates (`webslm fit`, `quant: "auto"`, `fitModel`) count the encoder and projector.
+
+The image and video features enter the KV cache like any prompt, and the prefix cache tells images apart by their pixels: a follow-up question about the same image only runs its new tokens. The CLI (`--image`, `--video`, `/image`, `/video`), `webslm serve` (`image_url` and `video_url` parts) and the AI SDK provider (`image/*` and `video/*` file parts) take them too.
+
+`fixtures/golden/vision_*.json` hold, for each family, the processor's output (token ids and the placement of the image tokens), the vision encoder's features and the logits and 32 greedy tokens of `transformers` in float32 for an image (and a short clip for SmolVLM2 and Qwen3.5): `cargo test --release -p webslm-models --test vision` compares the CPU and WebGPU backends against them (`scripts/fixtures/make_vision_fixtures.py` regenerates them). Image features match to 1e-4 of their standard deviation or better. SmolVLM2's video processor resizes with `torchvision`, whose Lanczos filter differs slightly from the Pillow one webslm follows (1.5% of the features' standard deviation), so its video case is checked with a looser tolerance.
+
 ## Generation controls
 
 Stop strings (matched across token boundaries, never emitted in part) and stop token ids, seeded sampling with top-k / top-p / min-p and repetition, presence and frequency penalties, per-token log-probabilities, a thinking budget, loop detection, context shifting, JSON output (a JSON Schema subset, enforced token by token), prefix forking and cancellation, in Rust, TypeScript and the server:
@@ -275,7 +307,7 @@ import { generateText } from "ai";
 const { text } = await generateText({ model: webslm("HuggingFaceTB/SmolLM2-360M-Instruct"), prompt: "Hello" });
 ```
 
-Streaming, stop sequences, max tokens, temperature, top-p, top-k, penalties, seed, abort signals, usage, finish reasons, reasoning parts (with a thinking budget per reasoning level), JSON output constrained to its schema and forced single-tool calls are supported. See [packages/webslm](packages/webslm/README.md#ai-sdk). For a server instead, `webslm serve` speaks the OpenAI API: point the AI SDK's `@ai-sdk/openai-compatible` (or any OpenAI client) at `http://127.0.0.1:8080/v1`.
+Image and video file parts (`image/*` and `video/*`: URLs, bytes or base64) go to vision-language models. Streaming, stop sequences, max tokens, temperature, top-p, top-k, penalties, seed, abort signals, usage, finish reasons, reasoning parts (with a thinking budget per reasoning level), JSON output constrained to its schema and forced single-tool calls are supported. See [packages/webslm](packages/webslm/README.md#ai-sdk). For a server instead, `webslm serve` speaks the OpenAI API: point the AI SDK's `@ai-sdk/openai-compatible` (or any OpenAI client) at `http://127.0.0.1:8080/v1`.
 
 ## Frameworks, bundlers and runtimes
 
@@ -325,7 +357,7 @@ By default (`adapterMode: "unmerged"`) an adapter stays beside the weights and a
 
 ## Models
 
-Running today, from safetensors: SmolLM2 (and other Llama-style or Mistral checkpoints), Qwen2, Qwen3, Qwen3.5, LFM2 / LFM2.5 and LFM3. Planned: SmolVLM and Qwen3.5's vision encoder.
+Running today, from safetensors: SmolLM2 (and other Llama-style or Mistral checkpoints), Qwen2, Qwen3, Qwen3.5 (with its vision encoder), LFM2 / LFM2.5, LFM3, and the vision-language models SmolVLM / SmolVLM2 and LFM2-VL / LFM2.5-VL (see [images and video](#images-and-video)).
 
 | Model | `model_type` | Layers | Thinking | CPU, 1 thread | CPU, 4 threads | WebGPU (Metal) |
 | --- | --- | --- | --- | --- | --- | --- |

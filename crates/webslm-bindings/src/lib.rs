@@ -11,7 +11,8 @@
 //! - [`options`]: load, generation, adapter and forward options;
 //! - [`error`]: [`BindingError`] and the stable codes of the engine's errors;
 //! - [`info`]: what `info()` reports about a loaded model;
-//! - [`generation`]: the generation loop and its summary.
+//! - [`generation`]: the generation loop and its summary;
+//! - [`media`]: the images and videos of a `chat` call.
 //!
 //! With the `wasm-bindgen` feature, a [`BindingError`] converts into a
 //! JavaScript `Error` (for `webslm-wasm`).
@@ -19,9 +20,11 @@
 pub mod error;
 pub mod generation;
 pub mod info;
+pub mod media;
 pub mod options;
 
 pub use error::BindingError;
 pub use generation::{GenerationSink, GenerationSummary, PREFILL_CHUNK, drive};
-pub use info::{LoraInfo, ModelInfo, WeightCacheOutcome};
+pub use info::{LoraInfo, ModelInfo, VisionInfo, WeightCacheOutcome};
+pub use media::{MediaOptionsJs, parse_media};
 pub use webslm_models::fit::AUTO_GPU_MIN_PARAMETERS;

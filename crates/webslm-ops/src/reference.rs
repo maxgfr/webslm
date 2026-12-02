@@ -5,7 +5,7 @@
 //! the ground truth [`conformance`](crate::conformance) checks every backend
 //! against.
 
-use crate::{AttentionParams, DeltaNetParams, Rope};
+use crate::{AttentionParams, DeltaNetParams, EncoderAttentionParams, Gelu, Rope};
 
 /// `x · Wᵀ` with `x: [m, k]` and `w: [n, k]`.
 pub fn matmul(x: &[f32], w: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
@@ -226,6 +226,107 @@ pub fn gated_delta_net(
     (out, s.into_iter().map(|v| v as f32).collect())
 }
 
+/// LayerNorm of each row of width `weight.len()`, in f64.
+pub fn layer_norm(x: &[f32], weight: &[f32], bias: Option<&[f32]>, eps: f32) -> Vec<f32> {
+    let d = weight.len();
+    let mut y = vec![0f32; x.len()];
+    for (xs, ys) in x.chunks(d).zip(y.chunks_mut(d)) {
+        let mean = xs.iter().map(|&v| f64::from(v)).sum::<f64>() / d as f64;
+        let var = xs
+            .iter()
+            .map(|&v| (f64::from(v) - mean).powi(2))
+            .sum::<f64>()
+            / d as f64;
+        let inv = 1.0 / (var + f64::from(eps)).sqrt();
+        for (i, (yv, &xv)) in ys.iter_mut().zip(xs).enumerate() {
+            let b = bias.map_or(0.0, |b| f64::from(b[i]));
+            *yv = ((f64::from(xv) - mean) * inv * f64::from(weight[i]) + b) as f32;
+        }
+    }
+    y
+}
+
+/// The error function in f64: its Taylor series below 2.5, the continued
+/// fraction of its complement above (both far below f32 precision).
+fn erf(x: f64) -> f64 {
+    let a = x.abs();
+    let r = if a < 2.5 {
+        // erf(x) = 2/√π Σ (-1)^n x^(2n+1) / (n! (2n+1))
+        let mut term = a;
+        let mut sum = a;
+        let x2 = a * a;
+        let mut n = 0.0;
+        while term.abs() > 1e-17 * sum.abs() {
+            n += 1.0;
+            term *= -x2 / n;
+            sum += term / (2.0 * n + 1.0);
+        }
+        sum * 2.0 / std::f64::consts::PI.sqrt()
+    } else {
+        // erfc(x) = exp(-x²)/√π · 1/(x + 1/2/(x + 1/(x + 3/2/(x + ...))))
+        let mut f = a;
+        for k in (1..60).rev() {
+            f = a + f64::from(k) / 2.0 / f;
+        }
+        1.0 - (-a * a).exp() / std::f64::consts::PI.sqrt() / f
+    };
+    if x < 0.0 { -r } else { r }
+}
+
+/// GELU of every value, in f64.
+pub fn gelu(x: &[f32], kind: Gelu) -> Vec<f32> {
+    x.iter()
+        .map(|&v| {
+            let v = f64::from(v);
+            let y = match kind {
+                Gelu::Erf => 0.5 * v * (1.0 + erf(v / std::f64::consts::SQRT_2)),
+                Gelu::Tanh => {
+                    let inner = (2.0 / std::f64::consts::PI).sqrt() * (v + 0.044715 * v * v * v);
+                    0.5 * v * (1.0 + inner.tanh())
+                }
+            };
+            y as f32
+        })
+        .collect()
+}
+
+/// Bidirectional multi-head attention of `q` over `k` and `v`, all
+/// `[rows, heads * head_dim]`.
+pub fn encoder_attention(q: &[f32], k: &[f32], v: &[f32], p: &EncoderAttentionParams) -> Vec<f32> {
+    let (h, d) = (p.num_heads, p.head_dim);
+    let width = h * d;
+    let m = q.len() / width;
+    let n = k.len() / width;
+    let mut out = vec![0f32; q.len()];
+    for i in 0..m {
+        for head in 0..h {
+            let qrow = &q[i * width + head * d..][..d];
+            let scores: Vec<f64> = (0..n)
+                .map(|j| {
+                    let krow = &k[j * width + head * d..][..d];
+                    qrow.iter()
+                        .zip(krow)
+                        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                        .sum::<f64>()
+                        * f64::from(p.scale)
+                })
+                .collect();
+            let max = scores.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
+            let exps: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+            let total: f64 = exps.iter().sum();
+            for t in 0..d {
+                let acc: f64 = exps
+                    .iter()
+                    .enumerate()
+                    .map(|(j, e)| e * f64::from(v[j * width + head * d + t]))
+                    .sum();
+                out[i * width + head * d + t] = (acc / total) as f32;
+            }
+        }
+    }
+    out
+}
+
 /// The `k` largest values of each row of width `cols`, with their column
 /// indices, sorted by decreasing value then increasing index; NaN values
 /// are skipped.
@@ -324,6 +425,32 @@ mod tests {
         let (out, state) = gated_delta_net(&qkv, &[-1e4], &[1e4], &[0.0], &[0.0], &[0.0, 0.0], &p);
         assert!((state[0] - big).abs() < 1e-3 && state[1].abs() < 1e-6);
         assert!((out[0] - big / 2f32.sqrt()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn layer_norm_and_gelu_match_hand_values() {
+        let y = layer_norm(&[1.0, 3.0], &[1.0, 2.0], Some(&[0.5, 0.0]), 0.0);
+        assert!((y[0] + 0.5).abs() < 1e-6 && (y[1] - 2.0).abs() < 1e-6);
+        // Known values: erf(1) and GELU(1) for both variants.
+        assert!((erf(1.0) - 0.842_700_792_949_714_9).abs() < 1e-15);
+        assert!((erf(3.0) - 0.999_977_909_503_001_4).abs() < 1e-15);
+        assert!((erf(-0.5) + 0.520_499_877_813_046_5).abs() < 1e-15);
+        let g = gelu(&[1.0, -1.0], Gelu::Erf);
+        assert!((g[0] - 0.841_344_8).abs() < 1e-7 && (g[1] + 0.158_655_25).abs() < 1e-7);
+        let t = gelu(&[1.0], Gelu::Tanh);
+        assert!((t[0] - 0.841_192).abs() < 1e-6);
+    }
+
+    #[test]
+    fn encoder_attention_sees_every_row() {
+        let p = EncoderAttentionParams {
+            num_heads: 1,
+            head_dim: 1,
+            scale: 1.0,
+        };
+        // Equal scores: each output is the mean of the values.
+        let y = encoder_attention(&[0.0, 0.0], &[1.0, 1.0], &[2.0, 4.0], &p);
+        assert_eq!(y, [3.0, 3.0]);
     }
 
     #[test]

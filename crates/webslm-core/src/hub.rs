@@ -38,6 +38,10 @@ pub const METADATA_FILES: &[&str] = &[
     "special_tokens_map.json",
     "chat_template.jinja",
     "chat_template.json",
+    // Vision-language models: the image and video processors' settings.
+    "preprocessor_config.json",
+    "processor_config.json",
+    "video_preprocessor_config.json",
 ];
 
 /// Files a model cannot load without.

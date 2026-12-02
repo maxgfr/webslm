@@ -8,7 +8,17 @@ import { AsyncQueue } from "./async-queue.js";
 import { recommendedSampling } from "./curated.js";
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
 import { loadModel, type Model, type Session } from "./models.js";
-import type { ChatMessage, CompletionOptions, LoadModelOptions, ModelInfo, ModelSource } from "./types.js";
+import type {
+  ChatMessage,
+  CompletionOptions,
+  ContentPart,
+  ImageInput,
+  LoadModelOptions,
+  MediaOptions,
+  ModelInfo,
+  ModelSource,
+  VideoInput,
+} from "./types.js";
 
 /**
  * The model {@link load}, {@link ask} and {@link stream} use when none is
@@ -91,6 +101,15 @@ export interface PromptOptions {
   readonly onToken?: (text: string) => void;
   /** Called with each piece of the reasoning, for models that think before answering. */
   readonly onReasoning?: (text: string) => void;
+  /**
+   * Images sent with the prompt, before its text (vision-language models,
+   * see `ModelInfo.vision`).
+   */
+  readonly images?: readonly ImageInput[];
+  /** A video sent with the prompt, before its text (models with `vision.videos`). */
+  readonly video?: VideoInput;
+  /** How images and videos are read: video sampling, processor settings. */
+  readonly media?: MediaOptions;
 }
 
 /** Options of {@link LLM.ask} and {@link Chat.send}. */
@@ -139,7 +158,10 @@ export interface ChatOptions {
   /** Turns to start from (user and assistant messages). */
   readonly messages?: readonly ChatMessage[];
   /** Default options of every turn; those given to `send` or `stream` take precedence. */
-  readonly defaults?: Omit<AskOptions, "system" | "signal" | "onToken" | "onReasoning" | "withReasoning">;
+  readonly defaults?: Omit<
+    AskOptions,
+    "system" | "signal" | "onToken" | "onReasoning" | "withReasoning" | "images" | "video"
+  >;
 }
 
 /** Options of {@link Chat.send} and {@link Chat.stream}: the conversation sets the system prompt. */
@@ -537,13 +559,11 @@ class LLMImpl implements LLM {
       lock: this.#lock,
       // A bare string lets `generate` complete it as raw text when the
       // checkpoint has no chat template.
-      input: () =>
-        system === undefined
-          ? prompt
-          : [
-              { role: "system", content: system },
-              { role: "user", content: prompt },
-            ],
+      input: () => {
+        const content = userContent(prompt, options);
+        if (system === undefined && typeof content === "string") return prompt;
+        return [...(system === undefined ? [] : [{ role: "system", content: system }]), { role: "user", content }];
+      },
     });
   }
 
@@ -627,10 +647,20 @@ function passThrough(options: PromptOptions): CompletionOptions {
     "thinkingBudget",
     "loopDetection",
     "contextShift",
+    "media",
   ] as const;
   const out: Record<string, unknown> = {};
   for (const key of keys) if (options[key] !== undefined) out[key] = options[key];
   return out as CompletionOptions;
+}
+
+/** A user message's content: the images and video of `options`, then `text`. */
+function userContent(text: string, options: PromptOptions): ChatMessage["content"] {
+  const media: ContentPart[] = [
+    ...(options.images ?? []).map((image): ContentPart => ({ type: "image", image })),
+    ...(options.video === undefined ? [] : [{ type: "video", video: options.video } as const]),
+  ];
+  return media.length === 0 ? text : [...media, { type: "text", text }];
 }
 
 /** `templateKwargs`, with `think` as `enable_thinking` when the template has that switch. */
@@ -708,7 +738,7 @@ class ChatImpl implements Chat {
       checkText(content, "content");
       if (this.#disposed) throw new WebslmError("DISPOSED", "this chat was disposed");
       const epoch = this.#epoch;
-      const user: ChatMessage = { role: "user", content };
+      const user: ChatMessage = { role: "user", content: userContent(content, options) };
       await this.#llm.run(context, merged, {
         target: () => this.#openSession(),
         lock: this.#lock,

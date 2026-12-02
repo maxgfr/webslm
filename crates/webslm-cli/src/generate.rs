@@ -1,13 +1,14 @@
 //! `webslm run` and `webslm chat`.
 
 use std::io::{BufRead, Write};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use webslm_core::{ChatMessage, JsonGrammar, SamplingParams};
+use webslm_core::{ChatMessage, ContentPart, JsonGrammar, Media, SamplingParams};
 use webslm_models::{
-    ContextShift, GenerateOptions, Generation, LanguageModel, LoopDetection, Session,
+    ContextShift, GenerateOptions, Generation, LanguageModel, LoopDetection, MediaOptions, Session,
     ThinkingBudget,
 };
 use webslm_ops::Backend;
@@ -38,6 +39,7 @@ fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResu
         device: args.device,
         quantized_dir: located.quantized_root(),
         deterministic: false,
+        vision: true,
     })?;
     let elapsed = started.elapsed().as_secs_f64();
     if let Some(line) = loaded.quantized.as_ref().and_then(describe_quantized) {
@@ -232,18 +234,86 @@ pub fn run(args: RunArgs) -> CliResult {
     with_engine!(loaded.engine, lm => run_with(Rc::new(lm), &args))
 }
 
+/// The images and video of `--image` and `--video`, in that order.
+fn flag_media(args: &GenerationArgs) -> CliResult<Vec<Media>> {
+    let mut media = Vec::new();
+    for path in &args.image {
+        media.push(Media::Image(crate::media::load_image(path)?));
+    }
+    if let Some(path) = &args.video {
+        let video = crate::media::load_video(path, args.video_fps, args.max_frames)?;
+        eprintln!(
+            "sampled {} frames of {}x{} from {}",
+            video.frames.len(),
+            video.frames[0].width(),
+            video.frames[0].height(),
+            path.display()
+        );
+        media.push(Media::Video(video));
+    }
+    Ok(media)
+}
+
+/// A user message: its images and videos, then the text.
+fn user_message(text: &str, media: &[Media]) -> ChatMessage {
+    if media.is_empty() {
+        return ChatMessage::user(text);
+    }
+    let mut parts: Vec<ContentPart> = media
+        .iter()
+        .map(|m| match m {
+            Media::Image(_) => ContentPart::Image,
+            Media::Video(_) => ContentPart::Video,
+        })
+        .collect();
+    parts.push(ContentPart::Text(text.to_owned()));
+    ChatMessage::with_parts("user", parts)
+}
+
+/// How images and videos are preprocessed: the frames are already sampled
+/// at `--video-fps`, at most `--max-frames`.
+fn media_options(args: &GenerationArgs) -> MediaOptions {
+    MediaOptions {
+        max_frames: Some(args.max_frames),
+        ..MediaOptions::default()
+    }
+}
+
+/// Fails early when `media` is given to a model that cannot read it.
+fn check_media<B: Backend>(lm: &LanguageModel<B>, media: &[Media]) -> CliResult {
+    if media.is_empty() {
+        return Ok(());
+    }
+    let Some(vision) = &lm.vision else {
+        return Err(format!(
+            "--image and --video need a vision-language model; {} reads text only",
+            lm.config.model_type
+        )
+        .into());
+    };
+    if media.iter().any(|m| matches!(m, Media::Video(_))) && !vision.supports_video() {
+        return Err(format!("{} takes images, not videos", lm.config.model_type).into());
+    }
+    Ok(())
+}
+
 fn run_with<B: Backend>(lm: Rc<LanguageModel<B>>, args: &RunArgs) -> CliResult {
     let options = generate_options(&lm, repo_of(&args.repo), &args.generation)?;
+    let media = flag_media(&args.generation)?;
+    check_media(&lm, &media)?;
     let mut session = Session::new(Rc::clone(&lm))?;
     let mut generation = if args.raw {
+        if !media.is_empty() {
+            return Err("--raw takes text only (no --image or --video)".into());
+        }
         session.complete(&args.prompt, true, options)?
     } else {
         let mut messages = Vec::new();
         if let Some(system) = &args.generation.system {
             messages.push(ChatMessage::system(system));
         }
-        messages.push(ChatMessage::user(&args.prompt));
-        session.chat(&messages, options)?
+        messages.push(user_message(&args.prompt, &media));
+        session.chat_with_media(&messages, &media, &media_options(&args.generation), options)?
     };
     let (_, timing) = stream(&mut generation)?;
     report(&generation, &timing);
@@ -254,6 +324,10 @@ fn run_with<B: Backend>(lm: Rc<LanguageModel<B>>, args: &RunArgs) -> CliResult {
 #[derive(Debug, PartialEq, Eq)]
 enum Input {
     Message(String),
+    /// `/image PATH`: attach an image to the next message.
+    Image(String),
+    /// `/video PATH`: attach a video to the next message.
+    Video(String),
     Reset,
     Exit,
     Help,
@@ -266,9 +340,19 @@ fn parse_input(line: &str) -> Input {
         "/exit" | "/quit" | "/bye" => Input::Exit,
         "/reset" | "/clear" => Input::Reset,
         "/help" | "/?" => Input::Help,
-        text => Input::Message(text.to_owned()),
+        text => {
+            if let Some(path) = text.strip_prefix("/image ") {
+                Input::Image(path.trim().to_owned())
+            } else if let Some(path) = text.strip_prefix("/video ") {
+                Input::Video(path.trim().to_owned())
+            } else {
+                Input::Message(text.to_owned())
+            }
+        }
     }
 }
+
+const CHAT_HELP: &str = "/image FILE and /video FILE attach to the next message, /reset clears the conversation, /exit quits";
 
 /// `webslm chat`: a REPL keeping the conversation; earlier turns stay in
 /// the KV cache, so each turn only prefills the new message.
@@ -283,7 +367,18 @@ fn chat_with<B: Backend>(lm: Rc<LanguageModel<B>>, args: &ChatArgs) -> CliResult
     let mut history = Vec::new();
     let system = args.generation.system.as_ref().map(ChatMessage::system);
     history.extend(system.clone());
-    eprintln!("type a message; /reset clears the conversation, /exit quits");
+    // The images and videos of the conversation, in order, and those
+    // waiting for the next message (`--image` and `--video` go with the
+    // first one).
+    let mut media: Vec<Media> = Vec::new();
+    let mut pending = flag_media(&args.generation)?;
+    check_media(&lm, &pending)?;
+    let media_options = media_options(&args.generation);
+    if lm.vision.is_some() {
+        eprintln!("type a message; {CHAT_HELP}");
+    } else {
+        eprintln!("type a message; /reset clears the conversation, /exit quits");
+    }
 
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
@@ -297,16 +392,50 @@ fn chat_with<B: Backend>(lm: Rc<LanguageModel<B>>, args: &ChatArgs) -> CliResult
         match parse_input(&line?) {
             Input::Empty => {}
             Input::Exit => return Ok(()),
-            Input::Help => eprintln!("/reset clears the conversation, /exit quits"),
+            Input::Help => eprintln!("{CHAT_HELP}"),
             Input::Reset => {
                 history.clear();
                 history.extend(system.clone());
+                media.clear();
+                pending.clear();
                 session.reset();
                 eprintln!("(conversation cleared)");
             }
+            Input::Image(path) => {
+                let attached = crate::media::load_image(Path::new(&path))
+                    .map(Media::Image)
+                    .map_err(Into::into)
+                    .and_then(|m| check_media(&lm, std::slice::from_ref(&m)).map(|()| m));
+                match attached {
+                    Ok(image) => {
+                        pending.push(image);
+                        eprintln!("(image attached to the next message)");
+                    }
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            Input::Video(path) => {
+                let attached = crate::media::load_video(
+                    Path::new(&path),
+                    args.generation.video_fps,
+                    args.generation.max_frames,
+                )
+                .map(Media::Video)
+                .map_err(Into::into)
+                .and_then(|m| check_media(&lm, std::slice::from_ref(&m)).map(|()| m));
+                match attached {
+                    Ok(video) => {
+                        pending.push(video);
+                        eprintln!("(video attached to the next message)");
+                    }
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
             Input::Message(text) => {
-                history.push(ChatMessage::user(text));
-                let mut generation = session.chat(&history, options.clone())?;
+                history.push(user_message(&text, &pending));
+                media.append(&mut pending);
+                let mut generation =
+                    session.chat_with_media(&history, &media, &media_options, options.clone())?;
                 let (answer, timing) = stream(&mut generation)?;
                 report(&generation, &timing);
                 drop(generation);
@@ -328,5 +457,13 @@ mod tests {
         assert_eq!(parse_input("/reset"), Input::Reset);
         assert_eq!(parse_input("/help"), Input::Help);
         assert_eq!(parse_input(" hello "), Input::Message("hello".to_owned()));
+        assert_eq!(
+            parse_input("/image a b.png"),
+            Input::Image("a b.png".to_owned())
+        );
+        assert_eq!(
+            parse_input("/video clip.mp4"),
+            Input::Video("clip.mp4".to_owned())
+        );
     }
 }

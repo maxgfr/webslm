@@ -18,7 +18,8 @@ name = "webslm"
 path = "src/main.rs"
 
 [dependencies]
-webslm-core.workspace = true
+# `decode`: the image files of `--image` and of `image_url` content parts.
+webslm-core = { workspace = true, features = ["decode"] }
 webslm-cpu.workspace = true
 webslm-gpu.workspace = true
 webslm-hub.workspace = true
@@ -35,9 +36,12 @@ axum.workspace = true
 tower-http.workspace = true
 futures-util.workspace = true
 sift-core.workspace = true
+# Data URLs of `image_url` content parts.
+base64 = "0.22.1"
 
 [dev-dependencies]
 reqwest.workspace = true
+image.workspace = true
 
 [lints]
 workspace = true

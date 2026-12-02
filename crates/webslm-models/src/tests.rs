@@ -339,8 +339,9 @@ pub(crate) fn qwen3_5_checkpoint() -> FilesSource {
         b.add(&format!("{p}.mlp.down_proj.weight"), &[HIDDEN, FFN], 0.2);
     }
     b.add(&format!("{lm}.norm.weight"), &[HIDDEN], 0.2);
-    // Vision tower and multi-token prediction head: not read.
-    b.add("model.visual.patch_embed.proj.weight", &[8, 8], 1.0);
+    // Multi-token prediction head: not read. Without the vision tower's
+    // weights, the `vision_config` is ignored and the model is text-only
+    // (the tower is checked against `transformers` in `tests/vision.rs`).
     b.add("mtp.fc.weight", &[8, 8], 1.0);
 
     let mut source = FilesSource::new();
@@ -1128,7 +1129,7 @@ fn only_vlms_take_images() {
         .iter()
         .filter(|a| a.is_vision_language())
         .collect();
-    assert_eq!(vlms, [&Architecture::SmolVlm]);
+    assert_eq!(vlms, [&Architecture::SmolVlm, &Architecture::Lfm2Vl]);
 }
 
 #[test]
@@ -1164,7 +1165,7 @@ fn supported_model_types_are_implemented() {
             .any(|t| Architecture::from_model_type(t) == Some(*architecture));
         assert_eq!(listed, architecture.is_implemented(), "{architecture:?}");
     }
-    assert!(!supported_model_types().contains(&"idefics3"));
+    assert!(supported_model_types().contains(&"idefics3"));
 }
 
 /// Logits of a whole prefill plus decode steps, as raw bits.

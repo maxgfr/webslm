@@ -450,7 +450,7 @@ describe("prompt conversion", () => {
     expect(result.warnings).toEqual([expect.objectContaining({ type: "compatibility", feature: "tool messages" })]);
   });
 
-  it("refuses images", async () => {
+  it("refuses images for a text-only model", async () => {
     const fake = fakeModel();
     const { webslm } = provider(fake);
     await expect(
@@ -464,6 +464,41 @@ describe("prompt conversion", () => {
       }),
     ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     expect(fake.generations()).toEqual([]);
+  });
+
+  it("sends image file parts to a vision-language model", async () => {
+    const fake = fakeModel({ info: { vision: { images: true, videos: false } } });
+    const { webslm } = provider(fake);
+    const png = Uint8Array.from([137, 80, 78, 71]);
+    await webslm("org/model").doGenerate({
+      prompt: [
+        {
+          role: "user",
+          content: [
+            { type: "file", mediaType: "image/png", data: { type: "data", data: png } },
+            { type: "text", text: "What is this?" },
+          ],
+        },
+        {
+          role: "user",
+          content: [{ type: "file", mediaType: "image/png", data: { type: "data", data: btoa("\u0001\u0002") } }],
+        },
+      ],
+    });
+    const [request] = fake.generations();
+    if (request?.type !== "chat") throw new Error("expected a chat request");
+    expect(request.messages).toEqual([
+      {
+        role: "user",
+        content: [{ type: "image" }, { type: "text", text: "What is this?" }, { type: "text", text: "\n\n" }, { type: "image" }],
+      },
+    ]);
+    // Node has no image decoder: the files go to the engine as they are.
+    expect(JSON.parse(request.media?.meta ?? "[]")).toEqual([
+      { kind: "image", encoding: "file", byteLength: 4 },
+      { kind: "image", encoding: "file", byteLength: 2 },
+    ]);
+    expect([...(request.media?.data ?? [])]).toEqual([137, 80, 78, 71, 1, 2]);
   });
 });
 

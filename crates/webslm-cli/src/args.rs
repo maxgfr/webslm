@@ -200,6 +200,21 @@ pub struct GenerationArgs {
     /// Where the model runs: auto, gpu or cpu.
     #[arg(long, value_enum, default_value_t = Device::Auto, env = "WEBSLM_DEVICE")]
     pub device: Device,
+    /// Image sent with the (first) message, for vision-language models
+    /// (PNG, JPEG, WebP or GIF); repeatable.
+    #[arg(long, value_name = "FILE")]
+    pub image: Vec<std::path::PathBuf>,
+    /// Video sent with the (first) message, for vision-language models
+    /// that take videos; sampled with ffmpeg (needs ffmpeg and ffprobe).
+    #[arg(long, value_name = "FILE")]
+    pub video: Option<std::path::PathBuf>,
+    /// Video frames sampled per second (the model's processor may keep
+    /// fewer).
+    #[arg(long, value_name = "FPS", default_value_t = crate::media::DEFAULT_VIDEO_FPS)]
+    pub video_fps: f64,
+    /// Most frames sampled from the video.
+    #[arg(long, value_name = "N", default_value_t = crate::media::DEFAULT_MAX_FRAMES)]
+    pub max_frames: usize,
 }
 
 impl GenerationArgs {
@@ -310,6 +325,10 @@ pub struct ServeArgs {
     /// Allow cross-origin requests from any origin (browser clients).
     #[arg(long)]
     pub cors: bool,
+    /// Fetch the http(s) URLs of image_url and video_url parts (public
+    /// addresses only). Without it, only data: URLs are taken.
+    #[arg(long, env = "WEBSLM_ALLOW_MEDIA_URLS", value_parser = clap::builder::FalseyValueParser::new())]
+    pub allow_media_urls: bool,
     /// PEFT LoRA adapter applied to every served model: a repository
     /// (`org/name[@revision]`) or a local directory.
     #[arg(long, env = "WEBSLM_ADAPTER", value_name = "REPO|DIR")]

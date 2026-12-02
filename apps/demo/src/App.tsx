@@ -3,6 +3,8 @@ import {
   getWebGpuAdapterSummary,
   recommendedSampling,
   splitReasoning,
+  type ChatMessage,
+  type ContentPart,
   type GenerationResult,
   type HubModel,
   type LoadProgress,
@@ -15,7 +17,7 @@ import { useChat, useModel } from "webslm-react";
 import { BrowseDialog } from "./BrowseDialog";
 import { CachePanel } from "./CachePanel";
 import { CATALOG, formatBytes, formatMs, type CatalogModel } from "./catalog";
-import { ChipIcon, DownloadIcon, PlusIcon, SearchIcon, SendIcon, StopIcon } from "./icons";
+import { AttachIcon, ChipIcon, DownloadIcon, PlusIcon, SearchIcon, SendIcon, StopIcon } from "./icons";
 
 type Quant = "q8" | "q4";
 
@@ -439,7 +441,7 @@ function useLiveMetrics(streamingText: string, isGenerating: boolean) {
 
 interface Turn {
   readonly role: string;
-  readonly content: string;
+  readonly content: ChatMessage["content"];
   readonly result?: GenerationResult;
 }
 
@@ -474,6 +476,11 @@ function Chat({
   });
   const live = useLiveMetrics(chat.streamingText, chat.isGenerating);
   const [draft, setDraft] = useState("");
+  // Images (and videos) attached to the next message, for vision-language
+  // models.
+  const [attachments, setAttachments] = useState<readonly File[]>([]);
+  const vision = model?.info().vision;
+  const attachInput = useRef<HTMLInputElement>(null);
   const log = useRef<HTMLDivElement>(null);
   const thinkingId = useId();
   const temperatureId = useId();
@@ -510,12 +517,33 @@ function Chat({
     if (nearBottom) element.scrollTop = element.scrollHeight;
   }, [chat.streamingText, turns.length]);
 
+  // A model without vision drops what was attached for another one.
+  useEffect(() => {
+    if (vision === undefined) setAttachments([]);
+  }, [vision]);
+
   function submit(event?: FormEvent) {
     event?.preventDefault();
     const text = draft.trim();
-    if (text === "" || model === undefined || chat.isGenerating) return;
-    chat.send(text);
+    if ((text === "" && attachments.length === 0) || model === undefined || chat.isGenerating) return;
+    if (attachments.length === 0) {
+      chat.send(text);
+    } else {
+      const parts: ContentPart[] = attachments.map((file) =>
+        file.type.startsWith("video/") ? { type: "video", video: file } : { type: "image", image: file },
+      );
+      chat.send([...parts, { type: "text", text: text === "" ? "Describe this." : text }]);
+      setAttachments([]);
+    }
     setDraft("");
+  }
+
+  function attach(files: FileList | null) {
+    if (files === null) return;
+    const accepted = [...files].filter(
+      (f) => f.type.startsWith("image/") || (vision?.videos === true && f.type.startsWith("video/")),
+    );
+    setAttachments((current) => [...current, ...accepted]);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -591,6 +619,24 @@ function Chat({
         <label className="visually-hidden" htmlFor="prompt">
           Message
         </label>
+        {attachments.length > 0 && (
+          <ul className="attachments" aria-label="Attachments">
+            {attachments.map((file, i) => (
+              <li key={`${file.name}-${i}`} className="attachment">
+                <Thumbnail file={file} />
+                <span className="attachment-name">{file.name}</span>
+                <button
+                  type="button"
+                  className="link-button"
+                  aria-label={`Remove ${file.name}`}
+                  onClick={() => setAttachments((current) => current.filter((_, j) => j !== i))}
+                >
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
         <textarea
           id="prompt"
           rows={2}
@@ -602,6 +648,32 @@ function Chat({
         />
         <div className="composer-bar">
           <div className="composer-controls">
+            {vision !== undefined && (
+              <>
+                <input
+                  ref={attachInput}
+                  type="file"
+                  className="visually-hidden"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  accept={vision.videos ? "image/*,video/*" : "image/*"}
+                  multiple
+                  onChange={(e) => {
+                    attach(e.target.files);
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => attachInput.current?.click()}
+                  disabled={chat.isGenerating}
+                >
+                  <AttachIcon />
+                  {vision.videos ? "Attach image or video" : "Attach image"}
+                </button>
+              </>
+            )}
             {thinkingAvailable ? (
               <label className="switch" htmlFor={thinkingId}>
                 <input
@@ -657,7 +729,7 @@ function Chat({
             <button
               type="submit"
               className="button button-primary"
-              disabled={model === undefined || draft.trim() === ""}
+              disabled={model === undefined || (draft.trim() === "" && attachments.length === 0)}
             >
               <SendIcon />
               Send
@@ -721,6 +793,22 @@ function Metrics({
   );
 }
 
+/** A small preview of an attached image or video. */
+function Thumbnail({ file }: { readonly file: Blob }) {
+  const [url, setUrl] = useState<string>();
+  useEffect(() => {
+    const objectUrl = URL.createObjectURL(file);
+    setUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [file]);
+  if (url === undefined) return null;
+  return file.type.startsWith("video/") ? (
+    <video className="thumbnail" src={url} muted aria-label="Attached video" />
+  ) : (
+    <img className="thumbnail" src={url} alt="Attached image" />
+  );
+}
+
 function Message({
   role,
   content,
@@ -729,20 +817,39 @@ function Message({
   streaming = false,
 }: {
   readonly role: string;
-  readonly content: string;
+  readonly content: ChatMessage["content"];
   readonly result?: GenerationResult | undefined;
   /** The prompt opened the reasoning block (inferred when left out). */
   readonly opened?: boolean;
   readonly streaming?: boolean;
 }) {
   if (role === "user") {
+    if (typeof content === "string") {
+      return (
+        <li className="turn turn-user">
+          <p>{content}</p>
+        </li>
+      );
+    }
     return (
       <li className="turn turn-user">
-        <p>{content}</p>
+        {content.some((part) => part.type !== "text") && (
+          <div className="turn-media">
+            {content.map((part, i) =>
+              part.type === "image" && part.image instanceof Blob ? (
+                <Thumbnail key={i} file={part.image} />
+              ) : part.type === "video" && part.video instanceof Blob ? (
+                <Thumbnail key={i} file={part.video} />
+              ) : null,
+            )}
+          </div>
+        )}
+        <p>{content.map((part) => (part.type === "text" ? part.text : "")).join("")}</p>
       </li>
     );
   }
-  const { text, reasoning, open } = splitReasoning(content, opened);
+  const answerText = typeof content === "string" ? content : content.map((p) => (p.type === "text" ? p.text : "")).join("");
+  const { text, reasoning, open } = splitReasoning(answerText, opened);
   return (
     <li className="turn turn-assistant">
       {(reasoning !== "" || open) && (

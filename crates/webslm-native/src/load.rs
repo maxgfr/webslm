@@ -146,6 +146,9 @@ pub struct LoadRequest {
     /// Kernels whose results are bit-identical across machines (see
     /// `webslm_cpu`); runs on the CPU whatever `device` asks for.
     pub deterministic: bool,
+    /// Load the vision encoder of a vision-language checkpoint (`false`:
+    /// text only).
+    pub vision: bool,
 }
 
 /// A model loaded by [`load`].
@@ -348,6 +351,7 @@ pub fn load(request: &LoadRequest, report: &mut dyn FnMut(&str)) -> Result<Loade
         activations: request.activations,
         context_length: request.context_length,
         deterministic: request.deterministic,
+        vision: request.vision,
         adapter,
         adapter_mode: request
             .adapter
@@ -475,6 +479,7 @@ mod tests {
             device: Device::Gpu,
             quantized_dir: None,
             deterministic: true,
+            vision: true,
         };
         let mut lines = Vec::new();
         let loaded = load(&request, &mut |line| lines.push(line.to_owned())).unwrap();

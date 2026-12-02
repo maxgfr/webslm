@@ -8,7 +8,7 @@ import type { Request, Response } from "./protocol.js";
 import { importingWorkerUrl, importNode, isNode, isSecurityError } from "./runtime.js";
 import type { FetchFile, LoadProgress } from "./types.js";
 
-type RequestBody = Request extends infer R ? (R extends Request ? Omit<R, "id"> : never) : never;
+export type RequestBody = Request extends infer R ? (R extends Request ? Omit<R, "id"> : never) : never;
 
 /** A bidirectional message channel to an engine. */
 export interface Channel {

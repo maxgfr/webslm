@@ -47,9 +47,10 @@ use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use webslm_core::{ChatMessage, JsonGrammar, SamplingParams, Tokenizer};
+use webslm_core::{ChatMessage, JsonGrammar, Media, SamplingParams, Tokenizer};
 use webslm_models::{
-    FinishReason, GenerateOptions, LanguageModel, LoopDetection, Session, ThinkingBudget,
+    FinishReason, GenerateOptions, LanguageModel, LoopDetection, MediaOptions, Session,
+    ThinkingBudget,
 };
 use webslm_ops::Backend;
 
@@ -79,6 +80,9 @@ pub struct ServerOptions {
     pub cors: bool,
     /// Where each model runs (`auto` decides per model).
     pub device: Device,
+    /// Fetch the `http(s):` URLs of `image_url` / `video_url` parts (from
+    /// public addresses only); without it only `data:` URLs are taken.
+    pub allow_media_urls: bool,
 }
 
 /// A model to serve.
@@ -135,7 +139,8 @@ impl RunningServer {
 /// What to generate from.
 #[derive(Debug, Clone)]
 enum Prompt {
-    Chat(Vec<ChatMessage>),
+    /// Messages, and the images and videos of their parts, in order.
+    Chat(Vec<ChatMessage>, Vec<Media>),
     Text(String),
 }
 
@@ -230,6 +235,7 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
         device: options.device,
         quantized_dir: spec.quantized_dir.clone(),
         deterministic: false,
+        vision: true,
     };
     let max_concurrent = options.max_concurrent.max(1);
     let id = spec.id.clone();
@@ -349,7 +355,19 @@ fn take_session<B: Backend>(
 /// Tokenizes the prompt the way `Session::chat` / `Session::complete` do.
 fn prompt_ids<B: Backend>(lm: &LanguageModel<B>, job: &Job) -> Result<Vec<u32>, ApiError> {
     let ids = match &job.prompt {
-        Prompt::Chat(messages) => {
+        Prompt::Chat(messages, media) if !media.is_empty() => {
+            // The processor expands each image into its tokens.
+            return lm
+                .media_prompt(
+                    messages,
+                    media,
+                    &job.options.template_kwargs,
+                    &MediaOptions::default(),
+                )
+                .map(|prompt| prompt.ids)
+                .map_err(|e| ApiError::bad_request(e.to_string(), Some("messages")));
+        }
+        Prompt::Chat(messages, _) => {
             let text = lm
                 .render_chat(messages, &job.options.template_kwargs)
                 .map_err(|e| ApiError::bad_request(e.to_string(), Some("messages")))?;
@@ -394,7 +412,11 @@ async fn run_job<B: Backend>(lm: &Rc<LanguageModel<B>>, pool: &SessionPool<B>, m
             return;
         }
     };
-    let result = generate(&mut session, ids, job.options, &job.events).await;
+    let media = match job.prompt {
+        Prompt::Chat(messages, media) if !media.is_empty() => Some((messages, media)),
+        _ => None,
+    };
+    let result = generate(&mut session, ids, media, job.options, &job.events).await;
     match result {
         Ok(()) => pool.borrow_mut().push(session),
         Err(e) => {
@@ -425,11 +447,19 @@ const PREFILL_CHUNK: usize = 256;
 async fn generate<B: Backend>(
     session: &mut Session<B>,
     ids: Vec<u32>,
+    media: Option<(Vec<ChatMessage>, Vec<Media>)>,
     options: GenerateOptions,
     events: &mpsc::UnboundedSender<Event>,
 ) -> Result<(), ApiError> {
     let lm = Rc::clone(session.model());
-    let mut generation = session.tokens(ids, options).map_err(ApiError::internal)?;
+    let mut generation = match &media {
+        // The images are encoded when the prefill reaches them.
+        Some((messages, media)) => {
+            session.chat_with_media(messages, media, &MediaOptions::default(), options)
+        }
+        None => session.tokens(ids, options),
+    }
+    .map_err(ApiError::internal)?;
     // A long prompt runs in pieces, so that a client leaving (and the other
     // running generations) need not wait for all of it.
     loop {
@@ -594,6 +624,36 @@ struct ContentPart {
     kind: String,
     #[serde(default)]
     text: Option<String>,
+    /// `{"url": ...}` (or the URL as a string) of an `image_url` part.
+    #[serde(default)]
+    image_url: Option<UrlField>,
+    /// `{"url": ...}` of a `video_url` part (an extension, as in vLLM).
+    #[serde(default)]
+    video_url: Option<UrlField>,
+}
+
+/// `{"url": "...", "detail": ...}`, or the URL alone.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum UrlField {
+    Object { url: String },
+    Url(String),
+}
+
+impl UrlField {
+    fn url(&self) -> &str {
+        match self {
+            Self::Object { url } | Self::Url(url) => url,
+        }
+    }
+}
+
+/// Where an image or video of a request comes from: a `data:` or
+/// `http(s):` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MediaSource {
+    Image(String),
+    Video(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -691,42 +751,127 @@ fn parse_json<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError>
         .map_err(|e| ApiError::bad_request(format!("Invalid request body: {e}"), None))
 }
 
-fn chat_messages(messages: Vec<RequestMessage>) -> Result<Vec<ChatMessage>, ApiError> {
+/// The messages of a request, and where their images and videos come
+/// from (in order). `http(s):` media URLs are refused unless
+/// `allow_media_urls`.
+fn chat_messages(
+    messages: Vec<RequestMessage>,
+    allow_media_urls: bool,
+) -> Result<(Vec<ChatMessage>, Vec<MediaSource>), ApiError> {
     if messages.is_empty() {
         return Err(ApiError::bad_request(
             "`messages` must not be empty",
             Some("messages"),
         ));
     }
-    messages
+    let mut sources = Vec::new();
+    let messages = messages
         .into_iter()
         .map(|m| {
-            let content = match m.content {
-                None => String::new(),
-                Some(Content::Text(text)) => text,
-                Some(Content::Parts(parts)) => {
-                    let mut text = String::new();
-                    for part in parts {
-                        if part.kind != "text" {
-                            return Err(ApiError::bad_request(
-                                format!("content parts of type `{}` are not supported", part.kind),
-                                Some("messages"),
-                            ));
-                        }
-                        text.push_str(part.text.as_deref().unwrap_or_default());
-                    }
-                    text
-                }
-            };
             // OpenAI's `developer` role plays the part of `system`.
             let role = if m.role == "developer" {
                 "system".to_owned()
             } else {
                 m.role
             };
-            Ok(ChatMessage::new(role, content))
+            let parts = match m.content {
+                None => return Ok(ChatMessage::new(role, "")),
+                Some(Content::Text(text)) => return Ok(ChatMessage::new(role, text)),
+                Some(Content::Parts(parts)) => parts,
+            };
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                let missing_url = || {
+                    ApiError::bad_request(
+                        format!("a `{}` part needs a url", part.kind),
+                        Some("messages"),
+                    )
+                };
+                let checked = |url: &str| {
+                    if !allow_media_urls && crate::media::is_remote_url(url) {
+                        return Err(ApiError::bad_request(
+                            crate::media::remote_refused(),
+                            Some("messages"),
+                        ));
+                    }
+                    Ok(url.to_owned())
+                };
+                match part.kind.as_str() {
+                    "text" => out.push(webslm_core::ContentPart::Text(
+                        part.text.clone().unwrap_or_default(),
+                    )),
+                    "image_url" => {
+                        let url = part.image_url.as_ref().ok_or_else(missing_url)?;
+                        sources.push(MediaSource::Image(checked(url.url())?));
+                        out.push(webslm_core::ContentPart::Image);
+                    }
+                    "video_url" => {
+                        let url = part.video_url.as_ref().ok_or_else(missing_url)?;
+                        sources.push(MediaSource::Video(checked(url.url())?));
+                        out.push(webslm_core::ContentPart::Video);
+                    }
+                    other => {
+                        return Err(ApiError::bad_request(
+                            format!(
+                                "content parts of type `{other}` are not supported (text, image_url and video_url are)"
+                            ),
+                            Some("messages"),
+                        ));
+                    }
+                }
+            }
+            // Text-only part lists are plain messages.
+            Ok(
+                if out
+                    .iter()
+                    .all(|p| matches!(p, webslm_core::ContentPart::Text(_)))
+                {
+                    let text: String = out
+                        .iter()
+                        .filter_map(|p| match p {
+                            webslm_core::ContentPart::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    ChatMessage::new(role, text)
+                } else {
+                    ChatMessage::with_parts(role, out)
+                },
+            )
         })
-        .collect()
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok((messages, sources))
+}
+
+/// Downloads and decodes the images and videos of a request (off the
+/// async runtime: downloads and decoding block).
+async fn read_media(
+    sources: Vec<MediaSource>,
+    allow_media_urls: bool,
+) -> Result<Vec<Media>, ApiError> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    tokio::task::spawn_blocking(move || {
+        sources
+            .iter()
+            .map(|source| match source {
+                MediaSource::Image(url) => {
+                    crate::media::image_from_url(url, allow_media_urls).map(Media::Image)
+                }
+                MediaSource::Video(url) => crate::media::video_from_url(
+                    url,
+                    allow_media_urls,
+                    crate::media::DEFAULT_VIDEO_FPS,
+                    crate::media::DEFAULT_MAX_FRAMES,
+                )
+                .map(Media::Video),
+            })
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(|e| ApiError::bad_request(e, Some("messages")))
+    })
+    .await
+    .map_err(ApiError::internal)?
 }
 
 impl Common {
@@ -922,6 +1067,7 @@ impl Common {
 struct AppState {
     models: Vec<ModelHandle>,
     api_key: Option<String>,
+    allow_media_urls: bool,
 }
 
 impl AppState {
@@ -1332,8 +1478,15 @@ fn sse_stream(
 async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let result = async {
         let request: ChatRequest = parse_json(&body)?;
-        let messages = chat_messages(request.messages)?;
-        respond(&state, Kind::Chat, request.common, Prompt::Chat(messages)).await
+        let (messages, sources) = chat_messages(request.messages, state.allow_media_urls)?;
+        let media = read_media(sources, state.allow_media_urls).await?;
+        respond(
+            &state,
+            Kind::Chat,
+            request.common,
+            Prompt::Chat(messages, media),
+        )
+        .await
     }
     .await;
     result.unwrap_or_else(IntoResponse::into_response)
@@ -1465,6 +1618,7 @@ pub async fn start(
     let state = Arc::new(AppState {
         models: served,
         api_key: options.api_key.clone().filter(|k| !k.is_empty()),
+        allow_media_urls: options.allow_media_urls,
     });
     let listener = tokio::net::TcpListener::bind(options.addr).await?;
     let addr = listener.local_addr()?;
@@ -1545,6 +1699,7 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
         context_length: args.ctx,
         cors: args.cors,
         device: args.device,
+        allow_media_urls: args.allow_media_urls,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1609,7 +1764,8 @@ mod tests {
             .to_string(),
         );
         let request: ChatRequest = parse_json(&body).unwrap();
-        let messages = chat_messages(request.messages).unwrap();
+        let (messages, sources) = chat_messages(request.messages, false).unwrap();
+        assert!(sources.is_empty());
         assert_eq!(messages[0], ChatMessage::system("be brief"));
         assert_eq!(messages[1], ChatMessage::user("hi!"));
         assert_eq!(messages[2], ChatMessage::assistant(""));
@@ -1661,8 +1817,37 @@ mod tests {
         );
         let image = json!([{"role": "user", "content": [{"type": "image_url"}]}]);
         let messages: Vec<RequestMessage> = serde_json::from_value(image).unwrap();
-        assert!(chat_messages(messages).is_err());
-        assert!(chat_messages(Vec::new()).is_err());
+        assert!(chat_messages(messages, true).is_err());
+        let audio = json!([{"role": "user", "content": [{"type": "input_audio"}]}]);
+        let messages: Vec<RequestMessage> = serde_json::from_value(audio).unwrap();
+        assert!(chat_messages(messages, true).is_err());
+        assert!(chat_messages(Vec::new(), true).is_err());
+        // Images and videos keep their URLs, in order.
+        let parts = json!([{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "low"}},
+            {"type": "text", "text": "and"},
+            {"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}},
+        ]}]);
+        let messages = || -> Vec<RequestMessage> { serde_json::from_value(parts.clone()).unwrap() };
+        // Remote URLs are refused by default, naming the flag.
+        let refused = chat_messages(messages(), false).unwrap_err();
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(
+            refused.message.contains("--allow-media-urls"),
+            "{}",
+            refused.message
+        );
+        let (messages, sources) = chat_messages(messages(), true).unwrap();
+        assert_eq!(messages[0].image_count(), 1);
+        assert_eq!(messages[0].video_count(), 1);
+        assert_eq!(messages[0].content, "and");
+        assert_eq!(
+            sources,
+            [
+                MediaSource::Image("data:image/png;base64,AAAA".to_owned()),
+                MediaSource::Video("https://example.com/v.mp4".to_owned())
+            ]
+        );
         assert!(parse_json::<ChatRequest>(&Bytes::from_static(b"{")).is_err());
     }
 

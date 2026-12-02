@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use napi::bindgen_prelude::{FnArgs, Function, Object, Uint32Array};
+use napi::bindgen_prelude::{FnArgs, Function, Object, Uint8Array, Uint32Array};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::{Env, Status};
 use napi_derive::napi;
@@ -36,7 +36,7 @@ use webslm_bindings::options::{
     AdapterOptionsJs, Device as DeviceJs, ForwardOptionsJs, GenerateOptionsJs, LoadOptionsJs,
     parse_kwargs, parse_messages,
 };
-use webslm_bindings::{BindingError, GenerationSink, drive};
+use webslm_bindings::{BindingError, GenerationSink, drive, parse_media};
 use webslm_core::{LocalDirSource, LoraAdapter};
 use webslm_hub::QuantizedOutcome;
 use webslm_models::{LanguageModel, Logits, Session, Step};
@@ -190,7 +190,8 @@ enum Command {
 }
 
 enum Input {
-    Chat(String),
+    /// Messages, and the description and bytes of their images and videos.
+    Chat(String, Option<(String, Vec<u8>)>),
     Text(String),
 }
 
@@ -349,7 +350,7 @@ impl NativeModel {
     /// `options_json` holds the load options of the WebAssembly engine
     /// (`format`, `contextLength`, `deterministic`, `activations`, `device`:
     /// `"auto"`, `"gpu"` (or `"webgpu"`) or `"cpu"`, `adapterScale`,
-    /// `adapterMode`); `args` what only the native engine takes. Resolves to
+    /// `adapterMode`, `vision`); `args` what only the native engine takes. Resolves to
     /// the model; `info()` describes it.
     #[napi(ts_return_type = "Promise<NativeModel>")]
     pub fn load<'env>(
@@ -425,6 +426,33 @@ impl NativeModel {
             env,
             messages_json,
             options_json,
+            on_delta,
+            on_prefill,
+            cancel,
+        )
+    }
+
+    /// Answers a conversation with images or videos in the default session
+    /// (see [`NativeSession::chat_with_media`]).
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn chat_with_media<'env>(
+        &self,
+        env: &'env Env,
+        messages_json: String,
+        options_json: String,
+        media_json: String,
+        media_data: Uint8Array,
+        on_delta: Option<DeltaCallback<'_>>,
+        on_prefill: Option<PrefillCallback<'_>>,
+        cancel: Option<&CancelToken>,
+    ) -> napi::Result<Object<'env>> {
+        self.default_session.chat_with_media(
+            env,
+            messages_json,
+            options_json,
+            media_json,
+            media_data,
             on_delta,
             on_prefill,
             cancel,
@@ -539,7 +567,37 @@ impl NativeSession {
             env,
             self.shared(),
             self.id,
-            Input::Chat(messages_json),
+            Input::Chat(messages_json, None),
+            options_json,
+            on_delta,
+            on_prefill,
+            cancel,
+        )
+    }
+
+    /// Answers a conversation whose messages hold image or video parts,
+    /// with a vision-language model: `media_json` describes the images and
+    /// videos (one per part, in order) and `media_data` holds their pixels
+    /// or image files back to back (see `webslm_bindings::media`). Same
+    /// callbacks and result as [`NativeSession::chat`].
+    #[napi(ts_return_type = "Promise<Record<string, unknown>>")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn chat_with_media<'env>(
+        &self,
+        env: &'env Env,
+        messages_json: String,
+        options_json: String,
+        media_json: String,
+        media_data: Uint8Array,
+        on_delta: Option<DeltaCallback<'_>>,
+        on_prefill: Option<PrefillCallback<'_>>,
+        cancel: Option<&CancelToken>,
+    ) -> napi::Result<Object<'env>> {
+        generate(
+            env,
+            self.shared(),
+            self.id,
+            Input::Chat(messages_json, Some((media_json, media_data.to_vec()))),
             options_json,
             on_delta,
             on_prefill,
@@ -742,6 +800,7 @@ fn load_request(
         device,
         quantized_dir,
         deterministic: options.deterministic,
+        vision: options.vision,
     };
     Ok((request, args.threads.map(|t| t as usize)))
 }
@@ -1135,9 +1194,14 @@ impl<B: Backend + 'static> Core<B> {
         }
         let session = lease.get()?;
         let generation = match input {
-            Input::Chat(messages_json) => {
+            Input::Chat(messages_json, media) => {
                 let messages = parse_messages(&messages_json)?;
-                session.chat(&messages, generate)
+                let media = match media {
+                    Some((json, data)) => parse_media(&json, &data)?,
+                    None => Vec::new(),
+                };
+                let media_options = options.media.to_media_options()?;
+                session.chat_with_media(&messages, &media, &media_options, generate)
             }
             Input::Text(prompt) => session.complete(
                 &prompt,

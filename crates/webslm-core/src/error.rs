@@ -72,6 +72,10 @@ pub enum Error {
     #[error("adapter: {0}")]
     Adapter(String),
 
+    /// An image or video the host passed is malformed.
+    #[error("invalid image or video: {0}")]
+    Media(String),
+
     /// The checkpoint uses a feature this build does not implement.
     #[error("unsupported: {0}")]
     Unsupported(String),

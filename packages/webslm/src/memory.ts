@@ -58,6 +58,11 @@ export interface EstimateOptions {
   readonly quant?: EstimateFormat;
   /** Positions of one sequence (default: min(4096, the model's maximum)). */
   readonly contextLength?: number;
+  /**
+   * Count the vision encoder and projector of a vision-language checkpoint
+   * (default `true`, as the load option `vision`).
+   */
+  readonly vision?: boolean;
 }
 
 /** Rows of the prefill batch the activation estimate assumes. */
@@ -215,9 +220,40 @@ export function matrixBytes(rows: number, cols: number, format: EstimateFormat):
   return Math.floor(values / block) * bytes;
 }
 
-/** Tensors of parts of the checkpoint the text model does not load (vision tower, projector). */
-function isSkipped(name: string): boolean {
-  return ["vision", "visual", "multi_modal_projector", "mtp."].some((part) => name.includes(part));
+/** Tensors of the vision side of a vision-language checkpoint (encoder, projector, connector). */
+function isVision(name: string): boolean {
+  return ["vision", "visual", "multi_modal_projector", "connector."].some((part) => name.includes(part));
+}
+
+/** Whether the engine loads a vision side for `config` (`webslm_models::vision::has_vision`). */
+function hasVision(config: unknown): boolean {
+  if (typeof config !== "object" || config === null) return false;
+  const c = config as Json;
+  switch (c.model_type) {
+    case "idefics3":
+    case "smolvlm":
+    case "lfm2_vl":
+      return true;
+    case "qwen3_5":
+      return c.vision_config !== undefined && c.vision_config !== null;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Bytes of a vision tensor as the engine stores it: matrices (convolution
+ * filters flattened to `[out, in]`) in `format`, position tables, norms and
+ * biases in f32.
+ */
+function visionTensorBytes(name: string, shape: readonly number[], format: EstimateFormat): number {
+  const elements = shape.reduce((n, d) => n * d, 1);
+  const [rows] = shape;
+  if (shape.length >= 2 && rows !== undefined && rows > 1 && !name.includes("norm") && !name.includes("pos")) {
+    const cols = elements / rows;
+    if (cols >= 16) return matrixBytes(rows, cols, format);
+  }
+  return elements * 4;
 }
 
 const QUANT_NAMES: readonly EstimateFormat[] = ["q8", "q4", "f32", "f16", "bf16"];
@@ -240,6 +276,7 @@ export function estimateModelMemory(
   }
   const text = textConfig(config);
   const embedding: EstimateFormat = quant === "q4" ? "q8" : quant;
+  const vision = options.vision !== false && hasVision(config);
   const tied = text.tieWordEmbeddings === true;
   const entries: Iterable<readonly [string, readonly number[]]> =
     Symbol.iterator in tensors
@@ -247,10 +284,16 @@ export function estimateModelMemory(
       : Object.entries(tensors as HeaderTensors).map(([n, t]) => [n, t.shape] as const);
 
   let weights = 0;
+  let visionWeights = 0;
   let inputEmbedding = 0;
   let widestMatrix = 0;
   for (const [name, shape] of entries) {
-    if (isSkipped(name) || (tied && name.startsWith("lm_head"))) continue;
+    if (isVision(name)) {
+      if (vision) visionWeights += visionTensorBytes(name, shape, embedding);
+      continue;
+    }
+    // The multi-token prediction head is never loaded.
+    if (name.includes("mtp.") || (tied && name.startsWith("lm_head"))) continue;
     const elements = shape.reduce((n, d) => n * d, 1);
     const [rows, cols] = shape;
     if (shape.length === 2 && rows !== undefined && cols !== undefined) {
@@ -318,17 +361,19 @@ export function estimateModelMemory(
     rows * 2 * intermediate * 4,
     rows * Math.max(widestMatrix, hidden) * 4,
   );
+  // The vision encoder is not read to decode a token.
   const decodeBytes = weights - inputEmbedding + kvCache - Math.floor((kvPerToken * context) / 2);
+  const allWeights = weights + visionWeights;
   return {
     quant,
-    weights,
+    weights: allWeights,
     kvCache,
     kvPerToken,
     activations,
     largestBuffer,
     contextLength: context,
     decodeBytes,
-    total: weights + kvCache + activations,
+    total: allWeights + kvCache + activations,
     kvLayers: kv,
   };
 }

@@ -144,6 +144,7 @@ async fn start_server(
         context_length: Some(1024),
         cors: false,
         device: Device::Cpu,
+        allow_media_urls: false,
     };
     let spec = ModelSpec {
         id: "HuggingFaceTB/SmolLM2-135M-Instruct".to_owned(),
