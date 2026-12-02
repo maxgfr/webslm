@@ -6,7 +6,7 @@
 // The first run downloads the model into ~/.cache/webslm (or
 // WEBSLM_CACHE_DIR); later runs load it from there, offline.
 
-import { ask, stream } from "npm:webslm@^0.7.0";
+import { ask, stream } from "npm:webslm@^0.8.0";
 
 const model = Deno.env.get("WEBSLM_MODEL") ?? "HuggingFaceTB/SmolLM2-135M-Instruct";
 const prompt = Deno.args[0] ?? "What is the capital of France?";
