@@ -2751,6 +2751,7 @@ name = "webslm-bindings"
 version = "0.8.0"
 dependencies = [
  "js-sys",
+ "png",
  "serde",
  "serde_json",
  "wasm-bindgen",

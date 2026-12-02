@@ -45,7 +45,7 @@ pub use adapter::{AdapterMode, AdapterOptions, AdapterReport};
 pub use controls::{ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget};
 pub use diffusion::{
     DiffusionInfo, DiffusionLoadOptions, DiffusionModel, GeneratedImage, ImageOptions,
-    ImageProgress,
+    ImageProgress, encode_png,
 };
 pub use encoder::{
     EmbedOptions, Embeddings, EncoderArchitecture, EncoderModel, Pooling, SentenceConfig,

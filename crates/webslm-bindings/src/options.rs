@@ -76,14 +76,7 @@ impl LoadOptionsJs {
 
     /// The requested device.
     pub fn device(&self) -> Result<Device, BindingError> {
-        match self.device.as_deref() {
-            None | Some("cpu") => Ok(Device::Cpu),
-            Some("webgpu" | "gpu") => Ok(Device::WebGpu),
-            Some("auto") => Ok(Device::Auto),
-            Some(other) => Err(BindingError::invalid_argument(format!(
-                "device `{other}` (expected cpu, gpu, webgpu or auto)"
-            ))),
-        }
+        parse_device(self.device.as_deref())
     }
 
     /// The adapter scale (1 when unset); must be finite.
@@ -469,7 +462,19 @@ pub fn parse_kwargs(json: &str) -> Result<Map<String, Value>, BindingError> {
         .map_err(|e| BindingError::invalid_argument(format!("invalid template kwargs: {e}")))
 }
 
-fn parse_json<T: for<'de> Deserialize<'de> + Default>(
+/// A `device` option: `"cpu"` (and unset), `"webgpu"` or `"gpu"`, `"auto"`.
+pub(crate) fn parse_device(device: Option<&str>) -> Result<Device, BindingError> {
+    match device {
+        None | Some("cpu") => Ok(Device::Cpu),
+        Some("webgpu" | "gpu") => Ok(Device::WebGpu),
+        Some("auto") => Ok(Device::Auto),
+        Some(other) => Err(BindingError::invalid_argument(format!(
+            "device `{other}` (expected cpu, gpu, webgpu or auto)"
+        ))),
+    }
+}
+
+pub(crate) fn parse_json<T: for<'de> Deserialize<'de> + Default>(
     json: &str,
     what: &str,
 ) -> Result<T, BindingError> {

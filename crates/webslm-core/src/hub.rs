@@ -767,7 +767,9 @@ pub enum WeightFiles {
 ///
 /// A PEFT LoRA adapter repository (`adapter_config.json` and
 /// `adapter_model.safetensors`, no `config.json`) needs only those two
-/// files.
+/// files. A `diffusers` text-to-image pipeline (`model_index.json`) or a
+/// standalone autoencoder needs the files
+/// [`crate::diffusion::needed_files`] picks.
 pub fn needed_files(available: &[String]) -> Result<(Vec<String>, WeightFiles)> {
     needed_files_for(available, None)
 }
@@ -796,6 +798,12 @@ pub fn needed_files_for(
         None if !has_safetensors && !is_adapter_listing(available) => pick_gguf(available),
         None => None,
     };
+    if gguf.is_none()
+        && let Some(pipeline) = crate::diffusion::needed_files(available)
+    {
+        let (metadata, weights) = pipeline?;
+        return Ok((metadata, WeightFiles::Files(weights)));
+    }
     if let Some(file) = gguf {
         let metadata = METADATA_FILES
             .iter()
@@ -1274,6 +1282,35 @@ mod tests {
         );
         assert!(needed_files(&names(&["config.json", "tokenizer.json"])).is_err());
         assert!(needed_files(&names(&["config.json", "model.safetensors"])).is_err());
+    }
+
+    #[test]
+    fn selects_a_diffusion_pipeline() {
+        let available = names(&[
+            "model_index.json",
+            "scheduler/scheduler_config.json",
+            "text_encoder/config.json",
+            "text_encoder/model.safetensors",
+            "tokenizer/vocab.json",
+            "tokenizer/merges.txt",
+            "unet/config.json",
+            "unet/diffusion_pytorch_model.safetensors",
+            "unet/diffusion_pytorch_model.fp16.safetensors",
+            "vae/config.json",
+            "vae/diffusion_pytorch_model.safetensors",
+            "README.md",
+        ]);
+        let (metadata, weights) = needed_files(&available).unwrap();
+        assert!(metadata.contains(&"model_index.json".to_owned()));
+        assert!(!metadata.contains(&"README.md".to_owned()));
+        assert_eq!(
+            weights,
+            WeightFiles::Files(names(&[
+                "text_encoder/model.safetensors",
+                "unet/diffusion_pytorch_model.fp16.safetensors",
+                "vae/diffusion_pytorch_model.safetensors",
+            ]))
+        );
     }
 
     #[test]

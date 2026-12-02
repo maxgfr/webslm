@@ -11,12 +11,14 @@
 //! - [`fit`]: the memory of the machine (measured with maxgfr/sift's
 //!   `sift-core`) and of the GPU against the estimate of a model, and the
 //!   `auto` choices made from them;
+//! - [`image`]: loading a text-to-image pipeline on the device asked for;
 //! - [`threads`]: the CPU thread count, capped by the cgroup CPU quota in
 //!   a container.
 //!
 //! Not built for wasm32.
 
 pub mod fit;
+pub mod image;
 pub mod load;
 pub mod source;
 pub mod threads;

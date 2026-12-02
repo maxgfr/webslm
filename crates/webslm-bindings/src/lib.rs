@@ -12,13 +12,15 @@
 //! - [`error`]: [`BindingError`] and the stable codes of the engine's errors;
 //! - [`info`]: what `info()` reports about a loaded model;
 //! - [`generation`]: the generation loop and its summary;
-//! - [`media`]: the images and videos of a `chat` call.
+//! - [`media`]: the images and videos of a `chat` call;
+//! - [`image`]: text-to-image options, descriptions and PNG encoding.
 //!
 //! With the `wasm-bindgen` feature, a [`BindingError`] converts into a
 //! JavaScript `Error` (for `webslm-wasm`).
 
 pub mod error;
 pub mod generation;
+pub mod image;
 pub mod info;
 pub mod media;
 pub mod options;

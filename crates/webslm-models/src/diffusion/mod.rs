@@ -90,6 +90,40 @@ impl Default for ImageOptions {
     }
 }
 
+/// Largest width or height of an image, in pixels.
+pub const MAX_IMAGE_SIDE: usize = 2048;
+
+/// Largest number of denoising steps.
+pub const MAX_IMAGE_STEPS: usize = 1000;
+
+impl ImageOptions {
+    /// Checks the size (1 to [`MAX_IMAGE_SIDE`] pixels; the model also
+    /// wants multiples of its [`DiffusionModel::size_multiple`]), the steps
+    /// (1 to [`MAX_IMAGE_STEPS`]) and the guidance (finite, at least 0).
+    pub fn validate(&self) -> Result<()> {
+        for (name, side) in [("width", self.width), ("height", self.height)] {
+            if side == 0 || side > MAX_IMAGE_SIDE {
+                return Err(ModelError::State(format!(
+                    "{name} must be between 1 and {MAX_IMAGE_SIDE} pixels, got {side}"
+                )));
+            }
+        }
+        if self.steps == 0 || self.steps > MAX_IMAGE_STEPS {
+            return Err(ModelError::State(format!(
+                "steps must be between 1 and {MAX_IMAGE_STEPS}, got {}",
+                self.steps
+            )));
+        }
+        if !self.guidance.is_finite() || self.guidance < 0.0 {
+            return Err(ModelError::State(format!(
+                "guidance must be a finite number of at least 0, got {}",
+                self.guidance
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Where generation is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageProgress {
@@ -110,6 +144,37 @@ pub struct GeneratedImage {
     pub rgba: Vec<u8>,
     /// The seed used.
     pub seed: u64,
+}
+
+impl GeneratedImage {
+    /// The image as a PNG file.
+    pub fn to_png(&self) -> Result<Vec<u8>> {
+        encode_png(self.width, self.height, &self.rgba)
+    }
+}
+
+/// Encodes 8-bit RGBA pixels (row-major, `width * height * 4` bytes) as a
+/// PNG file.
+pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>> {
+    let side = |v: usize| u32::try_from(v).ok().filter(|&v| v > 0);
+    let (Some(w), Some(h)) = (side(width), side(height)) else {
+        return Err(ModelError::State(format!("a {width}x{height} image")));
+    };
+    if rgba.len() != width * height * 4 {
+        return Err(ModelError::State(format!(
+            "{} bytes are not {width}x{height} RGBA pixels",
+            rgba.len()
+        )));
+    }
+    let failed = |e: png::EncodingError| ModelError::State(format!("PNG encoding: {e}"));
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(failed)?;
+    writer.write_image_data(rgba).map_err(failed)?;
+    writer.finish().map_err(failed)?;
+    Ok(out)
 }
 
 /// Static facts about a loaded pipeline.
@@ -373,6 +438,7 @@ impl<B: Backend> DiffusionModel<B> {
         progress: &mut dyn FnMut(ImageProgress) -> bool,
     ) -> Result<Vec<f32>> {
         let b = &self.backend;
+        options.validate()?;
         let m = self.size_multiple();
         if options.width == 0
             || options.height == 0
