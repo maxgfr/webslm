@@ -3,7 +3,12 @@
 //!
 //! - **Weights**: every tensor the loader keeps, in the format it will be
 //!   stored in (matrices in the load format, the embedding and output
-//!   projection in the embedding format, norms and filters in f32).
+//!   projection in the embedding format, norms and filters in f32). The
+//!   vision encoder and projector of a vision-language checkpoint count
+//!   too when [`LoadOptions::vision`] loads them (matrices in the embedding
+//!   format, position tables, norms and biases in f32); they are not read
+//!   to decode a token, so [`MemoryEstimate::decode_bytes`] leaves them
+//!   out.
 //! - **KV cache** of one sequence at the context length: full-attention
 //!   layers keep keys and values for every position (f32); sliding-window
 //!   layers a ring of `2 × window - 1` positions; convolution histories and
@@ -215,12 +220,32 @@ pub(crate) fn embedding_format(options: &LoadOptions) -> WeightFormat {
         })
 }
 
-/// Whether a tensor belongs to a part of the checkpoint the text model does
-/// not load (vision tower, projector).
-fn is_skipped(name: &str) -> bool {
-    ["vision", "visual", "multi_modal_projector", "mtp."]
+/// Whether a tensor belongs to the vision side of a vision-language
+/// checkpoint (encoder, projector or connector).
+fn is_vision(name: &str) -> bool {
+    ["vision", "visual", "multi_modal_projector", "connector."]
         .iter()
         .any(|part| name.contains(part))
+}
+
+/// Bytes of a vision tensor as the vision loader stores it: matrices
+/// (convolution filters flattened to `[out, in]`) in `format`, position
+/// tables, norms and biases in f32.
+fn vision_tensor_bytes(name: &str, shape: &[usize], format: WeightFormat) -> u64 {
+    let elements = shape.iter().product::<usize>() as u64;
+    match shape {
+        [rows, rest @ ..]
+            if !rest.is_empty() && *rows > 1 && !name.contains("norm") && !name.contains("pos") =>
+        {
+            let cols = rest.iter().product::<usize>() as u64;
+            if cols >= 16 {
+                matrix_bytes(*rows as u64, cols, format)
+            } else {
+                elements * 4
+            }
+        }
+        _ => elements * 4,
+    }
 }
 
 /// Like [`estimate_memory`], reading `config.json` and the safetensors
@@ -261,13 +286,22 @@ pub fn estimate_from_shapes<'a>(
 ) -> Result<MemoryEstimate> {
     let text = crate::family::text_config(config)?;
     let embedding = embedding_format(options);
+    let vision = options.vision && crate::vision::has_vision(config);
     // Tied checkpoints may still ship `lm_head.weight`; the loader skips it.
     let tied = text.tie_word_embeddings == Some(true);
     let mut weights = 0u64;
+    let mut vision_weights = 0u64;
     let mut input_embedding = 0u64;
     let mut widest_matrix = 0u64;
     for (name, shape) in tensors {
-        if is_skipped(name) || (tied && name.starts_with("lm_head")) {
+        if is_vision(name) {
+            if vision {
+                vision_weights += vision_tensor_bytes(name, shape, embedding);
+            }
+            continue;
+        }
+        // The multi-token prediction head is never loaded.
+        if name.contains("mtp.") || (tied && name.starts_with("lm_head")) {
             continue;
         }
         let elements = shape.iter().product::<usize>() as u64;
@@ -304,7 +338,7 @@ pub fn estimate_from_shapes<'a>(
     let kv_cache = kv.total();
     let decode_bytes = weights - input_embedding + kv_cache - kv.per_token * context / 2;
     Ok(MemoryEstimate {
-        weights,
+        weights: weights + vision_weights,
         kv_cache,
         kv_per_token: kv.per_token,
         activations,
@@ -457,6 +491,7 @@ mod tests {
                 let options = LoadOptions {
                     weight_format: case["quant"].as_str().unwrap().parse().unwrap(),
                     context_length: case["contextLength"].as_u64().map(|n| n as usize),
+                    vision: case["vision"].as_bool().unwrap_or(true),
                     ..LoadOptions::default()
                 };
                 let e = estimate_from_shapes(

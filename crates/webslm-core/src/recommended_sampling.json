@@ -18,6 +18,9 @@
     "qwen3_5": {
       "answer": { "temperature": 0.7, "topK": 20, "topP": 0.8, "minP": 0, "presencePenalty": 1.5 },
       "thinking": { "temperature": 0.6, "topK": 20, "topP": 0.95, "minP": 0, "presencePenalty": 1.5 }
+    },
+    "lfm2_vl": {
+      "answer": { "temperature": 0.1, "minP": 0.15, "repetitionPenalty": 1.05 }
     }
   },
   "repos": {
@@ -26,13 +29,15 @@
     "LiquidAI/LFM2.5-350M": "lfm2",
     "Qwen/Qwen3-0.6B": "qwen3",
     "Qwen/Qwen3.5-0.8B": "qwen3_5",
-    "LiquidAI/LFM3-1.7B": "lfm3"
+    "LiquidAI/LFM3-1.7B": "lfm3",
+    "LiquidAI/LFM2.5-VL-450M": "lfm2_vl"
   },
   "modelTypes": {
     "lfm2": "lfm2",
     "lfm3": "lfm3",
     "qwen3": "qwen3",
     "qwen3_5": "qwen3_5",
-    "qwen3_5_text": "qwen3_5"
+    "qwen3_5_text": "qwen3_5",
+    "lfm2_vl": "lfm2_vl"
   }
 }

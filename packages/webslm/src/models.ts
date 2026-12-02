@@ -1,17 +1,19 @@
 /** Public model API: {@link loadModel}, {@link Model} and {@link Session}. */
 
 import { AsyncQueue } from "./async-queue.js";
-import { EngineClient } from "./client.js";
+import { EngineClient, type RequestBody } from "./client.js";
 import { recommendedSampling, type CheckpointTraits, type SamplingDefaults } from "./curated.js";
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
 import { autoQuant, getBrowserResources, readCheckpointShapes, type CheckpointReader } from "./fit.js";
 import { checkModel, isGgufFile } from "./hub.js";
+import { messageParts, prepareMessages, wireMessage } from "./media.js";
 import type {
   LoadResult,
   Response,
   WireGenerateOptions,
   WireGenerationResult,
   WireLoraResult,
+  WireMessage,
   WireScoreResult,
   WireSource,
 } from "./protocol.js";
@@ -21,7 +23,7 @@ import type {
   AdapterSource,
   Backend,
   ApplyAdapterOptions,
-  ChatMessage,
+  ChatInputMessage,
   ChatStream,
   CompletionOptions,
   Device,
@@ -336,6 +338,7 @@ export async function loadModel(
           ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
           ...(options.weightCache === false ? { weightCache: false } : {}),
           ...(options.deterministic === true ? { deterministic: true } : {}),
+          ...(options.vision === false ? { vision: false } : {}),
           ...(options.activations === undefined ? {} : { activations: options.activations }),
           ...(options.wasmFlavour === undefined ? {} : { wasmFlavour: options.wasmFlavour }),
           ...(options.threads === undefined ? {} : { threads: options.threads }),
@@ -390,7 +393,7 @@ export async function resolveAutoQuant(
     } else {
       shapes = await readCheckpointShapes(checkpointReader(source));
     }
-    return autoQuant(shapes, resources, options.contextLength);
+    return autoQuant(shapes, resources, options.contextLength, options.vision);
   } catch (error) {
     if (isAborted(options.signal)) throw abortError(options.signal);
     const message = error instanceof Error ? error.message : String(error);
@@ -441,6 +444,15 @@ function wireOptions(options: GenerateOptions & { addSpecialTokens?: boolean }):
   if (options.thinkingBudget !== undefined) out.thinkingBudget = options.thinkingBudget;
   if (options.loopDetection !== undefined) out.loopDetection = options.loopDetection;
   if (options.contextShift !== undefined) out.contextShift = options.contextShift;
+  if (options.media !== undefined) {
+    const { maxFrames, fps, longestEdge, processor } = options.media;
+    out.media = {
+      ...(maxFrames === undefined ? {} : { maxFrames }),
+      ...(fps === undefined ? {} : { fps }),
+      ...(longestEdge === undefined ? {} : { longestEdge }),
+      ...(processor === undefined ? {} : { processor }),
+    };
+  }
   return out;
 }
 
@@ -468,6 +480,17 @@ export function withRecommendedSampling<T extends GenerateOptions>(
 }
 
 /** What picks a loaded model's recommended sampling. */
+/** Refuses images and videos a model does not take, before they are read. */
+function checkMediaSupport(messages: readonly ChatInputMessage[], vision: ModelInfo["vision"]): void {
+  const parts = messages.flatMap(messageParts);
+  if (vision?.images !== true && parts.some((p) => p.type === "image")) {
+    throw new WebslmError("INVALID_ARGUMENT", "this model does not take images (see `info().vision`)");
+  }
+  if (vision?.videos !== true && parts.some((p) => p.type === "video")) {
+    throw new WebslmError("INVALID_ARGUMENT", "this model does not take videos (see `info().vision`)");
+  }
+}
+
 function checkpointTraits(info: ModelInfo): CheckpointTraits {
   return { repo: info.repo, modelType: info.modelType, doSample: info.generationConfig.doSample };
 }
@@ -485,16 +508,25 @@ function generatedToken(delta: Extract<Response, { type: "delta" }>): GeneratedT
   };
 }
 
-function checkMessages(messages: readonly ChatMessage[]): ChatMessage[] {
+function checkMessages(messages: readonly ChatInputMessage[]): ChatInputMessage[] {
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new WebslmError("INVALID_ARGUMENT", "messages must be a non-empty array");
   }
-  return messages.map((m) => {
-    if (typeof m?.role !== "string" || typeof m.content !== "string") {
-      throw new WebslmError("INVALID_ARGUMENT", "each message needs a string `role` and `content`");
+  return messages.map((m): ChatInputMessage => {
+    if (typeof m?.role !== "string" || (typeof m.content !== "string" && !Array.isArray(m.content))) {
+      throw new WebslmError("INVALID_ARGUMENT", "each message needs a string `role` and a string or array `content`");
     }
-    return { role: m.role, content: m.content };
+    // Checks the parts (the images and videos are read when sent).
+    wireMessage(m, []);
+    if (typeof m.content !== "string") return { role: m.role, content: m.content };
+    const media = "media" in m ? m.media : undefined;
+    return media === undefined ? { role: m.role, content: m.content } : { role: m.role, content: m.content, media };
   });
+}
+
+/** The messages as the engine reads them, images and videos left out. */
+function wireMessages(messages: readonly ChatInputMessage[]): WireMessage[] {
+  return messages.map((m) => wireMessage(m, []));
 }
 
 /** Shared implementation of a streamed generation. */
@@ -573,6 +605,8 @@ abstract class Conversation {
   protected abstract readonly hasChatTemplate: boolean;
   /** What picks the model's recommended sampling. */
   protected abstract readonly checkpoint: CheckpointTraits;
+  /** The images and videos the model takes (`undefined`: text only). */
+  protected abstract readonly vision: ModelInfo["vision"];
   protected abstract onLength(length: number): void;
 
   constructor(client: EngineClient, modelId: number) {
@@ -585,8 +619,9 @@ abstract class Conversation {
    * the session's cache are not recomputed. Stopping (`stop()`, `break`, or
    * the signal) ends the stream normally with `finishReason: "aborted"`.
    */
-  chat(messages: readonly ChatMessage[], options: GenerateOptions = {}): ChatStream {
+  chat(messages: readonly ChatInputMessage[], options: GenerateOptions = {}): ChatStream {
     const checked = checkMessages(messages);
+    checkMediaSupport(checked, this.vision);
     return this.#stream({ type: "chat", messages: checked }, options);
   }
 
@@ -597,7 +632,7 @@ abstract class Conversation {
    * signal fires.
    */
   async generate(
-    prompt: string | readonly ChatMessage[],
+    prompt: string | readonly ChatInputMessage[],
     options: CompletionOptions = {},
   ): Promise<string> {
     let stream: ChatStream;
@@ -620,7 +655,7 @@ abstract class Conversation {
   }
 
   #stream(
-    body: { type: "chat"; messages: ChatMessage[] } | { type: "generate"; prompt: string },
+    body: { type: "chat"; messages: ChatInputMessage[] } | { type: "generate"; prompt: string },
     generateOptions: GenerateOptions & { addSpecialTokens?: boolean },
   ): ChatStream {
     const options = wireOptions(withRecommendedSampling(generateOptions, this.checkpoint));
@@ -631,14 +666,23 @@ abstract class Conversation {
     const controller = new AbortController();
     return new GenerationStream(
       async (onDelta) => {
-        const result = await this.client.request<WireGenerationResult>(
-          { ...body, model: this.modelId, ...session, options },
-          {
-            onDelta,
-            signal: controller.signal,
-            ...(onPrefill === undefined ? {} : { onPrefill: (done, total) => onPrefill({ done, total }) }),
-          },
-        );
+        // Images and videos are read here, where the caller's objects live,
+        // and their pixels transferred to the engine.
+        let request: RequestBody;
+        let transfer: Transferable[] = [];
+        if (body.type === "chat") {
+          const { messages, media } = await prepareMessages(body.messages, generateOptions.media);
+          request = { type: "chat", messages, ...(media === undefined ? {} : { media }), model: this.modelId, ...session, options };
+          if (media !== undefined) transfer = [media.data.buffer as ArrayBuffer];
+        } else {
+          request = { ...body, model: this.modelId, ...session, options };
+        }
+        const result = await this.client.request<WireGenerationResult>(request, {
+          onDelta,
+          signal: controller.signal,
+          transfer,
+          ...(onPrefill === undefined ? {} : { onPrefill: (done, total) => onPrefill({ done, total }) }),
+        });
         this.onLength(result.length);
         return result;
       },
@@ -677,13 +721,13 @@ abstract class Conversation {
    * `{ enable_thinking: false }`).
    */
   renderChat(
-    messages: readonly ChatMessage[],
+    messages: readonly ChatInputMessage[],
     templateKwargs: Readonly<Record<string, unknown>> = {},
   ): Promise<string> {
     return this.client.request<string>({
       type: "renderChat",
       model: this.modelId,
-      messages: checkMessages(messages),
+      messages: wireMessages(checkMessages(messages)),
       templateKwargs,
     });
   }
@@ -723,6 +767,10 @@ export class Model extends Conversation {
 
   protected get checkpoint(): CheckpointTraits {
     return checkpointTraits(this.#info);
+  }
+
+  protected get vision(): ModelInfo["vision"] {
+    return this.#info.vision;
   }
 
   protected onLength(): void {}
@@ -856,6 +904,10 @@ export class Session extends Conversation {
 
   protected get checkpoint(): CheckpointTraits {
     return checkpointTraits(this.#info);
+  }
+
+  protected get vision(): ModelInfo["vision"] {
+    return this.#info.vision;
   }
 
   protected onLength(length: number): void {
@@ -1021,7 +1073,8 @@ export const MODEL_FAMILIES: readonly ModelFamily[] = [
   {
     name: "Qwen3.5",
     modelType: "qwen3_5",
-    modality: "text",
+    // Images and videos too: its checkpoints hold the vision tower.
+    modality: "vision-language",
     exampleRepo: "Qwen/Qwen3.5-0.8B",
     status: "supported",
   },
@@ -1033,10 +1086,17 @@ export const MODEL_FAMILIES: readonly ModelFamily[] = [
     status: "supported",
   },
   {
-    name: "SmolVLM",
+    name: "SmolVLM / SmolVLM2",
     modelType: "idefics3",
     modality: "vision-language",
-    exampleRepo: "HuggingFaceTB/SmolVLM-256M-Instruct",
-    status: "planned",
+    exampleRepo: "HuggingFaceTB/SmolVLM2-256M-Video-Instruct",
+    status: "supported",
+  },
+  {
+    name: "LFM2-VL / LFM2.5-VL",
+    modelType: "lfm2_vl",
+    modality: "vision-language",
+    exampleRepo: "LiquidAI/LFM2.5-VL-450M",
+    status: "supported",
   },
 ];

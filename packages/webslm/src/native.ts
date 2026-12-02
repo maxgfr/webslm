@@ -47,6 +47,16 @@ export interface NativeSession {
     onPrefill: NativePrefillCallback | null,
     cancel: NativeCancelToken | null,
   ): Promise<unknown>;
+  /** `chat` with the images and videos of the messages' parts (see `media.ts`). */
+  chatWithMedia(
+    messagesJson: string,
+    optionsJson: string,
+    mediaJson: string,
+    mediaData: Uint8Array,
+    onDelta: NativeDeltaCallback | null,
+    onPrefill: NativePrefillCallback | null,
+    cancel: NativeCancelToken | null,
+  ): Promise<unknown>;
   generate(
     prompt: string,
     optionsJson: string,
@@ -80,6 +90,7 @@ export interface NativeModel {
   removeAdapter(): Promise<unknown>;
   createSession(): Promise<NativeSession>;
   chat: NativeSession["chat"];
+  chatWithMedia: NativeSession["chatWithMedia"];
   generate: NativeSession["generate"];
   reset(): Promise<void>;
   tokenize(text: string, addSpecialTokens: boolean): Promise<Uint32Array>;

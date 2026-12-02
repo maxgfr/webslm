@@ -333,6 +333,35 @@ impl<B: Backend> Linear<B> {
         })
     }
 
+    /// Like [`Linear::load`] for a weight of more than two dimensions read
+    /// as `[shape[0], product(rest)]`: a convolution whose kernel covers
+    /// its whole input patch (vision patch embeddings) is this matmul over
+    /// patches flattened in the kernel's order.
+    pub async fn load_flattened<S: WeightSource>(
+        loader: &Loader<'_, S, B>,
+        prefix: &str,
+    ) -> Result<Self> {
+        let name = format!("{prefix}.weight");
+        let shape = loader.shape(&name)?;
+        let Some((&out_features, rest)) = shape.split_first() else {
+            return Err(ModelError::Weights(format!("`{name}` is a scalar")));
+        };
+        let in_features = rest.iter().product();
+        Ok(Self {
+            weight: RefCell::new(loader.weight(&name).await?),
+            lora: RefCell::new(None),
+            bias: loader.optional_vector(&format!("{prefix}.bias")).await?,
+            out_features,
+            in_features,
+            parts: vec![LinearPart {
+                name: prefix.to_owned(),
+                out_features,
+                rows: None,
+            }],
+            format: loader.stored_format(),
+        })
+    }
+
     /// Output size.
     pub fn out_features(&self) -> usize {
         self.out_features
@@ -522,6 +551,35 @@ impl<B: Backend> Linear<B> {
                 b.add(residual, &y).map_err(backend)
             }
         }
+    }
+}
+
+/// LayerNorm over the whole row, with an optional bias (vision encoders
+/// and projectors).
+pub struct LayerNorm<B: Backend> {
+    weight: B::Tensor,
+    bias: Option<B::Tensor>,
+    eps: f32,
+}
+
+impl<B: Backend> LayerNorm<B> {
+    /// Loads `{prefix}.weight` and, when present, `{prefix}.bias`.
+    pub async fn load<S: WeightSource>(
+        loader: &Loader<'_, S, B>,
+        prefix: &str,
+        eps: f64,
+    ) -> Result<Self> {
+        Ok(Self {
+            weight: loader.vector(&format!("{prefix}.weight")).await?,
+            bias: loader.optional_vector(&format!("{prefix}.bias")).await?,
+            eps: eps as f32,
+        })
+    }
+
+    /// `(x - mean) / sqrt(var + eps) · w + b`, per row.
+    pub fn forward(&self, b: &B, x: &B::Tensor) -> Result<B::Tensor> {
+        b.layer_norm(x, &self.weight, self.bias.as_ref(), self.eps)
+            .map_err(backend)
     }
 }
 
@@ -826,8 +884,12 @@ impl<B: Backend> Attention<B> {
     }
 
     /// `x + attention(norm(x))` (or `x + post_norm(attention(norm(x)))`)
-    /// for the rows of `x` at `positions` (`start_pos..`), appending their
-    /// keys and values to `cache`.
+    /// for the rows of `x`, the first at `start_pos` of the cache, appending
+    /// their keys and values to `cache`. `positions` holds the RoPE
+    /// position of each row, or three per row (axis-major, see
+    /// [`Rope`]) for multimodal RoPE; text-only rows of an M-RoPE model may
+    /// give one (the same on every axis), and a plain RoPE reads the first
+    /// axis of three.
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
@@ -842,7 +904,13 @@ impl<B: Backend> Attention<B> {
         let proj = self.proj.forward_normed(b, x, norm)?;
         let parts = b.split_cols(&proj, &self.widths).map_err(backend)?;
         let (q, k, v) = (&parts[0], &parts[1], &parts[2]);
-        let m = positions.len();
+        let m = b.shape(x)[0];
+        // A plain RoPE given three axes reads the first.
+        let positions = if self.rope.axes() == 1 && positions.len() == 3 * m {
+            &positions[..m]
+        } else {
+            positions
+        };
         let y = match self.sliding_window {
             // A ring holds `2 * window - 1` positions: attend at most
             // `window` new ones at a time.
@@ -851,11 +919,16 @@ impl<B: Backend> Attention<B> {
                 for start in (0..m).step_by(window) {
                     let len = window.min(m - start);
                     let rows = |t: &B::Tensor| b.slice_rows(t, start, len).map_err(backend);
+                    // One or three axes of `m` positions each.
+                    let piece: Vec<u32> = positions
+                        .chunks(m)
+                        .flat_map(|axis| axis[start..start + len].iter().copied())
+                        .collect();
                     outputs.push(self.attend(
                         b,
                         (&rows(q)?, &rows(k)?, &rows(v)?),
                         cache,
-                        &positions[start..start + len],
+                        &piece,
                         start_pos + start,
                     )?);
                 }
@@ -879,7 +952,8 @@ impl<B: Backend> Attention<B> {
         positions: &[u32],
         start_pos: usize,
     ) -> Result<B::Tensor> {
-        let positions: Cow<'_, [u32]> = if self.rope.axes() > 1 {
+        let rows = b.shape(q)[0];
+        let positions: Cow<'_, [u32]> = if self.rope.axes() > 1 && positions.len() == rows {
             Cow::Owned(self.rope.expand_positions(positions))
         } else {
             Cow::Borrowed(positions)
@@ -1350,8 +1424,9 @@ impl<B: Backend> DecoderLayer<B> {
         })
     }
 
-    /// Runs the rows of `x` (positions `positions`, the first at
-    /// `start_pos`) through the layer, updating its state.
+    /// Runs the rows of `x` (RoPE positions `positions`, one or three per
+    /// row as [`Attention::forward`] takes them; the first row at
+    /// `start_pos` of the sequence) through the layer, updating its state.
     pub fn forward(
         &self,
         b: &B,

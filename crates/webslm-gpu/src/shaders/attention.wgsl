@@ -8,7 +8,9 @@
 // single split, which writes the normalized output directly (no second
 // pass).
 // Ring-buffer caches (sliding-window layers) map position j to row
-// j % slots.
+// j % slots. With `all_keys > 0` the attention is bidirectional (vision
+// encoders): every query sees keys `0..all_keys`, read from a
+// `[all_keys, width]` tensor instead of a cache.
 // After ggml's WebGPU `flash_attn_vec_split.wgsl` / `_reduce.wgsl`, MIT.
 
 struct Params {
@@ -22,7 +24,7 @@ struct Params {
     scale: f32,
     direct: u32,      // 1: a single split, write the normalized output
     slots: u32,       // ring buffer size, 0: position j in row j
-    _pad1: u32,
+    all_keys: u32,    // > 0: bidirectional over this many keys
     _pad2: u32,
 }
 
@@ -90,7 +92,11 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
         lo = pos + 1u - P.window;
     }
     let s0 = max(split * P.keys_per_split, lo);
-    let s1 = min((split + 1u) * P.keys_per_split, pos + 1u);
+    var end = pos + 1u;
+    if (P.all_keys > 0u) {
+        end = P.all_keys;
+    }
+    let s1 = min((split + 1u) * P.keys_per_split, end);
 
     let qbase = (i * P.heads + head) * d;
     for (var t = tid; t < d; t += WG) {

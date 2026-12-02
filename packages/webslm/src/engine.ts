@@ -429,7 +429,16 @@ export class Engine {
     };
     const options = JSON.stringify(request.options);
     const summary = (await (request.type === "chat"
-      ? target.chat(JSON.stringify(request.messages), options, onDelta, onPrefill)
+      ? request.media === undefined
+        ? target.chat(JSON.stringify(request.messages), options, onDelta, onPrefill)
+        : target.chatWithMedia(
+            JSON.stringify(request.messages),
+            options,
+            request.media.meta,
+            request.media.data,
+            onDelta,
+            onPrefill,
+          )
       : target.generate(request.prompt, options, onDelta, onPrefill))) as Omit<
       WireGenerationResult,
       "timeToFirstTokenMs" | "tokensPerSecond"
@@ -485,7 +494,17 @@ export class Engine {
     const options = JSON.stringify(request.options);
     try {
       const summary = (await (request.type === "chat"
-        ? target.chat(JSON.stringify(request.messages), options, onDelta, onPrefill, cancel)
+        ? request.media === undefined
+          ? target.chat(JSON.stringify(request.messages), options, onDelta, onPrefill, cancel)
+          : target.chatWithMedia(
+              JSON.stringify(request.messages),
+              options,
+              request.media.meta,
+              request.media.data,
+              onDelta,
+              onPrefill,
+              cancel,
+            )
         : target.generate(request.prompt, options, onDelta, onPrefill, cancel))) as Omit<
         WireGenerationResult,
         "timeToFirstTokenMs" | "tokensPerSecond"
@@ -740,6 +759,7 @@ export class Engine {
           device: options.device ?? "auto",
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
           ...(options.deterministic === true ? { deterministic: true } : {}),
+          ...(options.vision === false ? { vision: false } : {}),
           ...(options.activations === undefined ? {} : { activations: options.activations }),
           ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
           ...(options.adapterMode === undefined ? {} : { adapterMode: options.adapterMode }),
@@ -905,6 +925,7 @@ export class Engine {
           device: options.device ?? "auto",
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
           ...(options.deterministic === true ? { deterministic: true } : {}),
+          ...(options.vision === false ? { vision: false } : {}),
           ...(options.activations === undefined ? {} : { activations: options.activations }),
           ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
           ...(options.adapterMode === undefined ? {} : { adapterMode: options.adapterMode }),

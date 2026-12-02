@@ -88,6 +88,13 @@ struct TurnReport {
 /// Runs the conversation of `model` in one session; `None` when the
 /// checkpoint is missing.
 fn run(model: &str, format: WeightFormat) -> Option<Vec<TurnReport>> {
+    // A wasm32 module addresses 4 GB: Qwen3.5-0.8B in f32 (3 GB of text
+    // weights) does not fit with its loading buffers, as in `golden.rs`;
+    // the native build of this test covers it.
+    if cfg!(target_arch = "wasm32") && model == "qwen35" {
+        eprintln!("SKIPPED {model}: too large for a wasm32 address space");
+        return None;
+    }
     let conv = conversation(model);
     let dir = root().join("fixtures/cache").join(&conv.dir);
     if !dir.join("config.json").exists() {

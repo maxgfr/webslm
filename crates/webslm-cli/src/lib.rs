@@ -31,6 +31,7 @@ pub mod commands;
 pub mod export;
 pub mod fit;
 pub mod generate;
+pub mod media;
 pub mod model;
 pub mod serve;
 

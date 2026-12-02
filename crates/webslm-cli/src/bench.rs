@@ -102,6 +102,7 @@ pub fn run(args: BenchArgs) -> CliResult {
         device: args.device,
         quantized_dir: located.quantized_root(),
         deterministic: false,
+        vision: true,
     })?;
     let load_s = started.elapsed().as_secs_f64();
     let device = match loaded.engine {

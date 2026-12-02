@@ -5,6 +5,7 @@ import {
   type ChatStream,
   type GenerateOptions,
   type GenerationResult,
+  type MediaPart,
   type Model,
 } from "webslm";
 
@@ -21,8 +22,12 @@ export interface UseChatOptions extends Omit<GenerateOptions, "signal"> {
 export interface UseChatResult {
   /** The conversation so far, without the answer being streamed. */
   readonly messages: readonly ChatMessage[];
-  /** Sends a user message and streams the answer. Ignored while generating. */
-  send(content: string): void;
+  /**
+   * Sends a user message and streams the answer. Ignored while generating.
+   * `media` sends images and videos with it to vision-language models (kept
+   * in the message's `media`).
+   */
+  send(content: string, media?: readonly MediaPart[]): void;
   /** Stops the current answer; the text so far is kept as the assistant message. */
   stop(): void;
   /** Starts a new conversation. */
@@ -74,11 +79,12 @@ export function useChat(model: Model | undefined, options: UseChatOptions = {}):
   }, [model]);
 
   const send = useCallback(
-    (content: string) => {
+    (content: string, media?: readonly MediaPart[]) => {
       if (model === undefined || streamRef.current !== undefined) return;
       const { system, initialMessages, onFinish, onError, ...generate } = optionsRef.current;
       void initialMessages;
-      const user: ChatMessage = { role: "user", content };
+      const user: ChatMessage =
+        media === undefined || media.length === 0 ? { role: "user", content } : { role: "user", content, media };
       const history = [...messagesRef.current, user];
       messagesRef.current = history;
       setMessagesState(history);

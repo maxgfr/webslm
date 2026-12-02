@@ -21,6 +21,13 @@ sha2.workspace = true
 libm.workspace = true
 fancy-regex.workspace = true
 crc32fast.workspace = true
+# PNG, JPEG, WebP and GIF decoding for `Image::decode`.
+image = { workspace = true, optional = true }
+
+[features]
+# `vision::Image::decode`: image files decoded in Rust (the command-line
+# tool, the Node addon); browsers decode with `createImageBitmap`.
+decode = ["dep:image"]
 
 [dev-dependencies]
 pollster.workspace = true

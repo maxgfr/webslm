@@ -25,6 +25,7 @@ const GIB = 1024 ** 3;
 interface FixtureCase {
   readonly quant: EstimateFormat;
   readonly contextLength?: number;
+  readonly vision?: boolean;
   readonly expected: Record<string, number>;
 }
 
@@ -47,6 +48,7 @@ describe("estimateModelMemory", () => {
         const e = estimateModelMemory(model.config, model.tensors, {
           quant: c.quant,
           ...(c.contextLength === undefined ? {} : { contextLength: c.contextLength }),
+          ...(c.vision === undefined ? {} : { vision: c.vision }),
         });
         expect(
           {

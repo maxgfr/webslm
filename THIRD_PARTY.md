@@ -27,6 +27,7 @@ When adding adapted code, keep that header and list the upstream files below.
 | `crates/webslm-models/src/blocks.rs` | `candle-transformers/src/models/lfm2.rs` (short convolution, conv state, attention with q/k norms), `qwen3.rs`, `llama.rs` |
 | `crates/webslm-models/src/text.rs` | `candle-transformers/src/models/lfm2.rs` (LFM2 weight names, final `embedding_norm`, tied head), `llama.rs` |
 | `crates/webslm-cpu/src/kernels/wasm.rs` | `candle-core/src/quantized/simd128.rs` (SIMD128 quantized dot products: nibble unpacking, widening multiply-adds) |
+| `crates/webslm-models/src/vision/tower.rs` | `candle-transformers/src/models/siglip.rs` (SigLIP embeddings, encoder layers, weight names), `qwen2_5_vl` (vision rotary embeddings) |
 
 ## ggml
 
@@ -101,6 +102,32 @@ downloaded, not redistributed.
 SentencePiece BPE vocabulary in the order of transformers'
 `SentencePieceExtractor.extract` (`convert_slow_tokenizer.py`), and the
 normalizer and decoder of its `LlamaConverter`; no code is copied.
+
+The image and video processors of `crates/webslm-models/src/vision/`
+(`idefics3.rs`, `lfm2_vl.rs`, `qwen.rs`) reimplement the preprocessing of
+transformers' `SmolVLMImageProcessor`, `SmolVLMVideoProcessor` and
+`SmolVLMProcessor`, `Lfm2VlImageProcessor` and `Lfm2VlProcessor`,
+`Qwen2VLImageProcessor`, `Qwen3VLVideoProcessor` and Qwen3.5's processor
+(resizing rules, tiling, frame sampling, prompt expansion) so that their
+outputs match; one string is copied verbatim:
+
+| webslm file | Upstream file |
+| ----------- | ------------- |
+| `crates/webslm-models/src/vision/idefics3.rs` (`VIDEO_CHAT_TEMPLATE`) | `src/transformers/models/smolvlm/processing_smolvlm.py` (`DEFAULT_CHAT_TEMPLATE`) |
+
+## Pillow
+
+- Source: <https://github.com/python-pillow/Pillow>
+- License: MIT-CMU (HPND)
+- Copyright: 1997-2011 by Secret Labs AB, 1995-2011 by Fredrik Lundh and
+  contributors, 2010 by Jeffrey A. Clark and contributors
+
+`crates/webslm-core/src/vision.rs` ports Pillow's convolution resampling
+(`src/libImaging/Resample.c`: the filters, `precompute_coeffs`,
+`normalize_coeffs_8bpc` and the 8-bit fixed-point passes) and the rounding
+of `src/libImaging/AlphaComposite.c`, so that images resized and
+composited here match those of the `transformers` processors, which use
+Pillow. Its header says so.
 
 ## maxgfr/neoteny
 

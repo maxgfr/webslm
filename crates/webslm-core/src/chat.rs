@@ -27,13 +27,35 @@ use crate::tokenizer::SpecialTokens;
 
 const TEMPLATE_NAME: &str = "chat";
 
+/// One part of a message that mixes text with images or videos (a
+/// `transformers` content list: `{"type": "text", "text": ...}`,
+/// `{"type": "image"}`, `{"type": "video"}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentPart {
+    /// Text.
+    Text(String),
+    /// An image: the template renders its placeholder, the processor of
+    /// the model replaces it with the image's tokens.
+    Image,
+    /// A video, likewise.
+    Video,
+}
+
 /// One message of a conversation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Its JSON form is `{"role": ..., "content": ...}`, `content` being a
+/// string or a list of parts (`{"type": "text", "text": ...}`,
+/// `{"type": "image"}`, `{"type": "video"}`; OpenAI's `image_url` and
+/// `input_text` parts are read as images and text).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     /// `"system"`, `"user"`, `"assistant"`...
     pub role: String,
-    /// The message text.
+    /// The message text (the text parts joined, when it has parts).
     pub content: String,
+    /// The content as parts, in order, when the message holds images or
+    /// videos; empty for a plain text message.
+    pub parts: Vec<ContentPart>,
 }
 
 impl ChatMessage {
@@ -42,6 +64,23 @@ impl ChatMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            parts: Vec::new(),
+        }
+    }
+
+    /// A message made of parts (text, images, videos), in order.
+    pub fn with_parts(role: impl Into<String>, parts: Vec<ContentPart>) -> Self {
+        let content = parts
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        Self {
+            role: role.into(),
+            content,
+            parts,
         }
     }
 
@@ -58,6 +97,104 @@ impl ChatMessage {
     /// An `assistant` message.
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::new("assistant", content)
+    }
+
+    /// Number of image parts.
+    pub fn image_count(&self) -> usize {
+        self.parts
+            .iter()
+            .filter(|p| matches!(p, ContentPart::Image))
+            .count()
+    }
+
+    /// Number of video parts.
+    pub fn video_count(&self) -> usize {
+        self.parts
+            .iter()
+            .filter(|p| matches!(p, ContentPart::Video))
+            .count()
+    }
+}
+
+impl Serialize for ChatMessage {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("role", &self.role)?;
+        if self.parts.is_empty() {
+            map.serialize_entry("content", &self.content)?;
+        } else {
+            let parts: Vec<Value> = self
+                .parts
+                .iter()
+                .map(|p| match p {
+                    ContentPart::Text(text) => {
+                        serde_json::json!({"type": "text", "text": text})
+                    }
+                    ContentPart::Image => serde_json::json!({"type": "image"}),
+                    ContentPart::Video => serde_json::json!({"type": "video"}),
+                })
+                .collect();
+            map.serialize_entry("content", &parts)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ChatMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        struct Raw {
+            role: String,
+            #[serde(default)]
+            content: Value,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        match raw.content {
+            Value::Null => Ok(Self::new(raw.role, "")),
+            Value::String(text) => Ok(Self::new(raw.role, text)),
+            Value::Array(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in &items {
+                    parts.push(parse_part(item).map_err(D::Error::custom)?);
+                }
+                // Text-only lists stay plain messages.
+                if parts.iter().all(|p| matches!(p, ContentPart::Text(_))) {
+                    let message = Self::with_parts(raw.role, parts);
+                    return Ok(Self::new(message.role, message.content));
+                }
+                Ok(Self::with_parts(raw.role, parts))
+            }
+            other => Err(D::Error::custom(format!(
+                "message content must be a string or a list of parts, got {other}"
+            ))),
+        }
+    }
+}
+
+/// One element of a content list.
+fn parse_part(item: &Value) -> std::result::Result<ContentPart, String> {
+    let text = || {
+        ContentPart::Text(
+            item.get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    };
+    match item.get("type").and_then(Value::as_str) {
+        Some("text" | "input_text") => Ok(text()),
+        Some("image" | "image_url" | "input_image") => Ok(ContentPart::Image),
+        Some("video" | "video_url") => Ok(ContentPart::Video),
+        Some(other) => Err(format!("unsupported content part type `{other}`")),
+        None if item.get("text").is_some() => Ok(text()),
+        None => Err(format!("content part without a type: {item}")),
     }
 }
 
@@ -472,6 +609,54 @@ mod tests {
             .unwrap()
             .render(messages, options)
             .unwrap()
+    }
+
+    #[test]
+    fn messages_with_parts_round_trip() {
+        let m: ChatMessage = serde_json::from_value(json!({"role": "user", "content": [
+            {"type": "image"}, {"type": "text", "text": "What is it?"},
+            {"type": "image_url", "image_url": {"url": "data:..."}}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            m.parts,
+            [
+                ContentPart::Image,
+                ContentPart::Text("What is it?".to_owned()),
+                ContentPart::Image
+            ]
+        );
+        assert_eq!((m.content.as_str(), m.image_count()), ("What is it?", 2));
+        assert_eq!(
+            serde_json::to_value(&m).unwrap()["content"][0],
+            json!({"type": "image"})
+        );
+        // Text-only lists and plain strings are the same message.
+        let t: ChatMessage = serde_json::from_value(json!({"role": "user", "content": [
+            {"type": "text", "text": "a"}, {"type": "text", "text": "b"}
+        ]}))
+        .unwrap();
+        assert_eq!(t, ChatMessage::user("ab"));
+        assert_eq!(
+            serde_json::to_value(&t).unwrap(),
+            json!({"role": "user", "content": "ab"})
+        );
+        let audio = json!({"role": "user", "content": [{"type": "audio"}]});
+        assert!(serde_json::from_value::<ChatMessage>(audio).is_err());
+    }
+
+    #[test]
+    fn renders_image_parts() {
+        let template = "{% for m in messages %}{% for p in m['content'] %}{% if p.type == 'image' %}<image>{% else %}{{ p.text }}{% endif %}{% endfor %}{% endfor %}";
+        let out = render(
+            template,
+            &[ChatMessage::with_parts(
+                "user",
+                vec![ContentPart::Image, ContentPart::Text("Describe".to_owned())],
+            )],
+            &RenderOptions::default(),
+        );
+        assert_eq!(out, "<image>Describe");
     }
 
     #[test]

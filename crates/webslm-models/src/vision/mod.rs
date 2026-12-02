@@ -1,0 +1,418 @@
+//! Vision-language models: the image and video side.
+//!
+//! A [`VisionModel`] holds a model family's processor (resizing, tiling,
+//! patching, the text that replaces each image placeholder of the chat
+//! template), its vision encoder and its projection into the language
+//! model:
+//!
+//! 1. [`VisionModel::prepare`] turns an image or video (decoded pixels,
+//!    [`Media`]) into a [`PreparedMedia`]: the encoder's inputs, the prompt
+//!    text of its tokens and the length of each run of image tokens;
+//! 2. [`VisionModel::expand_prompt`] puts those prompts in place of the
+//!    placeholders the chat template rendered;
+//! 3. [`VisionModel::encode`] runs the encoder: one `[tokens, hidden]`
+//!    tensor per run, spliced into the language model's input
+//!    ([`TextModel::add_media`](crate::TextModel::add_media)).
+//!
+//! Families: SmolVLM / SmolVLM2 / Idefics3 (`idefics3`, `smolvlm`;
+//! images and videos), LFM2-VL / LFM2.5-VL (`lfm2_vl`; images) and the
+//! vision of Qwen3.5 (`qwen3_5` with `model.visual.*` weights; images and
+//! videos, multimodal RoPE positions).
+
+mod idefics3;
+mod lfm2_vl;
+mod qwen;
+mod tower;
+
+use serde_json::{Map, Value};
+use webslm_core::vision::{Image, Media};
+use webslm_core::{ModelConfig, ProcessorConfig, WeightSource};
+use webslm_ops::Backend;
+
+use crate::blocks::{Linear, Loader};
+use crate::error::{ModelError, Result};
+
+/// Options of [`VisionModel::prepare`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MediaOptions {
+    /// Most video frames kept, evenly spread over the video; `None` uses
+    /// the processor's default.
+    pub max_frames: Option<usize>,
+    /// Video frames kept per second of video (at most `max_frames`);
+    /// `None` uses the processor's rate.
+    pub fps: Option<f64>,
+    /// Longest image side the processor scales images to, in place of the
+    /// checkpoint's setting (SmolVLM's `size.longest_edge`): smaller
+    /// values give fewer tiles, fewer tokens and a faster encoding.
+    pub longest_edge: Option<usize>,
+    /// Processor settings replacing the checkpoint's (keys of
+    /// `preprocessor_config.json`, e.g. `{"max_image_tokens": 64}` for
+    /// LFM2-VL or `{"size": {"shortest_edge": 65536, "longest_edge":
+    /// 262144}}` for Qwen3.5).
+    pub overrides: Map<String, Value>,
+}
+
+/// Rescale and normalization of an image's pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Norm {
+    pub rescale: f64,
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+}
+
+impl Norm {
+    /// Channel-first normalized values of `image`.
+    pub(crate) fn apply(&self, image: &Image) -> Vec<f32> {
+        webslm_core::vision::normalize(image, self.rescale, self.mean, self.std)
+    }
+}
+
+/// Whether a medium is an image or a video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    /// One image.
+    Image,
+    /// Video frames.
+    Video,
+}
+
+/// What the encoder of a family reads, kept on the host until encoding.
+pub(crate) enum EncoderInput {
+    /// Images encoded one by one: square tiles (Idefics3), tiles and
+    /// thumbnails (LFM2-VL).
+    Tiles(Vec<Image>, Norm),
+    /// Patch groups with their grids (Qwen): an image, or two frames.
+    Qwen(Vec<qwen::QwenPatches>),
+}
+
+/// A family's preprocessing result.
+pub(crate) struct Prepared {
+    pub prompt: String,
+    pub runs: Vec<usize>,
+    pub input: EncoderInput,
+    /// Per run, the `(t, h, w)` token grid for M-RoPE positions (empty for
+    /// families without M-RoPE).
+    pub grids: Vec<[usize; 3]>,
+}
+
+/// An image or video preprocessed for one model: the encoder's inputs and
+/// the prompt text of its tokens.
+pub struct PreparedMedia {
+    kind: MediaKind,
+    fingerprint: u64,
+    inner: Prepared,
+}
+
+impl PreparedMedia {
+    /// Image or video.
+    pub fn kind(&self) -> MediaKind {
+        self.kind
+    }
+
+    /// The text that replaces the placeholder of the chat template.
+    pub fn prompt(&self) -> &str {
+        &self.inner.prompt
+    }
+
+    /// Number of image tokens of each run, in prompt order.
+    pub fn runs(&self) -> &[usize] {
+        &self.inner.runs
+    }
+
+    /// Fingerprint of the pixels (with the preprocessing settings that
+    /// change the tokens).
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    /// Key of run `index`: tells cached image tokens apart.
+    pub fn run_key(&self, index: usize) -> u64 {
+        self.fingerprint ^ (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+}
+
+enum Family<B: Backend> {
+    Idefics3(idefics3::Idefics3<B>),
+    Lfm2Vl(lfm2_vl::Lfm2Vl<B>),
+    Qwen(qwen::QwenVision<B>),
+}
+
+/// The vision side of a vision-language model.
+pub struct VisionModel<B: Backend> {
+    family: Family<B>,
+    image_token: u32,
+    video_token: Option<u32>,
+    image_placeholder: &'static str,
+    video_placeholder: &'static str,
+}
+
+fn token_id(config: &ModelConfig, key: &str) -> Option<u32> {
+    config
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+impl<B: Backend> VisionModel<B> {
+    /// Loads the vision side of `config`'s checkpoint, or `None` when the
+    /// architecture has none. `processor` holds `preprocessor_config.json`
+    /// and `processor_config.json`, `video` the video processor's settings
+    /// when the checkpoint has them.
+    pub async fn load<S: WeightSource>(
+        config: &ModelConfig,
+        processor: &ProcessorConfig,
+        video: Option<&ProcessorConfig>,
+        loader: &Loader<'_, S, B>,
+    ) -> Result<Option<Self>> {
+        let missing = |what: &str| ModelError::Weights(format!("config.json has no {what}"));
+        match config.model_type.as_str() {
+            "idefics3" | "smolvlm" => {
+                let family = idefics3::Idefics3::load(config, processor, video, loader).await?;
+                Ok(Some(Self {
+                    family: Family::Idefics3(family),
+                    image_token: token_id(config, "image_token_id")
+                        .ok_or_else(|| missing("image_token_id"))?,
+                    video_token: None,
+                    image_placeholder: "<image>",
+                    video_placeholder: "<video>",
+                }))
+            }
+            "lfm2_vl" => {
+                let family = lfm2_vl::Lfm2Vl::load(config, processor, loader).await?;
+                Ok(Some(Self {
+                    family: Family::Lfm2Vl(family),
+                    image_token: token_id(config, "image_token_id")
+                        .ok_or_else(|| missing("image_token_id"))?,
+                    video_token: None,
+                    image_placeholder: "<image>",
+                    video_placeholder: "<video>",
+                }))
+            }
+            "qwen3_5" if loader.has("model.visual.patch_embed.proj.weight") => {
+                let family = qwen::QwenVision::load(config, processor, video, loader).await?;
+                Ok(Some(Self {
+                    family: Family::Qwen(family),
+                    image_token: token_id(config, "image_token_id")
+                        .ok_or_else(|| missing("image_token_id"))?,
+                    video_token: token_id(config, "video_token_id"),
+                    image_placeholder: "<|image_pad|>",
+                    // Like `transformers`, the template's own `<|vision_start|>` and
+                    // `<|vision_end|>` stay around the frames' blocks.
+                    video_placeholder: "<|video_pad|>",
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Width of the embeddings [`VisionModel::encode`] returns.
+    pub fn out_features(&self) -> usize {
+        match &self.family {
+            Family::Idefics3(f) => f.out_features(),
+            Family::Lfm2Vl(f) => f.out_features(),
+            Family::Qwen(f) => f.out_features(),
+        }
+    }
+
+    /// Every linear layer of the encoder and projection.
+    pub fn linears(&self) -> Vec<&Linear<B>> {
+        match &self.family {
+            Family::Idefics3(f) => f.linears(),
+            Family::Lfm2Vl(f) => f.linears(),
+            Family::Qwen(f) => f.linears(),
+        }
+    }
+
+    /// The chat template the processor renders conversations with videos
+    /// with, in place of the checkpoint's: SmolVLM's processor switches to
+    /// its default template, the checkpoints' render no video parts.
+    pub fn video_chat_template(&self) -> Option<&'static str> {
+        match self.family {
+            Family::Idefics3(_) => Some(idefics3::VIDEO_CHAT_TEMPLATE),
+            _ => None,
+        }
+    }
+
+    /// Whether the model takes videos.
+    pub fn supports_video(&self) -> bool {
+        !matches!(self.family, Family::Lfm2Vl(_))
+    }
+
+    /// Token ids that stand for image or video content in the prompt.
+    pub fn media_token_ids(&self) -> Vec<u32> {
+        let mut ids = vec![self.image_token];
+        ids.extend(self.video_token.filter(|&v| v != self.image_token));
+        ids
+    }
+
+    /// What the chat template renders for an image or a video part.
+    pub fn placeholder(&self, kind: MediaKind) -> &'static str {
+        match kind {
+            MediaKind::Image => self.image_placeholder,
+            MediaKind::Video => self.video_placeholder,
+        }
+    }
+
+    /// Preprocesses an image or video (CPU work on the host).
+    pub fn prepare(&self, media: &Media, options: &MediaOptions) -> Result<PreparedMedia> {
+        let (kind, inner) = match (&self.family, media) {
+            (Family::Idefics3(f), Media::Image(image)) => {
+                (MediaKind::Image, f.prepare_image(image, options)?)
+            }
+            (Family::Idefics3(f), Media::Video(video)) => {
+                (MediaKind::Video, f.prepare_video(video, options)?)
+            }
+            (Family::Lfm2Vl(f), Media::Image(image)) => {
+                (MediaKind::Image, f.prepare_image(image, options)?)
+            }
+            (Family::Lfm2Vl(_), Media::Video(_)) => {
+                return Err(webslm_core::Error::Media(
+                    "LFM2-VL takes images, not videos (pass frames as images)".to_owned(),
+                )
+                .into());
+            }
+            (Family::Qwen(f), Media::Image(image)) => {
+                (MediaKind::Image, f.prepare_image(image, options)?)
+            }
+            (Family::Qwen(f), Media::Video(video)) => {
+                (MediaKind::Video, f.prepare_video(video, options)?)
+            }
+        };
+        // Settings that change the tokens change the key.
+        let settings = format!(
+            "{:?}/{:?}/{:?}/{}",
+            options.max_frames,
+            options.fps,
+            options.longest_edge,
+            Value::Object(options.overrides.clone())
+        );
+        let fingerprint = media.fingerprint() ^ fnv(settings.as_bytes()).rotate_left(17);
+        Ok(PreparedMedia {
+            kind,
+            fingerprint,
+            inner,
+        })
+    }
+
+    /// Replaces the placeholders of a rendered prompt, in order, with the
+    /// prompts of `media` (in the order of the message parts). Fails when
+    /// the counts differ.
+    pub fn expand_prompt(&self, rendered: &str, media: &[PreparedMedia]) -> Result<String> {
+        let mut out = String::with_capacity(rendered.len());
+        let mut rest = rendered;
+        for (i, m) in media.iter().enumerate() {
+            let placeholder = self.placeholder(m.kind);
+            let Some(at) = rest.find(placeholder) else {
+                return Err(ModelError::State(format!(
+                    "the prompt has no placeholder `{placeholder}` for {} {} of the conversation",
+                    match m.kind {
+                        MediaKind::Image => "image",
+                        MediaKind::Video => "video",
+                    },
+                    i + 1
+                )));
+            };
+            out.push_str(&rest[..at]);
+            out.push_str(m.prompt());
+            rest = &rest[at + placeholder.len()..];
+        }
+        out.push_str(rest);
+        Ok(out)
+    }
+
+    /// Runs the encoder and projection: one `[tokens, out_features]` tensor
+    /// per run of [`PreparedMedia::runs`].
+    pub fn encode(&self, b: &B, media: &PreparedMedia) -> Result<Vec<B::Tensor>> {
+        let out = match &self.family {
+            Family::Idefics3(f) => f.encode(b, &media.inner.input)?,
+            Family::Lfm2Vl(f) => f.encode(b, &media.inner.input)?,
+            Family::Qwen(f) => f.encode(b, &media.inner.input)?,
+        };
+        if out.len() != media.runs().len() {
+            return Err(ModelError::State(format!(
+                "the encoder returned {} runs, the prompt has {}",
+                out.len(),
+                media.runs().len()
+            )));
+        }
+        Ok(out)
+    }
+
+    /// M-RoPE positions of run `run` (three axes, axis-major) when its
+    /// first token would sit at text position `start`, and the shift of
+    /// the positions after it; `None` for models without M-RoPE.
+    pub fn mrope_positions(
+        &self,
+        media: &PreparedMedia,
+        run: usize,
+        start: i64,
+    ) -> Option<(Vec<u32>, i64)> {
+        let [t, h, w] = *media.inner.grids.get(run)?;
+        let n = t * h * w;
+        let start = start.max(0) as u32;
+        let mut positions = vec![0u32; 3 * n];
+        for ti in 0..t {
+            for hi in 0..h {
+                for wi in 0..w {
+                    let i = (ti * h + hi) * w + wi;
+                    positions[i] = start + ti as u32;
+                    positions[n + i] = start + hi as u32;
+                    positions[2 * n + i] = start + wi as u32;
+                }
+            }
+        }
+        let advance = t.max(h).max(w) as i64;
+        Some((positions, advance - n as i64))
+    }
+}
+
+/// Whether `config` describes a vision-language checkpoint webslm can run
+/// with its vision side.
+pub fn has_vision(config: &ModelConfig) -> bool {
+    match config.model_type.as_str() {
+        "idefics3" | "smolvlm" | "lfm2_vl" => true,
+        // Only checkpoints with the vision weights load it (see
+        // [`VisionModel::load`]).
+        "qwen3_5" => config.get("vision_config").is_some(),
+        _ => false,
+    }
+}
+
+/// FNV-1a of `bytes`.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The runs of media tokens in `ids`: `(start, len)` of each maximal run of
+/// ids in `media_ids`.
+pub fn media_runs(ids: &[u32], media_ids: &[u32]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < ids.len() {
+        if media_ids.contains(&ids[i]) {
+            let start = i;
+            while i < ids.len() && media_ids.contains(&ids[i]) {
+                i += 1;
+            }
+            runs.push((start, i - start));
+        } else {
+            i += 1;
+        }
+    }
+    runs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_runs_of_media_tokens() {
+        let ids = [1, 9, 9, 2, 9, 3, 8, 8, 9];
+        assert_eq!(media_runs(&ids, &[9]), [(1, 2), (4, 1), (8, 1)]);
+        assert_eq!(media_runs(&ids, &[8, 9]), [(1, 2), (4, 1), (6, 3)]);
+        assert!(media_runs(&ids, &[7]).is_empty());
+    }
+}

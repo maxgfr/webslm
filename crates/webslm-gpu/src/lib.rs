@@ -28,13 +28,17 @@
 //!   table; split-K flash attention with a reduction pass (GQA, causal,
 //!   sliding window); depthwise causal conv1d with its rolling history;
 //!   strided copies (slices, KV appends); two-pass top-k, so greedy decoding
-//!   reads back one token id instead of the vocabulary's logits.
+//!   reads back one token id instead of the vocabulary's logits; for
+//!   vision encoders, LayerNorm, GELU and bidirectional attention (the
+//!   flash attention kernel without its causal bound).
 
 use std::future::Future;
 use std::rc::Rc;
 
 use webslm_core::{HostWeight, WeightFormat};
-use webslm_ops::{AttentionParams, Backend, DeltaNetParams, Rope, Shape};
+use webslm_ops::{
+    AttentionParams, Backend, DeltaNetParams, EncoderAttentionParams, Gelu, Rope, Shape,
+};
 
 pub mod memory;
 pub mod runtime;
@@ -237,6 +241,19 @@ fn format_source(format: WeightFormat) -> String {
     )
 }
 
+/// GELU with the exact error function, Abramowitz and Stegun 7.1.26
+/// (absolute error below 1.5e-7) for `erf`.
+const GELU_ERF: &str = "let a = abs(x) * 0.70710678;
+    let t = 1.0 / (1.0 + 0.3275911 * a);
+    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let e = 1.0 - poly * exp(-a * a);
+    return 0.5 * x * (1.0 + sign(x) * e);";
+
+/// GELU's tanh approximation, the tanh written with `exp` of a clamped
+/// argument (no overflow for large inputs).
+const GELU_TANH: &str = "let u = clamp(0.7978846 * (x + 0.044715 * x * x * x), -15.0, 15.0);
+    return 0.5 * x * (2.0 - 2.0 / (exp(2.0 * u) + 1.0));";
+
 /// Rows per workgroup of the matrix-vector kernel.
 const MATVEC_ROWS: u32 = 16;
 
@@ -406,6 +423,9 @@ impl GpuBackend {
         let op = match name {
             "add" => "return x + z;",
             "mul" => "return x * z;",
+            // `b` is `a` itself for the unary GELUs.
+            "gelu_erf" => GELU_ERF,
+            "gelu_tanh" => GELU_TANH,
             _ => "return x / (1.0 + exp(-x)) * z;",
         };
         let kernel = self.kernel(
@@ -1705,6 +1725,133 @@ impl Backend for GpuBackend {
             }
             off += n;
         }
+        Ok(y)
+    }
+
+    fn reshape(&self, x: &GpuTensor, shape: Shape) -> Result<GpuTensor, GpuError> {
+        if shape[0] * shape[1] != x.len() {
+            return Err(shape_error(
+                "reshape",
+                format!("{:?} into {shape:?}", x.shape),
+            ));
+        }
+        Ok(GpuTensor {
+            shape,
+            buf: Rc::clone(&x.buf),
+            offset: x.offset,
+        })
+    }
+
+    fn layer_norm(
+        &self,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        bias: Option<&GpuTensor>,
+        eps: f32,
+    ) -> Result<GpuTensor, GpuError> {
+        let cols = x.cols();
+        if weight.shape != [1, cols] || bias.is_some_and(|b| b.shape != [1, cols]) {
+            return Err(shape_error(
+                "layer_norm",
+                format!(
+                    "{:?} with weight {:?} and bias {:?}",
+                    x.shape,
+                    weight.shape,
+                    bias.map(|b| b.shape)
+                ),
+            ));
+        }
+        let y = self.output(x.shape);
+        if x.len() == 0 {
+            return Ok(y);
+        }
+        let kernel = self.kernel(
+            "layer_norm",
+            include_str!("shaders/layer_norm.wgsl"),
+            &[Read, Read, Read, Write, Uniform],
+            &[],
+        );
+        let p = self.params(&[
+            to_u32("layer_norm", cols)?,
+            to_u32("layer_norm", x.rows())?,
+            eps.to_bits(),
+            u32::from(bias.is_some()),
+        ]);
+        // Without a bias, the weight is bound in its place (never read).
+        let b = bias.unwrap_or(weight);
+        self.rt.dispatch(
+            &kernel,
+            &[x.bind(), weight.bind(), b.bind(), y.bind(), Bind::Arena(p)],
+            self.rt.grid(x.rows() as u64),
+        );
+        Ok(y)
+    }
+
+    fn gelu(&self, x: &GpuTensor, kind: Gelu) -> Result<GpuTensor, GpuError> {
+        let name = match kind {
+            Gelu::Erf => "gelu_erf",
+            Gelu::Tanh => "gelu_tanh",
+        };
+        self.binary(name, x, x)
+    }
+
+    fn encoder_attention(
+        &self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        p: &EncoderAttentionParams,
+    ) -> Result<GpuTensor, GpuError> {
+        let (h, d) = (p.num_heads, p.head_dim);
+        let width = h * d;
+        if width == 0 || q.cols() != width || k.shape != v.shape || k.cols() != width {
+            return Err(shape_error(
+                "encoder_attention",
+                format!(
+                    "q {:?}, k {:?}, v {:?}, {h} heads of {d}",
+                    q.shape, k.shape, v.shape
+                ),
+            ));
+        }
+        if d > 256 {
+            return Err(GpuError::Unsupported(format!("head_dim {d} > 256")));
+        }
+        let (m, n) = (q.rows(), k.rows());
+        if m > self.rt.limits.max_compute_workgroups_per_dimension as usize {
+            return Err(GpuError::Unsupported(format!(
+                "{m} queries in one attention"
+            )));
+        }
+        let y = self.output(q.shape);
+        if m == 0 || n == 0 {
+            return Ok(y);
+        }
+        // The prefill attention kernel, one split, every key visible.
+        let kernel = self.kernel(
+            "attention",
+            include_str!("shaders/attention.wgsl"),
+            &[Read, Read, Read, Write, Uniform],
+            &[],
+        );
+        let params = self.params(&[
+            h as u32,
+            h as u32,
+            d as u32,
+            0,
+            0,
+            1,
+            to_u32("encoder_attention", n)?,
+            p.scale.to_bits(),
+            1,
+            0,
+            to_u32("encoder_attention", n)?,
+            0,
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[q.bind(), k.bind(), v.bind(), y.bind(), Bind::Arena(params)],
+            [1, h as u32, m as u32],
+        );
         Ok(y)
     }
 

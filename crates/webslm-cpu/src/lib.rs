@@ -38,7 +38,9 @@ use std::sync::Arc;
 
 use webslm_core::{HostWeight, WeightFormat};
 pub use webslm_ops::Activations;
-use webslm_ops::{AttentionParams, Backend, DeltaNetParams, Rope, Shape};
+use webslm_ops::{
+    AttentionParams, Backend, DeltaNetParams, EncoderAttentionParams, Gelu, Rope, Shape,
+};
 
 pub mod isa;
 pub mod kernels;
@@ -911,6 +913,127 @@ impl Backend for CpuBackend {
             data.extend_from_slice(&p.data);
         }
         Ok(CpuTensor::new(data, [rows, cols]))
+    }
+
+    fn reshape(&self, x: &CpuTensor, shape: Shape) -> Result<CpuTensor, CpuError> {
+        if shape[0] * shape[1] != x.data.len() {
+            return Err(shape_error(
+                "reshape",
+                format!("{:?} into {shape:?}", x.shape),
+            ));
+        }
+        Ok(CpuTensor {
+            shape,
+            data: Arc::clone(&x.data),
+        })
+    }
+
+    fn layer_norm(
+        &self,
+        x: &CpuTensor,
+        weight: &CpuTensor,
+        bias: Option<&CpuTensor>,
+        eps: f32,
+    ) -> Result<CpuTensor, CpuError> {
+        let cols = x.cols();
+        if weight.shape != [1, cols] || bias.is_some_and(|b| b.shape != [1, cols]) {
+            return Err(shape_error(
+                "layer_norm",
+                format!(
+                    "{:?} with weight {:?} and bias {:?}",
+                    x.shape,
+                    weight.shape,
+                    bias.map(|b| b.shape)
+                ),
+            ));
+        }
+        let mut out = x.data.to_vec();
+        par_rows(&mut out, cols, 6, |_, rows| {
+            for row in rows.chunks_exact_mut(cols) {
+                // Two passes in f64: the mean, then the biased variance.
+                let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / cols as f64;
+                let var = row
+                    .iter()
+                    .map(|&v| {
+                        let c = f64::from(v) - mean;
+                        c * c
+                    })
+                    .sum::<f64>()
+                    / cols as f64;
+                let inv = (1.0 / (var + f64::from(eps)).sqrt()) as f32;
+                let mean = mean as f32;
+                for (i, v) in row.iter_mut().enumerate() {
+                    let b = bias.map_or(0.0, |b| b.data[i]);
+                    *v = (*v - mean) * inv * weight.data[i] + b;
+                }
+            }
+        });
+        Ok(CpuTensor::new(out, x.shape))
+    }
+
+    fn gelu(&self, x: &CpuTensor, kind: Gelu) -> Result<CpuTensor, CpuError> {
+        let mut out = x.data.to_vec();
+        par_rows(&mut out, x.cols(), 24, |_, values| {
+            for v in values {
+                *v = kernels::gelu(*v, kind);
+            }
+        });
+        Ok(CpuTensor::new(out, x.shape))
+    }
+
+    fn encoder_attention(
+        &self,
+        q: &CpuTensor,
+        k: &CpuTensor,
+        v: &CpuTensor,
+        p: &EncoderAttentionParams,
+    ) -> Result<CpuTensor, CpuError> {
+        let (h, d) = (p.num_heads, p.head_dim);
+        let width = h * d;
+        if width == 0 || q.cols() != width || k.shape != v.shape || k.cols() != width {
+            return Err(shape_error(
+                "encoder_attention",
+                format!(
+                    "q {:?}, k {:?}, v {:?}, {h} heads of {d}",
+                    q.shape, k.shape, v.shape
+                ),
+            ));
+        }
+        let (m, n) = (q.rows(), k.rows());
+        // Each head's keys and values as contiguous `[n, d]` panels, like
+        // the KV cache.
+        let per_head = |t: &CpuTensor| -> Vec<Vec<f32>> {
+            (0..h)
+                .map(|head| {
+                    t.data
+                        .chunks_exact(width)
+                        .flat_map(|row| row[head * d..][..d].iter().copied())
+                        .collect()
+                })
+                .collect()
+        };
+        let (keys, values) = (per_head(k), per_head(v));
+        let kern = self.kernels();
+        let mut out = vec![0f32; m * width];
+        if n == 0 {
+            return Ok(CpuTensor::new(out, [m, width]));
+        }
+        parallel::for_each_chunk(&mut out, d, 2 * n * d, |first, chunk| {
+            let mut scores = vec![0f32; n];
+            for (t, orow) in (first..).zip(chunk.chunks_exact_mut(d)) {
+                let (i, head) = (t / h, t % h);
+                let qrow = &q.data[i * width + head * d..][..d];
+                (kern.f32_panel)(&keys[head], qrow, d, &mut scores);
+                for s in &mut scores {
+                    *s *= p.scale;
+                }
+                kernels::softmax_in_place(&mut scores);
+                for (j, &weight) in scores.iter().enumerate() {
+                    (kern.axpy)(weight, &values[head][j * d..][..d], orow);
+                }
+            }
+        });
+        Ok(CpuTensor::new(out, [m, width]))
     }
 
     fn gated_delta_net(

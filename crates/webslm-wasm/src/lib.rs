@@ -37,7 +37,8 @@ pub use model::{WasmModel, WasmSession};
 pub use source::JsSource;
 pub use weight_cache::JsWeightCache;
 
-/// `model_type` values of the text architectures this build runs.
+/// `model_type` values of the architectures this build runs: text models
+/// and vision-language models.
 pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
     "llama",
     "mistral",
@@ -47,6 +48,9 @@ pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
     "lfm3",
     "qwen3_5",
     "qwen3_5_text",
+    "idefics3",
+    "smolvlm",
+    "lfm2_vl",
 ];
 
 /// Version of the Rust engine, as declared in `Cargo.toml`.
@@ -152,11 +156,11 @@ mod tests {
     }
 
     #[test]
-    fn supported_model_types_are_text_architectures() {
+    fn supported_model_types_are_implemented_architectures() {
         for model_type in SUPPORTED_MODEL_TYPES {
             let arch = Architecture::from_model_type(model_type)
                 .unwrap_or_else(|| panic!("{model_type} is not a known architecture"));
-            assert!(!arch.is_vision_language(), "{model_type}");
+            assert!(arch.is_implemented(), "{model_type}");
         }
         assert_eq!(supported_model_types().len(), SUPPORTED_MODEL_TYPES.len());
         assert_eq!(

@@ -640,6 +640,20 @@ pub fn exp(x: f32) -> f32 {
     }
 }
 
+/// GELU of one value: `0.5 x (1 + erf(x / √2))` or its tanh
+/// approximation, with `libm`'s f32 `erf` and `tanh` (the same bits on
+/// every target).
+pub fn gelu(x: f32, kind: webslm_ops::Gelu) -> f32 {
+    match kind {
+        webslm_ops::Gelu::Erf => 0.5 * x * (1.0 + libm::erff(x * std::f32::consts::FRAC_1_SQRT_2)),
+        webslm_ops::Gelu::Tanh => {
+            const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+            let inner = SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x);
+            0.5 * x * (1.0 + libm::tanhf(inner))
+        }
+    }
+}
+
 /// `x * sigmoid(x)`.
 #[inline]
 pub fn silu(x: f32) -> f32 {

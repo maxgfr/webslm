@@ -27,6 +27,15 @@
 //! tokens and custom [`LogitsProcessor`]s, and runs long prompts in pieces
 //! ([`Generation::prefill`]).
 //!
+//! Vision-language models take images and videos with the conversation
+//! ([`Session::chat_with_media`]): the template renders a placeholder for
+//! each image or video part of the messages, the model's processor
+//! replaces it with the image's tokens, and the vision encoder's outputs
+//! are spliced into the language model's input at those tokens. The cache
+//! tells images apart by their pixels, so a later turn reuses the tokens
+//! of an image already seen and recomputes from the first image that
+//! changed.
+//!
 //! For callers that pick tokens themselves (scoring, constrained or
 //! speculative decoding, external memories), [`Session::score`] and
 //! [`Session::step`] run teacher-forced passes and return per-position
@@ -45,17 +54,21 @@ use webslm_core::checkpoint::Checkpoint;
 use webslm_core::sampling::{logsumexp, top_logprobs};
 use webslm_core::source::read_optional;
 use webslm_core::{
-    ChatMessage, ChatTemplate, FileRecord, GenerationConfig, IncrementalDecoder, JsonGrammar,
-    JsonMatcher, ModelConfig, RecordingSource, RenderOptions, Sampler, SamplingParams,
-    TokenLogprob, TokenTable, Tokenizer, WeightSource,
+    ChatMessage, ChatTemplate, ContentPart, FileRecord, GenerationConfig, IncrementalDecoder,
+    JsonGrammar, JsonMatcher, Media, ModelConfig, ProcessorConfig, RecordingSource, RenderOptions,
+    Sampler, SamplingParams, TokenLogprob, TokenTable, Tokenizer, WeightSource,
 };
 use webslm_ops::Backend;
 
+use crate::blocks::Loader;
 use crate::controls::{
     ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget, ThinkingTracker,
 };
 use crate::error::{ModelError, Result, backend};
-use crate::text::{ForwardOptions, ForwardOutput, LoadOptions, Logits, State, TextModel};
+use crate::text::{
+    ForwardOptions, ForwardOutput, LoadOptions, Logits, MediaSpan, State, TextModel,
+};
+use crate::vision::{MediaKind, MediaOptions, PreparedMedia, VisionModel};
 
 /// A checkpoint ready to generate: weights, tokenizer, chat template and stop
 /// tokens.
@@ -76,6 +89,12 @@ pub struct LanguageModel<B: Backend> {
     /// (configs, tokenizer, template). Safetensors files are read by ranges;
     /// their hash is not computed yet.
     pub files: Vec<FileRecord>,
+    /// The vision encoder and processor of a vision-language checkpoint
+    /// (boxed: text-only models are the common case).
+    pub vision: Option<Box<VisionModel<B>>>,
+    /// The template of conversations with videos, when the processor
+    /// replaces the checkpoint's (SmolVLM's renders no video parts).
+    video_template: Option<ChatTemplate>,
     /// The bytes of every token, built on first use by constrained decoding.
     token_table: OnceCell<TokenTable>,
 }
@@ -145,7 +164,54 @@ impl<B: Backend> LanguageModel<B> {
 
         let checkpoint = Checkpoint::open(&source).await?;
         let model = TextModel::load(&config, &checkpoint, backend, options).await?;
+        let vision = if options.vision && crate::vision::has_vision(&config) {
+            let mut files = Vec::new();
+            for name in ["preprocessor_config.json", "processor_config.json"] {
+                files.extend(read_optional(&source, name).await?);
+            }
+            let processor =
+                ProcessorConfig::from_files(&files.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+            let video = read_optional(&source, "video_preprocessor_config.json")
+                .await?
+                .map(|bytes| ProcessorConfig::from_files(&[&bytes]))
+                .transpose()?;
+            let loader = Loader {
+                checkpoint: &checkpoint,
+                backend: model.backend(),
+                format: crate::memory::embedding_format(options),
+                transform: None,
+                cache: options.weight_cache.as_deref(),
+            };
+            let vision = VisionModel::load(&config, &processor, video.as_ref(), &loader).await?;
+            if let Some(v) = &vision
+                && v.out_features() != model.hidden_size()
+            {
+                return Err(ModelError::Weights(format!(
+                    "the vision projection yields {} values, the language model takes {}",
+                    v.out_features(),
+                    model.hidden_size()
+                )));
+            }
+            model
+                .backend()
+                .synchronize()
+                .await
+                .map_err(crate::error::backend)?;
+            vision.map(Box::new)
+        } else {
+            None
+        };
         drop(checkpoint);
+        let video_template = match vision.as_deref().and_then(VisionModel::video_chat_template) {
+            Some(source) => Some(ChatTemplate::new(
+                source,
+                chat_template
+                    .as_ref()
+                    .map(|t| t.special_tokens().clone())
+                    .unwrap_or_default(),
+            )?),
+            None => None,
+        };
         Ok(Self {
             model,
             tokenizer,
@@ -154,8 +220,134 @@ impl<B: Backend> LanguageModel<B> {
             generation_config,
             config,
             files: source.records(),
+            vision,
+            video_template,
             token_table: OnceCell::new(),
         })
+    }
+
+    /// Whether the model takes images (and videos) with its prompts.
+    pub fn is_vision_language(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    /// Renders a conversation whose messages hold image or video parts,
+    /// with `media` (one per part, in order): the template's placeholders
+    /// are replaced by the processor's prompts and the result tokenized.
+    /// The returned prompt carries the preprocessed media, encoded when a
+    /// generation reaches them.
+    pub fn media_prompt(
+        &self,
+        messages: &[ChatMessage],
+        media: &[Media],
+        kwargs: &Map<String, Value>,
+        options: &MediaOptions,
+    ) -> Result<MediaPrompt> {
+        let kinds: Vec<MediaKind> = messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|p| match p {
+                ContentPart::Image => Some(MediaKind::Image),
+                ContentPart::Video => Some(MediaKind::Video),
+                ContentPart::Text(_) => None,
+            })
+            .collect();
+        let given: Vec<MediaKind> = media
+            .iter()
+            .map(|m| match m {
+                Media::Image(_) => MediaKind::Image,
+                Media::Video(_) => MediaKind::Video,
+            })
+            .collect();
+        if kinds != given {
+            return Err(webslm_core::Error::Media(format!(
+                "the messages hold {} image and {} video parts, {} images and {} videos were given (in the same order)",
+                kinds.iter().filter(|k| **k == MediaKind::Image).count(),
+                kinds.iter().filter(|k| **k == MediaKind::Video).count(),
+                given.iter().filter(|k| **k == MediaKind::Image).count(),
+                given.iter().filter(|k| **k == MediaKind::Video).count(),
+            ))
+            .into());
+        }
+        let vision = self.vision.as_ref().ok_or_else(|| {
+            webslm_core::Error::Media(format!(
+                "{} does not take images or videos",
+                self.config.model_type
+            ))
+        })?;
+        let prepared = media
+            .iter()
+            .map(|m| vision.prepare(m, options))
+            .collect::<Result<Vec<_>>>()?;
+        let rendered = self.render_with(messages, kwargs, true)?;
+        let text = vision.expand_prompt(&rendered, &prepared)?;
+        let ids = self.tokenizer.encode(&text, false)?;
+        let spans = self.place_media(vision, &ids, &prepared)?;
+        Ok(MediaPrompt {
+            ids,
+            spans,
+            media: prepared,
+        })
+    }
+
+    /// Finds the runs of each medium's tokens in `ids`, in order, and
+    /// computes their positions.
+    fn place_media(
+        &self,
+        vision: &VisionModel<B>,
+        ids: &[u32],
+        prepared: &[PreparedMedia],
+    ) -> Result<Vec<PromptSpan>> {
+        let media_ids = vision.media_token_ids();
+        let is_media = |id: &u32| media_ids.contains(id);
+        let mut spans = Vec::new();
+        let mut at = 0;
+        for (m, media) in prepared.iter().enumerate() {
+            for (run, &len) in media.runs().iter().enumerate() {
+                let start = ids[at..]
+                    .iter()
+                    .position(is_media)
+                    .map(|p| at + p)
+                    .filter(|&start| {
+                        start + len <= ids.len() && ids[start..start + len].iter().all(is_media)
+                    })
+                    .ok_or_else(|| {
+                        ModelError::State(format!(
+                            "the tokenized prompt does not hold the {len} image tokens of run {run} of medium {}",
+                            m + 1
+                        ))
+                    })?;
+                spans.push(PromptSpan {
+                    start,
+                    len,
+                    key: media.run_key(run),
+                    media: m,
+                    run,
+                    positions: None,
+                    delta: 0,
+                });
+                at = start + len;
+            }
+        }
+        if ids[at..].iter().any(is_media) {
+            return Err(ModelError::State(
+                "the prompt holds more image tokens than its images produce".to_owned(),
+            ));
+        }
+        if self.model.uses_mrope() {
+            let mut shift = 0i64;
+            for span in &mut spans {
+                let start = span.start as i64 + shift;
+                if let Some((positions, delta)) =
+                    vision.mrope_positions(&prepared[span.media], span.run, start)
+                {
+                    span.positions = Some(positions);
+                    span.delta = delta;
+                    shift += delta;
+                }
+            }
+        }
+        Ok(spans)
     }
 
     /// Renders a conversation with the chat template, ending with the
@@ -165,12 +357,26 @@ impl<B: Backend> LanguageModel<B> {
         messages: &[ChatMessage],
         kwargs: &Map<String, Value>,
     ) -> Result<String> {
+        self.render_with(messages, kwargs, true)
+    }
+
+    /// Renders a conversation with the template that fits it (see
+    /// `video_template`).
+    fn render_with(
+        &self,
+        messages: &[ChatMessage],
+        kwargs: &Map<String, Value>,
+        add_generation_prompt: bool,
+    ) -> Result<String> {
+        let has_video = messages.iter().any(|m| m.video_count() > 0);
         let template = self
-            .chat_template
+            .video_template
             .as_ref()
+            .filter(|_| has_video)
+            .or(self.chat_template.as_ref())
             .ok_or(ModelError::NoChatTemplate)?;
         let options = RenderOptions {
-            add_generation_prompt: true,
+            add_generation_prompt,
             kwargs: kwargs.clone(),
             now_unix_secs: None,
         };
@@ -198,14 +404,12 @@ impl<B: Backend> LanguageModel<B> {
         messages: &[ChatMessage],
         kwargs: &Map<String, Value>,
         prompt: &[u32],
+        media: Option<&[PreparedMedia]>,
     ) -> Option<usize> {
-        let template = self.chat_template.as_ref()?;
-        let options = RenderOptions {
-            add_generation_prompt: false,
-            kwargs: kwargs.clone(),
-            now_unix_secs: None,
-        };
-        let text = template.render(messages, &options).ok()?;
+        let mut text = self.render_with(messages, kwargs, false).ok()?;
+        if let (Some(media), Some(vision)) = (media, &self.vision) {
+            text = vision.expand_prompt(&text, media).ok()?;
+        }
         let ids = self.tokenizer.encode(&text, false).ok()?;
         (!ids.is_empty() && ids.len() < prompt.len() && prompt.starts_with(&ids))
             .then_some(ids.len())
@@ -238,6 +442,41 @@ impl<B: Backend> LanguageModel<B> {
             return 0;
         };
         ids.iter().zip(prompt).take_while(|(a, b)| a == b).count()
+    }
+}
+
+/// A run of image or video tokens of a prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PromptSpan {
+    start: usize,
+    len: usize,
+    key: u64,
+    /// Index of the medium in [`MediaPrompt::media`], and of the run in
+    /// its runs.
+    media: usize,
+    run: usize,
+    positions: Option<Vec<u32>>,
+    delta: i64,
+}
+
+/// A tokenized prompt with images or videos (see
+/// [`LanguageModel::media_prompt`]).
+pub struct MediaPrompt {
+    /// The prompt's token ids, image tokens included.
+    pub ids: Vec<u32>,
+    spans: Vec<PromptSpan>,
+    media: Vec<PreparedMedia>,
+}
+
+impl MediaPrompt {
+    /// `(start, len)` of each run of image or video tokens.
+    pub fn runs(&self) -> Vec<(usize, usize)> {
+        self.spans.iter().map(|s| (s.start, s.len)).collect()
+    }
+
+    /// The preprocessed images and videos, in order.
+    pub fn media(&self) -> &[PreparedMedia] {
+        &self.media
     }
 }
 
@@ -482,6 +721,34 @@ impl<B: Backend> Session<B> {
             .await
     }
 
+    /// Teacher-forced pass over a prompt with images or videos (see
+    /// [`LanguageModel::media_prompt`]): reuses the cached prefix (its
+    /// images included), encodes the images after it and runs the rest.
+    /// Returns the first position run and what `options` asks for, the
+    /// rows of every position from there on.
+    pub async fn score_media(
+        &mut self,
+        prompt: &MediaPrompt,
+        options: &ForwardOptions,
+    ) -> Result<(usize, ForwardOutput)> {
+        if prompt.ids.is_empty() {
+            return Err(ModelError::State("empty prompt".to_owned()));
+        }
+        let model = Rc::clone(&self.model);
+        let spans: Vec<(usize, usize, u64)> = prompt
+            .spans
+            .iter()
+            .map(|s| (s.start, s.len, s.key))
+            .collect();
+        let start = reuse_prefix(&model.model, &mut self.state, &prompt.ids, &spans);
+        register_media(&model, &mut self.state, prompt, start)?;
+        let out = model
+            .model
+            .forward_with(&mut self.state, &prompt.ids[start..], start, options)
+            .await?;
+        Ok((start, out))
+    }
+
     /// One decode step with a token chosen by the caller: `score` of a
     /// single id.
     pub async fn step(&mut self, id: u32, options: &ForwardOptions) -> Result<ForwardOutput> {
@@ -514,7 +781,15 @@ impl<B: Backend> Session<B> {
             )));
         }
         let model = Rc::clone(&self.model);
-        let start = reuse_prefix(&model.model, &mut self.state, prefix);
+        // Images already in the cache count as part of the prefix.
+        let spans: Vec<(usize, usize, u64)> = self
+            .state
+            .media()
+            .iter()
+            .filter(|m| m.end() <= prefix.len())
+            .map(|m| (m.start, m.len, m.key))
+            .collect();
+        let start = reuse_prefix(&model.model, &mut self.state, prefix, &spans);
         let last = model
             .model
             .forward_with(
@@ -585,16 +860,55 @@ impl<B: Backend> Session<B> {
         messages: &[ChatMessage],
         options: GenerateOptions,
     ) -> Result<Generation<'_, B>> {
-        let prompt = self.model.render_chat(messages, &options.template_kwargs)?;
-        let ids = self.model.tokenizer.encode(&prompt, false)?;
+        self.chat_with_media(messages, &[], &MediaOptions::default(), options)
+    }
+
+    /// Starts answering a conversation whose messages hold image or video
+    /// parts (see [`ChatMessage::with_parts`]): `media` holds one image or
+    /// video per part, in order. Images are encoded when the generation
+    /// reaches them, and images of earlier turns still in the cache are
+    /// not encoded again.
+    pub fn chat_with_media(
+        &mut self,
+        messages: &[ChatMessage],
+        media: &[Media],
+        media_options: &MediaOptions,
+        options: GenerateOptions,
+    ) -> Result<Generation<'_, B>> {
+        let has_parts = messages
+            .iter()
+            .any(|m| m.image_count() + m.video_count() > 0);
+        let media_prompt = if has_parts || !media.is_empty() {
+            Some(self.model.media_prompt(
+                messages,
+                media,
+                &options.template_kwargs,
+                media_options,
+            )?)
+        } else {
+            None
+        };
+        let ids = match &media_prompt {
+            Some(prompt) => prompt.ids.clone(),
+            None => {
+                let prompt = self.model.render_chat(messages, &options.template_kwargs)?;
+                self.model.tokenizer.encode(&prompt, false)?
+            }
+        };
         let checkpoints = if self.model.model.has_recurrent_state() {
             self.model
-                .history_len(messages, &options.template_kwargs, &ids)
+                .history_len(
+                    messages,
+                    &options.template_kwargs,
+                    &ids,
+                    media_prompt.as_ref().map(|p| p.media.as_slice()),
+                )
                 .into_iter()
                 .collect()
         } else {
             Vec::new()
         };
+
         let keep = match options.context_shift {
             Some(ContextShift { keep: Some(keep) }) => keep,
             Some(ContextShift { keep: None }) => {
@@ -603,7 +917,9 @@ impl<B: Backend> Session<B> {
             }
             None => 0,
         };
-        self.start(ids, options, keep, checkpoints)
+        let mut generation = self.start(ids, options, keep, checkpoints)?;
+        generation.media = media_prompt;
+        Ok(generation)
     }
 
     /// Starts a plain completion of `text`.
@@ -694,6 +1010,7 @@ impl<B: Backend> Session<B> {
             think_open,
             shift_keep,
             checkpoints,
+            media: None,
         })
     }
 
@@ -800,6 +1117,9 @@ pub struct Generation<'s, B: Backend> {
     /// ([`TextModel::checkpoint_state`]), ascending; the end of the prompt
     /// is checkpointed too.
     checkpoints: Vec<usize>,
+    /// The images and videos of the prompt, until their embeddings are
+    /// registered with the state.
+    media: Option<MediaPrompt>,
 }
 
 impl<B: Backend> Generation<'_, B> {
@@ -860,6 +1180,10 @@ impl<B: Backend> Generation<'_, B> {
         let state = &mut self.session.state;
         let capacity = state.capacity();
         if prompt.len() > capacity {
+            // Dropping tokens would cut through image tokens.
+            if self.media.is_some() {
+                return Ok(None);
+            }
             let keep = self.shift_keep;
             // Keep the start, and the end of the prompt up to half of the
             // room left, so that there is space to answer.
@@ -872,7 +1196,16 @@ impl<B: Backend> Generation<'_, B> {
             self.stats.dropped_tokens += dropped;
             self.checkpoints.retain(|&c| c <= keep);
         }
-        let start = reuse_prefix(&self.session.model.model, state, prompt);
+        let spans: Vec<(usize, usize, u64)> = self
+            .media
+            .as_ref()
+            .map(|m| m.spans.iter().map(|s| (s.start, s.len, s.key)).collect())
+            .unwrap_or_default();
+        let model = Rc::clone(&self.session.model);
+        let start = reuse_prefix(&model.model, state, prompt, &spans);
+        if let Some(media) = self.media.take() {
+            register_media(&model, state, &media, start)?;
+        }
         self.stats.reused_tokens = start;
         self.prefilled = Some(start);
         Ok(Some(start))
@@ -965,7 +1298,10 @@ impl<B: Backend> Generation<'_, B> {
             if len >= self.session.state.capacity() {
                 // `token` was already returned; make room for it, or stop.
                 let keep = self.shift_keep.min(len);
-                if self.options.context_shift.is_none() || keep + 1 >= len {
+                if self.options.context_shift.is_none()
+                    || keep + 1 >= len
+                    || !self.session.state.media().is_empty()
+                {
                     self.finish = Some(FinishReason::ContextFull);
                     return Ok(None);
                 }
@@ -1224,17 +1560,86 @@ impl<B: Backend> Generation<'_, B> {
     }
 }
 
+/// Encodes the images and videos of `media` whose tokens start at or after
+/// `start` (the cache holds the earlier ones) and registers their
+/// embeddings with the state.
+fn register_media<B: Backend>(
+    model: &LanguageModel<B>,
+    state: &mut State<B>,
+    media: &MediaPrompt,
+    start: usize,
+) -> Result<()> {
+    let Some(vision) = &model.vision else {
+        return Ok(());
+    };
+    let b = model.model.backend();
+    let mut encoded: Vec<Option<Vec<B::Tensor>>> = media.media.iter().map(|_| None).collect();
+    for span in media.spans.iter().filter(|s| s.start >= start) {
+        if encoded[span.media].is_none() {
+            encoded[span.media] = Some(vision.encode(b, &media.media[span.media])?);
+        }
+        let embeddings = encoded[span.media]
+            .as_ref()
+            .and_then(|runs| runs.get(span.run))
+            .cloned()
+            .ok_or_else(|| ModelError::State("missing image embeddings".to_owned()))?;
+        model.model.add_media(
+            state,
+            MediaSpan {
+                start: span.start,
+                len: span.len,
+                key: span.key,
+                embeddings,
+                positions: span.positions.clone(),
+                delta: span.delta,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Rewinds `state` to the longest prefix it shares with `prompt` (keeping at
 /// least one prompt token to run) and returns that length. Models that cannot
 /// rewind are reset instead.
-fn reuse_prefix<B: Backend>(model: &TextModel<B>, state: &mut State<B>, prompt: &[u32]) -> usize {
-    let common = state
+///
+/// `spans` lists the `(start, len, key)` of the prompt's image and video
+/// tokens: the same tokens with other pixels differ, so the reused prefix
+/// stops at the first image that is not the cached one, and never ends
+/// inside an image.
+fn reuse_prefix<B: Backend>(
+    model: &TextModel<B>,
+    state: &mut State<B>,
+    prompt: &[u32],
+    spans: &[(usize, usize, u64)],
+) -> usize {
+    let mut common = state
         .tokens()
         .iter()
         .zip(prompt)
         .take_while(|(a, b)| a == b)
         .count();
-    let keep = common.min(prompt.len() - 1);
+    let cached: Vec<(usize, usize, u64)> = state
+        .media()
+        .iter()
+        .map(|m| (m.start, m.len, m.key))
+        .collect();
+    for (start, _, _) in cached
+        .iter()
+        .filter(|c| !spans.contains(c))
+        .chain(spans.iter().filter(|s| !cached.contains(s)))
+    {
+        common = common.min(*start);
+    }
+    let mut keep = common.min(prompt.len() - 1);
+    if let Some(&(start, _, _)) = spans
+        .iter()
+        .find(|(start, len, _)| *start < keep && keep < start + len)
+    {
+        keep = start;
+    }
+    // Media registered ahead of a generation that never ran are dropped.
+    let len = state.len();
+    state.forget_media_from(len);
     if keep == state.len() || model.truncate_state(state, keep) {
         keep
     } else {

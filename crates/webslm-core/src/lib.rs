@@ -16,7 +16,9 @@
 //! - [`grammar`]: constrained decoding (JSON output, a JSON Schema subset);
 //! - [`quant`]: weight formats and load-time quantization;
 //! - [`transform`]: hooks that edit weights in f32 before quantization;
-//! - [`lora`]: PEFT LoRA adapters and their merge into the weights.
+//! - [`lora`]: PEFT LoRA adapters and their merge into the weights;
+//! - [`vision`]: decoded images and video frames, Pillow-compatible
+//!   resizing and processor settings for vision-language models.
 //!
 //! It compiles for native targets and for `wasm32-unknown-unknown` alike.
 
@@ -37,9 +39,10 @@ pub mod sampling;
 pub mod source;
 pub mod tokenizer;
 pub mod transform;
+pub mod vision;
 pub mod weight_file;
 
-pub use chat::{ChatMessage, ChatTemplate, RenderOptions};
+pub use chat::{ChatMessage, ChatTemplate, ContentPart, RenderOptions};
 pub use checkpoint::Checkpoint;
 pub use config::{GenerationConfig, LayerType, ModelConfig, RopeConfig, RopeScaling, TextConfig};
 pub use error::{Error, Result};
@@ -52,3 +55,4 @@ pub use sampling::{Sampler, SamplingParams, TokenLogprob};
 pub use source::{FileRecord, FilesSource, LocalDirSource, RecordingSource, WeightSource};
 pub use tokenizer::{IncrementalDecoder, SpecialTokens, Tokenizer};
 pub use transform::{LocalFuture, TensorTransform, WeightCache};
+pub use vision::{Image, Media, ProcessorConfig, Resample, Video};

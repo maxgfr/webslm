@@ -22,7 +22,7 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 use webslm_bindings::generation::check_room;
-use webslm_bindings::{GenerationSink, drive};
+use webslm_bindings::{GenerationSink, drive, parse_media};
 use webslm_core::LoraAdapter;
 use webslm_core::checkpoint::Checkpoint;
 use webslm_cpu::CpuBackend;
@@ -88,7 +88,9 @@ impl WasmModel {
     /// `{ format?: "q8" | "q4" | "q4_0" | "f32" | "f16" | "bf16",
     /// contextLength?: number, deterministic?: boolean,
     /// activations?: "quantized" | "f32", device?: "cpu" | "webgpu" | "auto",
-    /// adapterScale?: number, adapterMode?: "unmerged" | "merged" }`.
+    /// adapterScale?: number, adapterMode?: "unmerged" | "merged",
+    /// vision?: boolean }` (`vision: false` skips the vision encoder of a
+    /// vision-language checkpoint).
     ///
     /// `device` defaults to `"cpu"`. `"auto"` picks WebGPU when an adapter
     /// is available and the model has more than
@@ -304,6 +306,28 @@ impl WasmModel {
             .chat(messages_json, options_json, on_delta, on_prefill)
     }
 
+    /// Answers a conversation with images or videos in the default
+    /// session; see [`WasmSession::chat_with_media`].
+    #[wasm_bindgen(js_name = chatWithMedia)]
+    pub fn chat_with_media(
+        &self,
+        messages_json: String,
+        options_json: String,
+        media_json: String,
+        media_data: Vec<u8>,
+        on_delta: Function,
+        on_prefill: Option<Function>,
+    ) -> Promise {
+        self.default_session.chat_with_media(
+            messages_json,
+            options_json,
+            media_json,
+            media_data,
+            on_delta,
+            on_prefill,
+        )
+    }
+
     /// Completes raw text in the default session; see
     /// [`WasmSession::generate`].
     pub fn generate(
@@ -471,9 +495,14 @@ impl<B: Backend + 'static> Core<B> {
             }
             let session = lease.get()?;
             let generation = match input {
-                GenerationInput::Chat(messages_json) => {
+                GenerationInput::Chat(messages_json, media) => {
                     let messages = parse_messages(&messages_json)?;
-                    session.chat(&messages, generate)
+                    let media = match media {
+                        Some((json, data)) => parse_media(&json, &data)?,
+                        None => Vec::new(),
+                    };
+                    let media_options = options.media.to_media_options()?;
+                    session.chat_with_media(&messages, &media, &media_options, generate)
                 }
                 GenerationInput::Text(prompt) => session.complete(
                     &prompt,
@@ -572,7 +601,8 @@ impl<B: Backend + 'static> Core<B> {
 }
 
 enum GenerationInput {
-    Chat(String),
+    /// Messages, and the description and bytes of their images and videos.
+    Chat(String, Option<(String, Vec<u8>)>),
     Text(String),
 }
 
@@ -671,7 +701,28 @@ impl WasmSession {
         on_delta: Function,
         on_prefill: Option<Function>,
     ) -> Promise {
-        let input = GenerationInput::Chat(messages_json);
+        let input = GenerationInput::Chat(messages_json, None);
+        with_core!(&self.inner, core => core.run_generation(&self.length, input, options_json, on_delta, on_prefill))
+    }
+
+    /// Answers a conversation whose messages hold image or video parts
+    /// (`{"type": "image"}`, `{"type": "video"}`), with a vision-language
+    /// model. `media_json` describes the images and videos, one per part in
+    /// order, and `media_data` holds their RGBA pixels back to back (see
+    /// `webslm_bindings::media`); the `media` generation option sets the
+    /// video sampling (`maxFrames`, `fps`) and processor settings. Same
+    /// callbacks and result as [`WasmSession::chat`].
+    #[wasm_bindgen(js_name = chatWithMedia)]
+    pub fn chat_with_media(
+        &self,
+        messages_json: String,
+        options_json: String,
+        media_json: String,
+        media_data: Vec<u8>,
+        on_delta: Function,
+        on_prefill: Option<Function>,
+    ) -> Promise {
+        let input = GenerationInput::Chat(messages_json, Some((media_json, media_data)));
         with_core!(&self.inner, core => core.run_generation(&self.length, input, options_json, on_delta, on_prefill))
     }
 

@@ -8,7 +8,8 @@
 
 use crate::reference;
 use crate::{
-    Activations, AttentionParams, Backend, DeltaNetParams, HostWeight, Rope, WeightFormat,
+    Activations, AttentionParams, Backend, DeltaNetParams, EncoderAttentionParams, Gelu,
+    HostWeight, Rope, WeightFormat,
 };
 
 /// Deterministic pseudo-random values in `[-scale, scale]`.
@@ -72,10 +73,135 @@ pub async fn run<B: Backend>(backend: &B) -> Result<(), String> {
     check_slicing(backend).await?;
     check_gating(backend).await?;
     check_delta_net(backend).await?;
+    check_vision(backend).await?;
     check_top_k(backend).await?;
     check_fusions(backend).await?;
     check_block_fusions(backend).await?;
     check_synchronize(backend).await?;
+    Ok(())
+}
+
+/// The vision encoder ops: LayerNorm with and without bias, both GELUs,
+/// bidirectional attention (rows that do not fill a block of 64, heads of
+/// 16 and 64 values) and reshapes.
+///
+/// Tolerances: LayerNorm `1e-5` (f32 sums of 64 to 200 values); GELU
+/// `1e-6` absolute, `1e-5` relative (f32 `tanh` and `erf` approximations
+/// are within a few ulps); attention `1e-5` absolute and relative.
+pub async fn check_vision<B: Backend>(backend: &B) -> Result<(), String> {
+    for (m, c) in [(3, 64), (5, 200)] {
+        let x = random(m * c, 80 + c as u64, 4.0)
+            .iter()
+            .map(|v| v + 1.5)
+            .collect::<Vec<_>>();
+        let w = random(c, 81, 1.0);
+        let b = random(c, 82, 1.0);
+        let xt = backend.tensor(&x, [m, c]).map_err(err("tensor"))?;
+        let wt = backend.tensor(&w, [1, c]).map_err(err("tensor"))?;
+        let bt = backend.tensor(&b, [1, c]).map_err(err("tensor"))?;
+        for bias in [Some(&bt), None] {
+            let y = backend
+                .layer_norm(&xt, &wt, bias, 1e-6)
+                .map_err(err("layer_norm"))?;
+            let expected = reference::layer_norm(&x, &w, bias.map(|_| b.as_slice()), 1e-6);
+            assert_close(
+                &format!("layer_norm {c} bias={}", bias.is_some()),
+                &read(backend, &y).await?,
+                &expected,
+                1e-5,
+                1e-5,
+            )?;
+        }
+        let short = backend
+            .tensor(&w[..c - 1], [1, c - 1])
+            .map_err(err("tensor"))?;
+        if backend.layer_norm(&xt, &short, None, 1e-6).is_ok() {
+            return Err("layer_norm accepted a weight of the wrong width".to_owned());
+        }
+    }
+
+    let x: Vec<f32> = random(4 * 50, 83, 6.0);
+    let xt = backend.tensor(&x, [4, 50]).map_err(err("tensor"))?;
+    for kind in [Gelu::Erf, Gelu::Tanh] {
+        let y = backend.gelu(&xt, kind).map_err(err("gelu"))?;
+        assert_close(
+            &format!("gelu {kind:?}"),
+            &read(backend, &y).await?,
+            &reference::gelu(&x, kind),
+            1e-6,
+            1e-5,
+        )?;
+    }
+    // Large inputs must not overflow the tanh.
+    let big = backend
+        .tensor(&[100.0, -100.0, 30.0, -30.0], [1, 4])
+        .map_err(err("tensor"))?;
+    for kind in [Gelu::Erf, Gelu::Tanh] {
+        let y = backend.gelu(&big, kind).map_err(err("gelu"))?;
+        assert_close(
+            &format!("gelu {kind:?} large inputs"),
+            &read(backend, &y).await?,
+            &[100.0, 0.0, 30.0, 0.0],
+            1e-6,
+            0.0,
+        )?;
+    }
+
+    for (rows, heads, head_dim, seed) in [(1, 2, 16, 84), (37, 3, 16, 85), (130, 2, 64, 86)] {
+        let width = heads * head_dim;
+        let q = random(rows * width, seed, 1.0);
+        let k = random(rows * width, seed + 10, 1.0);
+        let v = random(rows * width, seed + 20, 1.0);
+        let p = EncoderAttentionParams {
+            num_heads: heads,
+            head_dim,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+        };
+        let qt = backend.tensor(&q, [rows, width]).map_err(err("tensor"))?;
+        let kt = backend.tensor(&k, [rows, width]).map_err(err("tensor"))?;
+        let vt = backend.tensor(&v, [rows, width]).map_err(err("tensor"))?;
+        let y = backend
+            .encoder_attention(&qt, &kt, &vt, &p)
+            .map_err(err("encoder_attention"))?;
+        if backend.shape(&y) != [rows, width] {
+            return Err(format!("encoder_attention shape {:?}", backend.shape(&y)));
+        }
+        assert_close(
+            &format!("encoder_attention rows={rows} heads={heads} d={head_dim}"),
+            &read(backend, &y).await?,
+            &reference::encoder_attention(&q, &k, &v, &p),
+            1e-5,
+            1e-5,
+        )?;
+        let bad = EncoderAttentionParams {
+            num_heads: heads + 1,
+            ..p
+        };
+        if backend.encoder_attention(&qt, &kt, &vt, &bad).is_ok() {
+            return Err("encoder_attention accepted mismatched heads".to_owned());
+        }
+    }
+
+    // Reshape: the same values, other shape; a slice reshapes too.
+    let x = random(6 * 8, 87, 1.0);
+    let xt = backend.tensor(&x, [6, 8]).map_err(err("tensor"))?;
+    let y = backend.reshape(&xt, [3, 16]).map_err(err("reshape"))?;
+    if backend.shape(&y) != [3, 16] {
+        return Err(format!("reshape shape {:?}", backend.shape(&y)));
+    }
+    assert_close("reshape", &read(backend, &y).await?, &x, 0.0, 0.0)?;
+    let rows = backend.slice_rows(&xt, 2, 4).map_err(err("slice_rows"))?;
+    let y = backend.reshape(&rows, [1, 32]).map_err(err("reshape"))?;
+    assert_close(
+        "reshape slice",
+        &read(backend, &y).await?,
+        &x[16..],
+        0.0,
+        0.0,
+    )?;
+    if backend.reshape(&xt, [5, 10]).is_ok() {
+        return Err("reshape accepted a different number of values".to_owned());
+    }
     Ok(())
 }
 

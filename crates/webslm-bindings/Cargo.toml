@@ -22,6 +22,8 @@ js-sys = { workspace = true, optional = true }
 [features]
 # `From<BindingError> for JsValue`, for webslm-wasm.
 wasm-bindgen = ["dep:wasm-bindgen", "dep:js-sys"]
+# Image files (PNG, JPEG, WebP, GIF) in `chat` media, for the Node addon.
+decode = ["webslm-core/decode"]
 
 [lints]
 workspace = true

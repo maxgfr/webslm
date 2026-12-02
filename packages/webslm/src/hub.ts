@@ -24,6 +24,9 @@ export const SUPPORTED_MODEL_TYPES: readonly string[] = [
   "lfm3",
   "qwen3_5",
   "qwen3_5_text",
+  "idefics3",
+  "smolvlm",
+  "lfm2_vl",
 ];
 
 /** Files read besides the weights, when the repository has them. */
@@ -35,6 +38,10 @@ export const CHECKPOINT_SIDE_FILES: readonly string[] = [
   "special_tokens_map.json",
   "chat_template.jinja",
   "chat_template.json",
+  // Vision-language models: the image and video processors' settings.
+  "preprocessor_config.json",
+  "processor_config.json",
+  "video_preprocessor_config.json",
 ];
 
 export const SAFETENSORS_INDEX = "model.safetensors.index.json";

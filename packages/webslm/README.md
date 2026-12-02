@@ -103,6 +103,34 @@ await llm.unload();
 
 Each chat keeps its own cache in the engine, so a turn only processes the new message; `chat.dispose()` frees it. Calls on one model, and turns of one chat, run one after the other. `llm.model` is the underlying `Model`, for the advanced API.
 
+## Images and video
+
+Vision-language models (SmolVLM and SmolVLM2, LFM2-VL and LFM2.5-VL, Qwen3.5) answer about images; SmolVLM2 and Qwen3.5 also about videos. `info().vision` is `{ images, videos }` for them, `undefined` for text-only models.
+
+```ts
+const llm = await load("HuggingFaceTB/SmolVLM2-256M-Video-Instruct");
+await llm.ask("What is in this picture?", { images: [imageElement] });
+await llm.ask("What happens here?", { video: videoElement, media: { fps: 1, maxFrames: 16 } });
+
+const chat = llm.chat();
+await chat.send("Describe this chart.", { images: [file] });
+await chat.send("Which bar is the tallest?"); // the image stays in the history
+chat.history[0]; // { role: "user", content: "Describe this chart.", media: [{ type: "image", image: file }] }
+
+// Messages carry images and videos in `media`, before their text:
+model.chat([{ role: "user", content: "What is this?", media: [{ type: "image", image: "https://example.com/cat.jpg" }] }]);
+// or interleave them with text in `content` (a `MultimodalMessage`, taken by `chat`, `generate` and `renderChat`):
+model.chat([{ role: "user", content: [{ type: "text", text: "Compare" }, { type: "image", image: a }, { type: "text", text: "and" }, { type: "image", image: b }] }]);
+```
+
+A `ChatMessage`'s `content` is always a string, so code that renders `message.content` (from `chat.history` or `useChat`) keeps working; its images and videos are in the optional `media` (`MediaPart[]`).
+
+- **Images** (`ImageInput`): a URL (`data:`, `blob:`, `http(s):`), bytes (`Uint8Array`, `ArrayBuffer`) or a `Blob` of a PNG, JPEG, WebP or GIF file, an `ImageBitmap`, `ImageData`, an `<img>`, `<canvas>` or `<video>` element (its current frame), an `OffscreenCanvas`, or raw pixels `{ data, width, height, channels? }` (`channels` 1, 3 or 4, default 4). Files are decoded with `createImageBitmap` where it exists (browsers, workers); in Node the native engine decodes them, and on WebAssembly without `createImageBitmap` pass pixels. Transparent pixels are composited on white, as `transformers` does.
+- **Videos** (`VideoInput`): a `<video>` element, a URL or a `Blob`, sampled by seeking a `<video>` element (browsers), or frames you sampled yourself, `{ frames, fps }` or `{ frames, timestamps, duration }`, anywhere.
+- **`media`** (`MediaOptions`, in the generation options): `fps` (frames sampled per second of video, default 2; each model's processor then keeps what it keeps), `maxFrames` (default 32), `longestEdge` (SmolVLM's image size: smaller gives fewer tiles and tokens) and `processor` (keys of the checkpoint's `preprocessor_config.json`, e.g. `{ max_image_tokens: 64 }` for LFM2-VL).
+
+Images and videos sent to a text-only model are an `INVALID_ARGUMENT` error. The load option `vision: false` loads a vision-language checkpoint as a text-only model, without the memory of its vision encoder (100M parameters for Qwen3.5-0.8B). Memory estimates (`fitModel`, `quant: "auto"`) count the encoder unless `vision: false`. The prefix cache tells images apart by their pixels, so a follow-up about the same image only runs the new tokens.
+
 ## React
 
 ```tsx
@@ -160,7 +188,7 @@ await model.unload(); // or webslm.unloadAll()
 | `tools` with `toolChoice` forcing one function tool (`{ type: "tool" }`, or `"required"` with a single tool) | the tool's input, constrained to its schema, comes back as a tool call (`finishReason: "tool-calls"`), so `generateText` runs the tool |
 | other `tools` (`"auto"`, several tools, a schema the engine cannot enforce) | an `unsupported` warning, the model answers with text; `toolChoice: "none"` ignores them |
 
-Prompts are text: user and assistant text parts, and text documents (`file` parts whose data is text). Other files are refused. Tool calls and results of earlier turns are sent as plain text. Consecutive messages of one role are merged. A multi-turn conversation reuses the KV cache, so each call only processes the new messages.
+Prompts are user and assistant text parts, text documents (`file` parts whose data is text), and images and videos for [vision-language models](#images-and-video): `file` parts of type `image/*` or `video/*` whose data is bytes, base64 or a URL. Other files are refused. Tool calls and results of earlier turns are sent as plain text. Consecutive messages of one role are merged. A multi-turn conversation reuses the KV cache, so each call only processes the new messages.
 
 `CURATED_MODELS` (also exported by `webslm`) lists checkpoints known to run well, with the sampling their model cards recommend, for a model picker; `searchModels` finds others on the Hub. `ai` and `@ai-sdk/provider` are optional peer dependencies: the main `webslm` entry does not need them. The demo's [AI SDK page](https://maxgfr.github.io/webslm/ai-sdk.html) (`apps/demo/src/ai-sdk.ts`) is a complete example.
 

@@ -8,11 +8,11 @@ import type {
 } from "@ai-sdk/provider";
 
 import { WebslmError } from "../errors.js";
-import type { ChatMessage } from "../types.js";
+import type { ChatInputMessage, ContentPart } from "../types.js";
 
 /** The chat messages of a prompt, and what could only be approximated. */
 export interface ConvertedPrompt {
-  readonly messages: ChatMessage[];
+  readonly messages: ChatInputMessage[];
   readonly warnings: SharedV4Warning[];
 }
 
@@ -21,8 +21,48 @@ function fileText(part: LanguageModelV4FilePart): string {
   if (part.data.type === "text") return part.data.text;
   throw new WebslmError(
     "INVALID_ARGUMENT",
-    `webslm runs text-only models: file parts (${part.mediaType}) are not supported`,
+    `file parts of type ${part.mediaType} are not supported (text documents are, and images and videos for vision-language models)`,
   );
+}
+
+function base64Bytes(data: string): Uint8Array {
+  const binary = atob(data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+/**
+ * A file part as message content: an image or a video for vision-language
+ * models (`image/*`, `video/*`), else its inline text.
+ */
+function filePart(part: LanguageModelV4FilePart): ContentPart {
+  const kind = part.mediaType.split("/")[0];
+  if ((kind === "image" || kind === "video") && part.data.type !== "text") {
+    let source: Uint8Array | URL;
+    switch (part.data.type) {
+      case "data":
+        source = typeof part.data.data === "string" ? base64Bytes(part.data.data) : part.data.data;
+        break;
+      case "url":
+        source = part.data.url;
+        break;
+      default:
+        throw new WebslmError("INVALID_ARGUMENT", "provider file references are not supported");
+    }
+    if (kind === "image") return { type: "image", image: source };
+    // Videos are sampled from a URL or a Blob (in browsers).
+    const video =
+      source instanceof URL ? source : new Blob([source as BlobPart], { type: part.mediaType });
+    return { type: "video", video };
+  }
+  return { type: "text", text: fileText(part) };
+}
+
+/** The text of message content (image and video parts left out). */
+export function contentText(content: ChatInputMessage["content"]): string {
+  if (typeof content === "string") return content;
+  return content.map((p) => (p.type === "text" ? p.text : "")).join("");
 }
 
 function toolOutputText(output: LanguageModelV4ToolResultOutput): string {
@@ -56,15 +96,19 @@ function toolResultText(name: string, output: LanguageModelV4ToolResultOutput): 
  * plain text, with a compatibility warning.
  */
 export function convertPrompt(prompt: LanguageModelV4Prompt): ConvertedPrompt {
-  const messages: ChatMessage[] = [];
+  const messages: ChatInputMessage[] = [];
   const warnings: SharedV4Warning[] = [];
   let toolsAsText = false;
-  const push = (role: ChatMessage["role"], content: string) => {
+  const push = (role: ChatInputMessage["role"], content: ChatInputMessage["content"]) => {
     const last = messages.at(-1);
     if (last !== undefined && last.role === role && role !== "system") {
-      messages[messages.length - 1] = { role, content: `${last.content}\n\n${content}` };
+      const merged: ChatInputMessage["content"] =
+        typeof last.content === "string" && typeof content === "string"
+          ? `${last.content}\n\n${content}`
+          : [...asParts(last.content), { type: "text", text: "\n\n" }, ...asParts(content)];
+      messages[messages.length - 1] = message(role, merged);
     } else {
-      messages.push({ role, content });
+      messages.push(message(role, content));
     }
   };
 
@@ -74,10 +118,16 @@ export function convertPrompt(prompt: LanguageModelV4Prompt): ConvertedPrompt {
         push("system", message.content);
         break;
       case "user":
-        push(
-          "user",
-          message.content.map((part) => (part.type === "text" ? part.text : fileText(part))).join(""),
-        );
+        {
+          const parts = message.content.map(
+            (part): ContentPart => (part.type === "text" ? { type: "text", text: part.text } : filePart(part)),
+          );
+          // Text-only content stays a string.
+          push(
+            "user",
+            parts.every((p) => p.type === "text") ? parts.map((p) => (p as { text: string }).text).join("") : parts,
+          );
+        }
         break;
       case "assistant": {
         let text = "";
@@ -135,6 +185,14 @@ export function convertPrompt(prompt: LanguageModelV4Prompt): ConvertedPrompt {
  * A prompt as plain text, for checkpoints without a chat template (base
  * models complete text): the contents one after the other.
  */
-export function promptText(messages: readonly ChatMessage[]): string {
-  return messages.map((m) => m.content).join("\n\n");
+export function promptText(messages: readonly ChatInputMessage[]): string {
+  return messages.map((m) => contentText(m.content)).join("\n\n");
+}
+
+function message(role: ChatInputMessage["role"], content: ChatInputMessage["content"]): ChatInputMessage {
+  return typeof content === "string" ? { role, content } : { role, content };
+}
+
+function asParts(content: ChatInputMessage["content"]): readonly ContentPart[] {
+  return typeof content === "string" ? [{ type: "text", text: content }] : content;
 }

@@ -14,7 +14,9 @@
 //!   context shifting;
 //! - [`controls`]: logits processors, thinking budget, loop detection;
 //! - [`family`]: decoder families registered at run time (custom
-//!   architectures built from the public [`blocks`]).
+//!   architectures built from the public [`blocks`]);
+//! - [`vision`]: the image and video side of vision-language models
+//!   (processors, vision encoders, projections).
 //!
 //! [`WeightFormat`]: webslm_core::WeightFormat
 
@@ -29,6 +31,7 @@ pub mod fit;
 pub mod memory;
 pub mod session;
 pub mod text;
+pub mod vision;
 
 pub use adapter::{AdapterMode, AdapterOptions, AdapterReport};
 pub use controls::{ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget};
@@ -38,11 +41,12 @@ pub use fit::FitLevel;
 pub use memory::{KvBreakdown, MemoryEstimate, estimate_from_shapes, estimate_memory};
 pub use session::{
     FinishReason, GenerateOptions, Generation, GenerationOutput, GenerationStats, LanguageModel,
-    Session, Snapshot, Step,
+    MediaPrompt, Session, Snapshot, Step,
 };
 pub use text::{
-    ForwardOptions, ForwardOutput, ForwardTensors, LoadOptions, Logits, State, TextModel,
+    ForwardOptions, ForwardOutput, ForwardTensors, LoadOptions, Logits, MediaSpan, State, TextModel,
 };
+pub use vision::{MediaKind, MediaOptions, PreparedMedia, VisionModel};
 pub use webslm_ops::Activations;
 
 /// Architecture families, keyed by Hugging Face `model_type`.
@@ -64,6 +68,8 @@ pub enum Architecture {
     Qwen3_5,
     /// SmolVLM vision-language models (`model_type: "idefics3"` or `"smolvlm"`).
     SmolVlm,
+    /// LFM2-VL and LFM2.5-VL vision-language models (`model_type: "lfm2_vl"`).
+    Lfm2Vl,
     /// A family registered with [`register_family`] (never returned by
     /// [`Architecture::from_model_type`]).
     Custom,
@@ -79,6 +85,7 @@ impl Architecture {
         Self::Lfm3,
         Self::Qwen3_5,
         Self::SmolVlm,
+        Self::Lfm2Vl,
     ];
 
     /// Maps a `model_type` string to an architecture.
@@ -91,6 +98,7 @@ impl Architecture {
             "lfm3" => Some(Self::Lfm3),
             "qwen3_5" | "qwen3_5_text" => Some(Self::Qwen3_5),
             "idefics3" | "smolvlm" => Some(Self::SmolVlm),
+            "lfm2_vl" => Some(Self::Lfm2Vl),
             _ => None,
         }
     }
@@ -100,9 +108,10 @@ impl Architecture {
         Self::from_model_type(&config.model_type)
     }
 
-    /// Whether the architecture takes images as input.
+    /// Whether the architecture takes images as input (Qwen3.5 checkpoints
+    /// may too: see `LanguageModel::is_vision_language`).
     pub const fn is_vision_language(self) -> bool {
-        matches!(self, Self::SmolVlm)
+        matches!(self, Self::SmolVlm | Self::Lfm2Vl)
     }
 
     /// Whether this build can load and run checkpoints of the architecture
@@ -116,6 +125,8 @@ impl Architecture {
                 | Self::Lfm2
                 | Self::Lfm3
                 | Self::Qwen3_5
+                | Self::SmolVlm
+                | Self::Lfm2Vl
                 | Self::Custom
         )
     }
@@ -135,6 +146,9 @@ pub fn supported_model_types() -> &'static [&'static str] {
         "lfm3",
         "qwen3_5",
         "qwen3_5_text",
+        "idefics3",
+        "smolvlm",
+        "lfm2_vl",
     ]
 }
 

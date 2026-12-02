@@ -40,6 +40,9 @@ pub struct LoadOptionsJs {
     /// The GGUF file of the source to load (by default, a source listing
     /// GGUF files and no safetensors runs its preferred one).
     pub gguf_file: Option<String>,
+    /// `false` loads a vision-language checkpoint without its vision
+    /// encoder, as a text-only model (default `true`).
+    pub vision: Option<bool>,
 }
 
 /// Where a model runs.
@@ -105,6 +108,7 @@ impl LoadOptionsJs {
             deterministic: self.deterministic,
             activations,
             adapter_mode,
+            vision: self.vision.unwrap_or(true),
             ..LoadOptions::default()
         })
     }
@@ -180,6 +184,9 @@ pub struct GenerateOptionsJs {
     /// `true`, or `{ keep: n }`: when the context is full, drop the oldest
     /// tokens (keeping the first `keep`, by default the system prompt).
     pub context_shift: Option<Value>,
+    /// How the images and videos of a `chat` call are preprocessed.
+    #[serde(default)]
+    pub media: crate::media::MediaOptionsJs,
 }
 
 /// Most alternatives per token `logprobs` may ask for.

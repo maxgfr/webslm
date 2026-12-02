@@ -44,6 +44,20 @@ pub struct ModelInfo {
     pub lora: Option<LoraInfo>,
     /// What the load did with the converted-weight cache.
     pub weight_cache: WeightCacheOutcome,
+    /// What a vision-language model takes besides text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<VisionInfo>,
+}
+
+/// The image and video side of a vision-language model, in
+/// `info().vision`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VisionInfo {
+    /// Whether it takes images (always, for a vision-language model).
+    pub images: bool,
+    /// Whether it takes videos.
+    pub videos: bool,
 }
 
 /// A LoRA adapter applied to a model.
@@ -196,6 +210,10 @@ impl ModelInfo {
             weight_cache: WeightCacheOutcome::default(),
             adapter: None,
             lora: None,
+            vision: model.vision.as_ref().map(|v| VisionInfo {
+                images: true,
+                videos: v.supports_video(),
+            }),
         }
     }
 }
