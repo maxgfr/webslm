@@ -21,7 +21,9 @@
 //! - [`encoder`]: text encoders (BERT, ModernBERT, model2vec static
 //!   embeddings) and sentence embeddings;
 //! - [`diffusion`]: text-to-image pipelines (CLIP text encoder, UNet,
-//!   TAESD and VAE decoders) in the diffusers layout.
+//!   TAESD and VAE decoders) in the diffusers layout;
+//! - [`speech`]: speech recognition (Whisper: audio encoder, text decoder,
+//!   greedy transcription and translation).
 //!
 //! [`WeightFormat`]: webslm_core::WeightFormat
 
@@ -38,6 +40,7 @@ pub mod family;
 pub mod fit;
 pub mod memory;
 pub mod session;
+pub mod speech;
 pub mod text;
 pub mod vision;
 
@@ -61,6 +64,10 @@ pub use memory::{
 pub use session::{
     FinishReason, GenerateOptions, Generation, GenerationOutput, GenerationStats, LanguageModel,
     MediaPrompt, Session, Snapshot, Step,
+};
+pub use speech::{
+    Segment, SpeechModel, Task, TranscribeOptions, Transcription, WhisperEncoder, is_speech_type,
+    supported_speech_types,
 };
 pub use text::{
     ForwardOptions, ForwardOutput, ForwardTensors, LoadOptions, Logits, MediaSpan, State, TextModel,

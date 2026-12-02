@@ -233,6 +233,37 @@ jobs:
           cargo test --release --locked -p webslm-cli --test serve_embeddings
           cargo test --release --locked -p webslm-example-skycmd-turn -- --nocapture
 
+      # Whisper tiny and tiny.en at the revisions make_audio_fixtures.py pins
+      # (whisper-base runs locally).
+      - name: Cache Whisper checkpoints
+        id: whisper
+        uses: actions/cache@v6
+        with:
+          path: |
+            fixtures/cache/openai__whisper-tiny
+            fixtures/cache/openai__whisper-tiny.en
+          key: fixtures-whisper-${{ hashFiles('scripts/fixtures/make_audio_fixtures.py', '.github/workflows/ci.yml') }}
+
+      - name: Download Whisper checkpoints
+        if: steps.whisper.outputs.cache-hit != 'true'
+        run: |
+          fetch() {
+            local repo=$1 revision=$2; shift 2
+            local dir="fixtures/cache/${repo//\//__}"
+            mkdir -p "$dir"
+            for file in "$@"; do
+              curl -sSfL -o "$dir/$file" "https://huggingface.co/$repo/resolve/$revision/$file"
+            done
+          }
+          files="config.json generation_config.json preprocessor_config.json tokenizer.json tokenizer_config.json special_tokens_map.json model.safetensors"
+          fetch openai/whisper-tiny 169d4a4341b33bc18d8881c4b69c2e104e1cc0af $files
+          fetch openai/whisper-tiny.en 87c7102498dcde7456f24cfd30239ca606ed9063 $files
+
+      # Whisper against transformers: encoder states, greedy tokens and
+      # text (detected language, translation, 30 s windows).
+      - name: Speech tests
+        run: cargo test --release --locked -p webslm-models --test speech -- --nocapture
+
       # The `webslm` binary the server tests built, for the examples job
       # (the official `openai` client against `webslm serve`).
       - name: Upload the CLI
