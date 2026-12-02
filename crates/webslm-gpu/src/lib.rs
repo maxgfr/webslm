@@ -1741,12 +1741,18 @@ impl Backend for GpuBackend {
             &[Read, Read, Read, Write, Uniform],
             &[],
         );
+        // The shader's band is `window - 1` keys on each side (a band wider
+        // than both tensors sees every key: capped there, no overflow).
+        let window = match p.window {
+            Some(w) => to_u32("encoder_attention", w.min(m + n) + 1)?,
+            None => 0,
+        };
         let params = self.params(&[
             h as u32,
             h as u32,
             d as u32,
             0,
-            0,
+            window,
             1,
             to_u32("encoder_attention", n)?,
             p.scale.to_bits(),

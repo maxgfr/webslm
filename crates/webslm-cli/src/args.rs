@@ -53,6 +53,33 @@ pub enum Command {
     /// and loads without being quantized again; from a repository, a
     /// directory or a GGUF file.
     Export(ExportArgs),
+    /// Embed texts with an encoder (BERT, ModernBERT, model2vec), printing
+    /// JSON: one vector per text, pooled and normalized as the model's
+    /// sentence-transformers settings say.
+    Embed(EmbedArgs),
+}
+
+/// `webslm embed`.
+#[derive(Debug, Args)]
+pub struct EmbedArgs {
+    /// Repository (`org/name[@revision]`) or local directory of an encoder.
+    pub repo: String,
+    /// Texts to embed (default: the lines of stdin).
+    pub texts: Vec<String>,
+    /// Pooling: cls, mean, max, mean_sqrt_len_tokens, weightedmean or
+    /// lasttoken (default: the model's).
+    #[arg(long, value_parser = parse_pooling)]
+    pub pooling: Option<webslm_models::Pooling>,
+    /// L2-normalize the vectors: true or false (default: the model's).
+    #[arg(long)]
+    pub normalize: Option<bool>,
+    /// Weight format: auto (f32 for encoders), q8, q4, f32, f16 or bf16.
+    #[arg(long, alias = "format", default_value = "auto", value_parser = parse_quant)]
+    pub quant: Quant,
+    /// Where the model runs: auto (the CPU for models up to 100M
+    /// parameters), gpu or cpu.
+    #[arg(long, value_enum, default_value_t = Device::Auto, env = "WEBSLM_DEVICE")]
+    pub device: Device,
 }
 
 /// Weight format (or `auto`) and device (`--device auto|gpu|cpu`), shared
@@ -476,6 +503,10 @@ pub struct ExportArgs {
 }
 
 fn parse_quant(s: &str) -> Result<Quant, String> {
+    s.parse()
+}
+
+fn parse_pooling(s: &str) -> Result<webslm_models::Pooling, String> {
     s.parse()
 }
 

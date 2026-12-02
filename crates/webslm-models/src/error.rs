@@ -19,6 +19,11 @@ pub enum ModelError {
     #[error("unsupported architecture `{0}`")]
     UnsupportedArchitecture(String),
 
+    /// The checkpoint does not do what was asked of it: an encoder loaded
+    /// for text generation, or a generative model asked for embeddings.
+    #[error("{0}")]
+    UnsupportedTask(String),
+
     /// The weights do not have the shapes the architecture expects.
     #[error("unexpected weights: {0}")]
     Weights(String),

@@ -118,6 +118,27 @@ impl Tokenizer {
         Ok(encoding.get_ids().to_vec())
     }
 
+    /// The same tokenizer with the padding and truncation settings of
+    /// `tokenizer.json` replaced: no padding, and encodings cut to
+    /// `max_length` tokens, special tokens included (`None`: never cut).
+    /// This is what `transformers` tokenizers do with `truncation=True,
+    /// max_length=...` and what encoders (sentence embeddings) need:
+    /// their `tokenizer.json` often pads every text to a fixed length.
+    pub fn with_truncation(&self, max_length: Option<usize>) -> Result<Self> {
+        let mut inner = self.inner.clone();
+        inner.with_padding(None);
+        inner
+            .with_truncation(max_length.map(|max_length| tokenizers::TruncationParams {
+                max_length,
+                ..Default::default()
+            }))
+            .map_err(tokenizer_error)?;
+        Ok(Self {
+            inner,
+            pieces: self.pieces,
+        })
+    }
+
     /// Decodes ids to text.
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         self.inner
@@ -307,6 +328,44 @@ mod tests {
                 "vocab": vocab, "merges": []}
         });
         Tokenizer::from_bytes(serde_json::to_string(&json).unwrap().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn truncation_replaces_the_file_settings() {
+        // A BERT-style file that pads every text to 8 tokens and cuts at 8,
+        // with `[CLS] ... [SEP]` added around each text.
+        let json = serde_json::json!({
+            "version": "1.0",
+            "truncation": {"max_length": 8, "strategy": "LongestFirst", "stride": 0},
+            "padding": {"strategy": {"Fixed": 8}, "direction": "Right", "pad_to_multiple_of": null,
+                "pad_id": 0, "pad_type_id": 0, "pad_token": "[PAD]"},
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": {"type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": "[CLS]", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"SpecialToken": {"id": "[SEP]", "type_id": 0}}],
+                "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+                "special_tokens": {"[CLS]": {"id": "[CLS]", "ids": [1], "tokens": ["[CLS]"]},
+                    "[SEP]": {"id": "[SEP]", "ids": [2], "tokens": ["[SEP]"]}}},
+            "decoder": null,
+            "model": {"type": "WordLevel", "unk_token": "[UNK]",
+                "vocab": {"[PAD]": 0, "[CLS]": 1, "[SEP]": 2, "[UNK]": 3, "a": 4, "b": 5}}
+        });
+        let tokenizer = Tokenizer::from_bytes(json.to_string().as_bytes()).unwrap();
+        // As written in the file: padded to 8.
+        assert_eq!(
+            tokenizer.encode("a b", true).unwrap(),
+            [1, 4, 5, 2, 0, 0, 0, 0]
+        );
+        let free = tokenizer.with_truncation(None).unwrap();
+        assert_eq!(free.encode("a b", true).unwrap(), [1, 4, 5, 2]);
+        assert_eq!(free.encode("a b a b a b a b a b", true).unwrap().len(), 12);
+        // Cut to 5 tokens, the markers kept.
+        let cut = tokenizer.with_truncation(Some(5)).unwrap();
+        assert_eq!(cut.encode("a b a b a b", true).unwrap(), [1, 4, 5, 4, 2]);
+        assert_eq!(cut.encode("a", true).unwrap(), [1, 4, 2]);
     }
 
     #[test]

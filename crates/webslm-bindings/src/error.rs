@@ -22,6 +22,9 @@ pub const INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
 pub const BUSY: &str = "BUSY";
 /// Reading a file failed (network, storage).
 pub const READ_FAILED: &str = "READ_FAILED";
+/// The model cannot do what was asked: generating text with an embedding
+/// model, or embedding with a generative one.
+pub const UNSUPPORTED_TASK: &str = "UNSUPPORTED_TASK";
 /// Malformed checkpoint files.
 pub const INVALID_CHECKPOINT: &str = "INVALID_CHECKPOINT";
 /// A LoRA adapter that is malformed or does not fit the model.
@@ -106,6 +109,7 @@ pub fn model_error_code(error: &ModelError) -> &'static str {
     match error {
         ModelError::Core(core) => core_error_code(core),
         ModelError::UnsupportedArchitecture(_) => UNSUPPORTED_MODEL,
+        ModelError::UnsupportedTask(_) => UNSUPPORTED_TASK,
         ModelError::Weights(_) => INVALID_CHECKPOINT,
         ModelError::State(_) => INVALID_STATE,
         ModelError::NoChatTemplate => NO_CHAT_TEMPLATE,
@@ -175,6 +179,10 @@ mod tests {
         assert_eq!(
             model_error_code(&ModelError::UnsupportedArchitecture("gpt2".to_owned())),
             UNSUPPORTED_MODEL
+        );
+        assert_eq!(
+            model_error_code(&ModelError::UnsupportedTask("x".to_owned())),
+            UNSUPPORTED_TASK
         );
         assert_eq!(
             model_error_code(&ModelError::NoChatTemplate),

@@ -34,6 +34,11 @@ export interface WireLoadOptions {
    * machine's memory and GPU.
    */
   readonly autoQuant?: boolean;
+  /**
+   * `quant` is the default, not the caller's choice: an encoder then loads
+   * in f32 (small models, embeddings compared across texts).
+   */
+  readonly defaultQuant?: boolean;
   /** `"auto"`, `"cpu"`, `"gpu"` or `"webgpu"`; the engine reports what it used. */
   readonly device?: string;
   /** `"auto"` (default), `"native"` or `"wasm"`. */
@@ -191,6 +196,12 @@ export type Request = WithId<
       readonly messages: readonly WireMessage[];
       readonly templateKwargs: Readonly<Record<string, unknown>>;
     }
+  | {
+      readonly type: "embed";
+      readonly model: number;
+      readonly texts: readonly string[];
+      readonly options: { readonly pooling?: string; readonly normalize?: boolean };
+    }
   | { readonly type: "unload"; readonly model: number }
   | { readonly type: "abort"; readonly target: number }
   | {
@@ -231,6 +242,13 @@ export type Response =
 
 /** Value of an `applyAdapter` result (`removeAdapter` resolves to it or `null`). */
 export type WireLoraResult = LoraInfo;
+
+/** Value of an `embed` result. */
+export interface WireEmbedResult {
+  readonly data: Float32Array;
+  readonly dimensions: number;
+  readonly tokens: Uint32Array;
+}
 
 /** Value of a `load` result. */
 export interface LoadResult {

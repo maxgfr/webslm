@@ -2,7 +2,7 @@
 //! serializable structs with camelCase keys.
 
 use serde::Serialize;
-use webslm_models::{AdapterReport, KvDtype, LanguageModel, MemoryReport};
+use webslm_models::{AdapterReport, EncoderModel, KvDtype, LanguageModel, MemoryReport};
 use webslm_ops::{Activations, Backend};
 
 /// Summary returned by `info()`.
@@ -50,6 +50,9 @@ pub struct ModelInfo {
     /// Memory of the model: weights, KV cache and scratch, against the
     /// device's limits.
     pub memory: MemoryInfo,
+    /// The embeddings of an encoder (absent for a language model).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingInfo>,
 }
 
 /// The memory of a loaded model, in bytes (estimated before loading, see
@@ -105,6 +108,57 @@ impl MemoryInfo {
             max_buffer: report.limits.max_buffer,
         }
     }
+
+    /// The memory of an encoder: its weights and the activations of one
+    /// text at `max_length` tokens; no KV cache.
+    pub fn encoder<B: Backend>(model: &EncoderModel<B>) -> Self {
+        let linears = model.linears();
+        let matrix_values: u64 = linears
+            .iter()
+            .map(|l| (l.out_features() * l.in_features()) as u64)
+            .sum();
+        let weights = linears
+            .iter()
+            .map(|l| {
+                webslm_models::memory::matrix_bytes(
+                    l.out_features() as u64,
+                    l.in_features() as u64,
+                    l.format(),
+                )
+            })
+            .sum::<u64>()
+            + model.num_parameters().saturating_sub(matrix_values) * 4;
+        let context_length = model.max_length().unwrap_or(0);
+        let scratch = (context_length * model.hidden_size() * 4 * 8) as u64;
+        Self {
+            weights,
+            kv_cache: 0,
+            kv_per_token: 0,
+            kv_cache_type: KvDtype::F32.as_str(),
+            kv_residual: None,
+            kv_budget: None,
+            scratch,
+            total: weights + scratch,
+            context_length,
+            device_budget: None,
+            max_buffer: None,
+        }
+    }
+}
+
+/// What `embed` returns by default, in `info().embedding`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddingInfo {
+    /// Length of an embedding.
+    pub dimensions: usize,
+    /// Pooling modes, concatenated in this order (`"mean"`, `"cls"`...).
+    pub pooling: Vec<String>,
+    /// Whether vectors are L2-normalized.
+    pub normalize: bool,
+    /// Largest number of tokens read from a text (longer texts are cut).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<usize>,
 }
 
 /// The image and video side of a vision-language model, in
@@ -273,6 +327,74 @@ impl ModelInfo {
                 videos: v.supports_video(),
             }),
             memory: MemoryInfo::new(&net.memory_report()),
+            embedding: None,
+        }
+    }
+
+    /// The summary of an encoder: no chat template, sampling defaults or
+    /// stop tokens; `contextLength` is the largest number of tokens read
+    /// from a text.
+    pub fn encoder<B: Backend>(
+        model: &EncoderModel<B>,
+        (kernels, deterministic, threads): (&'static str, bool, usize),
+    ) -> Self {
+        let vocab_size = model.tokenizer().vocab_size();
+        Self {
+            model_type: model.config.model_type.clone(),
+            architecture: model.architecture().model_type().to_owned(),
+            backend: model.backend().name(),
+            kernels,
+            deterministic,
+            activations: Activations::Quantized.as_str(),
+            threads,
+            weight_format: model.weight_format().as_str(),
+            hidden_size: model.hidden_size(),
+            num_layers: model.num_layers(),
+            vocab_size,
+            context_length: model.max_length().unwrap_or(0),
+            ties_embeddings: false,
+            has_recurrent_state: false,
+            has_chat_template: false,
+            stop_tokens: Vec::new(),
+            tokenizer: TokenizerInfo {
+                vocab_size,
+                stop_token_strings: Vec::new(),
+            },
+            generation_config: GenerationConfigInfo {
+                do_sample: None,
+                temperature: None,
+                top_k: None,
+                top_p: None,
+                min_p: None,
+                repetition_penalty: None,
+            },
+            files: model
+                .files
+                .iter()
+                .map(|f| FileInfo {
+                    file: f.file.clone(),
+                    sha256: f.sha256.clone(),
+                    bytes_read: f.bytes_read,
+                    reads: f.reads,
+                })
+                .collect(),
+            device_note: None,
+            weight_cache: WeightCacheOutcome::default(),
+            adapter: None,
+            lora: None,
+            vision: None,
+            memory: MemoryInfo::encoder(model),
+            embedding: Some(EmbeddingInfo {
+                dimensions: model.dimensions(),
+                pooling: model
+                    .sentence
+                    .pooling
+                    .iter()
+                    .map(|p| p.as_str().to_owned())
+                    .collect(),
+                normalize: model.normalizes(),
+                max_length: model.max_length(),
+            }),
         }
     }
 }

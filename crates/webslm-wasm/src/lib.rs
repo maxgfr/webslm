@@ -12,7 +12,8 @@
 //! - [`WasmSession`]: an independent KV cache with low-level `score` and
 //!   `step` returning logits and hidden states as `Float32Array`s;
 //! - [`Sha256Hasher`]: incremental SHA-256, used to hash downloaded files;
-//! - [`version`], [`supported_model_types`], [`parse_safetensors_header`].
+//! - [`version`], [`supported_model_types`], [`supported_encoder_types`],
+//!   [`parse_safetensors_header`].
 //!
 //! Errors are JavaScript `Error`s named `"WebslmError"` with a stable
 //! `code` (see [`error`]). Options, error codes, model descriptions and the
@@ -103,6 +104,16 @@ pub async fn start_thread_pool(threads: usize) -> Result<(), JsValue> {
 #[wasm_bindgen(js_name = supportedModelTypes)]
 pub fn supported_model_types() -> Vec<String> {
     SUPPORTED_MODEL_TYPES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+/// `model_type` values of the encoders this build embeds with (models
+/// whose `WasmModel` answers `embed`).
+#[wasm_bindgen(js_name = supportedEncoderTypes)]
+pub fn supported_encoder_types() -> Vec<String> {
+    webslm_models::supported_encoder_types()
         .iter()
         .map(|s| (*s).to_owned())
         .collect()

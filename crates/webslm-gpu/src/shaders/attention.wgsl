@@ -9,8 +9,9 @@
 // pass).
 // Ring-buffer caches (sliding-window layers) map position j to row
 // j % slots. With `all_keys > 0` the attention is bidirectional (vision
-// encoders): every query sees keys `0..all_keys`, read from a
-// `[all_keys, width]` tensor instead of a cache.
+// and text encoders): every query sees keys `0..all_keys`, read from a
+// `[all_keys, width]` tensor instead of a cache, or with `window > 0` the
+// keys within `window - 1` positions of it on either side.
 // After ggml's WebGPU `flash_attn_vec_split.wgsl` / `_reduce.wgsl`, MIT.
 
 struct Params {
@@ -95,6 +96,11 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
     var end = pos + 1u;
     if (P.all_keys > 0u) {
         end = P.all_keys;
+        // A band of `window - 1` keys on each side (text encoders' local
+        // attention): keys `pos + 1 - window ..= pos + window - 1`.
+        if (P.window > 0u) {
+            end = min(end, pos + P.window);
+        }
     }
     let s1 = min((split + 1u) * P.keys_per_split, end);
 

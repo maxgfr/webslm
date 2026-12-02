@@ -190,7 +190,37 @@ await model.unload(); // or webslm.unloadAll()
 
 Prompts are user and assistant text parts, text documents (`file` parts whose data is text), and images and videos for [vision-language models](#images-and-video): `file` parts of type `image/*` or `video/*` whose data is bytes, base64 or a URL. Other files are refused. Tool calls and results of earlier turns are sent as plain text. Consecutive messages of one role are merged. A multi-turn conversation reuses the KV cache, so each call only processes the new messages.
 
+Encoders are AI SDK embedding models (specification v4), behind `embed` and `embedMany`:
+
+```ts
+import { webslm } from "webslm/ai-sdk";
+import { cosineSimilarity, embedMany } from "ai";
+
+const { embeddings, usage } = await embedMany({
+  model: webslm.embeddingModel("sentence-transformers/all-MiniLM-L6-v2"),
+  values: ["sunny day at the beach", "rainy afternoon in the city"],
+});
+console.log(cosineSimilarity(embeddings[0], embeddings[1]), usage.tokens);
+```
+
+`webslm.embeddingModel(modelId, settings)` takes the load options too, and `pooling`, `normalize` (instead of the model's, also per call in `providerOptions.webslm`) and `maxEmbeddingsPerCall` (default 256: `embedMany` splits longer lists). `dimensions` other than the model's own come back as an `unsupported` warning; `usage.tokens` counts the tokens read. A language model id rejects with `UNSUPPORTED_TASK`.
+
 `CURATED_MODELS` (also exported by `webslm`) lists checkpoints known to run well, with the sampling their model cards recommend, for a model picker; `searchModels` finds others on the Hub. `ai` and `@ai-sdk/provider` are optional peer dependencies: the main `webslm` entry does not need them. The demo's [AI SDK page](https://maxgfr.github.io/webslm/ai-sdk.html) (`apps/demo/src/ai-sdk.ts`) is a complete example.
+
+## Embeddings
+
+Encoders (embedding models) load with `loadModel` like language models, and answer `embed` instead of `chat`: BERT and MiniLM (`sentence-transformers/all-MiniLM-L6-v2`), ModernBERT and its descendants (`jhu-clsp/ettin-encoder-17m`, `jhu-clsp/mmBERT-small`) and model2vec static embeddings (`minishlab/potion-base-2M`).
+
+```ts
+import { loadModel } from "webslm";
+
+const model = await loadModel("sentence-transformers/all-MiniLM-L6-v2");
+const { vectors, dimensions, tokens } = await model.embed(["A cat sleeps.", "A kitten naps."]);
+const cosine = vectors[0].reduce((s, v, i) => s + v * vectors[1][i], 0); // normalized: the dot product
+model.info().embedding; // { dimensions: 384, pooling: ["mean"], normalize: true, maxLength: 256 }
+```
+
+Vectors are pooled and normalized as the checkpoint's sentence-transformers files say (mean pooling and no normalization for a plain checkpoint); `embed(texts, { pooling, normalize })` overrides both for one call (`"cls"`, `"mean"`, `"max"`, `"mean_sqrt_len_tokens"`, `"weightedmean"`, `"lasttoken"`). `vectors` are views on one `Float32Array` (`data`), and `tokens` counts the tokens read from each text: texts longer than `maxLength` are cut. Without `quant`, an encoder loads in f32 (`quant: "q8"` moves the vectors by about 1e-3), on the CPU under `device: "auto"`. The embeddings match sentence-transformers and model2vec within 1.3e-6 of the largest value, in the WebAssembly engine, natively and on the GPU (see the [repository README](../../README.md#embeddings)). `chat`, `generate`, sessions and adapters reject on an encoder with `UNSUPPORTED_TASK`, and `embed` on a language model; `searchModels` and `checkModel` mark embedding models with `embedding: true` (supported when their `model_type` is one of `ENCODER_MODEL_TYPES`).
 
 ## Advanced API
 
@@ -462,7 +492,7 @@ Server code that imports webslm must not be bundled: webslm runs from its own fi
 
 ## Errors
 
-Every error is a `WebslmError` with a stable `code`: `ABORTED`, `NOT_FOUND`, `UNAUTHORIZED` (gated repository), `NETWORK`, `UNSUPPORTED_MODEL`, `UNSUPPORTED_DEVICE`, `INVALID_CHECKPOINT`, `INVALID_ADAPTER`, `NO_CHAT_TEMPLATE`, `INVALID_STATE`, `INVALID_ARGUMENT`, `BUSY`, `DISPOSED`, `READ_FAILED`, `INTEGRITY`, `CACHE`, `WORKER`, `GPU_OUT_OF_MEMORY`, `GPU_DEVICE_LOST`, `GPU_ERROR`, `ENGINE`.
+Every error is a `WebslmError` with a stable `code`: `ABORTED`, `NOT_FOUND`, `UNAUTHORIZED` (gated repository), `NETWORK`, `UNSUPPORTED_MODEL`, `UNSUPPORTED_TASK` (generating with an encoder, or `embed` on a language model), `UNSUPPORTED_DEVICE`, `INVALID_CHECKPOINT`, `INVALID_ADAPTER`, `NO_CHAT_TEMPLATE`, `INVALID_STATE`, `INVALID_ARGUMENT`, `BUSY`, `DISPOSED`, `READ_FAILED`, `INTEGRITY`, `CACHE`, `WORKER`, `GPU_OUT_OF_MEMORY`, `GPU_DEVICE_LOST`, `GPU_ERROR`, `ENGINE`.
 
 WebGPU reports failures asynchronously; webslm checks the device's error scopes, its uncaptured errors and its lost callback, so a model that does not fit fails instead of producing zeros. Before uploading anything, the weights and KV cache are estimated against the adapter's `maxBufferSize` and `maxStorageBufferBindingSize`: a model that cannot fit rejects with `GPU_OUT_OF_MEMORY` (on `device: "webgpu"`) or loads on the CPU (on `"auto"`, with `deviceNote`). An allocation the device refuses while loading or running rejects with `GPU_OUT_OF_MEMORY`, a lost device (driver reset, GPU removed) with `GPU_DEVICE_LOST`: load the model again.
 

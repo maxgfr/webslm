@@ -28,6 +28,7 @@ When adding adapted code, keep that header and list the upstream files below.
 | `crates/webslm-models/src/text.rs` | `candle-transformers/src/models/lfm2.rs` (LFM2 weight names, final `embedding_norm`, tied head), `llama.rs` |
 | `crates/webslm-cpu/src/kernels/wasm.rs` | `candle-core/src/quantized/simd128.rs` (SIMD128 quantized dot products: nibble unpacking, widening multiply-adds) |
 | `crates/webslm-models/src/vision/tower.rs` | `candle-transformers/src/models/siglip.rs` (SigLIP embeddings, encoder layers, weight names), `qwen2_5_vl` (vision rotary embeddings) |
+| `crates/webslm-models/src/encoder/bert.rs` | `candle-transformers/src/models/bert.rs` (BERT embeddings, post-norm encoder layers, weight names) |
 
 ## ggml
 
@@ -140,6 +141,21 @@ port (`crates/poucet-engine/src/model.rs`, `port.rs`, `config.rs`) to
 webslm's blocks; its test fixture `tests/fixtures/poucet_reference.json`
 holds outputs of neoteny's engine on the published `maxgfr/poucet-demo`
 file.
+
+## maxgfr/skycmd
+
+- Source: <https://github.com/maxgfr/skycmd>
+- License: Apache-2.0
+- Copyright: maxgfr
+
+`examples/skycmd-turn` ports the `skycmd-turn` architecture of sky-infer
+(`crates/sky-infer/src/turn/model.rs`, `turn/mod.rs`), its ternary weight
+layout (`ternary.rs`) and its window normalization (`audio.rs`,
+`normalize_window` and `normalize_hops`) to webslm's blocks. Its test
+fixtures `tests/fixtures/turn_reference.json` and `speech_hops.f32` hold
+outputs of sky-infer on the published `s6-ear2-nano.gguf` file and the
+features of sky-infer's synthetic benchmark signal; `reference/` builds
+against sky-infer at a pinned commit.
 
 ## coi-serviceworker
 

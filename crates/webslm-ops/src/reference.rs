@@ -501,7 +501,8 @@ pub fn gelu(x: &[f32], kind: Gelu) -> Vec<f32> {
 }
 
 /// Bidirectional multi-head attention of `q` over `k` and `v`, all
-/// `[rows, heads * head_dim]`.
+/// `[rows, heads * head_dim]` (query row `i` sees the key rows of
+/// [`EncoderAttentionParams::key_range`]).
 pub fn encoder_attention(q: &[f32], k: &[f32], v: &[f32], p: &EncoderAttentionParams) -> Vec<f32> {
     let (h, d) = (p.num_heads, p.head_dim);
     let width = h * d;
@@ -509,9 +510,11 @@ pub fn encoder_attention(q: &[f32], k: &[f32], v: &[f32], p: &EncoderAttentionPa
     let n = k.len() / width;
     let mut out = vec![0f32; q.len()];
     for i in 0..m {
+        let keys = p.key_range(i, n);
         for head in 0..h {
             let qrow = &q[i * width + head * d..][..d];
-            let scores: Vec<f64> = (0..n)
+            let scores: Vec<f64> = keys
+                .clone()
                 .map(|j| {
                     let krow = &k[j * width + head * d..][..d];
                     qrow.iter()
@@ -527,8 +530,8 @@ pub fn encoder_attention(q: &[f32], k: &[f32], v: &[f32], p: &EncoderAttentionPa
             for t in 0..d {
                 let acc: f64 = exps
                     .iter()
-                    .enumerate()
-                    .map(|(j, e)| e * f64::from(v[j * width + head * d + t]))
+                    .zip(keys.clone())
+                    .map(|(e, j)| e * f64::from(v[j * width + head * d + t]))
                     .sum();
                 out[i * width + head * d + t] = (acc / total) as f32;
             }
@@ -706,10 +709,22 @@ mod tests {
             num_heads: 1,
             head_dim: 1,
             scale: 1.0,
+            window: None,
         };
         // Equal scores: each output is the mean of the values.
         let y = encoder_attention(&[0.0, 0.0], &[1.0, 1.0], &[2.0, 4.0], &p);
         assert_eq!(y, [3.0, 3.0]);
+        // A band of one row on each side: the first row sees rows 0 and 1,
+        // the last rows 2 and 3.
+        let banded = EncoderAttentionParams {
+            window: Some(1),
+            ..p
+        };
+        let y = encoder_attention(&[0.0; 4], &[1.0; 4], &[2.0, 4.0, 8.0, 16.0], &banded);
+        assert_eq!(y, [3.0, 14.0 / 3.0, 28.0 / 3.0, 12.0]);
+        assert_eq!(banded.key_range(0, 4), 0..2);
+        assert_eq!(banded.key_range(3, 4), 2..4);
+        assert_eq!(banded.key_range(9, 4), 4..4);
     }
 
     #[test]

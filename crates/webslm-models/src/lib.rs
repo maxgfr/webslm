@@ -17,7 +17,9 @@
 //! - [`family`]: decoder families registered at run time (custom
 //!   architectures built from the public [`blocks`]);
 //! - [`vision`]: the image and video side of vision-language models
-//!   (processors, vision encoders, projections).
+//!   (processors, vision encoders, projections);
+//! - [`encoder`]: text encoders (BERT, ModernBERT, model2vec static
+//!   embeddings) and sentence embeddings.
 //!
 //! [`WeightFormat`]: webslm_core::WeightFormat
 
@@ -26,6 +28,7 @@ use webslm_core::ModelConfig;
 pub mod adapter;
 pub mod blocks;
 pub mod controls;
+pub mod encoder;
 pub mod error;
 pub mod eviction;
 pub mod family;
@@ -37,6 +40,10 @@ pub mod vision;
 
 pub use adapter::{AdapterMode, AdapterOptions, AdapterReport};
 pub use controls::{ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget};
+pub use encoder::{
+    EmbedOptions, Embeddings, EncoderArchitecture, EncoderModel, Pooling, SentenceConfig,
+    is_encoder_type, supported_encoder_types,
+};
 pub use error::{ModelError, Result};
 pub use eviction::{KvEviction, KvScorer};
 pub use family::{DecoderLayout, ModelFamily, register_family};
@@ -155,6 +162,15 @@ pub fn supported_model_types() -> &'static [&'static str] {
         "smolvlm",
         "lfm2_vl",
     ]
+}
+
+/// The architectures this build runs, for the Hub checks of
+/// `webslm_core::hub` (`check_compatibility`, `filter_search`).
+pub fn architectures() -> webslm_core::hub::Architectures<'static> {
+    webslm_core::hub::Architectures {
+        generative: supported_model_types(),
+        encoders: supported_encoder_types(),
+    }
 }
 
 #[cfg(test)]
