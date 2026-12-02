@@ -37,7 +37,11 @@ test("the engine's loader and the release know the same platforms", () => {
   for (const platform of NATIVE_PLATFORMS) {
     assert.ok(loader.includes(`"${platform}"`), `native.ts knows ${platform}`);
     assert.ok(xtask.includes(`"${platform}"`), `xtask knows ${platform}`);
-    assert.ok(workflow.includes(`platform: ${platform}`), `native.yml builds ${platform}`);
+    // A matrix row, or an artifact of the macOS job (which builds both macOS platforms).
+    assert.ok(
+      workflow.includes(`platform: ${platform}`) || workflow.includes(`name: webslm-native-${platform}`),
+      `native.yml builds ${platform}`,
+    );
   }
   assert.equal(assetName("0.4.0", "win32-x64-msvc"), "webslm-node-0.4.0-win32-x64-msvc.node.gz");
   assert.ok(JSON.parse(readFileSync(new URL("../../packages/webslm/package.json", import.meta.url), "utf8")).files.includes("native-manifest.json"));

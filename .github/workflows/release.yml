@@ -8,6 +8,12 @@ name: Release
 # ghcr.io/maxgfr/webslm: `<version>` (static, CPU) and `<version>-vulkan`
 # (glibc with the Vulkan loader and Mesa, for GPUs).
 #
+# The release needs a single macOS runner: native.yml's macOS job (`cli:
+# true`) builds the Node addons and the `webslm` binaries of both macOS
+# architectures. GitHub cancels a job whose runner does not start in time;
+# `gh run rerun <run id> --failed` runs it again with the jobs that depend on
+# it (see AGENTS.md, Releases).
+#
 # semantic-release.yml calls it with the tag it just released: a tag pushed
 # with GITHUB_TOKEN starts no workflow, so the `push` trigger only fires for a
 # tag pushed by hand, and each release runs this once.
@@ -57,11 +63,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Both macOS binaries come from one Apple silicon runner (x86_64 is
-          # cross-compiled), so the release needs a single macOS job.
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            also: x86_64-apple-darwin
+          # The macOS binaries (artifact `webslm-aarch64-apple-darwin`) come
+          # from native.yml's macOS job, with the macOS addons.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
@@ -80,7 +83,7 @@ jobs:
       - name: Install Rust toolchain
         run: |
           rustup toolchain install
-          rustup target add "${{ matrix.target }}" ${{ matrix.also }}
+          rustup target add "${{ matrix.target }}"
 
       - name: Install musl tools
         if: endsWith(matrix.target, '-musl')
@@ -93,18 +96,11 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p webslm-cli --target "${{ matrix.target }}"
 
-      - name: Build ${{ matrix.also }}
-        if: ${{ matrix.also }}
-        run: cargo build --release --locked -p webslm-cli --target "${{ matrix.also }}"
-
       - name: Package
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/webslm" "dist/webslm-${{ matrix.target }}"
-          if [ -n "${{ matrix.also }}" ]; then
-            cp "target/${{ matrix.also }}/release/webslm" "dist/webslm-${{ matrix.also }}"
-          fi
           chmod +x dist/webslm-*
 
       - name: Smoke test
@@ -118,13 +114,15 @@ jobs:
           path: dist/webslm-*
           if-no-files-found: error
 
-  # The Node addon of every platform, attached to the same release.
+  # The Node addon of every platform, attached to the same release, and the
+  # macOS `webslm` binaries (built in the same macOS job as the macOS addons).
   native:
-    name: Native addons
+    name: Native addons and macOS binaries
     needs: check
     uses: ./.github/workflows/native.yml
     with:
       ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      cli: true
 
   release:
     name: GitHub Release
@@ -139,11 +137,14 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Check every native asset is there
+      - name: Check every asset is there
         run: |
           version="${TAG#v}"
           for p in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu linux-x64-musl linux-arm64-musl win32-x64-msvc; do
             test -f "dist/webslm-node-${version}-${p}.node.gz" || { echo "::error::missing webslm-node-${version}-${p}.node.gz"; exit 1; }
+          done
+          for t in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            test -f "dist/webslm-${t}" || { echo "::error::missing webslm-${t}"; exit 1; }
           done
 
       - name: Checksums
