@@ -5,7 +5,7 @@
  */
 
 import type { LanguageModelV4CallOptions, LanguageModelV4StreamPart } from "@ai-sdk/provider";
-import { generateText, jsonSchema, streamText, tool } from "ai";
+import { embed, embedMany, generateText, jsonSchema, streamText, tool } from "ai";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import { createWebslm, type WebslmEngine, type WebslmModelSettings } from "../src/ai-sdk/index.js";
@@ -712,7 +712,81 @@ describe("loading", () => {
     expect(model.specificationVersion).toBe("v4");
     expect(model.provider).toBe("webslm");
     expect(model.modelId).toBe("org/model");
-    expect(() => webslm.embeddingModel("x")).toThrow(/language models only/);
+    expect(webslm.embeddingModel("x").specificationVersion).toBe("v4");
+    expect(() => webslm.imageModel("x")).toThrow(/not image models/);
     expect(() => webslm(" ")).toThrow(/repository id/);
+  });
+});
+
+/** An encoder over a scripted engine: `embed` answers each text with `[length, index]`. */
+function fakeEncoder() {
+  const { client, sent } = fakeEngine((request, send) => {
+    switch (request.type) {
+      case "embed": {
+        const data = new Float32Array(request.texts.flatMap((t, i) => [t.length, i]));
+        const tokens = new Uint32Array(request.texts.map((t) => t.length + 2));
+        send({ type: "result", id: request.id, value: { data, dimensions: 2, tokens } });
+        break;
+      }
+      case "unload":
+        send({ type: "result", id: request.id, value: true });
+        break;
+      default:
+        send({ type: "error", id: request.id, error: { code: "UNSUPPORTED_TASK", message: request.type } });
+    }
+  });
+  const info: ModelInfo = {
+    ...INFO,
+    modelType: "bert",
+    architecture: "bert",
+    hasChatTemplate: false,
+    embedding: { dimensions: 2, pooling: ["mean"], normalize: true, maxLength: 256 },
+  };
+  return { model: new Model(client, 1, info), sent };
+}
+
+describe("embedding models", () => {
+  it("embed and embedMany, with usage, settings and provider options", async () => {
+    const fake = fakeEncoder();
+    const { webslm, loads } = provider(fake as unknown as ReturnType<typeof fakeModel>);
+    const model = webslm.embeddingModel("org/encoder", { pooling: "cls", maxEmbeddingsPerCall: 2 });
+    expect(model.provider).toBe("webslm");
+    expect(model.maxEmbeddingsPerCall).toBe(2);
+
+    const one = await embed({ model, value: "hello" });
+    expect(one.embedding).toEqual([5, 0]);
+    expect(one.usage.tokens).toBe(7);
+
+    const many = await embedMany({
+      model,
+      values: ["a", "bb", "ccc"],
+      providerOptions: { webslm: { normalize: false } },
+    });
+    // Split into calls of at most two texts.
+    expect(many.embeddings).toEqual([[1, 0], [2, 1], [3, 0]]);
+    expect(many.usage.tokens).toBe(3 + 4 + 5);
+    const requests = fake.sent.filter((r): r is Extract<Request, { type: "embed" }> => r.type === "embed");
+    expect(requests.map((r) => r.texts)).toEqual([["hello"], ["a", "bb"], ["ccc"]]);
+    expect(requests[0]!.options).toEqual({ pooling: "cls" });
+    expect(requests[1]!.options).toEqual({ pooling: "cls", normalize: false });
+    // One load, shared; the call settings are not load options.
+    expect(loads).toHaveLength(1);
+    expect(loads[0]!.options).not.toHaveProperty("pooling");
+    expect(loads[0]!.options).not.toHaveProperty("maxEmbeddingsPerCall");
+  });
+
+  it("warns about dimensions it cannot change", async () => {
+    const fake = fakeEncoder();
+    const { webslm } = provider(fake as unknown as ReturnType<typeof fakeModel>);
+    const result = await webslm.embeddingModel("org/encoder").doEmbed({ values: ["x"], dimensions: 8 });
+    expect(result.warnings).toEqual([expect.objectContaining({ type: "unsupported", feature: "dimensions" })]);
+  });
+
+  it("refuses a language model", async () => {
+    const fake = fakeModel();
+    const { webslm } = provider(fake);
+    await expect(webslm.embeddingModel("org/chat").doEmbed({ values: ["x"] })).rejects.toMatchObject({
+      code: "UNSUPPORTED_TASK",
+    });
   });
 });

@@ -42,6 +42,7 @@ import type {
   Request,
   WireLoadOptions,
   Response,
+  WireEmbedResult,
   WireGenerationResult,
   WireLoraResult,
   WireScoreResult,
@@ -368,6 +369,17 @@ export class Engine {
             JSON.stringify(request.templateKwargs),
           ),
         ];
+      case "embed": {
+        const { handle } = this.#model(request.model);
+        const result = (await handle.model.embed(
+          JSON.stringify(request.texts),
+          JSON.stringify(request.options),
+        )) as WireEmbedResult;
+        const data = transferable(result.data, handle.runtime);
+        const tokens = transferable(result.tokens, handle.runtime);
+        const value: WireEmbedResult = { data, dimensions: result.dimensions, tokens };
+        return [value, [data.buffer as ArrayBuffer, tokens.buffer as ArrayBuffer]];
+      }
       case "unload": {
         const model = this.#models.get(request.model);
         if (model !== undefined) {
@@ -755,6 +767,7 @@ export class Engine {
         JSON.stringify({
           // `auto` on a GGUF file: the engine keeps the file's own format.
           ...(options.quant === "auto" ? {} : { format: options.quant }),
+          ...(options.defaultQuant === true || options.autoQuant === true ? { defaultFormat: true } : {}),
           ...(gguf === undefined ? {} : { ggufFile: gguf }),
           device: options.device ?? "auto",
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
@@ -925,6 +938,7 @@ export class Engine {
         dir,
         JSON.stringify({
           format: options.autoQuant === true ? "auto" : options.quant,
+          ...(options.defaultQuant === true ? { defaultFormat: true } : {}),
           device: options.device ?? "auto",
           ...(options.contextLength === undefined ? {} : { contextLength: options.contextLength }),
           ...(options.kvCache === undefined ? {} : { kvCache: options.kvCache }),

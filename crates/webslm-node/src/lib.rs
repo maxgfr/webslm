@@ -50,6 +50,15 @@ pub fn supported_model_types() -> Vec<String> {
         .collect()
 }
 
+/// `model_type` values of the encoders this build embeds with.
+#[napi]
+pub fn supported_encoder_types() -> Vec<String> {
+    webslm_models::supported_encoder_types()
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
 /// The thread count chosen for the CPU kernels, once per process.
 static THREADS: OnceLock<webslm_native::threads::ThreadChoice> = OnceLock::new();
 

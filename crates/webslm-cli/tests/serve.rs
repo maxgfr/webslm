@@ -441,21 +441,21 @@ async fn open_server_and_unknown_routes() {
     assert_eq!(response.status(), 404);
     let error: Value = response.json().await.unwrap();
     assert_eq!(error["error"]["code"], "unknown_url");
-    // Embeddings: a clear 501 until encoder models are supported.
+    // Embeddings: a language model does not embed.
     let response = client
         .post(format!("{base}/v1/embeddings"))
-        .json(&json!({"input": "hello", "model": "x"}))
+        .json(&json!({"input": "hello"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 501);
+    assert_eq!(response.status(), 400);
     let error: Value = response.json().await.unwrap();
-    assert_eq!(error["error"]["code"], "not_implemented");
+    assert_eq!(error["error"]["param"], "model");
     assert!(
         error["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("not supported yet")
+            .contains("not an embedding model")
     );
     server.shutdown().await.unwrap();
 }

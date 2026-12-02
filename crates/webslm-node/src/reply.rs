@@ -19,6 +19,7 @@ pub enum Reply {
     /// One `Float32Array` per entry.
     Floats(Vec<Vec<f32>>),
     Forward(ForwardReply),
+    Embeddings(EmbedReply),
     Session(NativeSession),
     Model(crate::model::NativeModel),
 }
@@ -32,6 +33,14 @@ pub struct ForwardReply {
     pub vocab_size: usize,
     pub hidden_size: usize,
     pub length: usize,
+}
+
+/// The result of `embed`: `{ data: Float32Array, dimensions, tokens:
+/// Uint32Array }`.
+pub struct EmbedReply {
+    pub data: Vec<f32>,
+    pub dimensions: usize,
+    pub tokens: Vec<u32>,
 }
 
 impl ToNapiValue for Reply {
@@ -50,6 +59,7 @@ impl ToNapiValue for Reply {
                     rows.into_iter().map(Float32Array::new).collect(),
                 ),
                 Reply::Forward(forward) => forward_to_napi(env, forward),
+                Reply::Embeddings(embeddings) => embed_to_napi(env, embeddings),
                 Reply::Session(session) => NativeSession::to_napi_value(env, session),
                 Reply::Model(model) => crate::model::NativeModel::to_napi_value(env, model),
             }
@@ -78,6 +88,19 @@ unsafe fn forward_to_napi(
     result.set("vocabSize", forward.vocab_size as f64)?;
     result.set("hiddenSize", forward.hidden_size as f64)?;
     result.set("length", forward.length as f64)?;
+    // SAFETY: `result` was created in `env`, which is the current one.
+    unsafe { napi::bindgen_prelude::Object::to_napi_value(env.raw(), result) }
+}
+
+/// # Safety
+///
+/// `env` must be the environment of the current napi call.
+unsafe fn embed_to_napi(env: sys::napi_env, embed: EmbedReply) -> napi::Result<sys::napi_value> {
+    let env = Env::from_raw(env);
+    let mut result = napi::bindgen_prelude::Object::new(&env)?;
+    result.set("data", Float32Array::new(embed.data))?;
+    result.set("dimensions", embed.dimensions as f64)?;
+    result.set("tokens", Uint32Array::new(embed.tokens))?;
     // SAFETY: `result` was created in `env`, which is the current one.
     unsafe { napi::bindgen_prelude::Object::to_napi_value(env.raw(), result) }
 }

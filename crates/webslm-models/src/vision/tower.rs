@@ -175,6 +175,7 @@ impl<B: Backend> VisionTower<B> {
             num_heads: self.heads,
             head_dim: self.head_dim,
             scale: 1.0 / (self.head_dim as f32).sqrt(),
+            window: None,
         };
         let mut h = x.clone();
         for layer in &self.layers {

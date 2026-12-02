@@ -1288,17 +1288,24 @@ impl Backend for CpuBackend {
         if n == 0 {
             return Ok(CpuTensor::new(out, [m, width]));
         }
-        parallel::for_each_chunk(&mut out, d, 2 * n * d, |first, chunk| {
+        let seen = p.window.map_or(n, |w| n.min(2 * w + 1));
+        parallel::for_each_chunk(&mut out, d, 2 * seen * d, |first, chunk| {
             let mut scores = vec![0f32; n];
             for (t, orow) in (first..).zip(chunk.chunks_exact_mut(d)) {
                 let (i, head) = (t / h, t % h);
                 let qrow = &q.data[i * width + head * d..][..d];
-                (kern.f32_panel)(&keys[head], qrow, d, &mut scores);
-                for s in &mut scores {
+                // The keys this row sees (all of them without a window).
+                let range = p.key_range(i, n);
+                if range.is_empty() {
+                    continue;
+                }
+                let scores = &mut scores[..range.len()];
+                (kern.f32_panel)(&keys[head][range.start * d..range.end * d], qrow, d, scores);
+                for s in scores.iter_mut() {
                     *s *= p.scale;
                 }
-                kernels::softmax_in_place(&mut scores);
-                for (j, &weight) in scores.iter().enumerate() {
+                kernels::softmax_in_place(scores);
+                for (j, &weight) in (range.start..).zip(scores.iter()) {
                     (kern.axpy)(weight, &values[head][j * d..][..d], orow);
                 }
             }

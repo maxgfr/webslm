@@ -1,6 +1,6 @@
 # webslm-react
 
-React hooks for [webslm](https://www.npmjs.com/package/webslm): run a small language model in the browser, ask it, chat with it and search the Hugging Face Hub, from components.
+React hooks for [webslm](https://www.npmjs.com/package/webslm): run a small language model in the browser, ask it, chat with it, embed texts with an encoder and search the Hugging Face Hub, from components.
 
 ```sh
 npm install webslm webslm-react
@@ -94,6 +94,7 @@ export function Chat() {
 - `useLLM(model, options)` returns `{ llm, ask, stream, chat, status, progress, error }` (see above).
 - `useModel(source, options)` returns `{ model, status, progress, error }` with `status` one of `"idle" | "loading" | "ready" | "error"`. It loads when the source (a hub repo id or a `ModelSource`) or a load option changes, and unloads the previous model and on unmount. Pass `null` to load nothing.
 - `useChat(model, options)` returns `{ messages, send, stop, clear, setMessages, isGenerating, streamingText, lastResult, error }`. `send(text, media?)` sends images and videos (`[{ type: "image", image: file }]`) to vision-language models; each message's `content` is its text and `media` its images and videos. Options are webslm's generation options plus `system`, `initialMessages`, `onFinish` and `onError`.
+- `useEmbeddings(source, options)` loads an encoder (an embedding model: `sentence-transformers/all-MiniLM-L6-v2`, `minishlab/potion-base-2M`...) and returns `{ model, embed, status, progress, error }`; `embed(texts, { pooling, normalize })` is the model's `embed`, callable while it loads (it waits): `const { vectors } = await embed(["A cat sleeps.", "A kitten naps."])`.
 - `useModelSearch(query, options)` returns `{ results, status, error }`, searching the Hub as the query changes (debounced, stale requests cancelled). Each result says whether webslm can run it, whether it is gated, and its size.
 - `useCapabilities()` reports WebGPU, SIMD, threads and cross-origin isolation.
 

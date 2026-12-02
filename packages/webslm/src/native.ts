@@ -96,6 +96,11 @@ export interface NativeModel {
   tokenize(text: string, addSpecialTokens: boolean): Promise<Uint32Array>;
   detokenize(ids: Uint32Array, skipSpecialTokens: boolean): Promise<string>;
   renderChat(messagesJson: string, kwargsJson: string): Promise<string>;
+  /** Encoders only (`UNSUPPORTED_TASK` otherwise). */
+  embed(
+    textsJson: string,
+    optionsJson: string,
+  ): Promise<{ data: Float32Array; dimensions: number; tokens: Uint32Array }>;
   free(): void;
 }
 
@@ -103,6 +108,7 @@ export interface NativeModel {
 export interface NativeAddon {
   version(): string;
   supportedModelTypes(): string[];
+  supportedEncoderTypes(): string[];
   buildInfo(): { version: string; target: string; kernels: string; threads: number };
   readonly NativeModel: {
     load(dir: string, optionsJson: string, args?: NativeLoadArgs | null): Promise<NativeModel>;

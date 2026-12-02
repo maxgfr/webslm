@@ -58,6 +58,10 @@ pub fn dispatch(cli: Cli) -> CliResult {
             configure_threads(cli.threads)?;
             crate::export::run(args)
         }
+        Command::Embed(args) => {
+            configure_threads(cli.threads)?;
+            crate::embed::run(args)
+        }
     }
 }
 
@@ -84,7 +88,7 @@ fn search(args: SearchArgs) -> CliResult {
         include_unsupported: args.all,
         limit: args.limit,
     };
-    let hits = hub::filter_search(models, supported_model_types(), &filter);
+    let hits = hub::filter_search(models, webslm_models::architectures(), &filter);
     // Whether each model fits this machine's RAM, from its parameter count.
     let usable = crate::fit::cpu_usable(&sift_core::platform::MachineFacts::collect());
     let fits: Vec<String> = hits.iter().map(|hit| search_fit(hit, usable)).collect();
@@ -337,10 +341,12 @@ fn print_support(model_type: &str, problems: &[String]) {
     } else {
         println!("  supported      no: {}", problems.join("; "));
     }
-    if !supported_model_types().contains(&model_type) {
+    if !supported_model_types().contains(&model_type) && !webslm_models::is_encoder_type(model_type)
+    {
         println!(
-            "  (webslm runs model_type {})",
-            supported_model_types().join(", ")
+            "  (webslm runs model_type {}, and embeds with {})",
+            supported_model_types().join(", "),
+            webslm_models::supported_encoder_types().join(", ")
         );
     }
 }
@@ -477,6 +483,7 @@ fn info(args: InfoArgs, threads: &ThreadChoice) -> CliResult {
         print_config(&config);
         let mut problems = Vec::new();
         if !supported_model_types().contains(&config.model_type.as_str())
+            && !webslm_models::is_encoder_type(&config.model_type)
             && webslm_models::family::family(&config.model_type).is_none()
         {
             problems.push(format!(
@@ -591,7 +598,7 @@ fn info(args: InfoArgs, threads: &ThreadChoice) -> CliResult {
     if info.gated.is_gated() {
         println!("  gated          yes: accept the terms on huggingface.co and set HF_TOKEN");
     }
-    let compatibility = check_compatibility(&info, supported_model_types(), None);
+    let compatibility = check_compatibility(&info, webslm_models::architectures(), None);
     print_support(
         info.model_type
             .as_deref()

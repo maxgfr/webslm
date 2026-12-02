@@ -34,7 +34,9 @@
 //! positions), depthwise causal conv1d with a rolling state, the Gated
 //! DeltaNet recurrence (Qwen3.5 linear attention), and column/row slicing
 //! and row concatenation. Vision encoders add LayerNorm, GELU (exact and
-//! tanh), bidirectional multi-head attention over a block of rows, and
+//! tanh), bidirectional multi-head attention over a block of rows
+//! (optionally restricted to a band around the diagonal, for the local
+//! layers of text encoders such as ModernBERT), and
 //! reshapes (pixel shuffles and patch merges are reshapes of rows put in
 //! the right order on the host); patch embedding is a matmul of patches
 //! flattened on the host.
@@ -212,6 +214,21 @@ pub struct EncoderAttentionParams {
     pub head_dim: usize,
     /// Multiplier of the dot products, usually `1 / sqrt(head_dim)`.
     pub scale: f32,
+    /// When set, query row `i` only sees the key rows `j` with
+    /// `|i - j| <= window` (a band around the diagonal: ModernBERT's local
+    /// attention, whose `local_attention` is `2 * window`). `None`: every
+    /// row sees every row.
+    pub window: Option<usize>,
+}
+
+impl EncoderAttentionParams {
+    /// The key rows `lo..hi` query row `row` sees among `keys` rows.
+    pub fn key_range(&self, row: usize, keys: usize) -> std::ops::Range<usize> {
+        match self.window {
+            Some(w) => row.saturating_sub(w).min(keys)..row.saturating_add(w + 1).min(keys),
+            None => 0..keys,
+        }
+    }
 }
 
 /// Precision of the activations multiplied against block-quantized weights
@@ -745,8 +762,10 @@ pub trait Backend {
 
     /// Bidirectional multi-head attention of `q` over `k` and `v` (all
     /// `[rows, num_heads * head_dim]`, heads as contiguous column blocks):
-    /// every row sees every row, `softmax(q kᵀ · scale) v` per head. Vision
-    /// encoders call it once per image (or frame).
+    /// every row sees every row (or, with [`EncoderAttentionParams::window`],
+    /// the rows of its band), `softmax(q kᵀ · scale) v` per head. Vision
+    /// encoders call it once per image (or frame), text encoders once per
+    /// sequence.
     fn encoder_attention(
         &self,
         q: &Self::Tensor,

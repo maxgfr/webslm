@@ -190,7 +190,8 @@ export interface LoadModelOptions {
    * per token, the most recent {@link LoadModelOptions.kvResidual} positions
    * kept in f32): about 3 times less memory at 4096 positions, on the CPU
    * and WebGPU, at a small cost in accuracy. Sliding-window and recurrent
-   * layers keep their own small states.
+   * layers keep their own small states. Encoders (embedding models) have
+   * no KV cache and ignore this and the other KV options.
    */
   readonly kvCache?: KvCacheType;
   /** Int8 KV cache: the most recent positions kept in f32 (default 128, rounded up to a multiple of 32). */
@@ -624,6 +625,42 @@ export interface ModelMemory {
 }
 
 /** Description of a loaded model. */
+/** Pooling of the token vectors of a text into one embedding (sentence-transformers' modes). */
+export type Pooling = "cls" | "mean" | "max" | "mean_sqrt_len_tokens" | "weightedmean" | "lasttoken";
+
+/** The embeddings of an encoder, in {@link ModelInfo.embedding}. */
+export interface EmbeddingInfo {
+  /** Length of an embedding. */
+  readonly dimensions: number;
+  /** Pooling modes, concatenated in this order (`1_Pooling/config.json`; mean for a plain checkpoint). */
+  readonly pooling: readonly Pooling[];
+  /** Whether vectors are L2-normalized (a `Normalize` module, or model2vec's `normalize`). */
+  readonly normalize: boolean;
+  /** Largest number of tokens read from a text; longer texts are cut. */
+  readonly maxLength?: number;
+}
+
+/** Options of {@link Model.embed}. */
+export interface EmbedOptions {
+  /** Pooling instead of the model's (static models pool by mean only). */
+  readonly pooling?: Pooling;
+  /** L2-normalize the vectors, or not, instead of the model's setting. */
+  readonly normalize?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+/** What {@link Model.embed} returns. */
+export interface Embeddings {
+  /** One vector per text, in order (views on {@link Embeddings.data}). */
+  readonly vectors: readonly Float32Array[];
+  /** The vectors one after the other. */
+  readonly data: Float32Array;
+  /** Length of each vector. */
+  readonly dimensions: number;
+  /** Tokens read from each text (texts longer than the model's limit are cut). */
+  readonly tokens: readonly number[];
+}
+
 export interface ModelInfo {
   /** Hub repository id, when loaded from the hub. */
   readonly repo?: string;
@@ -669,6 +706,11 @@ export interface ModelInfo {
    * when its processor samples them (absent for text models).
    */
   readonly vision?: { readonly images: boolean; readonly videos: boolean };
+  /**
+   * What `embed` returns by default, for an encoder (an embedding model:
+   * BERT, ModernBERT, model2vec); absent for language models.
+   */
+  readonly embedding?: EmbeddingInfo;
   readonly stopTokens: readonly number[];
   readonly tokenizer: { readonly vocabSize: number; readonly stopTokenStrings: readonly string[] };
   /** Sampling defaults from the checkpoint's `generation_config.json` (empty when it has none). */

@@ -1,8 +1,12 @@
 //! `webslm serve`: an OpenAI-compatible HTTP API.
 //!
 //! Routes: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` and
-//! `POST /v1/completions` (both with `stream: true` server-sent events).
-//! `POST /v1/embeddings` answers 501 until webslm runs embedding models.
+//! `POST /v1/completions` (both with `stream: true` server-sent events) for
+//! language models, and `POST /v1/embeddings` for encoders (BERT,
+//! ModernBERT, model2vec: `input` a string, a list of strings, or token
+//! ids; `encoding_format` `float` or `base64`). Each route answers 400 for
+//! a model of the other kind; `/v1/models` lists both, encoders with
+//! `"embedding": true` and their `dimensions`.
 //!
 //! # Concurrency
 //!
@@ -47,10 +51,10 @@ use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use webslm_core::{ChatMessage, JsonGrammar, Media, SamplingParams, Tokenizer};
+use webslm_core::{ChatMessage, GenerationConfig, JsonGrammar, Media, SamplingParams, Tokenizer};
 use webslm_models::{
-    FinishReason, GenerateOptions, LanguageModel, LoopDetection, MediaOptions, Session,
-    ThinkingBudget,
+    EmbedOptions, Embeddings, EncoderModel, FinishReason, GenerateOptions, LanguageModel,
+    LoopDetection, MediaOptions, Session, ThinkingBudget,
 };
 use webslm_ops::Backend;
 
@@ -190,6 +194,29 @@ enum Event {
     Error(ApiError),
 }
 
+/// What an embedding request sends to an encoder's thread.
+struct EmbedJob {
+    input: EmbedInput,
+    reply: oneshot::Sender<Result<Embeddings, ApiError>>,
+}
+
+/// Texts, or token ids (one sequence per input).
+#[derive(Debug, Clone, PartialEq)]
+enum EmbedInput {
+    Texts(Vec<String>),
+    Tokens(Vec<Vec<u32>>),
+}
+
+/// Where a model thread takes its work.
+enum Worker {
+    Language(mpsc::UnboundedSender<Job>),
+    /// An encoder, and the length of its embeddings.
+    Encoder {
+        jobs: mpsc::UnboundedSender<EmbedJob>,
+        dimensions: usize,
+    },
+}
+
 /// The handle HTTP handlers use to reach a model thread.
 struct ModelHandle {
     id: String,
@@ -201,9 +228,10 @@ struct ModelHandle {
     adapter: Option<Value>,
     /// The device it runs on, e.g. `"cpu (avx2, 4 threads)"`.
     device: String,
-    /// The KV cache settings, as listed by `/v1/models`.
+    /// The KV cache settings, as listed by `/v1/models` (null for an
+    /// encoder).
     kv_cache: Value,
-    jobs: mpsc::UnboundedSender<Job>,
+    worker: Worker,
 }
 
 /// What a model thread reports once its model is loaded.
@@ -213,6 +241,8 @@ struct ReadyModel {
     adapter: Option<Value>,
     device: String,
     kv_cache: Value,
+    /// The embedding length of an encoder.
+    dimensions: Option<usize>,
 }
 
 /// The `/v1/models` description of an adapter.
@@ -231,6 +261,9 @@ fn adapter_json<B: Backend>(spec: Option<&AdapterSpec>, lm: &LanguageModel<B>) -
 /// Loads `spec` on a new thread and serves its jobs there. Returns once the
 /// model is loaded.
 fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandle> {
+    if webslm_native::is_encoder(&spec.dir) {
+        return spawn_encoder(spec, options);
+    }
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<ReadyModel, String>>();
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<Job>();
     let request = LoadRequest {
@@ -297,6 +330,7 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
                     ),
                     adapter: adapter_json(adapter, &lm),
                     device,
+                    dimensions: None,
                 }));
                 local.block_on(&runtime, model_loop(Rc::new(lm), jobs_rx, max_concurrent));
             });
@@ -313,7 +347,130 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
         adapter: ready.adapter,
         device: ready.device,
         kv_cache: ready.kv_cache,
-        jobs: jobs_tx,
+        worker: Worker::Language(jobs_tx),
+    })
+}
+
+/// Loads the encoder of `spec` on a new thread and serves its embedding
+/// requests there, one at a time (each embeds all its inputs in batches).
+/// The adapter, context length and KV cache options of `serve` do not
+/// apply to encoders (they have no KV cache).
+fn spawn_encoder(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandle> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<ReadyModel, String>>();
+    let (jobs_tx, mut jobs_rx) = mpsc::unbounded_channel::<EmbedJob>();
+    if spec.adapter.is_some() {
+        eprintln!(
+            "{}: an embedding model, served without the adapter",
+            spec.id
+        );
+    }
+    let request = LoadRequest {
+        dir: spec.dir.clone(),
+        format: options.weight_format,
+        activations: options.activations,
+        context_length: None,
+        kv_cache: webslm_models::KvCacheOptions::default(),
+        kv_eviction: None,
+        adapter: None,
+        device: options.device,
+        quantized_dir: None,
+        deterministic: false,
+        vision: false,
+    };
+    let id = spec.id.clone();
+    std::thread::Builder::new()
+        .name(format!("model {}", spec.id))
+        .spawn(move || {
+            let loaded = match webslm_native::load_encoder(&request) {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+            if let Some(note) = &loaded.note {
+                eprintln!("{id}: {note}");
+            }
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+            let device = format!("{} ({})", loaded.device, loaded.format.as_str());
+            webslm_native::with_encoder!(loaded.engine, encoder => {
+                let _ = ready_tx.send(Ok(ReadyModel {
+                    context_length: encoder.max_length().unwrap_or(0),
+                    defaults: CheckpointSampling::new(
+                        None,
+                        &encoder.config.model_type,
+                        &GenerationConfig::default(),
+                    ),
+                    adapter: None,
+                    device,
+                    kv_cache: Value::Null,
+                    dimensions: Some(encoder.dimensions()),
+                }));
+                runtime.block_on(async {
+                    while let Some(job) = jobs_rx.recv().await {
+                        // A client gone while waiting: skip its request.
+                        if job.reply.is_closed() {
+                            continue;
+                        }
+                        let result = embed(&encoder, &job.input).await;
+                        let _ = job.reply.send(result);
+                    }
+                });
+            });
+        })?;
+    let ready = ready_rx
+        .recv()
+        .map_err(|_| format!("the thread loading {} stopped", spec.id))?
+        .map_err(|e| format!("cannot load {}: {e}", spec.id))?;
+    Ok(ModelHandle {
+        id: spec.id,
+        created: unix_now(),
+        context_length: ready.context_length,
+        defaults: ready.defaults,
+        adapter: None,
+        device: ready.device,
+        kv_cache: Value::Null,
+        worker: Worker::Encoder {
+            jobs: jobs_tx,
+            dimensions: ready.dimensions.unwrap_or(0),
+        },
+    })
+}
+
+/// The embeddings of `input`, with the model's pooling and normalization.
+async fn embed<B: Backend>(
+    encoder: &EncoderModel<B>,
+    input: &EmbedInput,
+) -> Result<Embeddings, ApiError> {
+    let options = EmbedOptions::default();
+    let result = match input {
+        EmbedInput::Texts(texts) => encoder.embed(texts, &options).await,
+        EmbedInput::Tokens(ids) => {
+            let max = encoder.max_length().unwrap_or(usize::MAX);
+            if let Some(long) = ids.iter().find(|ids| ids.len() > max) {
+                return Err(ApiError::bad_request(
+                    format!(
+                        "An input of {} tokens is longer than the model's {max}",
+                        long.len()
+                    ),
+                    Some("input"),
+                ));
+            }
+            encoder.embed_tokens(ids, &options).await
+        }
+    };
+    result.map_err(|e| match e {
+        webslm_models::ModelError::State(message) => ApiError::bad_request(message, Some("input")),
+        other => ApiError::internal(other),
     })
 }
 
@@ -1093,6 +1250,15 @@ impl AppState {
         self.models.iter().map(|m| m.id.clone()).collect()
     }
 
+    /// The ids of the encoders served.
+    fn encoder_ids(&self) -> Vec<String> {
+        self.models
+            .iter()
+            .filter(|m| matches!(m.worker, Worker::Encoder { .. }))
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
     /// The model a request names: by exact id, case-insensitively, or by the
     /// name after the organization; the only model when none is given.
     fn find(&self, requested: Option<&str>) -> Result<&ModelHandle, ApiError> {
@@ -1220,6 +1386,10 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
             if let Some(adapter) = &m.adapter {
                 entry["adapter"] = adapter.clone();
             }
+            if let Worker::Encoder { dimensions, .. } = &m.worker {
+                entry["embedding"] = json!(true);
+                entry["dimensions"] = json!(dimensions);
+            }
             entry
         })
         .collect();
@@ -1311,6 +1481,12 @@ async fn respond(
     );
     let options = common.options(kind, &defaults)?;
     let want_logprobs = options.logprobs.is_some();
+    let Worker::Language(jobs) = &model.worker else {
+        return Err(ApiError::bad_request(
+            format!("`{}` is an embedding model: use /v1/embeddings", model.id),
+            Some("model"),
+        ));
+    };
     let max_tokens = match (kind, common.max_tokens()) {
         (_, Some(n)) => Some(n),
         // The legacy completions API defaults to 16 tokens.
@@ -1318,15 +1494,13 @@ async fn respond(
         (Kind::Chat, None) => None,
     };
     let (events_tx, mut events) = mpsc::unbounded_channel();
-    model
-        .jobs
-        .send(Job {
-            prompt,
-            options,
-            max_tokens,
-            events: events_tx,
-        })
-        .map_err(|_| ApiError::internal("the model thread has stopped"))?;
+    jobs.send(Job {
+        prompt,
+        options,
+        max_tokens,
+        events: events_tx,
+    })
+    .map_err(|_| ApiError::internal("the model thread has stopped"))?;
     let meta = Meta {
         id: response_id(kind.id_prefix()),
         created: unix_now(),
@@ -1569,21 +1743,147 @@ async fn require_api_key(
     next.run(request).await
 }
 
-/// `/v1/embeddings`: not implemented until webslm runs embedding models.
-async fn embeddings() -> ApiError {
-    ApiError {
-        status: StatusCode::NOT_IMPLEMENTED,
-        message: "Embeddings are not supported yet: webslm serves generative models only; /v1/embeddings arrives with encoder models (https://github.com/maxgfr/webslm/issues/17)".to_owned(),
-        kind: "invalid_request_error",
-        param: None,
-        code: Some("not_implemented"),
+/// `input` of an embeddings request: a string, strings, token ids, or
+/// lists of token ids.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum EmbeddingInputField {
+    One(String),
+    Many(Vec<String>),
+    Tokens(Vec<u32>),
+    ManyTokens(Vec<Vec<u32>>),
+}
+
+/// `POST /v1/embeddings`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbeddingRequest {
+    input: EmbeddingInputField,
+    #[serde(default)]
+    model: Option<String>,
+    /// `"float"` (default) or `"base64"` (little-endian f32).
+    #[serde(default)]
+    encoding_format: Option<String>,
+    /// Accepted when it is the model's own length.
+    #[serde(default)]
+    dimensions: Option<usize>,
+    /// OpenAI's end-user id: accepted, unused.
+    #[serde(default, rename = "user")]
+    _user: Option<serde::de::IgnoredAny>,
+}
+
+/// Most inputs in one embeddings request (OpenAI's limit).
+const MAX_EMBEDDING_INPUTS: usize = 2048;
+
+impl EmbeddingRequest {
+    /// The inputs, checked: none empty for texts, at most
+    /// [`MAX_EMBEDDING_INPUTS`].
+    fn input(self) -> Result<EmbedInput, ApiError> {
+        let input = match self.input {
+            EmbeddingInputField::One(text) => EmbedInput::Texts(vec![text]),
+            EmbeddingInputField::Many(texts) => EmbedInput::Texts(texts),
+            EmbeddingInputField::Tokens(ids) => EmbedInput::Tokens(vec![ids]),
+            EmbeddingInputField::ManyTokens(ids) => EmbedInput::Tokens(ids),
+        };
+        let count = match &input {
+            EmbedInput::Texts(texts) => texts.len(),
+            EmbedInput::Tokens(ids) => ids.len(),
+        };
+        if count == 0 || count > MAX_EMBEDDING_INPUTS {
+            return Err(ApiError::bad_request(
+                format!("`input` must hold 1 to {MAX_EMBEDDING_INPUTS} entries, got {count}"),
+                Some("input"),
+            ));
+        }
+        if let EmbedInput::Tokens(ids) = &input
+            && ids.iter().any(Vec::is_empty)
+        {
+            return Err(ApiError::bad_request(
+                "a token-id input is empty",
+                Some("input"),
+            ));
+        }
+        Ok(input)
     }
+}
+
+/// Little-endian f32 values in base64, as OpenAI's `encoding_format:
+/// "base64"`.
+fn base64_floats(values: &[f32]) -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// `/v1/embeddings`: the embeddings of an encoder, in OpenAI's shape.
+async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let result = async {
+        let mut request: EmbeddingRequest = parse_json(&body)?;
+        let base64 = match request.encoding_format.take().as_deref() {
+            None | Some("float") => false,
+            Some("base64") => true,
+            Some(other) => {
+                return Err(ApiError::bad_request(
+                    format!("`encoding_format` `{other}`: expected float or base64"),
+                    Some("encoding_format"),
+                ));
+            }
+        };
+        let model = state.find(request.model.as_deref())?;
+        let Worker::Encoder { jobs, dimensions } = &model.worker else {
+            return Err(ApiError::bad_request(
+                format!(
+                    "`{}` is not an embedding model; this server embeds with: {}",
+                    model.id,
+                    state.encoder_ids().join(", ")
+                ),
+                Some("model"),
+            ));
+        };
+        if let Some(asked) = request.dimensions
+            && asked != *dimensions
+        {
+            return Err(ApiError::bad_request(
+                format!("`dimensions` {asked}: this model's embeddings have {dimensions}"),
+                Some("dimensions"),
+            ));
+        }
+        let input = request.input()?;
+        let (reply, answer) = oneshot::channel();
+        jobs.send(EmbedJob { input, reply })
+            .map_err(|_| ApiError::internal("the model thread has stopped"))?;
+        let embeddings = answer
+            .await
+            .map_err(|_| ApiError::internal("the model thread has stopped"))??;
+        let data: Vec<Value> = embeddings
+            .vectors()
+            .enumerate()
+            .map(|(index, vector)| {
+                let embedding = if base64 {
+                    json!(base64_floats(vector))
+                } else {
+                    json!(vector)
+                };
+                json!({"object": "embedding", "index": index, "embedding": embedding})
+            })
+            .collect();
+        let tokens: usize = embeddings.tokens.iter().sum();
+        Ok(Json(json!({
+            "object": "list",
+            "data": data,
+            "model": model.id,
+            "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+        }))
+        .into_response())
+    }
+    .await;
+    result.unwrap_or_else(IntoResponse::into_response)
 }
 
 async fn not_found() -> ApiError {
     ApiError {
         status: StatusCode::NOT_FOUND,
-        message: "Unknown route; this server implements /v1/models, /v1/chat/completions, /v1/completions and /health (/v1/embeddings answers 501)".to_owned(),
+        message: "Unknown route; this server implements /v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings and /health".to_owned(),
         kind: "invalid_request_error",
         param: None,
         code: Some("unknown_url"),

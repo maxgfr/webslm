@@ -118,8 +118,32 @@ describe("searchModels", () => {
     expect(models.map((m) => [m.supported, m.reason])).toEqual(
       entries.map(() => [false, EMBEDDING_REASON]),
     );
+    expect(models.every((m) => m.embedding === true)).toBe(true);
     expect(isEmbeddingModel({ repo: "Qwen/Qwen3-0.6B", pipelineTag: "text-generation" })).toBe(false);
     expect(isEmbeddingModel({ repo: "org/m", files: ["config.json", "modules.json"] })).toBe(true);
+  });
+
+  it("lists supported encoders as embedding models", async () => {
+    const entries = [
+      {
+        id: "sentence-transformers/all-MiniLM-L6-v2",
+        pipeline_tag: "sentence-similarity",
+        library_name: "sentence-transformers",
+        config: { model_type: "bert" },
+      },
+      { id: "jhu-clsp/ettin-encoder-17m", pipeline_tag: "fill-mask", config: { model_type: "modernbert" } },
+      { id: "BAAI/bge-m3", pipeline_tag: "feature-extraction", config: { model_type: "xlm-roberta" } },
+      { id: "Qwen/Qwen3-0.6B", pipeline_tag: "text-generation", config: { model_type: "qwen3" } },
+    ].map((e) => ({ ...e, safetensors: { parameters: { F32: 2e7 }, total: 2e7 } }));
+    const fetchMock = (async () => Response.json(entries)) as typeof fetch;
+    const models = await searchModels("x", { fetch: fetchMock });
+    expect(models.map((m) => [m.repo, m.supported, m.embedding === true])).toEqual([
+      ["sentence-transformers/all-MiniLM-L6-v2", true, true],
+      ["jhu-clsp/ettin-encoder-17m", true, true],
+      ["BAAI/bge-m3", false, true],
+      ["Qwen/Qwen3-0.6B", true, false],
+    ]);
+    expect(models[2]?.reason).toBe(EMBEDDING_REASON);
   });
 
   it("filters by size and support on request", async () => {

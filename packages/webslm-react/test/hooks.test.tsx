@@ -13,7 +13,7 @@ vi.mock("webslm", async (importOriginal) => {
 });
 
 import { WebslmError } from "webslm";
-import { useChat, useModel, useModelSearch } from "../src/index.js";
+import { useChat, useEmbeddings, useModel, useModelSearch } from "../src/index.js";
 
 const RESULT: GenerationResult = {
   text: "",
@@ -119,6 +119,31 @@ describe("useModel", () => {
     await waitFor(() => expect(result.current.model).toBe(second));
     expect(first.unload).toHaveBeenCalledOnce();
     expect(second.unload).not.toHaveBeenCalled();
+  });
+});
+
+describe("useEmbeddings", () => {
+  it("embeds once the encoder is loaded, waiting for the load", async () => {
+    const vectors = [new Float32Array([1, 0]), new Float32Array([0, 1])];
+    const embed = vi.fn(async () => ({ vectors, data: new Float32Array([1, 0, 0, 1]), dimensions: 2, tokens: [3, 4] }));
+    let finish: (m: unknown) => void = () => {};
+    const model = { embed, unload: vi.fn(async () => {}) };
+    loadModel.mockImplementation(() => new Promise((resolve) => (finish = resolve)));
+    const { result, unmount } = renderHook(() => useEmbeddings("org/encoder"));
+    expect(result.current.status).toBe("loading");
+    // Called during the load: answered once it ends.
+    const early = result.current.embed(["a", "b"], { normalize: false });
+    finish(model);
+    await expect(early).resolves.toMatchObject({ dimensions: 2, tokens: [3, 4] });
+    expect(embed).toHaveBeenCalledWith(["a", "b"], { normalize: false });
+    await waitFor(() => expect(result.current.status).toBe("ready"));
+    unmount();
+    expect(model.unload).toHaveBeenCalledOnce();
+  });
+
+  it("rejects without a source", async () => {
+    const { result } = renderHook(() => useEmbeddings(null));
+    await expect(result.current.embed("x")).rejects.toMatchObject({ code: "INVALID_STATE" });
   });
 });
 

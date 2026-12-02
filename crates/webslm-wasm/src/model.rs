@@ -13,6 +13,12 @@
 //! (`applyAdapter`, `removeAdapter`), unmerged (the default) or merged
 //! (`adapterMode`). The model keeps its base source: merging an adapter and
 //! removing a merged one read the affected base matrices again.
+//!
+//! An encoder checkpoint (BERT, ModernBERT, model2vec: see
+//! `webslm_models::supported_encoder_types`) loads through the same
+//! [`WasmModel::load`] and answers [`WasmModel::embed`]; the calls of
+//! language models reject on it with `UNSUPPORTED_TASK`, and `embed`
+//! rejects the same way on a language model.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -22,12 +28,15 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 use webslm_bindings::generation::check_room;
-use webslm_bindings::{GenerationSink, drive, parse_media};
+use webslm_bindings::options::{EmbedOptionsJs, parse_texts};
+use webslm_bindings::{GenerationSink, drive, is_encoder_source, parse_media, wrong_task};
 use webslm_core::LoraAdapter;
 use webslm_core::checkpoint::Checkpoint;
 use webslm_cpu::CpuBackend;
 use webslm_gpu::GpuBackend;
-use webslm_models::{AdapterOptions, ForwardOutput, LanguageModel, Logits, Session, Step};
+use webslm_models::{
+    AdapterOptions, EncoderModel, ForwardOutput, LanguageModel, LoadOptions, Logits, Session, Step,
+};
 use webslm_ops::{Activations, Backend};
 
 pub use webslm_bindings::AUTO_GPU_MIN_PARAMETERS;
@@ -60,11 +69,38 @@ macro_rules! with_lm {
     };
 }
 
+/// A loaded encoder on one of the backends.
+#[derive(Clone)]
+enum EncoderEngine {
+    Cpu(Rc<EncoderModel<CpuBackend>>),
+    Gpu(Rc<EncoderModel<GpuBackend>>),
+}
+
+/// Runs `$body` with `$enc` bound to the encoder, whatever its backend.
+macro_rules! with_encoder {
+    ($engine:expr, $enc:ident => $body:expr) => {
+        match $engine {
+            EncoderEngine::Cpu($enc) => $body,
+            EncoderEngine::Gpu($enc) => $body,
+        }
+    };
+}
+
+/// What a [`WasmModel`] holds: a language model and its default session,
+/// or an encoder.
+enum Kind {
+    Language {
+        model: Engine,
+        default_session: WasmSession,
+    },
+    Encoder(EncoderEngine),
+}
+
 /// A loaded checkpoint, with a default session used by `chat` and
-/// `generate`.
+/// `generate` (language models), or an encoder answering `embed`.
 #[wasm_bindgen]
 pub struct WasmModel {
-    model: Engine,
+    kind: Kind,
     /// Why the requested device was not used, when it was not.
     device_note: Option<String>,
     /// The GPU adapter, when running on WebGPU.
@@ -72,9 +108,77 @@ pub struct WasmModel {
     /// The checkpoint the model was loaded from, read again to merge or
     /// remove a merged LoRA adapter.
     source: ModelSource,
-    default_session: WasmSession,
     /// What the load did with the converted-weight cache.
     weight_cache: WeightCacheOutcome,
+}
+
+/// A rejected promise.
+fn reject(error: BindingError) -> Promise {
+    Promise::reject(&JsValue::from(error))
+}
+
+/// Loads the encoder of `source` on the requested device (the CPU unless
+/// asked otherwise; `auto` keeps models up to [`AUTO_GPU_MIN_PARAMETERS`]
+/// parameters, every encoder webslm lists, on the CPU), falling back to
+/// the CPU under `auto` as language models do. Returns the encoder, the
+/// device note and the GPU adapter's name.
+async fn load_encoder(
+    source: &ModelSource,
+    options: &LoadOptions,
+    device: Device,
+) -> Result<(EncoderEngine, Option<String>, Option<String>), BindingError> {
+    let mut device_note = None;
+    let use_gpu = match device {
+        Device::Cpu => false,
+        _ if options.deterministic => {
+            device_note = Some("deterministic mode runs on the CPU".to_owned());
+            false
+        }
+        Device::WebGpu => true,
+        Device::Auto => {
+            let parameters = count_parameters(source).await?;
+            if parameters > AUTO_GPU_MIN_PARAMETERS {
+                true
+            } else {
+                device_note = Some(format!(
+                    "auto: {parameters} parameters, at most {AUTO_GPU_MIN_PARAMETERS} run on the CPU"
+                ));
+                false
+            }
+        }
+    };
+    let load_cpu = || async {
+        Ok::<_, BindingError>(EncoderEngine::Cpu(Rc::new(
+            EncoderModel::load(source, CpuBackend, options).await?,
+        )))
+    };
+    if !use_gpu {
+        return Ok((load_cpu().await?, device_note, None));
+    }
+    match GpuBackend::new().await {
+        Ok(gpu) => {
+            let info = gpu.adapter_info();
+            let name = (!info.name.is_empty()).then(|| info.name.clone());
+            match EncoderModel::load(source, gpu, options).await {
+                Ok(model) => Ok((EncoderEngine::Gpu(Rc::new(model)), device_note, name)),
+                Err(e) => {
+                    let error = BindingError::from(e);
+                    if device != Device::Auto || !is_gpu_failure(error.code) {
+                        return Err(error);
+                    }
+                    let note = format!(
+                        "auto: WebGPU could not hold the model ({}); running on the CPU",
+                        error.message
+                    );
+                    Ok((load_cpu().await?, Some(note), None))
+                }
+            }
+        }
+        Err(e) => {
+            let note = format!("WebGPU unavailable ({e}); running on the CPU");
+            Ok((load_cpu().await?, Some(note), None))
+        }
+    }
 }
 
 /// Total number of values in the checkpoint's tensors.
@@ -116,6 +220,9 @@ impl WasmModel {
     /// `format`, a pre-quantized checkpoint (a `Q8_0` GGUF file, a
     /// `webslm export` checkpoint) loads in its own format, its blocks
     /// unchanged; weights already in the load format skip `weightCache`.
+    ///
+    /// An encoder loads in f32 unless `format` says otherwise, and takes
+    /// no `lora`.
     pub async fn load(
         source: JsSource,
         options_json: String,
@@ -123,10 +230,35 @@ impl WasmModel {
         weight_cache: Option<JsWeightCache>,
     ) -> Result<WasmModel, JsValue> {
         let parsed = LoadOptionsJs::parse(&options_json)?;
-        let mut options = parsed.to_load_options()?;
         let source = ModelSource::open(source, parsed.gguf_file.as_deref())
             .await
             .map_err(BindingError::from)?;
+        if is_encoder_source(&source).await? {
+            if lora.is_some() {
+                return Err(BindingError::invalid_argument(
+                    "LoRA adapters apply to language models, not encoders",
+                )
+                .into());
+            }
+            let mut options = parsed.to_encoder_load_options()?;
+            if let Some(cache) = &weight_cache {
+                options.weight_cache = cache.open(options.weight_format).await;
+            }
+            let (encoder, device_note, adapter) =
+                load_encoder(&source, &options, parsed.device()?).await?;
+            let weight_cache = match &weight_cache {
+                Some(cache) => cache.finish(options.weight_format).await,
+                None => WeightCacheOutcome::default(),
+            };
+            return Ok(WasmModel {
+                kind: Kind::Encoder(encoder),
+                device_note,
+                adapter,
+                source,
+                weight_cache,
+            });
+        }
+        let mut options = parsed.to_load_options()?;
         let prequantized = Checkpoint::open(&source)
             .await
             .map_err(BindingError::from)?
@@ -216,13 +348,66 @@ impl WasmModel {
         };
         let default_session = WasmSession::new(model.clone())?;
         Ok(WasmModel {
-            model,
+            kind: Kind::Language {
+                model,
+                default_session,
+            },
             device_note,
             adapter,
             source,
-            default_session,
             weight_cache,
         })
+    }
+
+    /// Whether the model is an encoder (it answers `embed`, not `chat`).
+    #[wasm_bindgen(getter, js_name = isEncoder)]
+    pub fn is_encoder(&self) -> bool {
+        matches!(self.kind, Kind::Encoder(_))
+    }
+
+    /// Embeds texts with an encoder. `texts_json` is a JSON array of
+    /// strings; `options_json`: `{ pooling?: "cls" | "mean" | "max" |
+    /// "mean_sqrt_len_tokens" | "weightedmean" | "lasttoken", normalize?:
+    /// boolean }` (defaults: the model's sentence-transformers settings).
+    /// Resolves to `{ data: Float32Array, dimensions: number, tokens:
+    /// number[] }`: the vectors one after the other, and the number of
+    /// tokens read from each text (texts longer than the model's limit are
+    /// cut). Rejects with `UNSUPPORTED_TASK` on a language model.
+    pub fn embed(&self, texts_json: String, options_json: String) -> Promise {
+        let encoder = match &self.kind {
+            Kind::Encoder(encoder) => encoder.clone(),
+            Kind::Language { .. } => return reject(wrong_task("embed", false)),
+        };
+        future_to_promise(async move {
+            let texts = parse_texts(&texts_json)?;
+            let options = EmbedOptionsJs::parse(&options_json)?.to_embed_options()?;
+            let embeddings = with_encoder!(&encoder, enc => enc.embed(&texts, &options).await)
+                .map_err(BindingError::from)?;
+            let out = Object::new();
+            let set = |key: &str, value: &JsValue| Reflect::set(&out, &key.into(), value).map(drop);
+            set(
+                "data",
+                &Float32Array::from(embeddings.data.as_slice()).into(),
+            )?;
+            set("dimensions", &JsValue::from(embeddings.dimensions as u32))?;
+            let tokens: Vec<u32> = embeddings.tokens.iter().map(|&n| n as u32).collect();
+            set(
+                "tokens",
+                &js_sys::Uint32Array::from(tokens.as_slice()).into(),
+            )?;
+            Ok(out.into())
+        })
+    }
+
+    /// The language model, or `UNSUPPORTED_TASK` for an encoder.
+    fn language(&self, call: &str) -> Result<(&Engine, &WasmSession), BindingError> {
+        match &self.kind {
+            Kind::Language {
+                model,
+                default_session,
+            } => Ok((model, default_session)),
+            Kind::Encoder(_) => Err(wrong_task(call, true)),
+        }
     }
 
     /// Applies a PEFT LoRA adapter served by `lora` (in the model's
@@ -233,7 +418,10 @@ impl WasmModel {
     /// model. Sessions start over at their next call.
     #[wasm_bindgen(js_name = applyAdapter)]
     pub fn apply_adapter(&self, lora: JsSource, options_json: String) -> Promise {
-        let model = self.model.clone();
+        let model = match self.language("applyAdapter") {
+            Ok((model, _)) => model.clone(),
+            Err(e) => return reject(e),
+        };
         let source = self.source.clone();
         future_to_promise(async move {
             let scale = AdapterOptionsJs::parse(&options_json)?.scale()?;
@@ -249,7 +437,10 @@ impl WasmModel {
     /// none.
     #[wasm_bindgen(js_name = removeAdapter)]
     pub fn remove_adapter(&self) -> Promise {
-        let model = self.model.clone();
+        let model = match self.language("removeAdapter") {
+            Ok((model, _)) => model.clone(),
+            Err(e) => return reject(e),
+        };
         let source = self.source.clone();
         future_to_promise(async move {
             let removed = with_lm!(&model, lm => lm.remove_adapter(&source).await)
@@ -263,7 +454,34 @@ impl WasmModel {
 
     /// Describes the model; see [`ModelInfo`].
     pub fn info(&self) -> Result<JsValue, JsValue> {
-        let mut info = match &self.model {
+        let model = match &self.kind {
+            Kind::Language { model, .. } => model,
+            Kind::Encoder(encoder) => {
+                let mut info = match encoder {
+                    EncoderEngine::Cpu(enc) => {
+                        let cpu = enc.backend();
+                        let run = (
+                            cpu.isa().name(),
+                            cpu.is_deterministic(),
+                            webslm_cpu::num_threads(),
+                        );
+                        let mut info = ModelInfo::encoder(enc, run);
+                        info.activations = cpu.activations().as_str();
+                        info
+                    }
+                    EncoderEngine::Gpu(enc) => {
+                        let mut info = ModelInfo::encoder(enc, ("webgpu", false, 1));
+                        info.activations = Activations::F32.as_str();
+                        info
+                    }
+                };
+                info.device_note = self.device_note.clone();
+                info.adapter = self.adapter.clone();
+                info.weight_cache = self.weight_cache.clone();
+                return Ok(to_js(&info)?);
+            }
+        };
+        let mut info = match model {
             Engine::Cpu(lm) => {
                 let cpu = lm.model.backend();
                 let run = (
@@ -283,7 +501,7 @@ impl WasmModel {
         };
         info.device_note = self.device_note.clone();
         info.adapter = self.adapter.clone();
-        info.lora = with_lm!(&self.model, lm => lm.adapter()).map(LoraInfo::from);
+        info.lora = with_lm!(model, lm => lm.adapter()).map(LoraInfo::from);
         info.weight_cache = self.weight_cache.clone();
         Ok(to_js(&info)?)
     }
@@ -291,7 +509,8 @@ impl WasmModel {
     /// Starts a new, empty session over the same weights.
     #[wasm_bindgen(js_name = createSession)]
     pub fn create_session(&self) -> Result<WasmSession, JsValue> {
-        Ok(WasmSession::new(self.model.clone())?)
+        let (model, _) = self.language("createSession")?;
+        Ok(WasmSession::new(model.clone())?)
     }
 
     /// Answers a conversation in the default session; see
@@ -303,8 +522,10 @@ impl WasmModel {
         on_delta: Function,
         on_prefill: Option<Function>,
     ) -> Promise {
-        self.default_session
-            .chat(messages_json, options_json, on_delta, on_prefill)
+        match self.language("chat") {
+            Ok((_, session)) => session.chat(messages_json, options_json, on_delta, on_prefill),
+            Err(e) => reject(e),
+        }
     }
 
     /// Answers a conversation with images or videos in the default
@@ -319,14 +540,17 @@ impl WasmModel {
         on_delta: Function,
         on_prefill: Option<Function>,
     ) -> Promise {
-        self.default_session.chat_with_media(
-            messages_json,
-            options_json,
-            media_json,
-            media_data,
-            on_delta,
-            on_prefill,
-        )
+        match self.language("chat") {
+            Ok((_, session)) => session.chat_with_media(
+                messages_json,
+                options_json,
+                media_json,
+                media_data,
+                on_delta,
+                on_prefill,
+            ),
+            Err(e) => reject(e),
+        }
     }
 
     /// Completes raw text in the default session; see
@@ -338,29 +562,45 @@ impl WasmModel {
         on_delta: Function,
         on_prefill: Option<Function>,
     ) -> Promise {
-        self.default_session
-            .generate(prompt, options_json, on_delta, on_prefill)
+        match self.language("generate") {
+            Ok((_, session)) => session.generate(prompt, options_json, on_delta, on_prefill),
+            Err(e) => reject(e),
+        }
     }
 
-    /// Clears the default session.
+    /// Clears the default session (nothing to clear for an encoder).
     pub fn reset(&self) -> Result<(), JsValue> {
-        self.default_session.reset()
+        match &self.kind {
+            Kind::Language {
+                default_session, ..
+            } => default_session.reset(),
+            Kind::Encoder(_) => Ok(()),
+        }
     }
 
-    /// Encodes text into token ids.
+    /// The tokenizer, whatever the kind of model.
+    fn tokenizer(&self) -> &webslm_core::Tokenizer {
+        match &self.kind {
+            Kind::Language { model, .. } => with_lm!(model, lm => &lm.tokenizer),
+            Kind::Encoder(encoder) => with_encoder!(encoder, enc => enc.tokenizer()),
+        }
+    }
+
+    /// Encodes text into token ids (an encoder's tokenizer cuts texts at
+    /// its limit, as `embed` does).
     pub fn tokenize(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, JsValue> {
-        Ok(
-            with_lm!(&self.model, lm => lm.tokenizer.encode(text, add_special_tokens))
-                .map_err(BindingError::from)?,
-        )
+        Ok(self
+            .tokenizer()
+            .encode(text, add_special_tokens)
+            .map_err(BindingError::from)?)
     }
 
     /// Decodes token ids into text.
     pub fn detokenize(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String, JsValue> {
-        Ok(
-            with_lm!(&self.model, lm => lm.tokenizer.decode(ids, skip_special_tokens))
-                .map_err(BindingError::from)?,
-        )
+        Ok(self
+            .tokenizer()
+            .decode(ids, skip_special_tokens)
+            .map_err(BindingError::from)?)
     }
 
     /// Renders a conversation (JSON array of `{ role, content }`) with the
@@ -371,8 +611,9 @@ impl WasmModel {
     pub fn render_chat(&self, messages_json: &str, kwargs_json: &str) -> Result<String, JsValue> {
         let messages = parse_messages(messages_json)?;
         let kwargs = parse_kwargs(kwargs_json)?;
+        let (model, _) = self.language("renderChat")?;
         Ok(
-            with_lm!(&self.model, lm => lm.render_chat(&messages, &kwargs))
+            with_lm!(model, lm => lm.render_chat(&messages, &kwargs))
                 .map_err(BindingError::from)?,
         )
     }

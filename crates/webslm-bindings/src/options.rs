@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use webslm_core::{ChatMessage, GenerationConfig, JsonGrammar, SamplingParams, WeightFormat};
 use webslm_models::{
-    Activations, AdapterMode, ContextShift, ForwardOptions, GenerateOptions, KvCacheOptions,
-    KvDtype, KvEviction, LoadOptions, Logits, LoopDetection, ThinkingBudget,
+    Activations, AdapterMode, ContextShift, EmbedOptions, ForwardOptions, GenerateOptions,
+    KvCacheOptions, KvDtype, KvEviction, LoadOptions, Logits, LoopDetection, Pooling,
+    ThinkingBudget,
 };
 
 use crate::error::BindingError;
@@ -21,6 +22,10 @@ use crate::error::BindingError;
 pub struct LoadOptionsJs {
     /// `"q8"` (default), `"q4"`, `"q4_0"`, `"f32"`, `"f16"` or `"bf16"`.
     pub format: Option<String>,
+    /// `format` is the package's default, not the caller's choice: an
+    /// encoder then loads in f32 (see [`Self::to_encoder_load_options`]).
+    #[serde(default)]
+    pub default_format: bool,
     /// Largest number of positions a session holds.
     pub context_length: Option<usize>,
     /// Kernels whose results are bit-identical natively and in every wasm
@@ -137,6 +142,55 @@ impl LoadOptionsJs {
             ..LoadOptions::default()
         })
     }
+}
+
+impl LoadOptionsJs {
+    /// The load options of an encoder: as [`Self::to_load_options`], but
+    /// in f32 unless the caller chose `format` (encoders are small, and
+    /// embeddings are compared across texts).
+    pub fn to_encoder_load_options(&self) -> Result<LoadOptions, BindingError> {
+        let mut options = self.to_load_options()?;
+        if self.format.is_none() || self.default_format {
+            options.weight_format = WeightFormat::F32;
+        }
+        Ok(options)
+    }
+}
+
+/// Options of `embed`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EmbedOptionsJs {
+    /// `"cls"`, `"mean"`, `"max"`, `"mean_sqrt_len_tokens"`,
+    /// `"weightedmean"` or `"lasttoken"` (default: the model's).
+    pub pooling: Option<String>,
+    /// L2-normalize the vectors (default: the model's).
+    pub normalize: Option<bool>,
+}
+
+impl EmbedOptionsJs {
+    pub fn parse(json: &str) -> Result<Self, BindingError> {
+        parse_json(json, "embed options")
+    }
+
+    pub fn to_embed_options(&self) -> Result<EmbedOptions, BindingError> {
+        let pooling = match &self.pooling {
+            Some(p) => Some(
+                p.parse::<Pooling>()
+                    .map_err(BindingError::invalid_argument)?,
+            ),
+            None => None,
+        };
+        Ok(EmbedOptions {
+            pooling,
+            normalize: self.normalize,
+        })
+    }
+}
+
+/// The texts of an `embed` call: a JSON array of strings.
+pub fn parse_texts(json: &str) -> Result<Vec<String>, BindingError> {
+    parse_json(json, "texts")
 }
 
 /// Options of `WasmModel.applyAdapter`.
@@ -429,6 +483,53 @@ fn parse_json<T: for<'de> Deserialize<'de> + Default>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_and_embed_options() {
+        let format = |json: &str| {
+            LoadOptionsJs::parse(json)
+                .unwrap()
+                .to_encoder_load_options()
+                .unwrap()
+                .weight_format
+        };
+        // f32 unless the caller chose a format.
+        assert_eq!(format("{}"), WeightFormat::F32);
+        assert_eq!(
+            format(r#"{"format":"q8","defaultFormat":true}"#),
+            WeightFormat::F32
+        );
+        assert_eq!(format(r#"{"format":"q8"}"#), WeightFormat::Q8_0);
+        // Language models keep their default.
+        let o = LoadOptionsJs::parse(r#"{"defaultFormat":true}"#)
+            .unwrap()
+            .to_load_options()
+            .unwrap();
+        assert_eq!(o.weight_format, WeightFormat::Q8_0);
+
+        let o = EmbedOptionsJs::parse(r#"{"pooling":"cls","normalize":false}"#)
+            .unwrap()
+            .to_embed_options()
+            .unwrap();
+        assert_eq!(o.pooling, Some(Pooling::Cls));
+        assert_eq!(o.normalize, Some(false));
+        assert_eq!(
+            EmbedOptionsJs::parse("")
+                .unwrap()
+                .to_embed_options()
+                .unwrap(),
+            EmbedOptions::default()
+        );
+        assert!(
+            EmbedOptionsJs::parse(r#"{"pooling":"sum"}"#)
+                .unwrap()
+                .to_embed_options()
+                .is_err()
+        );
+        assert!(EmbedOptionsJs::parse(r#"{"dims":3}"#).is_err());
+        assert_eq!(parse_texts(r#"["a","b"]"#).unwrap(), ["a", "b"]);
+        assert!(parse_texts(r#""a""#).is_err());
+    }
 
     #[test]
     fn load_options() {

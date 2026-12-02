@@ -149,7 +149,14 @@ pub async fn check_vision<B: Backend>(backend: &B) -> Result<(), String> {
         )?;
     }
 
-    for (rows, heads, head_dim, seed) in [(1, 2, 16, 84), (37, 3, 16, 85), (130, 2, 64, 86)] {
+    for (rows, heads, head_dim, window, seed) in [
+        (1, 2, 16, None, 84),
+        (37, 3, 16, None, 85),
+        (130, 2, 64, None, 86),
+        // ModernBERT's local layers: a band of 64 rows on each side.
+        (150, 2, 32, Some(64), 88),
+        (5, 1, 8, Some(1), 89),
+    ] {
         let width = heads * head_dim;
         let q = random(rows * width, seed, 1.0);
         let k = random(rows * width, seed + 10, 1.0);
@@ -158,6 +165,7 @@ pub async fn check_vision<B: Backend>(backend: &B) -> Result<(), String> {
             num_heads: heads,
             head_dim,
             scale: 1.0 / (head_dim as f32).sqrt(),
+            window,
         };
         let qt = backend.tensor(&q, [rows, width]).map_err(err("tensor"))?;
         let kt = backend.tensor(&k, [rows, width]).map_err(err("tensor"))?;
@@ -169,7 +177,7 @@ pub async fn check_vision<B: Backend>(backend: &B) -> Result<(), String> {
             return Err(format!("encoder_attention shape {:?}", backend.shape(&y)));
         }
         assert_close(
-            &format!("encoder_attention rows={rows} heads={heads} d={head_dim}"),
+            &format!("encoder_attention rows={rows} heads={heads} d={head_dim} window={window:?}"),
             &read(backend, &y).await?,
             &reference::encoder_attention(&q, &k, &v, &p),
             1e-5,

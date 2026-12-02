@@ -13,6 +13,18 @@
  * });
  * ```
  *
+ * Encoders (BERT, ModernBERT, model2vec) are embedding models, behind
+ * `embed` and `embedMany`:
+ *
+ * ```ts
+ * import { embedMany } from "ai";
+ *
+ * const { embeddings } = await embedMany({
+ *   model: webslm.embeddingModel("sentence-transformers/all-MiniLM-L6-v2"),
+ *   values: ["sunny day at the beach", "rainy afternoon in the city"],
+ * });
+ * ```
+ *
  * `ai` (v7) and `@ai-sdk/provider` (v4) are optional peer dependencies of
  * `webslm`: install them to use this entry point.
  *
@@ -23,6 +35,11 @@ import type { ProviderV4 } from "@ai-sdk/provider";
 
 import { WebslmError } from "../errors.js";
 import { loadModel } from "../models.js";
+import {
+  EMBEDDING_SETTING_KEYS,
+  WebslmEmbeddingModel,
+  type WebslmEmbeddingSettings,
+} from "./embedding-model.js";
 import { CALL_SETTING_KEYS, WebslmLanguageModel, type WebslmModelSettings } from "./language-model.js";
 import {
   ModelSlot,
@@ -51,6 +68,11 @@ export {
   type WebslmModelSettings,
   type WebslmPreloadOptions,
 } from "./language-model.js";
+export {
+  WebslmEmbeddingModel,
+  type WebslmEmbeddingCallSettings,
+  type WebslmEmbeddingSettings,
+} from "./embedding-model.js";
 export type { WebslmEngine, WebslmLoadOptions } from "./loader.js";
 
 /** Options of {@link createWebslm}. */
@@ -72,12 +94,21 @@ export interface WebslmProviderSettings {
 export interface WebslmProvider extends ProviderV4 {
   (modelId: string, settings?: WebslmModelSettings): WebslmLanguageModel;
   languageModel(modelId: string, settings?: WebslmModelSettings): WebslmLanguageModel;
+  /** An encoder (BERT, ModernBERT, model2vec) as an embedding model, for `embed` and `embedMany`. */
+  embeddingModel(modelId: string, settings?: WebslmEmbeddingSettings): WebslmEmbeddingModel;
   /** Frees every model this provider loaded (each loads again on its next call). */
   unloadAll(): Promise<void>;
 }
 
 function unsupportedModel(kind: string): never {
-  throw new WebslmError("INVALID_ARGUMENT", `webslm provides language models only, not ${kind} models`);
+  throw new WebslmError("INVALID_ARGUMENT", `webslm provides language and embedding models, not ${kind} models`);
+}
+
+function checkModelId(modelId: string): string {
+  if (typeof modelId !== "string" || modelId.trim() === "") {
+    throw new WebslmError("INVALID_ARGUMENT", "the model id must be a Hugging Face repository id");
+  }
+  return modelId.trim();
 }
 
 /**
@@ -94,26 +125,33 @@ export function createWebslm(options: WebslmProviderSettings = {}): WebslmProvid
   const engine = options.engine ?? { loadModel };
   const slots = new Map<string, ModelSlot>();
 
-  const languageModel = (modelId: string, settings: WebslmModelSettings = {}): WebslmLanguageModel => {
-    if (typeof modelId !== "string" || modelId.trim() === "") {
-      throw new WebslmError("INVALID_ARGUMENT", "the model id must be a Hugging Face repository id");
-    }
-    const id = modelId.trim();
-    const loadOptions = { ...options.loadOptions, ...pickLoadOptions(settings, CALL_SETTING_KEYS) };
+  const slotFor = (id: string, loadOptions: WebslmLoadOptions): ModelSlot => {
     const key = slotKey(id, loadOptions);
     let slot = slots.get(key);
     if (slot === undefined) {
       slot = new ModelSlot(engine, id, loadOptions);
       slots.set(key, slot);
     }
-    return new WebslmLanguageModel(id, slot, settings);
+    return slot;
+  };
+
+  const languageModel = (modelId: string, settings: WebslmModelSettings = {}): WebslmLanguageModel => {
+    const id = checkModelId(modelId);
+    const loadOptions = { ...options.loadOptions, ...pickLoadOptions(settings, CALL_SETTING_KEYS) };
+    return new WebslmLanguageModel(id, slotFor(id, loadOptions), settings);
+  };
+
+  const embeddingModel = (modelId: string, settings: WebslmEmbeddingSettings = {}): WebslmEmbeddingModel => {
+    const id = checkModelId(modelId);
+    const loadOptions = { ...options.loadOptions, ...pickLoadOptions(settings, EMBEDDING_SETTING_KEYS) };
+    return new WebslmEmbeddingModel(id, slotFor(id, loadOptions), settings);
   };
 
   const provider = (modelId: string, settings?: WebslmModelSettings) => languageModel(modelId, settings);
   return Object.assign(provider, {
     specificationVersion: "v4" as const,
     languageModel,
-    embeddingModel: () => unsupportedModel("embedding"),
+    embeddingModel,
     imageModel: () => unsupportedModel("image"),
     unloadAll: async () => {
       const all = [...slots.values()];

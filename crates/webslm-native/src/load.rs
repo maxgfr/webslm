@@ -17,8 +17,8 @@ use webslm_cpu::CpuBackend;
 use webslm_gpu::{GpuBackend, GpuOptions};
 use webslm_hub::{QuantizedOutcome, QuantizedWeights};
 use webslm_models::{
-    Activations, AdapterMode, AdapterOptions, KvCacheOptions, KvEviction, LanguageModel,
-    LoadOptions, ModelError,
+    Activations, AdapterMode, AdapterOptions, EncoderModel, KvCacheOptions, KvEviction,
+    LanguageModel, LoadOptions, ModelError,
 };
 
 use crate::fit::{Target, auto_gpu, load_plan};
@@ -412,6 +412,114 @@ pub fn load(request: &LoadRequest, report: &mut dyn FnMut(&str)) -> Result<Loade
         format,
         quantized,
         quantized_error,
+    })
+}
+
+/// A loaded encoder, on the backend it runs on.
+pub enum EncoderEngine {
+    Cpu(EncoderModel<CpuBackend>),
+    Gpu(EncoderModel<GpuBackend>),
+}
+
+/// Runs `$body` with `$encoder` bound to the encoder, whatever its backend.
+#[macro_export]
+macro_rules! with_encoder {
+    ($engine:expr, $encoder:ident => $body:expr) => {
+        match $engine {
+            $crate::load::EncoderEngine::Cpu($encoder) => $body,
+            $crate::load::EncoderEngine::Gpu($encoder) => $body,
+        }
+    };
+}
+
+/// An encoder loaded by [`load_encoder`].
+pub struct LoadedEncoder {
+    pub engine: EncoderEngine,
+    /// The device it runs on (see [`Loaded::device`]).
+    pub device: String,
+    /// Why `auto` picked another device, if it did.
+    pub note: Option<String>,
+    /// The weight format it was loaded in.
+    pub format: WeightFormat,
+}
+
+/// Whether `dir` holds an encoder: its `config.json` names a `model_type`
+/// of [`webslm_models::supported_encoder_types`].
+pub fn is_encoder(dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(dir.join("config.json")) else {
+        return false;
+    };
+    webslm_core::ModelConfig::from_slice(&bytes)
+        .is_ok_and(|config| webslm_models::is_encoder_type(&config.model_type))
+}
+
+/// Loads an encoder (BERT, ModernBERT, model2vec) as [`load`] loads a
+/// language model, except that `auto` means f32 weights (encoders are
+/// small; Q8_0 moves embeddings by about 1e-3), no adapter applies, and
+/// there is no context length nor converted-weight cache.
+pub fn load_encoder(request: &LoadRequest) -> Result<LoadedEncoder, LoadError> {
+    if request.adapter.is_some() {
+        return Err(LoadError::Settings(
+            "LoRA adapters apply to language models, not encoders".to_owned(),
+        ));
+    }
+    let format = match request.format {
+        Quant::Auto => WeightFormat::F32,
+        Quant::Format(format) => format,
+    };
+    let mut note = None;
+    let device = match request.device {
+        Device::Cpu => Device::Cpu,
+        _ if request.deterministic => {
+            note = Some("deterministic mode runs on the CPU".to_owned());
+            Device::Cpu
+        }
+        other => other,
+    };
+    let gpu = match device {
+        Device::Cpu => None,
+        Device::Gpu => Some(open_gpu().map_err(LoadError::NoGpu)?),
+        Device::Auto => match auto_gpu(checkpoint_parameters(&request.dir)?) {
+            Ok(gpu) => Some(gpu),
+            Err(reason) => {
+                note = Some(reason);
+                None
+            }
+        },
+    };
+    let options = LoadOptions {
+        weight_format: format,
+        activations: request.activations,
+        deterministic: request.deterministic,
+        ..LoadOptions::default()
+    };
+    let source = || open_source(&request.dir).map_err(ModelError::from);
+    let load_cpu = || -> Result<EncoderEngine, LoadError> {
+        Ok(EncoderEngine::Cpu(pollster::block_on(EncoderModel::load(
+            source()?,
+            CpuBackend,
+            &options,
+        ))?))
+    };
+    let (engine, device) = match gpu {
+        None => (load_cpu()?, cpu_label()),
+        Some(gpu) => {
+            let label = gpu_label(&gpu);
+            match pollster::block_on(EncoderModel::load(source()?, gpu, &options)) {
+                Ok(encoder) => (EncoderEngine::Gpu(encoder), label),
+                Err(e) if device == Device::Auto && is_gpu_failure(&e) => {
+                    note = Some(format!("auto: the GPU could not hold the model ({e})"));
+                    (load_cpu()?, cpu_label())
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    };
+    Ok(LoadedEncoder {
+        engine,
+        device,
+        note,
+        format,
     })
 }
 

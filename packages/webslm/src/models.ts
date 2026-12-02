@@ -10,6 +10,7 @@ import { messageParts, prepareMessages, wireMessage } from "./media.js";
 import type {
   LoadResult,
   Response,
+  WireEmbedResult,
   WireGenerateOptions,
   WireGenerationResult,
   WireLoraResult,
@@ -27,6 +28,8 @@ import type {
   ChatStream,
   CompletionOptions,
   Device,
+  EmbedOptions,
+  Embeddings,
   FetchFile,
   GeneratedToken,
   GenerateOptions,
@@ -347,6 +350,7 @@ export async function loadModel(
         options: {
           quant,
           ...(requested === "auto" ? { autoQuant: true } : {}),
+          ...(options.quant === undefined ? { defaultQuant: true } : {}),
           device,
           ...(backend === "auto" ? {} : { backend }),
           ...(options.adapterScale === undefined ? {} : { adapterScale: options.adapterScale }),
@@ -372,9 +376,12 @@ export async function loadModel(
       },
     );
     // The native engine chose the format again, from the machine's memory
-    // (its own note says why when it did not load q8).
+    // (its own note says why when it did not load q8); an encoder loads in
+    // f32 under `auto`.
     const info =
-      quantNote === undefined || result.info.runtime === "native" ? result.info : { ...result.info, quantNote };
+      quantNote === undefined || result.info.runtime === "native" || result.info.embedding !== undefined
+        ? result.info
+        : { ...result.info, quantNote };
     return new Model(client, result.model, info, {
       ...(normalized.kind === "fetch" ? { fetch: normalized.fetch } : {}),
       ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
@@ -865,6 +872,48 @@ export class Model extends Conversation {
     void _lora;
     this.#info = info;
     return removed ?? undefined;
+  }
+
+  /**
+   * Embeds texts with an encoder (an embedding model: BERT, ModernBERT,
+   * model2vec; see {@link ModelInfo.embedding}): one vector per text,
+   * pooled and normalized as the checkpoint's sentence-transformers
+   * settings say unless `options` say otherwise. Texts longer than the
+   * model's limit are cut. Rejects with `UNSUPPORTED_TASK` on a language
+   * model.
+   *
+   * ```ts
+   * const model = await loadModel("sentence-transformers/all-MiniLM-L6-v2");
+   * const { vectors } = await model.embed(["A cat sleeps.", "A kitten naps."]);
+   * const cosine = vectors[0].reduce((s, v, i) => s + v * vectors[1][i], 0);
+   * ```
+   */
+  async embed(texts: string | readonly string[], options: EmbedOptions = {}): Promise<Embeddings> {
+    const list = typeof texts === "string" ? [texts] : [...texts];
+    if (list.some((t) => typeof t !== "string")) {
+      throw new WebslmError("INVALID_ARGUMENT", "embed takes a string or an array of strings");
+    }
+    if (this.#info.embedding === undefined) {
+      throw new WebslmError(
+        "UNSUPPORTED_TASK",
+        `${this.#info.repo ?? this.#info.modelType} is a language model; embed needs an embedding model`,
+      );
+    }
+    const result = await this.client.request<WireEmbedResult>(
+      {
+        type: "embed",
+        model: this.modelId,
+        texts: list,
+        options: {
+          ...(options.pooling === undefined ? {} : { pooling: options.pooling }),
+          ...(options.normalize === undefined ? {} : { normalize: options.normalize }),
+        },
+      },
+      options.signal === undefined ? {} : { signal: options.signal },
+    );
+    const { data, dimensions } = result;
+    const vectors = list.map((_, i) => data.subarray(i * dimensions, (i + 1) * dimensions));
+    return { vectors, data, dimensions, tokens: Array.from(result.tokens) };
   }
 
   /** Starts an independent session (its own KV cache) for low-level use. */

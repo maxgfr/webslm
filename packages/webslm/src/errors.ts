@@ -12,6 +12,11 @@ export type WebslmErrorCode =
   | "NETWORK"
   /** The checkpoint's architecture (or format) is not supported by this build. */
   | "UNSUPPORTED_MODEL"
+  /**
+   * The model cannot do what was asked: generating text with an embedding model (an encoder),
+   * or `embed` on a language model.
+   */
+  | "UNSUPPORTED_TASK"
   /** The requested device is not available. */
   | "UNSUPPORTED_DEVICE"
   /** Malformed checkpoint files (config, safetensors header, tokenizer...). */
@@ -54,6 +59,7 @@ const CODES: ReadonlySet<string> = new Set<WebslmErrorCode>([
   "UNAUTHORIZED",
   "NETWORK",
   "UNSUPPORTED_MODEL",
+  "UNSUPPORTED_TASK",
   "UNSUPPORTED_DEVICE",
   "INVALID_CHECKPOINT",
   "INVALID_ADAPTER",

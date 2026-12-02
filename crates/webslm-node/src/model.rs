@@ -15,6 +15,12 @@
 //! function (the JavaScript thread is never blocked), and a [`CancelToken`]
 //! stops a generation before its next token or the next piece of its
 //! prompt.
+//!
+//! An encoder checkpoint (see `webslm_models::supported_encoder_types`)
+//! loads through the same [`NativeModel::load`] and answers
+//! [`NativeModel::embed`]; the calls of language models reject on it with
+//! `UNSUPPORTED_TASK`, and `embed` rejects the same way on a language
+//! model.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -33,20 +39,20 @@ use webslm_bindings::error::{ABORTED, DISPOSED, ENGINE, UNSUPPORTED_DEVICE};
 use webslm_bindings::generation::check_room;
 use webslm_bindings::info::{LoraInfo, ModelInfo, WeightCacheOutcome};
 use webslm_bindings::options::{
-    AdapterOptionsJs, Device as DeviceJs, ForwardOptionsJs, GenerateOptionsJs, LoadOptionsJs,
-    parse_kwargs, parse_messages,
+    AdapterOptionsJs, Device as DeviceJs, EmbedOptionsJs, ForwardOptionsJs, GenerateOptionsJs,
+    LoadOptionsJs, parse_kwargs, parse_messages, parse_texts,
 };
-use webslm_bindings::{BindingError, GenerationSink, drive, parse_media};
+use webslm_bindings::{BindingError, GenerationSink, drive, parse_media, wrong_task};
 use webslm_core::{LocalDirSource, LoraAdapter};
 use webslm_hub::QuantizedOutcome;
-use webslm_models::{LanguageModel, Logits, Session, Step};
+use webslm_models::{EncoderModel, LanguageModel, Logits, Session, Step};
 use webslm_native::source::open_source;
 use webslm_native::{
     AdapterSpec, Device, LoadError, LoadRequest, Quant, QuantizedRoot, with_engine,
 };
 use webslm_ops::{Activations, Backend};
 
-use crate::reply::{ForwardReply, Reply, Responder};
+use crate::reply::{EmbedReply, ForwardReply, Reply, Responder};
 
 /// Stops a call from JavaScript (`AbortSignal` listeners call
 /// [`CancelToken::cancel`]). Shared with the model's thread.
@@ -187,6 +193,11 @@ enum Command {
         kwargs_json: String,
         reply: Responder,
     },
+    Embed {
+        texts_json: String,
+        options_json: String,
+        reply: Responder,
+    },
 }
 
 enum Input {
@@ -282,8 +293,30 @@ impl Command {
             | Command::Reset { reply, .. }
             | Command::Tokenize { reply, .. }
             | Command::Detokenize { reply, .. }
-            | Command::RenderChat { reply, .. } => Some(reply),
+            | Command::RenderChat { reply, .. }
+            | Command::Embed { reply, .. } => Some(reply),
             Command::DisposeSession { .. } => None,
+        }
+    }
+
+    /// The JavaScript name of the call.
+    fn name(&self) -> &'static str {
+        match self {
+            Command::Generate { .. } => "generate",
+            Command::ApplyAdapter { .. } => "applyAdapter",
+            Command::RemoveAdapter { .. } => "removeAdapter",
+            Command::CreateSession { .. } => "createSession",
+            Command::Fork { .. } => "fork",
+            Command::DisposeSession { .. } => "dispose",
+            Command::ScoreContinuations { .. } => "scoreContinuations",
+            Command::ShiftContext { .. } => "shiftContext",
+            Command::Forward { .. } => "score",
+            Command::Truncate { .. } => "truncate",
+            Command::Reset { .. } => "reset",
+            Command::Tokenize { .. } => "tokenize",
+            Command::Detokenize { .. } => "detokenize",
+            Command::RenderChat { .. } => "renderChat",
+            Command::Embed { .. } => "embed",
         }
     }
 }
@@ -528,6 +561,28 @@ impl NativeModel {
         })
     }
 
+    /// Embeds texts with an encoder. `texts_json` is a JSON array of
+    /// strings, `options_json` `{ pooling?, normalize? }` (see
+    /// `EmbedOptionsJs`). Resolves to `{ data: Float32Array, dimensions,
+    /// tokens: Uint32Array }`: the vectors one after the other and the
+    /// number of tokens read from each text. Rejects with
+    /// `UNSUPPORTED_TASK` on a language model.
+    #[napi(
+        ts_return_type = "Promise<{ data: Float32Array; dimensions: number; tokens: Uint32Array }>"
+    )]
+    pub fn embed<'env>(
+        &self,
+        env: &'env Env,
+        texts_json: String,
+        options_json: String,
+    ) -> napi::Result<Object<'env>> {
+        call(env, self.shared(), |_, reply| Command::Embed {
+            texts_json,
+            options_json,
+            reply,
+        })
+    }
+
     /// Releases the model: its thread stops once the calls already sent and
     /// the sessions still open are done.
     #[napi]
@@ -762,7 +817,10 @@ fn load_request(
     let mut parsed = LoadOptionsJs::parse(options_json)?;
     // `format: "auto"`: Q8_0 unless it does not fit, decided against this
     // machine's memory and GPU (as `--quant auto` does).
-    let auto_format = parsed.format.as_deref() == Some("auto");
+    let auto_format = parsed.format.as_deref() == Some("auto")
+        // An encoder without `format` loads in f32 (see `load_encoder`).
+        || ((parsed.format.is_none() || parsed.default_format)
+            && webslm_native::is_encoder(std::path::Path::new(dir)));
     if auto_format {
         parsed.format = None;
     }
@@ -861,6 +919,9 @@ fn spawn_model(request: LoadRequest, threads: Option<usize>, reply: Responder) {
         .name("webslm model".to_owned())
         .spawn(move || {
             crate::configure_threads(threads);
+            if webslm_native::is_encoder(&request.dir) {
+                return run_encoder(&request, reply);
+            }
             // GPU devices are not `Send`: the model is loaded on the thread
             // that runs it.
             let loaded = match webslm_native::load(&request, &mut |_| {}) {
@@ -910,6 +971,146 @@ fn spawn_model(request: LoadRequest, threads: Option<usize>, reply: Responder) {
         // The closure (and the responder in it) was dropped: its promise is
         // rejected by the drop. Nothing else to do.
         let _ = e;
+    }
+}
+
+/// Loads the encoder of `request` on this thread and serves its commands
+/// (`embed`, `tokenize`, `detokenize`; the others reject with
+/// `UNSUPPORTED_TASK`) until every JavaScript object of the model is
+/// released.
+fn run_encoder(request: &LoadRequest, reply: Responder) {
+    let loaded = match webslm_native::load_encoder(request) {
+        Ok(loaded) => loaded,
+        Err(e) => return reply.reject(load_error(e)),
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread().build() {
+        Ok(rt) => rt,
+        Err(e) => return reply.reject(BindingError::new(ENGINE, e.to_string())),
+    };
+    let (commands, mut receiver) = mpsc::unbounded_channel();
+    let shared = Arc::new(Shared {
+        commands,
+        next_session: AtomicU32::new(DEFAULT_SESSION + 1),
+    });
+    let info = Arc::new(Mutex::new(Value::Null));
+    webslm_native::with_encoder!(loaded.engine, encoder => {
+        let mut description = describe_encoder(&encoder);
+        description.device_note = loaded.note.clone();
+        let backend: &dyn std::any::Any = encoder.backend();
+        if let Some(gpu) = backend.downcast_ref::<webslm_gpu::GpuBackend>() {
+            let adapter = gpu.adapter_info();
+            description.adapter = Some(format!("{} ({:?})", adapter.name, adapter.backend));
+        }
+        publish_info(&info, &description);
+        let default_session = NativeSession::new(&shared, DEFAULT_SESSION);
+        reply.resolve(Reply::Model(NativeModel {
+            shared: Some(shared),
+            info,
+            default_session,
+        }));
+        let encoder = Rc::new(encoder);
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            while let Some(command) = receiver.recv().await {
+                let encoder = Rc::clone(&encoder);
+                tokio::task::spawn_local(async move { run_encoder_command(&encoder, command).await });
+            }
+        });
+        runtime.block_on(local);
+    });
+}
+
+/// The description of an encoder (the caller adds what the load decided).
+fn describe_encoder<B: Backend + 'static>(encoder: &EncoderModel<B>) -> ModelInfo {
+    let any: &dyn std::any::Any = encoder.backend();
+    match any.downcast_ref::<webslm_cpu::CpuBackend>() {
+        Some(cpu) => {
+            let mut info = ModelInfo::encoder(
+                encoder,
+                (
+                    cpu.isa().name(),
+                    cpu.is_deterministic(),
+                    webslm_cpu::num_threads(),
+                ),
+            );
+            info.activations = cpu.activations().as_str();
+            info
+        }
+        None => {
+            let mut info = ModelInfo::encoder(encoder, ("gpu", false, 1));
+            info.activations = Activations::F32.as_str();
+            info
+        }
+    }
+}
+
+/// One command sent to an encoder.
+async fn run_encoder_command<B: Backend>(encoder: &EncoderModel<B>, command: Command) {
+    match command {
+        Command::Embed {
+            texts_json,
+            options_json,
+            reply,
+        } => {
+            let result = async {
+                let texts = parse_texts(&texts_json)?;
+                let options = EmbedOptionsJs::parse(&options_json)?.to_embed_options()?;
+                let embeddings = encoder.embed(&texts, &options).await?;
+                Ok(Reply::Embeddings(EmbedReply {
+                    tokens: embeddings.tokens.iter().map(|&n| n as u32).collect(),
+                    dimensions: embeddings.dimensions,
+                    data: embeddings.data,
+                }))
+            }
+            .await;
+            reply.settle(result);
+        }
+        Command::Tokenize {
+            text,
+            add_special_tokens,
+            reply,
+        } => reply.settle(
+            encoder
+                .tokenizer()
+                .encode(&text, add_special_tokens)
+                .map(Reply::Ids)
+                .map_err(BindingError::from),
+        ),
+        Command::Detokenize {
+            ids,
+            skip_special_tokens,
+            reply,
+        } => reply.settle(
+            encoder
+                .tokenizer()
+                .decode(&ids, skip_special_tokens)
+                .map(Reply::Text)
+                .map_err(BindingError::from),
+        ),
+        // Nothing to clear.
+        Command::Reset { reply, .. } => reply.resolve(Reply::Unit),
+        other => {
+            let name = other.name();
+            if let Some(reply) = other.into_responder() {
+                reply.reject(wrong_task(name, true));
+            }
+        }
+    }
+}
+
+/// Publishes `description` as the model's `info()`, with `device`.
+fn publish_info(info: &Arc<Mutex<Value>>, description: &ModelInfo) {
+    let mut value = serde_json::to_value(description).unwrap_or(Value::Null);
+    if let Value::Object(map) = &mut value {
+        let device = if description.kernels == "gpu" {
+            "gpu"
+        } else {
+            "cpu"
+        };
+        map.insert("device".to_owned(), json!(device));
+    }
+    if let Ok(mut info) = info.lock() {
+        *info = value;
     }
 }
 
@@ -997,18 +1198,7 @@ impl<B: Backend + 'static> Core<B> {
     }
 
     fn set_info(&self, description: &ModelInfo) {
-        let mut value = serde_json::to_value(description).unwrap_or(Value::Null);
-        if let Value::Object(map) = &mut value {
-            let device = if description.kernels == "gpu" {
-                "gpu"
-            } else {
-                "cpu"
-            };
-            map.insert("device".to_owned(), json!(device));
-        }
-        if let Ok(mut info) = self.info.lock() {
-            *info = value;
-        }
+        publish_info(&self.info, description);
     }
 
     /// Updates the `lora` field of the description.
@@ -1173,6 +1363,7 @@ impl<B: Backend + 'static> Core<B> {
                 })();
                 reply.settle(result);
             }
+            Command::Embed { reply, .. } => reply.reject(wrong_task("embed", false)),
         }
     }
 

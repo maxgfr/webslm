@@ -14,6 +14,8 @@ export interface WasmExports {
   version(): string;
   /** `model_type` values the engine runs. */
   supportedModelTypes(): string[];
+  /** `model_type` values of the encoders the engine embeds with. */
+  supportedEncoderTypes(): string[];
   /** Parses a safetensors header (see `parseSafetensorsHeader`). */
   parseSafetensorsHeader(bytes: Uint8Array): unknown;
   /** Incremental SHA-256 (`finish()` returns the hex digest and resets). */

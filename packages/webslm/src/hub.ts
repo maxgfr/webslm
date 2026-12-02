@@ -29,6 +29,12 @@ export const SUPPORTED_MODEL_TYPES: readonly string[] = [
   "lfm2_vl",
 ];
 
+/**
+ * `model_type` values of the encoders the engine embeds with (BERT and
+ * MiniLM, ModernBERT and its descendants, model2vec static embeddings).
+ */
+export const ENCODER_MODEL_TYPES: readonly string[] = ["bert", "modernbert", "model2vec"];
+
 /** Files read besides the weights, when the repository has them. */
 export const CHECKPOINT_SIDE_FILES: readonly string[] = [
   "config.json",
@@ -42,6 +48,12 @@ export const CHECKPOINT_SIDE_FILES: readonly string[] = [
   "preprocessor_config.json",
   "processor_config.json",
   "video_preprocessor_config.json",
+  // Encoders: the sentence-transformers pipeline (pooling, normalization,
+  // sequence length).
+  "modules.json",
+  "sentence_bert_config.json",
+  "config_sentence_transformers.json",
+  "1_Pooling/config.json",
 ];
 
 export const SAFETENSORS_INDEX = "model.safetensors.index.json";
@@ -304,6 +316,11 @@ export interface HubModel {
   readonly supported: boolean;
   /** Whether it runs from its GGUF files (their architecture is supported). */
   readonly gguf?: boolean;
+  /**
+   * Whether it is an embedding model: supported when it is one of
+   * {@link ENCODER_MODEL_TYPES} (load it and call `embed`), refused otherwise.
+   */
+  readonly embedding?: boolean;
   /** Why it is not supported. */
   readonly reason?: string;
   readonly downloads?: number;
@@ -331,8 +348,12 @@ interface SearchEntry {
   gguf?: { total?: unknown; architecture?: unknown };
 }
 
-/** Why an embedding, reranker or classifier checkpoint is refused. */
-export const EMBEDDING_REASON = "embedding model, see #17";
+/**
+ * Why an embedding, reranker or classifier checkpoint of an architecture
+ * other than the supported encoders is refused.
+ */
+export const EMBEDDING_REASON =
+  "embedding model of an unsupported architecture (webslm embeds with BERT, ModernBERT and model2vec)";
 
 const ENCODER_PIPELINES = ["feature-extraction", "sentence-similarity", "text-ranking", "text-classification"];
 
@@ -398,7 +419,7 @@ export function estimateMemory(params: number): { q8: number; q4: number; f32: n
 /** Why a model type cannot run, or `undefined` when it can. */
 export function unsupportedReason(modelType: string | undefined): string | undefined {
   if (modelType === undefined) return "no config.json model_type published";
-  if (SUPPORTED_MODEL_TYPES.includes(modelType)) return undefined;
+  if (SUPPORTED_MODEL_TYPES.includes(modelType) || ENCODER_MODEL_TYPES.includes(modelType)) return undefined;
   return `architecture "${modelType}" is not supported yet`;
 }
 
@@ -459,7 +480,8 @@ function toHubModel(entry: SearchEntry, maxParams: number): HubModel | undefined
   const ggufTotal = entry.gguf?.total;
   const params =
     typeof total === "number" ? total : typeof ggufTotal === "number" && ggufType !== undefined ? ggufTotal : undefined;
-  const embedding = isEmbeddingModel({
+  const encoder = modelType !== undefined && ENCODER_MODEL_TYPES.includes(modelType);
+  const embedding = encoder || isEmbeddingModel({
     repo: entry.id,
     pipelineTag: typeof entry.pipeline_tag === "string" ? entry.pipeline_tag : undefined,
     libraryName: typeof entry.library_name === "string" ? entry.library_name : undefined,
@@ -467,7 +489,7 @@ function toHubModel(entry: SearchEntry, maxParams: number): HubModel | undefined
   });
   // GGUF files of a supported architecture run whatever else the repository holds.
   const gguf = ggufType !== undefined && SUPPORTED_MODEL_TYPES.includes(ggufType);
-  let reason = embedding ? EMBEDDING_REASON : gguf ? undefined : unsupportedReason(modelType);
+  let reason = embedding && !encoder ? EMBEDDING_REASON : gguf ? undefined : unsupportedReason(modelType);
   if (reason === undefined && params === undefined) reason = "no safetensors weights";
   if (reason === undefined && !gguf) reason = packedWeightsReason(byDtype);
   if (reason === undefined && params !== undefined && params > maxParams) {
@@ -483,6 +505,7 @@ function toHubModel(entry: SearchEntry, maxParams: number): HubModel | undefined
   if (modelType !== undefined) model.modelType = modelType;
   else if (gguf) model.modelType = ggufType;
   if (gguf) model.gguf = true;
+  if (embedding) model.embedding = true;
   if (architectures !== undefined) model.architectures = architectures;
   if (params !== undefined) {
     model.params = params;
@@ -515,6 +538,11 @@ export interface ModelCheck {
   readonly supported: boolean;
   /** Everything that prevents loading (empty when supported). */
   readonly reasons: readonly string[];
+  /**
+   * Whether it is an embedding model: supported when its `model_type` is
+   * one of {@link ENCODER_MODEL_TYPES} (load it and call `embed`).
+   */
+  readonly embedding?: boolean;
   readonly modelType?: string;
   readonly gated: false | "auto" | "manual";
   readonly hasTokenizer: boolean;
@@ -606,7 +634,9 @@ export async function checkModel(repo: string, options: CheckModelOptions = {}):
     reasons.push("no config.json");
   }
 
-  if (isEmbeddingModel({ repo, files: names })) reasons.unshift(EMBEDDING_REASON);
+  const encoder = modelType !== undefined && ENCODER_MODEL_TYPES.includes(modelType);
+  const embedding = encoder || isEmbeddingModel({ repo, files: names });
+  if (embedding && !encoder) reasons.unshift(EMBEDDING_REASON);
 
   const hasTokenizer = names.includes("tokenizer.json");
   if (!hasTokenizer) reasons.push("no tokenizer.json (only fast tokenizers are supported)");
@@ -640,7 +670,7 @@ export async function checkModel(repo: string, options: CheckModelOptions = {}):
       if (name === "model.embed_tokens.weight") hasEmbeddings = true;
     }
   }
-  if (selected.weights.length > 0 && !hasEmbeddings) {
+  if (selected.weights.length > 0 && !hasEmbeddings && !encoder) {
     reasons.push("unexpected weight layout (no model.embed_tokens.weight)");
   }
   const packed = packedWeightsReason(dtypes);
@@ -665,6 +695,7 @@ export async function checkModel(repo: string, options: CheckModelOptions = {}):
     estimatedMemoryBytes: estimateMemory(params),
   };
   if (modelType !== undefined) check.modelType = modelType;
+  if (embedding) check.embedding = true;
   if (config !== undefined) {
     check.config = config;
     if (shapes.length > 0) {

@@ -42,6 +42,12 @@ pub const METADATA_FILES: &[&str] = &[
     "preprocessor_config.json",
     "processor_config.json",
     "video_preprocessor_config.json",
+    // Encoders: the sentence-transformers pipeline (pooling, normalization,
+    // sequence length).
+    "modules.json",
+    "sentence_bert_config.json",
+    "config_sentence_transformers.json",
+    "1_Pooling/config.json",
 ];
 
 /// Files a model cannot load without.
@@ -452,6 +458,9 @@ pub struct Compatibility {
     pub problems: Vec<String>,
     /// Things that do not block running it (e.g. gated access).
     pub notes: Vec<String>,
+    /// Whether it is an embedding model (it runs, when supported, with
+    /// `embed` rather than for text generation).
+    pub embedding: bool,
 }
 
 impl Compatibility {
@@ -461,19 +470,39 @@ impl Compatibility {
     }
 }
 
+/// The architectures a build runs, as `webslm-models` lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Architectures<'a> {
+    /// Text generation (`supported_model_types()`).
+    pub generative: &'a [&'a str],
+    /// Embeddings (`supported_encoder_types()`).
+    pub encoders: &'a [&'a str],
+}
+
 /// Checks the Hub metadata of a model against the architectures this build
-/// supports (`supported_model_types` from `webslm-models`) and a parameter
-/// limit. Uses only what the API returns: no file is downloaded.
+/// supports and a parameter limit. Uses only what the API returns: no file
+/// is downloaded.
+///
+/// A supported encoder architecture (BERT, ModernBERT, model2vec) is an
+/// embedding model and runs as one ([`Compatibility::embedding`]); any
+/// other embedding, reranker or classifier checkpoint is refused, even of a
+/// supported decoder architecture ([`EMBEDDING_REASON`]).
 pub fn check_compatibility(
     info: &ModelInfo,
-    supported_model_types: &[&str],
+    architectures: Architectures<'_>,
     max_params: Option<u64>,
 ) -> Compatibility {
     let mut out = Compatibility::default();
-    let embedding = is_embedding_model(info);
-    if embedding {
+    let encoder = info
+        .model_type
+        .as_deref()
+        .is_some_and(|t| architectures.encoders.contains(&t));
+    let embedding = encoder || is_embedding_model(info);
+    out.embedding = embedding;
+    if embedding && !encoder {
         out.problems.push(EMBEDDING_REASON.to_owned());
     }
+    let supported_model_types = architectures.generative;
     // GGUF files of a supported architecture run whatever the rest of the
     // repository holds.
     let gguf_files = info.files.as_ref().map(|files| {
@@ -493,7 +522,7 @@ pub fn check_compatibility(
         None => out
             .problems
             .push("no config.json model_type (not a transformers checkpoint?)".to_owned()),
-        Some(t) if !supported_model_types.contains(&t) => out
+        Some(t) if !supported_model_types.contains(&t) && !encoder => out
             .problems
             .push(format!("model_type `{t}` is not supported yet")),
         Some(_) => {}
@@ -538,6 +567,19 @@ pub fn check_compatibility(
         }
     }
     common_checks(info, embedding, max_params, &mut out);
+    if encoder {
+        out.notes
+            .push("embedding model: load it and call `embed`".to_owned());
+        if let Some(tag) = info
+            .pipeline_tag
+            .as_deref()
+            .filter(|t| matches!(*t, "text-classification" | "text-ranking"))
+        {
+            out.notes.push(format!(
+                "pipeline `{tag}`: its classification head is not run, only the pooled embedding"
+            ));
+        }
+    }
     out
 }
 
@@ -573,9 +615,9 @@ fn common_checks(
     }
 }
 
-/// Hub tasks of models that generate text.
-/// Why an embedding, reranker or classifier checkpoint is refused.
-pub const EMBEDDING_REASON: &str = "embedding model, see #17";
+/// Why an embedding, reranker or classifier checkpoint of an architecture
+/// other than the supported encoders is refused.
+pub const EMBEDDING_REASON: &str = "embedding model of an unsupported architecture (webslm embeds with BERT, ModernBERT and model2vec)";
 
 /// Hub tasks of encoders: embeddings, rerankers, classifiers.
 const ENCODER_PIPELINES: &[&str] = &[
@@ -618,6 +660,7 @@ pub fn is_embedding_model(info: &ModelInfo) -> bool {
     name.contains("-embedding") || name.contains("-reranker")
 }
 
+/// Hub tasks of models that generate text.
 const GENERATIVE_PIPELINES: &[&str] =
     &["text-generation", "text2text-generation", "conversational"];
 
@@ -661,14 +704,13 @@ pub struct SearchHit {
 /// first) and, unless `include_unsupported`, only models webslm can run.
 pub fn filter_search(
     models: Vec<ModelInfo>,
-    supported_model_types: &[&str],
+    architectures: Architectures<'_>,
     filter: &SearchFilter,
 ) -> Vec<SearchHit> {
     models
         .into_iter()
         .map(|info| {
-            let compatibility =
-                check_compatibility(&info, supported_model_types, filter.max_params);
+            let compatibility = check_compatibility(&info, architectures, filter.max_params);
             SearchHit {
                 weights_bytes: info.weights_bytes(),
                 memory_q8: info
@@ -895,7 +937,10 @@ mod tests {
 
     use super::*;
 
-    const SUPPORTED: &[&str] = &["llama", "qwen3"];
+    const SUPPORTED: Architectures<'static> = Architectures {
+        generative: &["llama", "qwen3"],
+        encoders: &["bert", "modernbert"],
+    };
 
     #[test]
     fn embedding_models_are_not_for_generation() {
@@ -938,6 +983,59 @@ mod tests {
             );
         }
         assert!(search_path("qwen", 5).contains("expand[]=tags"));
+    }
+
+    #[test]
+    fn supported_encoders_are_embedding_models() {
+        let info = |model_type: &str, id: &str, extra: Value| {
+            let mut value = json!({
+                "id": id,
+                "config": {"model_type": model_type},
+                "safetensors": {"total": 22_000_000, "parameters": {"F32": 22_000_000}},
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                value[k] = v.clone();
+            }
+            ModelInfo::from_json(&value).unwrap()
+        };
+        let minilm = info(
+            "bert",
+            "sentence-transformers/all-MiniLM-L6-v2",
+            json!({"pipeline_tag": "sentence-similarity", "library_name": "sentence-transformers"}),
+        );
+        let verdict = check_compatibility(&minilm, SUPPORTED, None);
+        assert!(verdict.is_supported(), "{verdict:?}");
+        assert!(verdict.embedding);
+        assert!(verdict.notes[0].contains("embed"), "{verdict:?}");
+        // A plain encoder checkpoint (no sentence-transformers files) runs
+        // as an embedding model with mean pooling.
+        let ettin = info("modernbert", "jhu-clsp/ettin-encoder-17m", json!({}));
+        let verdict = check_compatibility(&ettin, SUPPORTED, None);
+        assert!(verdict.is_supported() && verdict.embedding, "{verdict:?}");
+        let reranker = info(
+            "bert",
+            "cross-encoder/ms-marco-MiniLM-L6-v2",
+            json!({"pipeline_tag": "text-ranking"}),
+        );
+        let verdict = check_compatibility(&reranker, SUPPORTED, None);
+        assert!(verdict.is_supported(), "{verdict:?}");
+        assert!(
+            verdict.notes.iter().any(|n| n.contains("head")),
+            "{verdict:?}"
+        );
+        // Unsupported encoders stay refused, as embedding models.
+        let xlmr = info(
+            "xlm-roberta",
+            "BAAI/bge-m3",
+            json!({"pipeline_tag": "feature-extraction"}),
+        );
+        let verdict = check_compatibility(&xlmr, SUPPORTED, None);
+        assert!(verdict.embedding);
+        assert_eq!(verdict.problems[0], EMBEDDING_REASON, "{verdict:?}");
+        // Chat models are not embedding models.
+        let chat = info("qwen3", "Qwen/Qwen3-0.6B", json!({}));
+        assert!(!check_compatibility(&chat, SUPPORTED, None).embedding);
+        assert!(METADATA_FILES.contains(&"1_Pooling/config.json"));
     }
 
     #[test]
@@ -1248,7 +1346,17 @@ mod tests {
         // Families registered by name (`poucet`) are passed in as is.
         let mut custom = info;
         custom.gguf.as_mut().unwrap().architecture = Some("poucet".to_owned());
-        assert!(check_compatibility(&custom, &["poucet"], None).is_supported());
+        assert!(
+            check_compatibility(
+                &custom,
+                Architectures {
+                    generative: &["poucet"],
+                    encoders: &[]
+                },
+                None
+            )
+            .is_supported()
+        );
 
         // webslm's own Q8_0 checkpoints: I8 values are fine when tagged.
         let q8 = ModelInfo::from_json(&json!({
