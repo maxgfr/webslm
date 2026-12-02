@@ -19,6 +19,12 @@
 //! - [`to_rgba`]: decoded images to 8-bit RGBA pixels;
 //! - [`needed_files`]: the files of a pipeline to download.
 
+// The schedulers and embeddings follow huggingface/diffusers
+// (src/diffusers/schedulers/scheduling_euler_discrete.py, scheduling_lcm.py,
+// scheduling_deis_multistep.py, models/embeddings.py), licensed under
+// Apache-2.0, and the CLIP tokenizer huggingface/transformers
+// (models/clip/tokenization_clip.py), Apache-2.0. See THIRD_PARTY.md.
+
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
