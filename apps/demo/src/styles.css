@@ -172,6 +172,11 @@ code {
   white-space: nowrap;
 }
 
+.topbar-links {
+  display: flex;
+  gap: 1rem;
+}
+
 .topbar-link {
   font-size: 0.8667rem;
   white-space: nowrap;

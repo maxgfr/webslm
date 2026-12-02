@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="webslm generates images in the browser with small diffusion models, straight from Hugging Face checkpoints, on WebGPU or the CPU."
+    />
+    <meta name="color-scheme" content="light dark" />
+    <title>Image generation with webslm</title>
+    <script>
+      window.coi = { coepCredentialless: () => false, quiet: true };
+    </script>
+    <script src="/coi-serviceworker.min.js"></script>
+  </head>
+  <body>
+    <main class="sdk">
+      <h1>Image generation</h1>
+      <p class="sdk-lead">
+        <code>loadImageModel</code> and <code>generate</code> from <code>webslm</code>: a one-step
+        diffusion model from its original Hugging Face checkpoint, running in this page on WebGPU
+        (or the CPU, slowly). The first load downloads about 1.8 GB.
+        <a href="./">Back to the chat demo</a>
+      </p>
+      <form id="form" class="sdk-form">
+        <label>
+          Model (a diffusers repository)
+          <input id="model" name="model" type="text" required spellcheck="false" />
+        </label>
+        <label>
+          Prompt
+          <textarea id="prompt" name="prompt" rows="2" required>a lighthouse on a cliff at dusk, oil painting</textarea>
+        </label>
+        <div class="sdk-row">
+          <label>
+            Size
+            <select id="size" name="size">
+              <option value="512">512 × 512</option>
+              <option value="384">384 × 384</option>
+              <option value="256">256 × 256</option>
+            </select>
+          </label>
+          <label>
+            Steps
+            <input id="steps" name="steps" type="number" min="1" max="50" value="1" />
+          </label>
+          <label>
+            Seed
+            <input id="seed" name="seed" type="number" min="0" step="1" placeholder="random" />
+          </label>
+          <label>
+            Device
+            <select id="device" name="device">
+              <option value="auto">Auto</option>
+              <option value="webgpu">WebGPU</option>
+              <option value="cpu">CPU</option>
+            </select>
+          </label>
+        </div>
+        <div class="sdk-row">
+          <button id="run" type="submit">Generate</button>
+          <button id="stop" type="button" disabled>Stop</button>
+          <span id="status" role="status"></span>
+        </div>
+      </form>
+      <section class="sdk-output image-output" aria-live="polite">
+        <canvas id="canvas" width="512" height="512" hidden data-testid="image"></canvas>
+        <p id="details" class="sdk-usage"></p>
+        <a id="download" download="webslm.png" hidden>Download PNG</a>
+      </section>
+    </main>
+    <script type="module" src="/src/images.ts"></script>
+  </body>
+</html>

@@ -117,9 +117,14 @@ export function App() {
             Small language models running in this tab, from their original Hugging Face weights.
           </span>
         </div>
-        <a className="topbar-link" href="https://github.com/maxgfr/webslm">
-          Source on GitHub
-        </a>
+        <nav className="topbar-links">
+          <a className="topbar-link" href="./images.html">
+            Image generation
+          </a>
+          <a className="topbar-link" href="https://github.com/maxgfr/webslm">
+            Source on GitHub
+          </a>
+        </nav>
       </header>
 
       <div className="layout">
