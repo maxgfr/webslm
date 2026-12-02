@@ -276,18 +276,34 @@ export interface CpuInfo {
 
 export interface ChatMessage {
   readonly role: "system" | "user" | "assistant" | (string & {});
+  /** The text of the message. */
+  readonly content: string;
   /**
-   * Text, or parts mixing text with images and videos for vision-language
-   * models (`info().vision`).
+   * Images and videos sent with the message, placed before its text
+   * (vision-language models, see `ModelInfo.vision`).
    */
-  readonly content: string | readonly ContentPart[];
+  readonly media?: readonly MediaPart[];
 }
 
-/** One part of a message's content. */
-export type ContentPart =
-  | { readonly type: "text"; readonly text: string }
+/** An image or a video of a message. */
+export type MediaPart =
   | { readonly type: "image"; readonly image: ImageInput }
   | { readonly type: "video"; readonly video: VideoInput };
+
+/** One part of a {@link MultimodalMessage}. */
+export type ContentPart = { readonly type: "text"; readonly text: string } | MediaPart;
+
+/**
+ * A message whose content interleaves text, images and videos in any
+ * order, as `Model.chat`, `Session.chat` and `generate` also take.
+ */
+export interface MultimodalMessage {
+  readonly role: "system" | "user" | "assistant" | (string & {});
+  readonly content: readonly ContentPart[];
+}
+
+/** What the chat methods take: a {@link ChatMessage} or a {@link MultimodalMessage}. */
+export type ChatInputMessage = ChatMessage | MultimodalMessage;
 
 /**
  * Decoded RGBA pixels, row by row (`channels`: 4 by default; 3 for RGB, 1

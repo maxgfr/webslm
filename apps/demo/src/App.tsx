@@ -3,8 +3,7 @@ import {
   getWebGpuAdapterSummary,
   recommendedSampling,
   splitReasoning,
-  type ChatMessage,
-  type ContentPart,
+  type MediaPart,
   type GenerationResult,
   type HubModel,
   type LoadProgress,
@@ -441,7 +440,8 @@ function useLiveMetrics(streamingText: string, isGenerating: boolean) {
 
 interface Turn {
   readonly role: string;
-  readonly content: ChatMessage["content"];
+  readonly content: string;
+  readonly media?: readonly MediaPart[];
   readonly result?: GenerationResult;
 }
 
@@ -529,10 +529,10 @@ function Chat({
     if (attachments.length === 0) {
       chat.send(text);
     } else {
-      const parts: ContentPart[] = attachments.map((file) =>
+      const media: MediaPart[] = attachments.map((file) =>
         file.type.startsWith("video/") ? { type: "video", video: file } : { type: "image", image: file },
       );
-      chat.send([...parts, { type: "text", text: text === "" ? "Describe this." : text }]);
+      chat.send(text === "" ? "Describe this." : text, media);
       setAttachments([]);
     }
     setDraft("");
@@ -601,7 +601,7 @@ function Chat({
         ) : (
           <ol className="turns">
             {turns.map((turn, i) => (
-              <Message key={i} role={turn.role} content={turn.content} result={turn.result} />
+              <Message key={i} role={turn.role} content={turn.content} media={turn.media} result={turn.result} />
             ))}
             {chat.isGenerating && (
               <Message role="assistant" content={chat.streamingText} opened={opensReasoning} streaming />
@@ -812,30 +812,25 @@ function Thumbnail({ file }: { readonly file: Blob }) {
 function Message({
   role,
   content,
+  media,
   result,
   opened,
   streaming = false,
 }: {
   readonly role: string;
-  readonly content: ChatMessage["content"];
+  readonly content: string;
+  readonly media?: readonly MediaPart[] | undefined;
   readonly result?: GenerationResult | undefined;
   /** The prompt opened the reasoning block (inferred when left out). */
   readonly opened?: boolean;
   readonly streaming?: boolean;
 }) {
   if (role === "user") {
-    if (typeof content === "string") {
-      return (
-        <li className="turn turn-user">
-          <p>{content}</p>
-        </li>
-      );
-    }
     return (
       <li className="turn turn-user">
-        {content.some((part) => part.type !== "text") && (
+        {media !== undefined && media.length > 0 && (
           <div className="turn-media">
-            {content.map((part, i) =>
+            {media.map((part, i) =>
               part.type === "image" && part.image instanceof Blob ? (
                 <Thumbnail key={i} file={part.image} />
               ) : part.type === "video" && part.video instanceof Blob ? (
@@ -844,12 +839,11 @@ function Message({
             )}
           </div>
         )}
-        <p>{content.map((part) => (part.type === "text" ? part.text : "")).join("")}</p>
+        <p>{content}</p>
       </li>
     );
   }
-  const answerText = typeof content === "string" ? content : content.map((p) => (p.type === "text" ? p.text : "")).join("");
-  const { text, reasoning, open } = splitReasoning(answerText, opened);
+  const { text, reasoning, open } = splitReasoning(content, opened);
   return (
     <li className="turn turn-assistant">
       {(reasoning !== "" || open) && (

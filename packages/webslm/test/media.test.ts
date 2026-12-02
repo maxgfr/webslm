@@ -2,10 +2,10 @@
 
 import { describe, expect, it } from "vitest";
 
-import { hasMedia, prepareMessages, sampleTimes, wireMessage } from "../src/media.js";
+import { hasMedia, messageParts, prepareMessages, sampleTimes, wireMessage } from "../src/media.js";
 import { Model } from "../src/models.js";
 import type { Request } from "../src/protocol.js";
-import type { ChatMessage, ImageInput, VideoInput } from "../src/types.js";
+import type { ChatInputMessage, ChatMessage, ContentPart, ImageInput, VideoInput } from "../src/types.js";
 import { fakeEngine, INFO, summary } from "./fake-engine.js";
 
 const pixel = (r: number, g: number, b: number) => ({ data: Uint8Array.from([r, g, b]), width: 1, height: 1, channels: 3 as const });
@@ -48,16 +48,34 @@ describe("wireMessage", () => {
   });
 
   it("refuses malformed parts", () => {
-    const bad = (content: unknown) => () => wireMessage({ role: "user", content } as ChatMessage, []);
+    const bad = (content: unknown) => () => wireMessage({ role: "user", content } as ChatInputMessage, []);
     expect(bad([{ type: "audio" }])).toThrow(/unsupported content part type "audio"/);
     expect(bad([{ type: "image" }])).toThrow(/needs an `image`/);
     expect(bad([{ type: "text", text: 1 }])).toThrow(/string `text`/);
     expect(bad(42)).toThrow(/string or an array/);
   });
 
+  it("places a message's media before its text", () => {
+    const media: Parameters<typeof wireMessage>[1] = [];
+    const image = pixel(1, 2, 3);
+    const message: ChatMessage = { role: "user", content: "What is this?", media: [{ type: "image", image }] };
+    expect(wireMessage(message, media)).toEqual({
+      role: "user",
+      content: [{ type: "image" }, { type: "text", text: "What is this?" }],
+    });
+    expect(media).toEqual([{ type: "image", image }]);
+    expect(messageParts({ role: "user", content: "", media: [{ type: "image", image }] })).toEqual([
+      { type: "image", image },
+    ]);
+    expect(wireMessage({ role: "user", content: "hi", media: [] }, [])).toEqual({ role: "user", content: "hi" });
+    const textInMedia = { role: "user", content: "hi", media: [{ type: "text", text: "x" }] } as unknown as ChatMessage;
+    expect(() => wireMessage(textInMedia, [])).toThrow(/image and video parts only/);
+  });
+
   it("tells whether a conversation has media", () => {
     expect(hasMedia([{ role: "user", content: "hi" }])).toBe(false);
     expect(hasMedia([{ role: "user", content: [{ type: "image", image: pixel(0, 0, 0) }] }])).toBe(true);
+    expect(hasMedia([{ role: "user", content: "hi", media: [{ type: "image", image: pixel(0, 0, 0) }] }])).toBe(true);
   });
 });
 
@@ -119,7 +137,7 @@ describe("prepareMessages", () => {
   });
 
   it("refuses inconsistent images and videos", async () => {
-    const run = (content: ChatMessage["content"]) => prepareMessages([{ role: "user", content }]);
+    const run = (content: readonly ContentPart[]) => prepareMessages([{ role: "user", content }]);
     await expect(run([{ type: "image", image: { data: new Uint8Array(5), width: 1, height: 1 } }])).rejects.toMatchObject({
       code: "INVALID_ARGUMENT",
     });
@@ -144,7 +162,7 @@ describe("Model.chat with media", () => {
     });
     return { model: new Model(client, 1, { ...INFO, ...(vision === undefined ? {} : { vision }) }), sent };
   }
-  const withImage: ChatMessage[] = [
+  const withImage: ChatInputMessage[] = [
     { role: "user", content: [{ type: "image", image: pixel(1, 2, 3) }, { type: "text", text: "What is this?" }] },
   ];
 
@@ -156,9 +174,19 @@ describe("Model.chat with media", () => {
     expect([...(request?.media?.data ?? [])]).toEqual([1, 2, 3, 255]);
   });
 
+  it("sends the media of a message's `media` field", async () => {
+    const { model: m, sent } = model({ images: true, videos: false });
+    const message: ChatMessage = { role: "user", content: "Hi", media: [{ type: "image", image: pixel(4, 5, 6) }] };
+    expect(await m.generate([message])).toBe("ok");
+    const request = sent.find((r): r is Extract<Request, { type: "chat" }> => r.type === "chat");
+    expect(request?.messages).toEqual([{ role: "user", content: [{ type: "image" }, { type: "text", text: "Hi" }] }]);
+    expect([...(request?.media?.data ?? [])]).toEqual([4, 5, 6, 255]);
+    expect(() => model(undefined).model.chat([message])).toThrow(/does not take images/);
+  });
+
   it("refuses media the model does not take", () => {
     expect(() => model(undefined).model.chat(withImage)).toThrow(/does not take images/);
-    const video: ChatMessage[] = [{ role: "user", content: [{ type: "video", video: { frames: [pixel(0, 0, 0)] } }] }];
+    const video: ChatInputMessage[] = [{ role: "user", content: [{ type: "video", video: { frames: [pixel(0, 0, 0)] } }] }];
     expect(() => model({ images: true, videos: false }).model.chat(video)).toThrow(/does not take videos/);
   });
 });

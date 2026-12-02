@@ -93,7 +93,7 @@ export function Chat() {
 
 - `useLLM(model, options)` returns `{ llm, ask, stream, chat, status, progress, error }` (see above).
 - `useModel(source, options)` returns `{ model, status, progress, error }` with `status` one of `"idle" | "loading" | "ready" | "error"`. It loads when the source (a hub repo id or a `ModelSource`) or a load option changes, and unloads the previous model and on unmount. Pass `null` to load nothing.
-- `useChat(model, options)` returns `{ messages, send, stop, clear, setMessages, isGenerating, streamingText, lastResult, error }`. Options are webslm's generation options plus `system`, `initialMessages`, `onFinish` and `onError`.
+- `useChat(model, options)` returns `{ messages, send, stop, clear, setMessages, isGenerating, streamingText, lastResult, error }`. `send(text, media?)` sends images and videos (`[{ type: "image", image: file }]`) to vision-language models; each message's `content` is its text and `media` its images and videos. Options are webslm's generation options plus `system`, `initialMessages`, `onFinish` and `onError`.
 - `useModelSearch(query, options)` returns `{ results, status, error }`, searching the Hub as the query changes (debounced, stale requests cancelled). Each result says whether webslm can run it, whether it is gated, and its size.
 - `useCapabilities()` reports WebGPU, SIMD, threads and cross-origin isolation.
 

@@ -349,6 +349,27 @@ describe("LLM.ask and LLM.stream", () => {
 });
 
 describe("LLM.chat", () => {
+  it("keeps images in the history's `media`, the text in `content`", async () => {
+    const { model, generations } = fakeModel({ info: { vision: { images: true, videos: false } } });
+    loadModel.mockResolvedValue(model);
+    const llm = await load();
+    const chat = llm.chat();
+    const image = { data: Uint8Array.from([1, 2, 3]), width: 1, height: 1, channels: 3 as const };
+    await chat.send("What is this?", { images: [image] });
+    await chat.send("And now?");
+    expect(chat.history[0]).toEqual({ role: "user", content: "What is this?", media: [{ type: "image", image }] });
+    expect(typeof chat.history[1]?.content).toBe("string");
+    const second = generations()[1];
+    expect(second).toMatchObject({
+      type: "chat",
+      messages: [
+        { role: "user", content: [{ type: "image" }, { type: "text", text: "What is this?" }] },
+        { role: "assistant" },
+        { role: "user", content: "And now?" },
+      ],
+    });
+  });
+
   it("remembers the turns, without their reasoning, in its own session", async () => {
     let turn = 0;
     const { model, sent, generations } = fakeModel({

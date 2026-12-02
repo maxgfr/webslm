@@ -8,11 +8,11 @@ import type {
 } from "@ai-sdk/provider";
 
 import { WebslmError } from "../errors.js";
-import type { ChatMessage, ContentPart } from "../types.js";
+import type { ChatInputMessage, ContentPart } from "../types.js";
 
 /** The chat messages of a prompt, and what could only be approximated. */
 export interface ConvertedPrompt {
-  readonly messages: ChatMessage[];
+  readonly messages: ChatInputMessage[];
   readonly warnings: SharedV4Warning[];
 }
 
@@ -60,7 +60,7 @@ function filePart(part: LanguageModelV4FilePart): ContentPart {
 }
 
 /** The text of message content (image and video parts left out). */
-export function contentText(content: ChatMessage["content"]): string {
+export function contentText(content: ChatInputMessage["content"]): string {
   if (typeof content === "string") return content;
   return content.map((p) => (p.type === "text" ? p.text : "")).join("");
 }
@@ -96,19 +96,19 @@ function toolResultText(name: string, output: LanguageModelV4ToolResultOutput): 
  * plain text, with a compatibility warning.
  */
 export function convertPrompt(prompt: LanguageModelV4Prompt): ConvertedPrompt {
-  const messages: ChatMessage[] = [];
+  const messages: ChatInputMessage[] = [];
   const warnings: SharedV4Warning[] = [];
   let toolsAsText = false;
-  const push = (role: ChatMessage["role"], content: ChatMessage["content"]) => {
+  const push = (role: ChatInputMessage["role"], content: ChatInputMessage["content"]) => {
     const last = messages.at(-1);
     if (last !== undefined && last.role === role && role !== "system") {
-      const merged: ChatMessage["content"] =
+      const merged: ChatInputMessage["content"] =
         typeof last.content === "string" && typeof content === "string"
           ? `${last.content}\n\n${content}`
           : [...asParts(last.content), { type: "text", text: "\n\n" }, ...asParts(content)];
-      messages[messages.length - 1] = { role, content: merged };
+      messages[messages.length - 1] = message(role, merged);
     } else {
-      messages.push({ role, content });
+      messages.push(message(role, content));
     }
   };
 
@@ -185,10 +185,14 @@ export function convertPrompt(prompt: LanguageModelV4Prompt): ConvertedPrompt {
  * A prompt as plain text, for checkpoints without a chat template (base
  * models complete text): the contents one after the other.
  */
-export function promptText(messages: readonly ChatMessage[]): string {
+export function promptText(messages: readonly ChatInputMessage[]): string {
   return messages.map((m) => contentText(m.content)).join("\n\n");
 }
 
-function asParts(content: ChatMessage["content"]): readonly ContentPart[] {
+function message(role: ChatInputMessage["role"], content: ChatInputMessage["content"]): ChatInputMessage {
+  return typeof content === "string" ? { role, content } : { role, content };
+}
+
+function asParts(content: ChatInputMessage["content"]): readonly ContentPart[] {
   return typeof content === "string" ? [{ type: "text", text: content }] : content;
 }

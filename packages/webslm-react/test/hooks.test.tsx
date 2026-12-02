@@ -153,6 +153,21 @@ describe("useChat", () => {
     expect(onFinish).toHaveBeenCalledWith({ role: "assistant", content: "Hello" }, expect.anything());
   });
 
+  it("keeps a message's images in `media` and its text in `content`", async () => {
+    const control = controllableStream(["A cat"]);
+    const model = fakeModel(() => control.stream);
+    const { result } = renderHook(() => useChat(model));
+    const media = [{ type: "image", image: "https://example.com/cat.png" }] as const;
+    act(() => result.current.send("What is this?", media));
+    const user = { role: "user", content: "What is this?", media };
+    expect(result.current.messages).toEqual([user]);
+    expect(model.chat).toHaveBeenCalledWith([user], {});
+    await act(async () => control.release());
+    await waitFor(() => expect(result.current.isGenerating).toBe(false));
+    const contents: string[] = result.current.messages.map((m) => m.content);
+    expect(contents).toEqual(["What is this?", "A cat"]);
+  });
+
   it("stops and keeps the partial answer; clear starts over", async () => {
     const control = controllableStream(["a", "b", "c"]);
     const model = fakeModel(() => control.stream);

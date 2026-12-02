@@ -17,7 +17,7 @@ import type {
 import { toWebslmError } from "../errors.js";
 import { DEFAULT_TEMPERATURE, ReasoningSplitter } from "../simple.js";
 import type {
-  ChatMessage,
+  ChatInputMessage,
   CompletionOptions,
   GenerationResult,
   LoadModelOptions,
@@ -129,7 +129,7 @@ function thinkOf(
 }
 
 /** Prepends `instruction` to the system message, or adds one. */
-function withSystem(messages: ChatMessage[], instruction: string): ChatMessage[] {
+function withSystem(messages: ChatInputMessage[], instruction: string): ChatInputMessage[] {
   const first = messages[0];
   if (first?.role === "system") {
     return [{ role: "system", content: `${contentText(first.content)}\n\n${instruction}` }, ...messages.slice(1)];
@@ -139,7 +139,7 @@ function withSystem(messages: ChatMessage[], instruction: string): ChatMessage[]
 
 /** What a call sends to the engine, and what it could not honour. */
 interface PreparedCall {
-  readonly messages: ChatMessage[];
+  readonly messages: ChatInputMessage[];
   readonly warnings: SharedV4Warning[];
   readonly settings: WebslmCallSettings;
   readonly think: boolean | undefined;

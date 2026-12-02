@@ -6,7 +6,7 @@ import { recommendedSampling, type CheckpointTraits, type SamplingDefaults } fro
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
 import { autoQuant, getBrowserResources, readCheckpointShapes, type CheckpointReader } from "./fit.js";
 import { checkModel, isGgufFile } from "./hub.js";
-import { prepareMessages, wireMessage } from "./media.js";
+import { messageParts, prepareMessages, wireMessage } from "./media.js";
 import type {
   LoadResult,
   Response,
@@ -23,7 +23,7 @@ import type {
   AdapterSource,
   Backend,
   ApplyAdapterOptions,
-  ChatMessage,
+  ChatInputMessage,
   ChatStream,
   CompletionOptions,
   Device,
@@ -481,8 +481,8 @@ export function withRecommendedSampling<T extends GenerateOptions>(
 
 /** What picks a loaded model's recommended sampling. */
 /** Refuses images and videos a model does not take, before they are read. */
-function checkMediaSupport(messages: readonly ChatMessage[], vision: ModelInfo["vision"]): void {
-  const parts = messages.flatMap((m) => (typeof m.content === "string" ? [] : m.content));
+function checkMediaSupport(messages: readonly ChatInputMessage[], vision: ModelInfo["vision"]): void {
+  const parts = messages.flatMap(messageParts);
   if (vision?.images !== true && parts.some((p) => p.type === "image")) {
     throw new WebslmError("INVALID_ARGUMENT", "this model does not take images (see `info().vision`)");
   }
@@ -508,22 +508,24 @@ function generatedToken(delta: Extract<Response, { type: "delta" }>): GeneratedT
   };
 }
 
-function checkMessages(messages: readonly ChatMessage[]): ChatMessage[] {
+function checkMessages(messages: readonly ChatInputMessage[]): ChatInputMessage[] {
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new WebslmError("INVALID_ARGUMENT", "messages must be a non-empty array");
   }
-  return messages.map((m) => {
+  return messages.map((m): ChatInputMessage => {
     if (typeof m?.role !== "string" || (typeof m.content !== "string" && !Array.isArray(m.content))) {
       throw new WebslmError("INVALID_ARGUMENT", "each message needs a string `role` and a string or array `content`");
     }
     // Checks the parts (the images and videos are read when sent).
     wireMessage(m, []);
-    return { role: m.role, content: m.content };
+    if (typeof m.content !== "string") return { role: m.role, content: m.content };
+    const media = "media" in m ? m.media : undefined;
+    return media === undefined ? { role: m.role, content: m.content } : { role: m.role, content: m.content, media };
   });
 }
 
 /** The messages as the engine reads them, images and videos left out. */
-function wireMessages(messages: readonly ChatMessage[]): WireMessage[] {
+function wireMessages(messages: readonly ChatInputMessage[]): WireMessage[] {
   return messages.map((m) => wireMessage(m, []));
 }
 
@@ -617,7 +619,7 @@ abstract class Conversation {
    * the session's cache are not recomputed. Stopping (`stop()`, `break`, or
    * the signal) ends the stream normally with `finishReason: "aborted"`.
    */
-  chat(messages: readonly ChatMessage[], options: GenerateOptions = {}): ChatStream {
+  chat(messages: readonly ChatInputMessage[], options: GenerateOptions = {}): ChatStream {
     const checked = checkMessages(messages);
     checkMediaSupport(checked, this.vision);
     return this.#stream({ type: "chat", messages: checked }, options);
@@ -630,7 +632,7 @@ abstract class Conversation {
    * signal fires.
    */
   async generate(
-    prompt: string | readonly ChatMessage[],
+    prompt: string | readonly ChatInputMessage[],
     options: CompletionOptions = {},
   ): Promise<string> {
     let stream: ChatStream;
@@ -653,7 +655,7 @@ abstract class Conversation {
   }
 
   #stream(
-    body: { type: "chat"; messages: ChatMessage[] } | { type: "generate"; prompt: string },
+    body: { type: "chat"; messages: ChatInputMessage[] } | { type: "generate"; prompt: string },
     generateOptions: GenerateOptions & { addSpecialTokens?: boolean },
   ): ChatStream {
     const options = wireOptions(withRecommendedSampling(generateOptions, this.checkpoint));
@@ -719,7 +721,7 @@ abstract class Conversation {
    * `{ enable_thinking: false }`).
    */
   renderChat(
-    messages: readonly ChatMessage[],
+    messages: readonly ChatInputMessage[],
     templateKwargs: Readonly<Record<string, unknown>> = {},
   ): Promise<string> {
     return this.client.request<string>({

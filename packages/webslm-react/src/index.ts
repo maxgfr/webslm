@@ -30,6 +30,7 @@ export type {
   Chat,
   ChatOptions,
   ChatMessage,
+  MediaPart,
   GenerationResult,
   HubModel,
   LLM,

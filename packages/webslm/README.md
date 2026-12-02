@@ -115,10 +115,15 @@ await llm.ask("What happens here?", { video: videoElement, media: { fps: 1, maxF
 const chat = llm.chat();
 await chat.send("Describe this chart.", { images: [file] });
 await chat.send("Which bar is the tallest?"); // the image stays in the history
+chat.history[0]; // { role: "user", content: "Describe this chart.", media: [{ type: "image", image: file }] }
 
-// The advanced API takes the parts in the messages:
-model.chat([{ role: "user", content: [{ type: "image", image: "https://example.com/cat.jpg" }, { type: "text", text: "What is this?" }] }]);
+// Messages carry images and videos in `media`, before their text:
+model.chat([{ role: "user", content: "What is this?", media: [{ type: "image", image: "https://example.com/cat.jpg" }] }]);
+// or interleave them with text in `content` (a `MultimodalMessage`, taken by `chat`, `generate` and `renderChat`):
+model.chat([{ role: "user", content: [{ type: "text", text: "Compare" }, { type: "image", image: a }, { type: "text", text: "and" }, { type: "image", image: b }] }]);
 ```
+
+A `ChatMessage`'s `content` is always a string, so code that renders `message.content` (from `chat.history` or `useChat`) keeps working; its images and videos are in the optional `media` (`MediaPart[]`).
 
 - **Images** (`ImageInput`): a URL (`data:`, `blob:`, `http(s):`), bytes (`Uint8Array`, `ArrayBuffer`) or a `Blob` of a PNG, JPEG, WebP or GIF file, an `ImageBitmap`, `ImageData`, an `<img>`, `<canvas>` or `<video>` element (its current frame), an `OffscreenCanvas`, or raw pixels `{ data, width, height, channels? }` (`channels` 1, 3 or 4, default 4). Files are decoded with `createImageBitmap` where it exists (browsers, workers); in Node the native engine decodes them, and on WebAssembly without `createImageBitmap` pass pixels. Transparent pixels are composited on white, as `transformers` does.
 - **Videos** (`VideoInput`): a `<video>` element, a URL or a `Blob`, sampled by seeking a `<video>` element (browsers), or frames you sampled yourself, `{ frames, fps }` or `{ frames, timestamps, duration }`, anywhere.

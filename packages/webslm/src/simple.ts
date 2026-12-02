@@ -11,7 +11,7 @@ import { loadModel, type Model, type Session } from "./models.js";
 import type {
   ChatMessage,
   CompletionOptions,
-  ContentPart,
+  MediaPart,
   ImageInput,
   LoadModelOptions,
   MediaOptions,
@@ -560,9 +560,9 @@ class LLMImpl implements LLM {
       // A bare string lets `generate` complete it as raw text when the
       // checkpoint has no chat template.
       input: () => {
-        const content = userContent(prompt, options);
-        if (system === undefined && typeof content === "string") return prompt;
-        return [...(system === undefined ? [] : [{ role: "system", content: system }]), { role: "user", content }];
+        const user = userMessage(prompt, options);
+        if (system === undefined && user.media === undefined) return prompt;
+        return [...(system === undefined ? [] : [{ role: "system", content: system }]), user];
       },
     });
   }
@@ -654,13 +654,13 @@ function passThrough(options: PromptOptions): CompletionOptions {
   return out as CompletionOptions;
 }
 
-/** A user message's content: the images and video of `options`, then `text`. */
-function userContent(text: string, options: PromptOptions): ChatMessage["content"] {
-  const media: ContentPart[] = [
-    ...(options.images ?? []).map((image): ContentPart => ({ type: "image", image })),
+/** A user message: `text`, with the images and video of `options`. */
+function userMessage(text: string, options: PromptOptions): ChatMessage {
+  const media: MediaPart[] = [
+    ...(options.images ?? []).map((image): MediaPart => ({ type: "image", image })),
     ...(options.video === undefined ? [] : [{ type: "video", video: options.video } as const]),
   ];
-  return media.length === 0 ? text : [...media, { type: "text", text }];
+  return media.length === 0 ? { role: "user", content: text } : { role: "user", content: text, media };
 }
 
 /** `templateKwargs`, with `think` as `enable_thinking` when the template has that switch. */
@@ -718,7 +718,9 @@ class ChatImpl implements Chat {
     this.#llm = llm;
     this.system = options.system;
     this.#defaults = options.defaults;
-    this.#history = (options.messages ?? []).map((m) => ({ role: m.role, content: m.content }));
+    this.#history = (options.messages ?? []).map((m) =>
+      m.media === undefined ? { role: m.role, content: m.content } : { role: m.role, content: m.content, media: m.media },
+    );
   }
 
   get history(): readonly ChatMessage[] {
@@ -738,7 +740,7 @@ class ChatImpl implements Chat {
       checkText(content, "content");
       if (this.#disposed) throw new WebslmError("DISPOSED", "this chat was disposed");
       const epoch = this.#epoch;
-      const user: ChatMessage = { role: "user", content: userContent(content, options) };
+      const user = userMessage(content, options);
       await this.#llm.run(context, merged, {
         target: () => this.#openSession(),
         lock: this.#lock,

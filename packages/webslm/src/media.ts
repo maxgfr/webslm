@@ -15,7 +15,16 @@
 
 import { WebslmError } from "./errors.js";
 import type { WireMedia, WireMessage, WirePart } from "./protocol.js";
-import type { ChatMessage, ContentPart, ImageInput, MediaOptions, RawImage, VideoFrames, VideoInput } from "./types.js";
+import type {
+  ChatInputMessage,
+  ContentPart,
+  ImageInput,
+  MediaOptions,
+  MediaPart,
+  RawImage,
+  VideoFrames,
+  VideoInput,
+} from "./types.js";
 
 /** One image or video, described for the engine. */
 export type WireMediaEntry =
@@ -56,30 +65,41 @@ export const DEFAULT_VIDEO_MAX_FRAMES = 32;
  */
 export const VIDEO_CAPTURE_EDGE = 768;
 
-/** Whether a message holds image or video parts. */
-export function hasMedia(messages: readonly ChatMessage[]): boolean {
-  return messages.some((m) => typeof m.content !== "string" && m.content.some((p) => p.type !== "text"));
+/** The parts of a message: its media then its text, or its content parts. */
+export function messageParts(message: ChatInputMessage): readonly ContentPart[] {
+  if (typeof message.content !== "string") return message.content;
+  const media = "media" in message && message.media !== undefined ? message.media : [];
+  return message.content === "" && media.length > 0 ? media : [...media, { type: "text", text: message.content }];
+}
+
+/** Whether a message holds images or videos. */
+export function hasMedia(messages: readonly ChatInputMessage[]): boolean {
+  return messages.some((m) => messageParts(m).some((p) => p.type !== "text"));
 }
 
 /**
  * Checks a message and returns its wire form, with the images and videos
  * of its parts appended to `media` in order.
  */
-export function wireMessage(
-  message: ChatMessage,
-  media: (
-    | { readonly type: "image"; readonly image: ImageInput }
-    | { readonly type: "video"; readonly video: VideoInput }
-  )[],
-): WireMessage {
+export function wireMessage(message: ChatInputMessage, media: MediaPart[]): WireMessage {
   if (typeof message?.role !== "string") {
     throw new WebslmError("INVALID_ARGUMENT", "each message needs a string `role`");
   }
-  if (typeof message.content === "string") return { role: message.role, content: message.content };
-  if (!Array.isArray(message.content)) {
+  const extra = "media" in message ? message.media : undefined;
+  if (typeof message.content === "string") {
+    if (extra === undefined || extra.length === 0) return { role: message.role, content: message.content };
+    if (!Array.isArray(extra)) throw new WebslmError("INVALID_ARGUMENT", "a message's `media` is an array of parts");
+    for (const part of extra) {
+      if ((part as { type?: unknown } | undefined)?.type === "text") {
+        throw new WebslmError("INVALID_ARGUMENT", "`media` holds image and video parts only");
+      }
+    }
+  } else if (!Array.isArray(message.content)) {
     throw new WebslmError("INVALID_ARGUMENT", "a message's `content` is a string or an array of parts");
+  } else if (extra !== undefined) {
+    throw new WebslmError("INVALID_ARGUMENT", "`media` goes with string content; put the parts in `content` instead");
   }
-  const parts: WirePart[] = (message.content as readonly ContentPart[]).map((part) => {
+  const parts: WirePart[] = messageParts(message).map((part) => {
     switch (part?.type) {
       case "text":
         if (typeof part.text !== "string") throw new WebslmError("INVALID_ARGUMENT", "a text part needs a string `text`");
@@ -115,7 +135,7 @@ export function wireMessage(
  * `undefined` without any).
  */
 export async function prepareMessages(
-  messages: readonly ChatMessage[],
+  messages: readonly ChatInputMessage[],
   options: MediaOptions = {},
 ): Promise<{ messages: WireMessage[]; media?: WireMedia }> {
   if (!Array.isArray(messages) || messages.length === 0) {
