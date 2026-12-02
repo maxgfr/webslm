@@ -50,6 +50,11 @@ pub enum ModelError {
         message: String,
     },
 
+    /// The caller cancelled the operation (an image generation's progress
+    /// callback returned `false`).
+    #[error("cancelled")]
+    Cancelled,
+
     /// Deterministic execution was requested on a backend without it.
     #[error("the `{0}` backend has no deterministic mode")]
     NoDeterministicMode(&'static str),

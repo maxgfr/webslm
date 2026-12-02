@@ -19,7 +19,9 @@
 //! - [`vision`]: the image and video side of vision-language models
 //!   (processors, vision encoders, projections);
 //! - [`encoder`]: text encoders (BERT, ModernBERT, model2vec static
-//!   embeddings) and sentence embeddings.
+//!   embeddings) and sentence embeddings;
+//! - [`diffusion`]: text-to-image pipelines (CLIP text encoder, UNet,
+//!   TAESD and VAE decoders) in the diffusers layout.
 //!
 //! [`WeightFormat`]: webslm_core::WeightFormat
 
@@ -28,6 +30,7 @@ use webslm_core::ModelConfig;
 pub mod adapter;
 pub mod blocks;
 pub mod controls;
+pub mod diffusion;
 pub mod encoder;
 pub mod error;
 pub mod eviction;
@@ -40,6 +43,10 @@ pub mod vision;
 
 pub use adapter::{AdapterMode, AdapterOptions, AdapterReport};
 pub use controls::{ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget};
+pub use diffusion::{
+    DiffusionInfo, DiffusionLoadOptions, DiffusionModel, GeneratedImage, ImageOptions,
+    ImageProgress,
+};
 pub use encoder::{
     EmbedOptions, Embeddings, EncoderArchitecture, EncoderModel, Pooling, SentenceConfig,
     is_encoder_type, supported_encoder_types,
