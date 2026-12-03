@@ -22,10 +22,12 @@
 //! Tolerances (both sides in f32): the loss within 1e-5 relative; each
 //! gradient value within `1e-4 · max|g| + 1e-3 · |g|` of PyTorch's (the
 //! largest differences seen are about 1e-6 of the largest value); the
-//! parameters after the step within 2e-6 absolute (steps of 1e-2 and 3e-3),
-//! except where the gradient is below `1e-5 · max|g|`: the first Adam step
-//! moves each value by about `lr · sign(g)`, so on near-zero gradients f32
-//! noise decides the direction.
+//! parameters after the step within `2e-6 + s · 1e-5 · max|g|` absolute
+//! (steps of 1e-2 and 3e-3), where `s = lr · eps / (|g| + eps)²` is the
+//! sensitivity of the first Adam step, `lr · g / (|g| + eps)`, to its
+//! gradient: on gradients near `eps` the step amplifies f32 noise (the
+//! kernels of each target sum in their own order), elsewhere it is about
+//! `lr · sign(g)` whatever the noise.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -314,8 +316,9 @@ fn check_case<B: TrainBackend>(f: &Value, c: &Value, backend: B, label: &str) {
         "{name}: matrices clamped"
     );
     let delta = block_on(trainer.delta()).expect("delta");
+    let (lr, eps) = (setup.options.optimizer.lr, setup.options.optimizer.eps);
     let mut worst = 0f32;
-    let mut skipped = 0;
+    let mut relaxed = 0;
     for (param, values) in expected["after_step"].as_object().expect("after_step") {
         let want = f32s(values);
         let grad = f32s(&expected["grads"][param]);
@@ -333,20 +336,22 @@ fn check_case<B: TrainBackend>(f: &Value, c: &Value, backend: B, label: &str) {
             _ => panic!("{param}"),
         };
         for (i, ((&g, &w), &gr)) in got.iter().zip(&want).zip(&grad).enumerate() {
-            if gr.abs() < 1e-5 * gmax {
-                skipped += 1;
-                continue;
-            }
+            let sensitivity = lr * eps / (gr.abs() + eps).powi(2);
+            let tolerance = 2e-6 + sensitivity * 1e-5 * gmax;
             let err = (g - w).abs();
-            worst = worst.max(err);
+            if tolerance > 4e-6 {
+                relaxed += 1;
+            } else {
+                worst = worst.max(err);
+            }
             assert!(
-                err <= 2e-6,
-                "{name}: {param}[{i}] after the step {g}, PyTorch {w}"
+                err <= tolerance,
+                "{name}: {param}[{i}] after the step {g}, PyTorch {w} (gradient {gr}, tolerance {tolerance:.1e})"
             );
         }
     }
     eprintln!(
-        "{name}: after one AdamW step, largest difference {worst:.2e} ({skipped} values with near-zero gradients skipped)"
+        "{name}: after one AdamW step, largest difference {worst:.2e} ({relaxed} values with gradients near eps checked more loosely)"
     );
 }
 

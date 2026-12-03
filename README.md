@@ -416,14 +416,14 @@ It also takes `--full`, `--alpha`, `--micro-batch`, `--max-len`, `--weight-decay
 
 **Accuracy.** Every backward operation (matmul gradients, RMSNorm, RoPE, causal attention with grouped-query heads, SwiGLU, the token losses, AdamW) is checked against an f64 reference and finite differences, on the CPU and on WebGPU (`webslm_ops::train::conformance`). `scripts/fixtures/make_train_fixtures.py` runs one AdamW step of a tiny random llama in PyTorch 2.15 (`transformers` 5.24.1) in float32, with neoteny's loss (top-k teachers with a tail bucket, the base model as teacher, CE with per-token weights, sequence and token reductions) and its norm bound, for a LoRA case (rank 4 on q, v and the MLP of two layers) and a dense case (k, o and down of two layers, logits teacher, weight decay); `cargo test -p webslm-models --test train` compares:
 
-| Case | Backend | Loss | Gradients (max diff / max value) | Parameters after the step (max diff) |
+| Case | Backend | Loss (relative difference) | Gradients (max diff / max value) | Parameters after the step (max diff) |
 | --- | --- | --- | --- | --- |
-| LoRA | CPU | equal to 7 digits | 2.1e-6 | 3.0e-8 |
-| LoRA | GPU (Metal) | equal to 7 digits | 2.1e-6 | 4.5e-8 |
-| Dense | CPU | equal to 7 digits | 1.2e-6 | 2.1e-7 |
-| Dense | GPU (Metal) | equal to 7 digits | 1.1e-6 | 4.0e-7 |
+| LoRA | CPU | < 1e-7 | 2.1e-6 | 3.0e-8 |
+| LoRA | GPU (Metal) | < 1e-7 | 2.1e-6 | 4.5e-8 |
+| Dense | CPU | < 1e-7 | 1.2e-6 | 2.9e-8 |
+| Dense | GPU (Metal) | < 1e-7 | 1.1e-6 | 1.8e-8 |
 
-The matrices the norm bound scales back are PyTorch's. A trained delta applied through the adapter path at scale `a ∈ {1, ½, ¼}` gives the logits of a checkpoint holding `W + a·ΔW` (merged and unmerged, LoRA and dense).
+The CPU cases pass in wasm32 too (`cargo xtask test-wasm`). The first AdamW step moves a value by `lr · g / (|g| + eps)`, about `lr · sign(g)`, so the parameters after the step are compared where that is not sensitive to f32 noise in `g`; the few values whose gradient is near `eps` (4 values in the dense case) get a tolerance scaled by that sensitivity. The matrices the norm bound scales back are PyTorch's. A trained delta applied through the adapter path at scale `a ∈ {1, ½, ¼}` gives the logits of a checkpoint holding `W + a·ΔW` (merged and unmerged, LoRA and dense).
 
 **Speed** (Apple M5, 10 CPU cores, `webslm train --synthetic 48,256`: 48 sequences of 256 tokens per step, 12240 predictions, a 30M-parameter Poucet model with hidden size 512, 8 layers and an 8192-token vocabulary):
 
