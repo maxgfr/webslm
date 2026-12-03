@@ -84,6 +84,7 @@ pub async fn run<B: Backend>(backend: &B) -> Result<(), String> {
     check_top_k(backend).await?;
     check_fusions(backend).await?;
     check_block_fusions(backend).await?;
+    check_dispatch_fusions(backend).await?;
     check_synchronize(backend).await?;
     Ok(())
 }
@@ -1832,4 +1833,226 @@ pub async fn check_block_fusions<B: Backend>(backend: &B) -> Result<(), String> 
         got.extend(read(backend, &y).await?);
     }
     assert_close("gated_conv1d", &got, &expected, 1e-5, 1e-5)
+}
+
+/// The fusions that save dispatches per decoded token against the unfused
+/// ops they replace, on the same backend: a norm and its residual add or
+/// SiLU gate, a SwiGLU or an output gate fused into a projection, and
+/// [`Backend::attend`] (attention inputs and attention) on decode rows and
+/// short passes, on a growing cache and a ring, with the projections split
+/// from one tensor as a model does. A decode row, three rows and nine
+/// (past the decode kernels' row limit).
+///
+/// Tolerance: `1e-5` absolute and relative for the norms, `1e-5` absolute
+/// and `1e-4` relative for the projections and attention (a backend may
+/// contract the fused expressions into multiply-adds).
+pub async fn check_dispatch_fusions<B: Backend>(backend: &B) -> Result<(), String> {
+    let t = |data: &[f32], shape: [usize; 2]| backend.tensor(data, shape).map_err(err("tensor"));
+    // Norms with their residual add or SiLU gate: whole rows and heads.
+    for (m, cols, d) in [(1, 256, 256), (3, 256, 64), (9, 96, 32)] {
+        let x = random(m * cols, 70, 2.0);
+        let other = random(m * cols, 71, 2.0);
+        let w = random(d, 72, 1.0);
+        let (xt, ot, wt) = (t(&x, [m, cols])?, t(&other, [m, cols])?, t(&w, [1, d])?);
+        for unit_offset in [false, true] {
+            let what = format!("m={m} cols={cols} d={d} offset={unit_offset}");
+            let normed = backend
+                .rms_norm(&xt, &wt, 1e-6, unit_offset)
+                .map_err(err("rms_norm"))?;
+            let fused = backend
+                .rms_norm_add(&xt, &wt, 1e-6, unit_offset, &ot)
+                .map_err(err("rms_norm_add"))?;
+            let plain = backend.add(&ot, &normed).map_err(err("add"))?;
+            assert_close(
+                &format!("rms_norm_add {what}"),
+                &read(backend, &fused).await?,
+                &read(backend, &plain).await?,
+                1e-5,
+                1e-5,
+            )?;
+            let fused = backend
+                .rms_norm_swiglu(&xt, &wt, 1e-6, unit_offset, &ot)
+                .map_err(err("rms_norm_swiglu"))?;
+            let plain = backend.swiglu(&ot, &normed).map_err(err("swiglu"))?;
+            assert_close(
+                &format!("rms_norm_swiglu {what}"),
+                &read(backend, &fused).await?,
+                &read(backend, &plain).await?,
+                1e-5,
+                1e-5,
+            )?;
+        }
+    }
+
+    // SwiGLU and output gates fused into a projection.
+    let (k, n) = (128, 40);
+    let w = random(n * k, 73, 0.5);
+    for format in [WeightFormat::F32, WeightFormat::Q8_0] {
+        if !backend.supports_format(format) {
+            continue;
+        }
+        let host = HostWeight::from_f32(n, k, &w, format).map_err(err("quantize"))?;
+        let weight = backend.upload_weight(host).map_err(err("upload"))?;
+        for m in [1, 3, 9] {
+            let what = format!("{format} m={m}");
+            let a = random(m * k, 74 + m as u64, 2.0);
+            let up = random(m * k, 75 + m as u64, 2.0);
+            let r = random(m * n, 76 + m as u64, 1.0);
+            let (at, upt, rt) = (t(&a, [m, k])?, t(&up, [m, k])?, t(&r, [m, n])?);
+            let fused = backend
+                .swiglu_matmul(&at, &upt, &weight)
+                .map_err(err("swiglu_matmul"))?;
+            let h = backend.swiglu(&at, &upt).map_err(err("swiglu"))?;
+            let plain = backend.matmul(&h, &weight).map_err(err("matmul"))?;
+            assert_close(
+                &format!("swiglu_matmul {what}"),
+                &read(backend, &fused).await?,
+                &read(backend, &plain).await?,
+                1e-5,
+                1e-4,
+            )?;
+            // One gate per value, and one per head of 32 values.
+            for groups in [k, k / 32] {
+                let g = random(m * groups, 77 + groups as u64, 4.0);
+                let gt = t(&g, [m, groups])?;
+                let gated = backend.sigmoid_mul(&at, &gt).map_err(err("sigmoid_mul"))?;
+                for residual in [None, Some(&rt)] {
+                    let fused = backend
+                        .sigmoid_mul_matmul(&at, &gt, &weight, residual)
+                        .map_err(err("sigmoid_mul_matmul"))?;
+                    let plain = match residual {
+                        Some(r) => backend.matmul_add(&gated, &weight, r),
+                        None => backend.matmul(&gated, &weight),
+                    }
+                    .map_err(err("matmul"))?;
+                    assert_close(
+                        &format!(
+                            "sigmoid_mul_matmul {what} groups={groups} residual={}",
+                            residual.is_some()
+                        ),
+                        &read(backend, &fused).await?,
+                        &read(backend, &plain).await?,
+                        1e-5,
+                        1e-4,
+                    )?;
+                }
+            }
+        }
+    }
+
+    // `attend` against `attention_inputs` then `attention`, both fed the
+    // same projections, and against the reference. Heads of 16 values
+    // fully rotated, and of 32 with half of them rotated; a full cache and
+    // a ring of a 4-position window.
+    for (d, rotary) in [(16, 16), (32, 16)] {
+        let (h, kvh) = (4, 2);
+        let rope = Rope::new(
+            d,
+            (0..rotary / 2)
+                .map(|i| 1.0 / 10_000f32.powf(2.0 * i as f32 / rotary as f32))
+                .collect(),
+        );
+        let qn = random(d, 78, 1.0);
+        let kn = random(d, 79, 1.0);
+        let (qnt, knt) = (t(&qn, [1, d])?, t(&kn, [1, d])?);
+        for window in [None, Some(4)] {
+            for with_norms in [false, true] {
+                let what = format!("d={d} window={window:?} norms={with_norms}");
+                let new_cache = || match window {
+                    Some(w) => backend.kv_cache_ring(kvh, d, 2 * w - 1, 32),
+                    None => backend.kv_cache(kvh, d, 32),
+                };
+                let mut fused_cache = new_cache().map_err(err("kv_cache"))?;
+                let mut plain_cache = new_cache().map_err(err("kv_cache"))?;
+                let (mut keys, mut values) = (Vec::new(), Vec::new());
+                let widths = [h * d, kvh * d, kvh * d];
+                let mut start = 0;
+                // A short prompt, decode rows, a short pass, decode rows.
+                for len in [3, 1, 1, 3, 1, 1, 2, 1] {
+                    let proj = random(len * (h + 2 * kvh) * d, 80 + start as u64, 1.0);
+                    let pt = t(&proj, [len, (h + 2 * kvh) * d])?;
+                    let parts = backend.split_cols(&pt, &widths).map_err(err("split"))?;
+                    let positions: Vec<u32> = (start..start + len).map(|p| p as u32).collect();
+                    let norms = with_norms.then_some((&qnt, &knt, 1e-6));
+                    let params = AttentionParams {
+                        num_heads: h,
+                        num_kv_heads: kvh,
+                        head_dim: d,
+                        scale: 0.25,
+                        start_pos: start,
+                        sliding_window: window,
+                    };
+                    if backend.kv_len(&fused_cache) != start {
+                        return Err(format!("attend {what}: cache rows before {start}"));
+                    }
+                    let fused = backend
+                        .attend(
+                            &parts[0],
+                            &parts[1],
+                            &parts[2],
+                            norms,
+                            &positions,
+                            &rope,
+                            &mut fused_cache,
+                            &params,
+                        )
+                        .map_err(err("attend"))?;
+                    let q = backend
+                        .attention_inputs(
+                            &parts[0],
+                            &parts[1],
+                            &parts[2],
+                            norms,
+                            &positions,
+                            &rope,
+                            &mut plain_cache,
+                        )
+                        .map_err(err("attention_inputs"))?;
+                    let plain = backend
+                        .attention(&q, &plain_cache, &params)
+                        .map_err(err("attention"))?;
+                    let got = read(backend, &fused).await?;
+                    assert_close(
+                        &format!("attend {what} start={start} rows={len}"),
+                        &got,
+                        &read(backend, &plain).await?,
+                        1e-5,
+                        1e-4,
+                    )?;
+                    // The reference over every position so far.
+                    let cols = (h + 2 * kvh) * d;
+                    let piece = |from: usize, width: usize| -> Vec<f32> {
+                        (0..len)
+                            .flat_map(|r| proj[r * cols + from..][..width].to_vec())
+                            .collect()
+                    };
+                    let (q, k, v) = (
+                        piece(0, h * d),
+                        piece(h * d, kvh * d),
+                        piece((h + kvh) * d, kvh * d),
+                    );
+                    let (q, k) = if with_norms {
+                        (
+                            reference::rms_norm(&q, &qn, 1e-6, false),
+                            reference::rms_norm(&k, &kn, 1e-6, false),
+                        )
+                    } else {
+                        (q, k)
+                    };
+                    let q = reference::rope(&q, h * d, &positions, &rope);
+                    keys.extend(reference::rope(&k, kvh * d, &positions, &rope));
+                    values.extend(v);
+                    assert_close(
+                        &format!("attend {what} start={start} rows={len} against the reference"),
+                        &got,
+                        &reference::attention(&q, &keys, &values, &params),
+                        1e-5,
+                        1e-4,
+                    )?;
+                    start += len;
+                }
+            }
+        }
+    }
+    Ok(())
 }

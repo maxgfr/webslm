@@ -365,7 +365,7 @@ fn warm_steps_reuse_bind_groups() {
         let a = g.attention(&parts[0], &cache, &params).unwrap();
         x = g.matmul_add(&a, &out, &x).unwrap();
         block_on(g.top_k(&x, 1)).unwrap();
-        created.push(g.counters().1);
+        created.push(g.counters().bind_groups_created);
     }
     // The cache grows at 64 positions: no reallocation here, so the last
     // steps bind exactly what earlier steps bound.
@@ -373,6 +373,106 @@ fn warm_steps_reuse_bind_groups() {
         created[6], created[7],
         "bind groups created per step: {created:?}"
     );
+}
+
+/// Each fusion records one dispatch on the decode path (and the attention
+/// of a short pass two), and a convolution step alternates between two
+/// history buffers, so warm steps create no bind group.
+#[test]
+fn fusions_record_one_dispatch_each() {
+    let Some(g) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    let dispatches = |f: &mut dyn FnMut()| {
+        let before = g.counters().dispatches;
+        f();
+        g.counters().dispatches - before
+    };
+    let (k, n) = (128, 64);
+    let w = g
+        .upload_weight(
+            HostWeight::from_f32(n, k, &random(n * k, 1, 0.5), WeightFormat::Q8_0).unwrap(),
+        )
+        .unwrap();
+    let x = g.tensor(&random(k, 2, 1.0), [1, k]).unwrap();
+    let other = g.tensor(&random(k, 3, 1.0), [1, k]).unwrap();
+    let norm = g.tensor(&random(k, 4, 1.0), [1, k]).unwrap();
+    let head_norm = g.tensor(&random(32, 5, 1.0), [1, 32]).unwrap();
+    let residual = g.tensor(&random(n, 6, 1.0), [1, n]).unwrap();
+    let heads = g.tensor(&random(4, 7, 1.0), [1, 4]).unwrap();
+    let one = |what: &str, f: &mut dyn FnMut()| assert_eq!(dispatches(f), 1, "{what}");
+    one("rms_norm_add", &mut || {
+        g.rms_norm_add(&x, &norm, 1e-6, false, &other).unwrap();
+    });
+    one("rms_norm_swiglu", &mut || {
+        g.rms_norm_swiglu(&x, &head_norm, 1e-6, false, &other)
+            .unwrap();
+    });
+    one("swiglu_matmul", &mut || {
+        g.swiglu_matmul(&x, &other, &w).unwrap();
+    });
+    one("sigmoid_mul_matmul", &mut || {
+        g.sigmoid_mul_matmul(&x, &heads, &w, Some(&residual))
+            .unwrap();
+    });
+
+    // Attention from a fused projection: one dispatch per decode row, two
+    // for a pass of three rows (inputs, then attention), after the split.
+    let (h, kvh, d) = (4, 2, 32);
+    let rope = Rope::new(d, (0..d / 2).map(|i| 1.0 / (i as f32 + 1.0)).collect());
+    let mut cache = g.kv_cache(kvh, d, 64).unwrap();
+    let width = (h + 2 * kvh) * d;
+    for (start, len) in [(0, 3), (3, 1), (4, 1)] {
+        let proj = g
+            .tensor(&random(len * width, 8, 1.0), [len, width])
+            .unwrap();
+        let parts = g.split_cols(&proj, &[h * d, kvh * d, kvh * d]).unwrap();
+        let positions: Vec<u32> = (start..start + len).map(|p| p as u32).collect();
+        let params = AttentionParams {
+            num_heads: h,
+            num_kv_heads: kvh,
+            head_dim: d,
+            scale: 0.2,
+            start_pos: start,
+            sliding_window: None,
+        };
+        let n = dispatches(&mut || {
+            g.attend(
+                &parts[0],
+                &parts[1],
+                &parts[2],
+                Some((&head_norm, &head_norm, 1e-6)),
+                &positions,
+                &rope,
+                &mut cache,
+                &params,
+            )
+            .unwrap();
+        });
+        assert_eq!(n, if len == 1 { 1 } else { 2 }, "attend of {len} rows");
+    }
+
+    // Convolution steps: one dispatch each, and no new bind group once
+    // both history buffers have been bound.
+    let (channels, kernel) = (24, 4);
+    let weight = g
+        .tensor(&random(channels * kernel, 9, 0.5), [channels, kernel])
+        .unwrap();
+    let input = g.tensor(&random(channels, 10, 1.0), [1, channels]).unwrap();
+    let mut state = g.conv_state(channels, kernel).unwrap();
+    let mut created = Vec::new();
+    for _ in 0..6 {
+        let n = dispatches(&mut || {
+            let y = g
+                .gated_conv1d(&input, &input, &input, &weight, None, &mut state)
+                .unwrap();
+            drop(y);
+        });
+        assert_eq!(n, 1, "convolution step");
+        block_on(g.synchronize()).unwrap();
+        created.push(g.counters().bind_groups_created);
+    }
+    assert_eq!(created[3], created[5], "bind groups created: {created:?}");
 }
 
 /// Throughput of the main kernels (`cargo test --release -p webslm-gpu

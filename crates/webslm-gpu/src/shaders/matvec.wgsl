@@ -18,6 +18,10 @@
 // few KB, read from cache) and scales the activations as it loads them:
 // `x / rms * (norm + offset)`, the same as a separate RMSNorm.
 //
+// With GATE, the activations are `x * sigmoid(g)` (an attention output
+// gate fused into the output projection, the expression of `gate.wgsl`),
+// `g` from `norm`: one value per `P.group` consecutive activations.
+//
 // TODO: a subgroup reduction (`subgroupAdd`) would replace the tree below,
 // but wgpu 30 only exposes subgroups natively, not on the web.
 
@@ -33,7 +37,7 @@ struct Params {
     eps: f32,        // NORM: epsilon
     offset: f32,     // NORM: 1.0 for `x * (1 + w)`, 0.0 otherwise
     _pad1: u32,
-    _pad2: u32,
+    group: u32,      // GATE: activations per gate value
 }
 
 @group(0) @binding(0) var<storage, read> w: array<u32>;
@@ -52,11 +56,20 @@ const NORM: bool = {{NORM}};
 // activations are `silu(gate) * up`.
 const GLU: bool = {{GLU}};
 const RESIDUAL: bool = {{RESIDUAL}};
+const GATE: bool = {{GATE}};
 
 var<workgroup> part: array<f32, 512>;
 
 fn load_x(v: u32, inv: f32) -> vec4<f32> {
     var out = vec4<f32>(0.0);
+    if (GATE) {
+        for (var i = 0u; i < 4u; i++) {
+            if (v + i < P.k) {
+                out[i] = x[v + i] * (1.0 / (1.0 + exp(-norm[(v + i) / P.group])));
+            }
+        }
+        return out;
+    }
     if (v + 4u <= P.k) {
         out = vec4<f32>(x[v], x[v + 1u], x[v + 2u], x[v + 3u]);
         let n = vec4<f32>(norm[v], norm[v + 1u], norm[v + 2u], norm[v + 3u]);

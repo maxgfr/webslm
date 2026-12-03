@@ -617,6 +617,14 @@ pub trait Backend {
         activations == Activations::Quantized
     }
 
+    /// Kernel launches recorded so far, for backends that launch GPU
+    /// kernels (diagnostics: at batch 1 their number, more than their
+    /// work, sets decode speed). The default, for backends without
+    /// kernel launches, is `None`.
+    fn dispatches(&self) -> Option<u64> {
+        None
+    }
+
     // ---- Memory -------------------------------------------------------
 
     /// The memory the backend can use, checked by loaders before they
@@ -1091,6 +1099,66 @@ pub trait Backend {
         self.matmul_add(&h, w, residual)
     }
 
+    /// `(silu(gate) ⊙ up) · Wᵀ`: the second half of a SwiGLU feed-forward
+    /// block whose output is normalized before its residual add (LFM3).
+    fn swiglu_matmul(
+        &self,
+        gate: &Self::Tensor,
+        up: &Self::Tensor,
+        w: &Self::Weight,
+    ) -> Result<Self::Tensor, Self::Error> {
+        let h = self.swiglu(gate, up)?;
+        self.matmul(&h, w)
+    }
+
+    /// `sigmoid_mul(x, gate) · Wᵀ`, plus `residual` when given: an
+    /// attention output gate (Qwen3.5, LFM3) fused into the output
+    /// projection. `gate` broadcasts over groups of columns as in
+    /// [`Backend::sigmoid_mul`].
+    fn sigmoid_mul_matmul(
+        &self,
+        x: &Self::Tensor,
+        gate: &Self::Tensor,
+        w: &Self::Weight,
+        residual: Option<&Self::Tensor>,
+    ) -> Result<Self::Tensor, Self::Error> {
+        let y = self.sigmoid_mul(x, gate)?;
+        match residual {
+            Some(residual) => self.matmul_add(&y, w, residual),
+            None => self.matmul(&y, w),
+        }
+    }
+
+    /// `residual + rms_norm(x, weight, eps, unit_offset)`: a norm of a
+    /// block's output before its residual connection (LFM3's sandwich
+    /// norms).
+    fn rms_norm_add(
+        &self,
+        x: &Self::Tensor,
+        weight: &Self::Tensor,
+        eps: f32,
+        unit_offset: bool,
+        residual: &Self::Tensor,
+    ) -> Result<Self::Tensor, Self::Error> {
+        let y = self.rms_norm(x, weight, eps, unit_offset)?;
+        self.add(residual, &y)
+    }
+
+    /// `swiglu(gate, rms_norm(x, weight, eps, unit_offset))`, that is
+    /// `silu(gate) ⊙ norm(x)`: the gated norm of Qwen3.5's DeltaNet
+    /// output.
+    fn rms_norm_swiglu(
+        &self,
+        x: &Self::Tensor,
+        weight: &Self::Tensor,
+        eps: f32,
+        unit_offset: bool,
+        gate: &Self::Tensor,
+    ) -> Result<Self::Tensor, Self::Error> {
+        let y = self.rms_norm(x, weight, eps, unit_offset)?;
+        self.swiglu(gate, &y)
+    }
+
     /// Prepares the inputs of [`Backend::attention`] for `m` new positions:
     /// RMSNorm of each head of `q` and `k` when `head_norms` is given (the
     /// query and key norm weights, `[1, head_dim]`, and epsilon; Qwen3,
@@ -1120,6 +1188,27 @@ pub trait Backend {
         let k = self.rope(&k, positions, rope)?;
         self.kv_append(cache, &k, v)?;
         Ok(q)
+    }
+
+    /// [`attention_inputs`](Backend::attention_inputs) of `m` new
+    /// positions, then [`attention`](Backend::attention) of the rotated
+    /// queries over the cache: the attention of a layer from its
+    /// projections. `params.start_pos` is the cache row of the first new
+    /// position, [`kv_len`](Backend::kv_len) before the call.
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        &self,
+        q: &Self::Tensor,
+        k: &Self::Tensor,
+        v: &Self::Tensor,
+        head_norms: Option<(&Self::Tensor, &Self::Tensor, f32)>,
+        positions: &[u32],
+        rope: &Rope,
+        cache: &mut Self::KvCache,
+        params: &AttentionParams,
+    ) -> Result<Self::Tensor, Self::Error> {
+        let q = self.attention_inputs(q, k, v, head_norms, positions, rope, cache)?;
+        self.attention(&q, cache, params)
     }
 
     /// LFM2's gated short convolution: `c ⊙ causal_conv1d(b ⊙ x)`, all
