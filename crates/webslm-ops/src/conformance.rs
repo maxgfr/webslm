@@ -86,7 +86,7 @@ pub async fn run<B: Backend>(backend: &B) -> Result<(), String> {
 
 /// The vision encoder ops: LayerNorm with and without bias, both GELUs,
 /// bidirectional attention (rows that do not fill a block of 64, heads of
-/// 16 and 64 values) and reshapes.
+/// 8 to 520 values) and reshapes.
 ///
 /// Tolerances: LayerNorm `1e-5` (f32 sums of 64 to 200 values); GELU
 /// `1e-6` absolute, `1e-5` relative (f32 `tanh` and `erf` approximations
@@ -157,6 +157,11 @@ pub async fn check_vision<B: Backend>(backend: &B) -> Result<(), String> {
         // ModernBERT's local layers: a band of 64 rows on each side.
         (150, 2, 32, Some(64), 88),
         (5, 1, 8, Some(1), 89),
+        // Heads wider than 256 values: the full VAE's single 512-channel
+        // head, and a size that is not a multiple of a 256-value chunk.
+        (70, 1, 512, None, 90),
+        (33, 2, 300, None, 91),
+        (40, 1, 520, Some(7), 92),
     ] {
         let width = heads * head_dim;
         let q = random(rows * width, seed, 1.0);

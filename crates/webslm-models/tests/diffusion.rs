@@ -451,3 +451,121 @@ fn sdxs_matches_diffusers_gpu() {
         Err(e) => eprintln!("SKIPPED: no GPU ({e})"),
     }
 }
+
+/// Tensor names and shapes of a test checkpoint.
+#[derive(Default)]
+struct Tensors(Vec<(String, Vec<usize>)>);
+
+impl Tensors {
+    fn add(&mut self, name: String, shape: Vec<usize>) {
+        self.0.push((name, shape));
+    }
+
+    fn conv(&mut self, name: &str, out: usize, inputs: usize, kernel: usize) {
+        self.add(format!("{name}.weight"), vec![out, inputs, kernel, kernel]);
+        self.add(format!("{name}.bias"), vec![out]);
+    }
+
+    fn norm(&mut self, name: &str, channels: usize) {
+        self.add(format!("{name}.weight"), vec![channels]);
+        self.add(format!("{name}.bias"), vec![channels]);
+    }
+
+    fn resnet(&mut self, name: &str, inputs: usize, out: usize) {
+        self.norm(&format!("{name}.norm1"), inputs);
+        self.conv(&format!("{name}.conv1"), out, inputs, 3);
+        self.norm(&format!("{name}.norm2"), out);
+        self.conv(&format!("{name}.conv2"), out, out, 3);
+        if inputs != out {
+            self.conv(&format!("{name}.conv_shortcut"), out, inputs, 1);
+        }
+    }
+}
+
+/// The tensors of Stable Diffusion's full VAE decoder (`AutoencoderKL`,
+/// block widths 128, 256, 512, 512, two layers per block): its middle
+/// attention is a single head of 512 channels.
+fn sd_vae_decoder_tensors() -> Vec<(String, Vec<usize>)> {
+    let mut t = Tensors::default();
+    t.conv("post_quant_conv", 4, 4, 1);
+    t.conv("decoder.conv_in", 512, 4, 3);
+    for i in 0..2 {
+        t.resnet(&format!("decoder.mid_block.resnets.{i}"), 512, 512);
+    }
+    let attn = "decoder.mid_block.attentions.0";
+    t.norm(&format!("{attn}.group_norm"), 512);
+    for p in ["to_q", "to_k", "to_v", "to_out.0"] {
+        t.add(format!("{attn}.{p}.weight"), vec![512, 512]);
+        t.add(format!("{attn}.{p}.bias"), vec![512]);
+    }
+    let widths = [512, 512, 256, 128];
+    let mut prev = 512;
+    for (i, &out) in widths.iter().enumerate() {
+        for r in 0..3 {
+            let inputs = if r == 0 { prev } else { out };
+            t.resnet(&format!("decoder.up_blocks.{i}.resnets.{r}"), inputs, out);
+        }
+        if i + 1 < widths.len() {
+            t.conv(
+                &format!("decoder.up_blocks.{i}.upsamplers.0.conv"),
+                out,
+                out,
+                3,
+            );
+        }
+        prev = out;
+    }
+    t.norm("decoder.conv_norm_out", 128);
+    t.conv("decoder.conv_out", 3, 128, 3);
+    t.0
+}
+
+/// The full VAE decoder (a 512-channel single-head attention, wider than
+/// the GPU's prefill attention kernel holds) decodes the same image on
+/// WebGPU as on the CPU, in f32. Measured on Metal: about 1e-6 of the
+/// largest value.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn full_vae_decoder_matches_on_gpu() {
+    use webslm_core::checkpoint::Checkpoint;
+    use webslm_models::blocks::Loader;
+    use webslm_models::diffusion::autoencoder::Decoder;
+
+    let gpu = match block_on(GpuBackend::new()) {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("SKIPPED: no GPU ({e})");
+            return;
+        }
+    };
+    let mut files = FilesSource::new();
+    files.insert(
+        "diffusion_pytorch_model.safetensors".to_owned(),
+        safetensors(&sd_vae_decoder_tensors()),
+    );
+    let config = serde_json::json!({
+        "_class_name": "AutoencoderKL",
+        "block_out_channels": [128, 256, 512, 512],
+        "latent_channels": 4,
+        "norm_num_groups": 32,
+        "scaling_factor": 0.18215,
+    });
+    let (lh, lw) = (4, 6);
+    let latents: Vec<f32> = gaussian_noise(3, lh * lw * 4);
+    let checkpoint = block_on(Checkpoint::open_files(
+        &files,
+        vec!["diffusion_pytorch_model.safetensors".to_owned()],
+    ))
+    .unwrap();
+    let cpu_loader = Loader::new(&checkpoint, &CpuBackend, WeightFormat::F32);
+    let cpu_decoder = block_on(Decoder::load(&cpu_loader, &config)).unwrap();
+    let expected = block_on(cpu_decoder.decode(&CpuBackend, &latents, lh, lw)).unwrap();
+    drop(cpu_decoder);
+    let gpu_loader = Loader::new(&checkpoint, &gpu, WeightFormat::F32);
+    let gpu_decoder = block_on(Decoder::load(&gpu_loader, &config)).unwrap();
+    let actual = block_on(gpu_decoder.decode(&gpu, &latents, lh, lw)).unwrap();
+    assert_eq!(actual.len(), lh * 8 * lw * 8 * 3);
+    let err = relative_error(&actual, &expected);
+    eprintln!("full VAE decoder, webgpu vs cpu: error {err:.2e}");
+    assert!(err < 1e-4, "webgpu vs cpu: {err:.2e}");
+}

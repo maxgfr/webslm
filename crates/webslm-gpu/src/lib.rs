@@ -1734,9 +1734,6 @@ impl Backend for GpuBackend {
                 ),
             ));
         }
-        if d > 256 {
-            return Err(GpuError::Unsupported(format!("head_dim {d} > 256")));
-        }
         let (m, n) = (q.rows(), k.rows());
         if m > self.rt.limits.max_compute_workgroups_per_dimension as usize {
             return Err(GpuError::Unsupported(format!(
@@ -1745,6 +1742,37 @@ impl Backend for GpuBackend {
         }
         let y = self.output(q.shape);
         if m == 0 || n == 0 {
+            return Ok(y);
+        }
+        if d > 256 {
+            // Heads wider than the prefill kernel's query buffer (the full
+            // VAE's single 512-channel head): 256 output values per
+            // workgroup, scores over the whole head.
+            let kernel = self.kernel(
+                "attention_wide",
+                include_str!("shaders/attention_wide.wgsl"),
+                &[Read, Read, Read, Write, Uniform],
+                &[],
+            );
+            let window = match p.window {
+                Some(w) => to_u32("encoder_attention", w.min(m + n))?,
+                None => 0,
+            };
+            let params = self.params(&[
+                h as u32,
+                d as u32,
+                to_u32("encoder_attention", n)?,
+                window,
+                p.scale.to_bits(),
+                0,
+                0,
+                0,
+            ]);
+            self.rt.dispatch(
+                &kernel,
+                &[q.bind(), k.bind(), v.bind(), y.bind(), Bind::Arena(params)],
+                [d.div_ceil(256) as u32, h as u32, m as u32],
+            );
             return Ok(y);
         }
         // The prefill attention kernel, one split, every key visible.
