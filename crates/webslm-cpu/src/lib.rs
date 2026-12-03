@@ -725,20 +725,13 @@ impl Backend for CpuBackend {
         }
         let mut out = x.data.to_vec();
         let (rows, cols) = (x.rows(), x.cols());
-        // Per row: `half` sines and cosines, then the rotation.
-        let cost = 4 + 32 * half / cols.max(1);
-        par_rows(&mut out, cols, cost, |first, chunk| {
-            let mut cos = vec![0f32; half];
-            let mut sin = vec![0f32; half];
+        if half == 0 {
+            return Ok(CpuTensor::new(out, x.shape));
+        }
+        let table = rope_table(rope, positions, rows);
+        par_rows(&mut out, cols, 4, |first, chunk| {
             for (r, row) in (first..).zip(chunk.chunks_exact_mut(cols)) {
-                for i in 0..half {
-                    // The angle is rounded to f32 like `transformers` computes it.
-                    let pos = rope.position(positions, rows, r, i);
-                    let angle = f64::from(pos as f32 * rope.inv_freq[i]);
-                    let (s, c) = libm::sincos(angle);
-                    cos[i] = c as f32 * rope.attention_scaling;
-                    sin[i] = s as f32 * rope.attention_scaling;
-                }
+                let (cos, sin) = table[r * 2 * half..(r + 1) * 2 * half].split_at(half);
                 for head in row.chunks_exact_mut(rope.head_dim) {
                     let (first, second) = head[..rope.rotary_dim].split_at_mut(half);
                     for i in 0..half {
@@ -1237,20 +1230,22 @@ impl Backend for CpuBackend {
         par_rows(&mut out, cols, 6, |_, rows| {
             for row in rows.chunks_exact_mut(cols) {
                 // Two passes in f64: the mean, then the biased variance.
-                let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / cols as f64;
-                let var = row
-                    .iter()
-                    .map(|&v| {
-                        let c = f64::from(v) - mean;
-                        c * c
-                    })
-                    .sum::<f64>()
-                    / cols as f64;
+                let mean = kernels::sum_f64(row) / cols as f64;
+                let var = kernels::sum_squares_from(row, mean) / cols as f64;
                 let inv = (1.0 / (var + f64::from(eps)).sqrt()) as f32;
                 let mean = mean as f32;
-                for (i, v) in row.iter_mut().enumerate() {
-                    let b = bias.map_or(0.0, |b| b.data[i]);
-                    *v = (*v - mean) * inv * weight.data[i] + b;
+                match bias {
+                    Some(b) => {
+                        for ((v, &w), &b) in row.iter_mut().zip(&weight.data[..]).zip(&b.data[..]) {
+                            *v = (*v - mean) * inv * w + b;
+                        }
+                    }
+                    None => {
+                        // `+ 0.0` as with a zero bias (`-0` becomes `+0`).
+                        for (v, &w) in row.iter_mut().zip(&weight.data[..]) {
+                            *v = (*v - mean) * inv * w + 0.0;
+                        }
+                    }
                 }
             }
         });
@@ -1259,10 +1254,8 @@ impl Backend for CpuBackend {
 
     fn gelu(&self, x: &CpuTensor, kind: Gelu) -> Result<CpuTensor, CpuError> {
         let mut out = x.data.to_vec();
-        par_rows(&mut out, x.cols(), 24, |_, values| {
-            for v in values {
-                *v = kernels::gelu(*v, kind);
-            }
+        par_rows(&mut out, x.cols(), 8, |_, values| {
+            kernels::gelu_in_place(values, kind);
         });
         Ok(CpuTensor::new(out, x.shape))
     }
@@ -1286,6 +1279,15 @@ impl Backend for CpuBackend {
             ));
         }
         let (m, n) = (q.rows(), k.rows());
+        let kern = self.kernels();
+        let mut out = vec![0f32; m * width];
+        if n == 0 {
+            return Ok(CpuTensor::new(out, [m, width]));
+        }
+        if p.window.is_none() {
+            full_attention(kern, q, k, v, p, &mut out);
+            return Ok(CpuTensor::new(out, [m, width]));
+        }
         // Each head's keys and values as contiguous `[n, d]` panels, like
         // the KV cache.
         let per_head = |t: &CpuTensor| -> Vec<Vec<f32>> {
@@ -1299,18 +1301,13 @@ impl Backend for CpuBackend {
                 .collect()
         };
         let (keys, values) = (per_head(k), per_head(v));
-        let kern = self.kernels();
-        let mut out = vec![0f32; m * width];
-        if n == 0 {
-            return Ok(CpuTensor::new(out, [m, width]));
-        }
         let seen = p.window.map_or(n, |w| n.min(2 * w + 1));
         parallel::for_each_chunk(&mut out, d, 2 * seen * d, |first, chunk| {
             let mut scores = vec![0f32; n];
             for (t, orow) in (first..).zip(chunk.chunks_exact_mut(d)) {
                 let (i, head) = (t / h, t % h);
                 let qrow = &q.data[i * width + head * d..][..d];
-                // The keys this row sees (all of them without a window).
+                // The keys this row sees.
                 let range = p.key_range(i, n);
                 if range.is_empty() {
                     continue;
@@ -1594,6 +1591,132 @@ impl Backend for CpuBackend {
             CpuTensor::new(new_state, p.state_shape()),
         ))
     }
+}
+
+/// The inputs of a RoPE table (see [`rope_table`]).
+#[derive(PartialEq)]
+struct RopeKey {
+    inv_freq: Vec<f32>,
+    attention_scaling: u32,
+    position_axes: Vec<u8>,
+    positions: Vec<u32>,
+    rows: usize,
+}
+
+/// Largest RoPE table kept between calls, in values.
+const ROPE_TABLE_CACHED: usize = 1 << 17;
+
+std::thread_local! {
+    /// The last RoPE table computed on this thread: the layers of a model
+    /// rotate the same positions with the same frequencies, so all but the
+    /// first call of a forward pass (and of the next one, for an encoder)
+    /// find it here.
+    static ROPE_TABLE: std::cell::RefCell<Option<(RopeKey, Arc<Vec<f32>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The cosines and sines of every row: `half` cosines then `half` sines per
+/// row, times `attention_scaling`, the angle rounded to f32 like
+/// `transformers` computes it, then `sin` and `cos` in f64 (`libm`, the
+/// same bits on every target). Cached per thread (see [`ROPE_TABLE`]).
+fn rope_table(rope: &Rope, positions: &[u32], rows: usize) -> Arc<Vec<f32>> {
+    let half = rope.rotary_dim / 2;
+    let key = RopeKey {
+        inv_freq: rope.inv_freq.clone(),
+        attention_scaling: rope.attention_scaling.to_bits(),
+        position_axes: rope.position_axes.clone(),
+        positions: positions.to_vec(),
+        rows,
+    };
+    let cached = ROPE_TABLE.with_borrow(|cache| {
+        cache
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, table)| Arc::clone(table))
+    });
+    if let Some(table) = cached {
+        return table;
+    }
+    let mut table = vec![0f32; rows * 2 * half];
+    par_rows(&mut table, 2 * half, 32, |first, chunk| {
+        for (r, row) in (first..).zip(chunk.chunks_exact_mut(2 * half)) {
+            let (cos, sin) = row.split_at_mut(half);
+            for i in 0..half {
+                let pos = rope.position(positions, rows, r, i);
+                let angle = f64::from(pos as f32 * rope.inv_freq[i]);
+                let (s, c) = libm::sincos(angle);
+                cos[i] = c as f32 * rope.attention_scaling;
+                sin[i] = s as f32 * rope.attention_scaling;
+            }
+        }
+    });
+    let table = Arc::new(table);
+    if table.len() <= ROPE_TABLE_CACHED {
+        ROPE_TABLE.set(Some((key, Arc::clone(&table))));
+    }
+    table
+}
+
+/// Query rows per task of [`full_attention`]: the scores of a task (`rows ·
+/// keys`) stay small for long sequences.
+const ATTENTION_ROWS: usize = 128;
+
+/// [`Backend::encoder_attention`] without a window, `out` zeroed: per head
+/// and block of query rows, the scores `q kᵀ` and the outputs `softmax(q
+/// kᵀ · scale) v` on the f32 GEMM (each score and each output in the
+/// 16-lane order of the f32 dot products, the outputs over the keys).
+fn full_attention(
+    kern: &Kernels,
+    q: &CpuTensor,
+    k: &CpuTensor,
+    v: &CpuTensor,
+    p: &EncoderAttentionParams,
+    out: &mut [f32],
+) {
+    let (h, d) = (p.num_heads, p.head_dim);
+    let width = h * d;
+    let (m, n) = (q.rows(), k.rows());
+    // Each head's values transposed, `[d, n]`: the weight rows of the
+    // second product.
+    let values: Vec<Vec<f32>> = (0..h)
+        .map(|head| {
+            let mut t = vec![0f32; d * n];
+            for (j, row) in v.data.chunks_exact(width).enumerate() {
+                for (o, &x) in row[head * d..][..d].iter().enumerate() {
+                    t[o * n + j] = x;
+                }
+            }
+            t
+        })
+        .collect();
+    let blocks = m.div_ceil(ATTENTION_ROWS);
+    let ptr = parallel::SendPtr::new(out.as_mut_ptr());
+    parallel::for_each_range(h * blocks, 2 * ATTENTION_ROWS * n * d, |tasks| {
+        for task in tasks {
+            let (head, block) = (task / blocks, task % blocks);
+            let i0 = block * ATTENTION_ROWS;
+            let rows = ATTENTION_ROWS.min(m - i0);
+            let queries =
+                kernels::GemmRows::pack_strided(&q.data[i0 * width + head * d..], rows, d, width);
+            let mut scores = vec![0f32; rows * n];
+            // SAFETY: `scores` holds `rows · n` values, used only here.
+            let to_scores = unsafe { kernels::PackedOut::new(scores.as_mut_ptr(), n, rows, 0, n) };
+            (kern.f32_gemm)(&k.data[head * d..], width, &queries, to_scores);
+            for row in scores.chunks_exact_mut(n) {
+                for s in row.iter_mut() {
+                    *s *= p.scale;
+                }
+                kernels::softmax_in_place(row);
+            }
+            let weights = kernels::GemmRows::pack(&scores, rows, n);
+            // SAFETY: `out` holds `m · width` values and outlives the loop;
+            // this task owns rows `i0..i0 + rows` of head `head`'s columns.
+            let to_out = unsafe {
+                kernels::PackedOut::new(ptr.get().add(i0 * width), width, rows, head * d, d)
+            };
+            (kern.f32_gemm)(&values[head], n, &weights, to_out);
+        }
+    });
 }
 
 /// The Gated DeltaNet recurrence of value head `h` over every row of

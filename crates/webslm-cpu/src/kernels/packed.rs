@@ -708,6 +708,30 @@ impl PackedOut<'_> {
         self.m
     }
 
+    /// Weight rows (columns of the result) this output holds.
+    #[inline(always)]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The outputs of weight rows `from..from + rows` (counted from this
+    /// one's first), as an output of their own.
+    ///
+    /// # Panics
+    ///
+    /// If the range is not within this output's rows.
+    pub fn offset(&mut self, from: usize, rows: usize) -> PackedOut<'_> {
+        assert!(from + rows <= self.rows, "rows out of range");
+        PackedOut {
+            ptr: self.ptr,
+            n: self.n,
+            row0: self.row0 + from,
+            rows,
+            m: self.m,
+            _out: PhantomData,
+        }
+    }
+
     /// Stores output `(activation row i, weight row r)`, `r` counted from
     /// the first row of the panels; padding rows (`r` past the real rows)
     /// and activation rows past `m` are dropped.
@@ -718,6 +742,17 @@ impl PackedOut<'_> {
             // chunk owns weight row `row0 + r`.
             unsafe { *self.ptr.add(i * self.n + self.row0 + r) = v };
         }
+    }
+
+    /// Where weight rows `r0..r0 + R` of activation row `i` go, when all of
+    /// them are real outputs (`R` consecutive writable values).
+    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn rows_ptr<const R: usize>(&mut self, r0: usize, i: usize) -> Option<*mut f32> {
+        // SAFETY: in bounds (checked here, `new`'s contract), and this
+        // chunk owns weight rows `row0 + r0..row0 + r0 + R`.
+        (r0 + R <= self.rows && i < self.m)
+            .then(|| unsafe { self.ptr.add(i * self.n + self.row0 + r0) })
     }
 
     /// Stores `R` consecutive weight rows of activation row `i` from `v`.

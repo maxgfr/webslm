@@ -3,7 +3,7 @@
 //! runs, so other load on the machine matters less).
 //!
 //! ```text
-//! cargo run --release -p webslm-cpu --example kernels [-- n k]
+//! cargo run --release -p webslm-cpu --example kernels [-- n k [m]]
 //! ```
 //!
 //! Runs natively and, built for `wasm32-wasip1`, under Node (see
@@ -42,15 +42,20 @@ fn main() {
         .skip(1)
         .map(|a| a.parse().expect("n and k must be numbers"))
         .collect();
-    let (n, k) = match args[..] {
-        [n, k] => (n, k),
-        _ => (1536, 576),
+    let (n, k, rows) = match args[..] {
+        [n, k] => (n, k, 64),
+        [n, k, m] => (n, k, m),
+        _ => (1536, 576, 64),
     };
     let w = random(n * k, 1);
     println!("matmul [m, {k}] x [{n}, {k}]^T, GMAC/s, 1 thread");
     println!(
         "{:<14} {:<10} {:>5} {:>9} {:>9}",
-        "kernels", "format", "mode", "m=1", "m=64"
+        "kernels",
+        "format",
+        "mode",
+        "m=1",
+        format!("m={rows}")
     );
     #[cfg(not(target_arch = "wasm32"))]
     let pool = rayon::ThreadPoolBuilder::new()
@@ -82,9 +87,9 @@ fn main() {
                     .filter(|_| activations == Activations::Quantized)
                     .and_then(|p| kernels::PackedWeight::pack(&host, p));
                 let mut rates = Vec::new();
-                for m in [1, 64] {
+                for m in [1, rows] {
                     let x = random(m * k, 2);
-                    let runs = if m == 1 { 200 } else { 10 };
+                    let runs = if m == 1 { 200 } else { 100 };
                     let mut run = || {
                         std::hint::black_box(match &packed {
                             Some(w) => kernels::matmul_packed(table, activations, &x, m, w),

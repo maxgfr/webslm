@@ -103,6 +103,156 @@ fn f32_panels_match_the_reference() {
     }
 }
 
+/// `y = x · Wᵀ` (`[m, n]`) through a table's GEMM, every weight row of `w`
+/// in one call.
+fn gemm_with(t: &Kernels, w: &[f32], x: &[f32], m: usize, k: usize) -> Vec<f32> {
+    let n = w.len() / k;
+    let mut y = vec![f32::NAN; m * n];
+    let xp = GemmRows::pack(x, m, k);
+    // SAFETY: `y` holds `m · n` values and nothing else accesses it.
+    let out = unsafe { PackedOut::new(y.as_mut_ptr(), n, m, 0, n) };
+    (t.f32_gemm)(w, k, &xp, out);
+    y
+}
+
+/// The f32 order by definition: lane `l` of 16 sums the products of the
+/// values `j ≡ l (mod 16)` in index order (a multiply then an add, or one
+/// fused multiply-add), the lanes combine by `scalar::reduce16`, and the
+/// trailing products are summed in order (unfused) and added last.
+fn gemm_by_definition(w: &[f32], x: &[f32], m: usize, k: usize, fused: bool) -> Vec<f32> {
+    let n = w.len() / k;
+    let full = k - k % 16;
+    let mut y = vec![0f32; m * n];
+    for i in 0..m {
+        for r in 0..n {
+            let (xi, wr) = (&x[i * k..(i + 1) * k], &w[r * k..(r + 1) * k]);
+            let mut lanes = [0f32; 16];
+            for j in 0..full {
+                let (a, b, l) = (xi[j], wr[j], j % 16);
+                lanes[l] = if fused {
+                    a.mul_add(b, lanes[l])
+                } else {
+                    lanes[l] + a * b
+                };
+            }
+            let mut tail = 0f32;
+            for j in full..k {
+                tail += xi[j] * wr[j];
+            }
+            y[i * n + r] = scalar::reduce16(&lanes) + tail;
+        }
+    }
+    y
+}
+
+/// Every table's GEMM against the definition of its order, on shapes that
+/// leave every remainder of the tiles (weight rows, vectors and panels of
+/// activation rows, values past a multiple of four) and groups longer than
+/// one tile: bit for bit for the reference and the unfused tables, and for
+/// the fused ones natively (relaxed SIMD may or may not fuse: close).
+#[test]
+fn f32_gemm_matches_its_definition() {
+    for t in tables() {
+        for k in [1, 3, 4, 5, 16, 17, 100, 161] {
+            for n in [1, 2, 3, 4, 5, 7, 9, 13] {
+                for m in [3, 4, 5, 7, 8, 9, 15, 16, 17, 33] {
+                    let w = random(n * k, (k * 31 + n) as u64, 0.5);
+                    let x = random(m * k, (k * 17 + m) as u64, 1.0);
+                    let got = gemm_with(t, &w, &x, m, k);
+                    let what = format!("{} gemm k={k} n={n} m={m}", t.isa);
+                    // Weight rows apart (`ldw > k`, NaN between them).
+                    let ldw = k + 3;
+                    let mut strided = vec![f32::NAN; (n - 1) * ldw + k];
+                    for (r, row) in w.chunks_exact(k).enumerate() {
+                        strided[r * ldw..r * ldw + k].copy_from_slice(row);
+                    }
+                    let mut y = vec![f32::NAN; m * n];
+                    let xp = GemmRows::pack(&x, m, k);
+                    // SAFETY: `y` holds `m · n` values, accessed only here.
+                    (t.f32_gemm)(&strided, ldw, &xp, unsafe {
+                        PackedOut::new(y.as_mut_ptr(), n, m, 0, n)
+                    });
+                    assert_eq!(bits(&y), bits(&got), "{what} ldw={ldw}");
+                    let unfused = gemm_by_definition(&w, &x, m, k, false);
+                    if !t.fused {
+                        assert_eq!(bits(&got), bits(&unfused), "{what}");
+                    } else if cfg!(target_arch = "wasm32") {
+                        assert_close(&what, &got, &unfused, 1e-5);
+                    } else {
+                        let fused = gemm_by_definition(&w, &x, m, k, true);
+                        assert_eq!(bits(&got), bits(&fused), "{what}");
+                    }
+                }
+            }
+        }
+    }
+    // Long rows, many activation rows: several groups of tiles.
+    let (n, k, m) = (6, 1500, 70);
+    let w = random(n * k, 3, 0.5);
+    let x = random(m * k, 4, 1.0);
+    let expected = gemm_by_definition(&w, &x, m, k, false);
+    for t in tables() {
+        let got = gemm_with(t, &w, &x, m, k);
+        check_f32(t, &format!("gemm k={k} n={n} m={m}"), &got, &expected);
+    }
+}
+
+/// From [`GEMM_MIN_ROWS`] activation rows on, f32 matmuls run on the GEMM
+/// (the same bits as calling it), and every row gives the bits of the same
+/// row alone (on the dot-product tiles), whatever the weight format: a
+/// prefill gives the bits of decoding its positions one at a time.
+#[test]
+fn f32_matmul_rows_do_not_depend_on_the_row_count() {
+    let n = 11;
+    // A tail past the 16-lane steps for f32; whole blocks for Q8_0.
+    for (format, k) in [(WeightFormat::F32, 64 + 13), (WeightFormat::Q8_0, 96)] {
+        let host = HostWeight::from_f32(n, k, &random(n * k, 5, 0.5), format).unwrap();
+        let w = webslm_core::quant::dequantize(&host.data);
+        for t in tables() {
+            for m in 1..=9 {
+                let what = format!("{} {format} m={m}", t.isa);
+                let x = random(m * k, 6 + m as u64, 1.0);
+                let got = matmul_with(t, Activations::F32, &x, m, &host);
+                if m >= GEMM_MIN_ROWS {
+                    assert_eq!(bits(&got), bits(&gemm_with(t, &w, &x, m, k)), "{what}");
+                }
+                for (i, row) in got.chunks_exact(n).enumerate() {
+                    let alone = matmul_with(t, Activations::F32, &x[i * k..(i + 1) * k], 1, &host);
+                    assert_eq!(bits(row), bits(&alone), "{what} row {i}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gemm_rows_pack_values_by_panel() {
+    for (m, k) in [(11, 3), (11, 35), (8, 32), (3, 16)] {
+        let x: Vec<f32> = (0..m * k).map(|v| v as f32 + 1.0).collect();
+        let xp = GemmRows::pack(&x, m, k);
+        assert_eq!((xp.m(), xp.k()), (m, k));
+        let panels = m.div_ceil(GEMM_PANEL);
+        assert_eq!(xp.data().len(), panels * k * GEMM_PANEL);
+        let mut slots: Vec<usize> = (0..k).map(|j| gemm_slot(j, k)).collect();
+        // Pass 1 of the first chunk follows pass 0 of every chunk.
+        if k >= 32 {
+            assert_eq!(slots[4], (k - k % 16) / 4);
+        }
+        slots.sort_unstable();
+        assert!(slots.iter().copied().eq(0..k), "a permutation");
+        for p in 0..panels {
+            for j in 0..k {
+                for i in 0..GEMM_PANEL {
+                    let row = p * GEMM_PANEL + i;
+                    let expected = if row < m { x[row * k + j] } else { 0.0 };
+                    let at = (p * k + gemm_slot(j, k)) * GEMM_PANEL + i;
+                    assert_eq!(xp.data()[at], expected);
+                }
+            }
+        }
+    }
+}
+
 /// Activations whose scaled values land exactly on ties, plus zeros and
 /// random values.
 fn activations(len: usize, seed: u64) -> Vec<f32> {
@@ -461,7 +611,7 @@ fn matmul_matches_the_scalar_table() {
 
 fn matmul_cases(host: &HostWeight, format: WeightFormat, k: usize) {
     {
-        for m in [1, 2, 5] {
+        for m in [1, 2, 3, 5, 9, 17] {
             let x = random(m * k, 11 + m as u64, 1.0);
             let expected = matmul(&scalar::KERNELS, &x, m, host);
             for t in tables() {
@@ -489,7 +639,7 @@ fn f32_activation_matmul_is_the_f32_matmul_of_the_dequantized_weights() {
             let host = HostWeight::from_f32(n, k, &w, format).unwrap();
             let f32_host =
                 HostWeight::from_f32(n, k, &host.dequantize(), WeightFormat::F32).unwrap();
-            for m in [1, 2, 5] {
+            for m in [1, 2, 3, 5, 9] {
                 let x = activations(m * k, 21 + m as u64);
                 let what = format!("{format} k={k} m={m}");
                 let scalar = matmul_with(&scalar::KERNELS, Activations::F32, &x, m, &host);
@@ -761,4 +911,46 @@ fn exp_is_within_two_ulp_of_libm() {
     assert_eq!(exp(f32::NEG_INFINITY), 0.0);
     assert_eq!(exp(100.0), f32::INFINITY);
     assert!(exp(f32::NAN).is_nan());
+}
+
+/// Both portable GELUs against f64 references over the range models use,
+/// with the bounds their documentation states, and their special values.
+#[test]
+fn gelu_stays_within_its_bounds() {
+    // `0.5 x erfc(-x / √2)`, the same function as `0.5 x (1 + erf(x / √2))`
+    // without its cancellation for negative `x`.
+    let gelu_erf64 = |x: f64| 0.5 * x * libm::erfc(-x / std::f64::consts::SQRT_2);
+    // `x σ(2u)`, the same function as `0.5 x (1 + tanh(u))` without its
+    // cancellation for negative `x`.
+    let gelu_tanh64 = |x: f64| {
+        let u = (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x);
+        x / (1.0 + (-2.0 * u).exp())
+    };
+    let (mut gelu_max, mut tanh_max, mut tanh_abs) = (0f64, 0f64, 0f64);
+    let mut x = -12.0f32;
+    while x < 12.0 {
+        let x64 = f64::from(x);
+        let g = gelu_erf64(x64);
+        gelu_max = gelu_max.max((f64::from(gelu_erf(x)) - g).abs() / (1.0 + x64.abs()));
+        // Relative where the result is not vanishingly small, absolute
+        // (scaled like the erf GELU's) everywhere.
+        let g = gelu_tanh64(x64);
+        let err = (f64::from(gelu_tanh(x)) - g).abs();
+        tanh_abs = tanh_abs.max(err / (1.0 + x64.abs()));
+        if x >= -3.0 {
+            tanh_max = tanh_max.max(err / g.abs().max(f64::MIN_POSITIVE));
+        }
+        x += 0.000_37;
+    }
+    eprintln!("gelu erf {gelu_max:e}, gelu tanh {tanh_abs:e} (relative from -3: {tanh_max:e})");
+    assert!(gelu_max <= 1e-7, "gelu erf: {gelu_max:e}");
+    assert!(tanh_abs <= 1e-7, "gelu tanh: {tanh_abs:e}");
+    assert!(tanh_max <= 1e-6, "gelu tanh, relative: {tanh_max:e}");
+    for f in [gelu_erf, gelu_tanh] {
+        assert_eq!(f(0.0), 0.0);
+        assert_eq!(f(f32::INFINITY), f32::INFINITY);
+        assert_eq!(f(-30.0), 0.0);
+        assert_eq!(f(30.0), 30.0);
+        assert!(f(f32::NAN).is_nan());
+    }
 }
