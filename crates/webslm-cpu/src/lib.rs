@@ -40,7 +40,8 @@ use webslm_core::{HostWeight, WeightFormat};
 pub use webslm_ops::Activations;
 use webslm_ops::{
     AttentionParams, Backend, Conv2dParams, DeltaNetParams, EncoderAttentionParams, Gelu, KV_GROUP,
-    KvCacheOptions, KvDtype, Rope, Shape, Unary, reference,
+    KvCacheOptions, KvDtype, LinearAttentionParams, Rope, SequenceAttentionParams, Shape, Unary,
+    reference,
 };
 
 pub mod isa;
@@ -1326,6 +1327,159 @@ impl Backend for CpuBackend {
         Ok(CpuTensor::new(out, [m, width]))
     }
 
+    fn sequence_attention(
+        &self,
+        q: &CpuTensor,
+        k: &CpuTensor,
+        v: &CpuTensor,
+        p: &SequenceAttentionParams,
+    ) -> Result<CpuTensor, CpuError> {
+        let (h, kvh, d) = (p.num_heads, p.num_kv_heads, p.head_dim);
+        if h == 0
+            || d == 0
+            || kvh == 0
+            || !h.is_multiple_of(kvh)
+            || q.cols() != h * d
+            || k.shape != v.shape
+            || k.cols() != kvh * d
+        {
+            return Err(shape_error(
+                "sequence_attention",
+                format!(
+                    "q {:?}, k {:?}, v {:?}, {h} heads / {kvh} kv heads of {d}",
+                    q.shape, k.shape, v.shape
+                ),
+            ));
+        }
+        let (m, n) = (q.rows(), k.rows());
+        let mut out = vec![0f32; m * h * d];
+        if n > 0 && m > 0 {
+            sequence_attention(self.kernels(), q, k, v, p, &mut out);
+        }
+        Ok(CpuTensor::new(out, [m, h * d]))
+    }
+
+    fn linear_attention(
+        &self,
+        q: &CpuTensor,
+        k: &CpuTensor,
+        v: &CpuTensor,
+        p: &LinearAttentionParams,
+    ) -> Result<CpuTensor, CpuError> {
+        let (h, d) = (p.num_heads, p.head_dim);
+        let width = h * d;
+        if width == 0 || q.cols() != width || k.shape != v.shape || k.cols() != width {
+            return Err(shape_error(
+                "linear_attention",
+                format!(
+                    "q {:?}, k {:?}, v {:?}, {h} heads of {d}",
+                    q.shape, k.shape, v.shape
+                ),
+            ));
+        }
+        let (m, n) = (q.rows(), k.rows());
+        let kern = self.kernels();
+        // Per head, `S` (`[d, d]`, row a: Σ_j k[j][a] v[j]) then `z` (`[d]`),
+        // each head computed whole by one thread, the keys in order.
+        let stride = d * d + d;
+        let mut states = vec![0f32; h * stride];
+        parallel::for_each_chunk(&mut states, stride, 2 * n * d * d, |first, chunk| {
+            for (head, state) in (first..).zip(chunk.chunks_exact_mut(stride)) {
+                let (s, z) = state.split_at_mut(d * d);
+                for j in 0..n {
+                    let krow = &k.data[j * width + head * d..][..d];
+                    let vrow = &v.data[j * width + head * d..][..d];
+                    for (a, &ka) in krow.iter().enumerate() {
+                        (kern.axpy)(ka, vrow, &mut s[a * d..][..d]);
+                    }
+                    (kern.axpy)(1.0, krow, z);
+                }
+            }
+        });
+        let mut out = vec![0f32; m * width];
+        parallel::for_each_chunk(&mut out, d, 2 * d * d, |first, chunk| {
+            for (t, orow) in (first..).zip(chunk.chunks_exact_mut(d)) {
+                let (i, head) = (t / h, t % h);
+                let qrow = &q.data[i * width + head * d..][..d];
+                let state = &states[head * stride..][..stride];
+                let (s, z) = state.split_at(d * d);
+                let mut den = 0f32;
+                for (a, &qa) in qrow.iter().enumerate() {
+                    (kern.axpy)(qa, &s[a * d..][..d], orow);
+                    den += qa * z[a];
+                }
+                let inv = 1.0 / (den + p.eps);
+                for o in orow.iter_mut() {
+                    *o *= inv;
+                }
+            }
+        });
+        Ok(CpuTensor::new(out, [m, width]))
+    }
+
+    fn depthwise_conv2d(
+        &self,
+        x: &CpuTensor,
+        weight: &CpuTensor,
+        bias: Option<&CpuTensor>,
+        p: &Conv2dParams,
+    ) -> Result<CpuTensor, CpuError> {
+        let c = p.in_channels;
+        let k = p.kernel;
+        if !p.is_valid()
+            || x.shape != [p.height * p.width, c]
+            || weight.shape != [c, k * k]
+            || bias.is_some_and(|b| b.shape != [1, c])
+        {
+            return Err(shape_error(
+                "depthwise_conv2d",
+                format!(
+                    "x {:?}, weight {:?}, bias {:?} for {p:?}",
+                    x.shape,
+                    weight.shape,
+                    bias.map(|b| b.shape)
+                ),
+            ));
+        }
+        let (oh, ow) = (p.out_height(), p.out_width());
+        // Taps major (`[k * k, c]`): each tap scales a contiguous run of
+        // channels.
+        let mut taps = vec![0f32; k * k * c];
+        for ch in 0..c {
+            for t in 0..k * k {
+                taps[t * c + ch] = weight.data[ch * k * k + t];
+            }
+        }
+        let mut out = vec![0f32; oh * ow * c];
+        par_rows(&mut out, c, k * k, |first, rows| {
+            for (r, row) in rows.chunks_exact_mut(c).enumerate() {
+                let pixel = first + r;
+                let (oy, ox) = (pixel / ow, pixel % ow);
+                if let Some(b) = bias {
+                    row.copy_from_slice(&b.data);
+                }
+                for ky in 0..k {
+                    let iy = (oy * p.stride + ky) as isize - p.padding as isize;
+                    if iy < 0 || iy >= p.height as isize {
+                        continue;
+                    }
+                    for kx in 0..k {
+                        let ix = (ox * p.stride + kx) as isize - p.padding as isize;
+                        if ix < 0 || ix >= p.width as isize {
+                            continue;
+                        }
+                        let src = &x.data[(iy as usize * p.width + ix as usize) * c..][..c];
+                        let tap = &taps[(ky * k + kx) * c..][..c];
+                        for ((o, &xv), &w) in row.iter_mut().zip(src).zip(tap) {
+                            *o += xv * w;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(CpuTensor::new(out, [oh * ow, c]))
+    }
+
     fn conv2d(
         &self,
         x: &CpuTensor,
@@ -1715,6 +1869,72 @@ fn full_attention(
                 kernels::PackedOut::new(ptr.get().add(i0 * width), width, rows, head * d, d)
             };
             (kern.f32_gemm)(&values[head], n, &weights, to_out);
+        }
+    });
+}
+
+/// [`Backend::sequence_attention`], `out` zeroed: per head and block of
+/// query rows, the scores on the f32 GEMM like [`full_attention`], then
+/// scaled, soft-capped and normalized over the keys each row sees (the
+/// others weigh zero), and the outputs on the GEMM.
+fn sequence_attention(
+    kern: &Kernels,
+    q: &CpuTensor,
+    k: &CpuTensor,
+    v: &CpuTensor,
+    p: &SequenceAttentionParams,
+    out: &mut [f32],
+) {
+    let (h, kvh, d) = (p.num_heads, p.num_kv_heads, p.head_dim);
+    let (width, kv_width) = (h * d, kvh * d);
+    let (m, n) = (q.rows(), k.rows());
+    let group = h / kvh;
+    let values: Vec<Vec<f32>> = (0..kvh)
+        .map(|head| {
+            let mut t = vec![0f32; d * n];
+            for (j, row) in v.data.chunks_exact(kv_width).enumerate() {
+                for (o, &x) in row[head * d..][..d].iter().enumerate() {
+                    t[o * n + j] = x;
+                }
+            }
+            t
+        })
+        .collect();
+    let blocks = m.div_ceil(ATTENTION_ROWS);
+    let ptr = parallel::SendPtr::new(out.as_mut_ptr());
+    parallel::for_each_range(h * blocks, 2 * ATTENTION_ROWS * n * d, |tasks| {
+        for task in tasks {
+            let (head, block) = (task / blocks, task % blocks);
+            let kv = head / group;
+            let i0 = block * ATTENTION_ROWS;
+            let rows = ATTENTION_ROWS.min(m - i0);
+            let queries =
+                kernels::GemmRows::pack_strided(&q.data[i0 * width + head * d..], rows, d, width);
+            let mut scores = vec![0f32; rows * n];
+            // SAFETY: `scores` holds `rows · n` values, used only here.
+            let to_scores = unsafe { kernels::PackedOut::new(scores.as_mut_ptr(), n, rows, 0, n) };
+            (kern.f32_gemm)(&k.data[kv * d..], kv_width, &queries, to_scores);
+            for (r, row) in scores.chunks_exact_mut(n).enumerate() {
+                let end = p.key_end(i0 + r, m, n);
+                for s in row[..end].iter_mut() {
+                    *s *= p.scale;
+                    // `libm` gives the same bits on every target.
+                    if let Some(cap) = p.softcap.filter(|&c| c > 0.0) {
+                        *s = cap * libm::tanhf(*s / cap);
+                    }
+                }
+                if end > 0 {
+                    kernels::softmax_in_place(&mut row[..end]);
+                }
+                row[end..].fill(0.0);
+            }
+            let weights = kernels::GemmRows::pack(&scores, rows, n);
+            // SAFETY: `out` holds `m · width` values and outlives the loop;
+            // this task owns rows `i0..i0 + rows` of head `head`'s columns.
+            let to_out = unsafe {
+                kernels::PackedOut::new(ptr.get().add(i0 * width), width, rows, head * d, d)
+            };
+            (kern.f32_gemm)(&values[kv], n, &weights, to_out);
         }
     });
 }

@@ -333,6 +333,34 @@ impl<B: Backend> Linear<B> {
         })
     }
 
+    /// A projection from an uploaded weight (`[out_features, in_features]`,
+    /// stored as `format`) and an optional bias (`[1, out_features]`), for
+    /// matrices built at load time rather than read as they are (a
+    /// grouped convolution expanded to a block-diagonal matrix). `name` is
+    /// the module it stands for.
+    pub fn from_weight(
+        weight: B::Weight,
+        bias: Option<B::Tensor>,
+        out_features: usize,
+        in_features: usize,
+        name: &str,
+        format: WeightFormat,
+    ) -> Self {
+        Self {
+            weight: RefCell::new(weight),
+            lora: RefCell::new(None),
+            bias,
+            out_features,
+            in_features,
+            parts: vec![LinearPart {
+                name: name.to_owned(),
+                out_features,
+                rows: None,
+            }],
+            format,
+        }
+    }
+
     /// Like [`Linear::load`] for a weight of more than two dimensions read
     /// as `[shape[0], product(rest)]`: a convolution whose kernel covers
     /// its whole input patch (vision patch embeddings) is this matmul over

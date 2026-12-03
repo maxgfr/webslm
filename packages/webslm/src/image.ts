@@ -30,6 +30,15 @@ export type ImageQuant = "f16" | "f32" | "q8";
 
 const IMAGE_QUANTS: readonly ImageQuant[] = ["f16", "f32", "q8"];
 
+/**
+ * How the text encoder's weights are stored, when they differ from the
+ * others: Sana-Sprint's Gemma 2 encoder takes 5.2 GB in f16, 2.8 GB in q8
+ * and 1.5 GB in q4.
+ */
+export type ImageTextQuant = ImageQuant | "q4";
+
+const IMAGE_TEXT_QUANTS: readonly ImageTextQuant[] = [...IMAGE_QUANTS, "q4"];
+
 /** Where a generation is. */
 export type ImagePhase = "encoding" | "denoising" | "decoding";
 
@@ -45,12 +54,18 @@ export interface ImageProgress {
 export interface ImageModelInfo {
   /** The pipeline class, e.g. `"StableDiffusionPipeline"`. */
   readonly pipeline: string;
-  /** `"tiny"` (TAESD) or `"kl"` (the full VAE). */
-  readonly decoder: "tiny" | "kl";
+  /** `"tiny"` (TAESD), `"kl"` (the full VAE) or `"dc"` (DC-AE, Sana's). */
+  readonly decoder: "tiny" | "kl" | "dc";
   /** The scheduler class, e.g. `"EulerDiscreteScheduler"`. */
   readonly scheduler: string;
   /** Width and height must be multiples of it. */
   readonly sizeMultiple: number;
+  /** Default width and height (512 for SDXS, 1024 for Sana-Sprint). */
+  readonly defaultSize: number;
+  /** Default denoising steps (1 for SDXS, 2 for Sana-Sprint). */
+  readonly defaultSteps: number;
+  /** Default guidance scale (0 for SDXS: none; 4.5 for Sana-Sprint). */
+  readonly defaultGuidance: number;
   /** `"webgpu"` (WebAssembly engine), `"gpu"` (native engine) or `"cpu"`. */
   readonly device: "webgpu" | "gpu" | "cpu";
   /** What runs it, e.g. `"WebGPU (apple)"`. */
@@ -59,6 +74,8 @@ export interface ImageModelInfo {
   readonly runtime: "wasm" | "native";
   /** The storage format of the weights. */
   readonly quant: string;
+  /** The storage format of the text encoder's weights. */
+  readonly textQuant: string;
   readonly repo?: string;
   readonly revision?: string;
   /** Why the requested device was not used, when it was not. */
@@ -73,6 +90,11 @@ export interface ImageModelInfo {
 export interface LoadImageModelOptions {
   /** Defaults to `"f16"`. */
   readonly quant?: ImageQuant;
+  /**
+   * The text encoder's format (defaults to `quant`). `"q4"` or `"q8"` fits
+   * Sana-Sprint's 2.6B-parameter Gemma 2 encoder in a browser tab.
+   */
+  readonly textQuant?: ImageTextQuant;
   /**
    * Defaults to `"auto"`: the GPU whenever one is available (image models are
    * compute-bound), the CPU otherwise.
@@ -103,17 +125,22 @@ export interface LoadImageModelOptions {
 
 /** Options of {@link ImageModel.generate}. */
 export interface ImageGenerationOptions {
-  /** Width in pixels (default 512), a multiple of {@link ImageModelInfo.sizeMultiple}. */
+  /**
+   * Width in pixels (default {@link ImageModelInfo.defaultSize}), a multiple
+   * of {@link ImageModelInfo.sizeMultiple}.
+   */
   readonly width?: number;
-  /** Height in pixels (default 512). */
+  /** Height in pixels (default {@link ImageModelInfo.defaultSize}). */
   readonly height?: number;
   /** Both sides: `512`, or `"768x512"` (width × height). */
   readonly size?: number | `${number}x${number}`;
-  /** Denoising steps (default 1: one-step models such as SDXS). */
+  /** Denoising steps (default {@link ImageModelInfo.defaultSteps}: 1 for SDXS, 2 for Sana-Sprint). */
   readonly steps?: number;
   /**
-   * Classifier-free guidance scale (default 0: none, as distilled models
-   * expect). Above 1, the model also runs on `negativePrompt`.
+   * Guidance scale (default {@link ImageModelInfo.defaultGuidance}). For
+   * Stable Diffusion UNets, classifier-free guidance: 0 (none) for
+   * distilled models; above 1, the model also runs on `negativePrompt`.
+   * Sana-Sprint reads it as an input of its transformer (4.5 by default).
    */
   readonly guidance?: number;
   /** Seed of the initial noise: the same seed gives the same image. Random when omitted. */
@@ -322,6 +349,10 @@ export async function loadImageModel(
   if (!IMAGE_QUANTS.includes(quant)) {
     throw new WebslmError("INVALID_ARGUMENT", `quant must be one of ${IMAGE_QUANTS.join(", ")}`);
   }
+  const { textQuant } = options;
+  if (textQuant !== undefined && !IMAGE_TEXT_QUANTS.includes(textQuant)) {
+    throw new WebslmError("INVALID_ARGUMENT", `textQuant must be one of ${IMAGE_TEXT_QUANTS.join(", ")}`);
+  }
   const normalized = normalizeSource(source, options.revision);
   if (normalized.kind === "hub" && normalized.file !== undefined) {
     throw new WebslmError("INVALID_ARGUMENT", "image models load from diffusers pipelines, not single files");
@@ -341,6 +372,7 @@ export async function loadImageModel(
         ...(decoder === undefined ? {} : { decoder: toWire(decoder, options.token) }),
         options: {
           quant,
+          ...(textQuant === undefined ? {} : { textQuant }),
           device,
           ...(backend === "auto" ? {} : { backend }),
           ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),

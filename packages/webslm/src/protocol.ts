@@ -8,7 +8,7 @@
 
 import type { SerializedError } from "./errors.js";
 import type { Activations, AdapterMode, Backend, FileData, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
-import type { ImageModelInfo, ImagePhase, ImageQuant } from "./image.js";
+import type { ImageModelInfo, ImagePhase, ImageQuant, ImageTextQuant } from "./image.js";
 import type { KvCacheType } from "./memory.js";
 import type { TrainStep, WireTrainGroup } from "./train.js";
 import type { WasmFlavour } from "./wasm-flavour.js";
@@ -65,6 +65,7 @@ export interface WireLoadOptions {
 /** Load options of a text-to-image pipeline. */
 export interface WireImageLoadOptions {
   readonly quant: ImageQuant;
+  readonly textQuant?: ImageTextQuant;
   /** `"auto"`, `"cpu"`, `"gpu"` or `"webgpu"`. */
   readonly device?: string;
   readonly backend?: Backend;

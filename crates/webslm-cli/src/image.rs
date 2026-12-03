@@ -20,6 +20,7 @@ pub fn load(
     decoder: Option<&str>,
     device: crate::model::Device,
     format: webslm_core::WeightFormat,
+    text_format: Option<webslm_core::WeightFormat>,
 ) -> CliResult<(String, LoadedImage)> {
     let located = locate(repo)?;
     let dir = match &located.snapshot {
@@ -47,6 +48,7 @@ pub fn load(
         dir,
         decoder,
         format: Some(format),
+        text_format,
         device,
     })?;
     Ok((located.id, loaded))
@@ -55,7 +57,13 @@ pub fn load(
 /// `webslm image`.
 pub fn run(args: ImageArgs) -> CliResult {
     let start = Instant::now();
-    let (id, loaded) = load(&args.repo, args.decoder.as_deref(), args.device, args.quant)?;
+    let (id, loaded) = load(
+        &args.repo,
+        args.decoder.as_deref(),
+        args.device,
+        args.quant,
+        args.text_quant,
+    )?;
     if let Some(note) = &loaded.note {
         eprintln!("{note}");
     }
@@ -70,16 +78,19 @@ pub fn run(args: ImageArgs) -> CliResult {
         start.elapsed().as_secs_f64()
     );
     let seed = args.seed.unwrap_or_else(random_seed);
+    let defaults = info.default_options();
+    let (width, height) = args.size.unwrap_or((defaults.width, defaults.height));
     let options = ImageOptions {
-        width: args.size.0,
-        height: args.size.1,
-        steps: args.steps,
-        guidance: args.guidance,
+        width,
+        height,
+        steps: args.steps.unwrap_or(defaults.steps),
+        guidance: args.guidance.unwrap_or(defaults.guidance),
         seed,
         negative_prompt: args.negative_prompt.clone(),
     };
     options.validate()?;
-    let bar = ProgressBar::new(args.steps as u64);
+    let steps = options.steps;
+    let bar = ProgressBar::new(steps as u64);
     bar.set_style(
         ProgressStyle::with_template("{msg:10} [{bar:30}] {pos}/{len} steps")
             .unwrap_or_else(|_| ProgressStyle::default_bar())
@@ -96,7 +107,7 @@ pub fn run(args: ImageArgs) -> CliResult {
                     bar.set_position(step as u64);
                 }
                 ImageProgress::Decoding => {
-                    bar.set_position(args.steps as u64);
+                    bar.set_position(steps as u64);
                     bar.set_message("decoding");
                 }
             }
@@ -113,8 +124,8 @@ pub fn run(args: ImageArgs) -> CliResult {
         args.output.display(),
         image.width,
         image.height,
-        args.steps,
-        if args.steps == 1 { "" } else { "s" }
+        steps,
+        if steps == 1 { "" } else { "s" }
     );
     Ok(())
 }

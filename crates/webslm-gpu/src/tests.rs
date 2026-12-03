@@ -51,6 +51,36 @@ fn size_classes_bound_the_waste() {
     }
 }
 
+/// Large activations are reused while a batch is recorded (two released at
+/// once used to leave one out of the pool, alive until submission, and a
+/// new one was created each time), and the pool goes back under its limit
+/// once the batch is submitted.
+#[test]
+fn pool_reuses_large_activations() {
+    let Some(b) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    // 288 MiB each: two of them exceed the pool limit.
+    let (rows, cols) = (72 << 10, 1 << 10);
+    if (rows * cols * 4) as u64 > b.rt.max_chunk_bytes {
+        eprintln!("SKIPPED: bindings of {} bytes", b.rt.max_chunk_bytes);
+        return;
+    }
+    let x = b.tensor(&vec![0.5f32; rows * cols], [rows, cols]).unwrap();
+    let before = b.rt.created_buffers();
+    for _ in 0..4 {
+        let first = b.unary(&x, Unary::Silu).unwrap();
+        let second = b.unary(&x, Unary::Relu).unwrap();
+        drop((first, second));
+    }
+    assert_eq!(b.rt.created_buffers() - before, 2);
+    assert!(b.rt.pooled_bytes() > runtime::POOL_LIMIT);
+    let y = b.unary(&x, Unary::Relu).unwrap();
+    let values = block_on(b.read(&b.slice_rows(&y, 0, 1).unwrap())).unwrap();
+    assert_eq!(values[0], 0.5);
+    assert!(b.rt.pooled_bytes() <= runtime::POOL_LIMIT);
+}
+
 #[test]
 fn passes_the_conformance_suite() {
     let Some(b) = gpu(&GpuOptions::default()) else {

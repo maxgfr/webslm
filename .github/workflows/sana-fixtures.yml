@@ -1,0 +1,39 @@
+# Golden outputs of Sana-Sprint (fixtures/golden/diffusion_sana.json), from
+# diffusers in f32. The text encoder alone takes about 11 GB in f32, more
+# than a laptop may spare, so this runs on a CI runner: by hand, or when
+# this file changes in a pull request. Download the `diffusion-sana`
+# artifact and commit it.
+name: Sana fixtures
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/sana-fixtures.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sana-fixtures-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: astral-sh/setup-uv@v10.4.0
+      - name: Generate
+        env:
+          HF_HUB_DISABLE_PROGRESS_BARS: "1"
+        run: uv run scripts/fixtures/make_diffusion_fixtures.py --sana
+      - uses: actions/upload-artifact@v7
+        with:
+          name: diffusion-sana
+          path: fixtures/golden/diffusion_sana.json

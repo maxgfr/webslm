@@ -125,6 +125,10 @@ outputs match; one string is copied verbatim:
 `models/clip/modeling_clip.py` (`CLIPTextModel`), and `clip_tokenizer` in
 `crates/webslm-core/src/diffusion.rs` its `models/clip/tokenization_clip.py`
 (byte-level BPE with `</w>` word ends, lowercasing); their headers say so.
+`crates/webslm-models/src/diffusion/gemma.rs` follows
+`models/gemma2/modeling_gemma2.py` (`Gemma2Model`: zero-centred RMSNorms,
+sandwich norms, soft-capped attention scores, GELU-gated feed-forward), as
+its header says.
 
 The speech recognition code reimplements transformers' Whisper so that its
 outputs match (golden tests); no code is copied.
@@ -154,9 +158,32 @@ the UNet, ResNet and attention blocks and the autoencoders of
 timestep embeddings of `crates/webslm-core/src/diffusion.rs` (after
 `schedulers/scheduling_euler_discrete.py`, `scheduling_lcm.py` and
 `scheduling_deis_multistep.py`, and `models/embeddings.py`), whose
-arithmetic is reimplemented in diffusers' order. Each file's header names
-its upstream files. `scripts/fixtures/make_diffusion_fixtures.py` runs
-diffusers to produce `fixtures/golden/diffusion_*.json`.
+arithmetic is reimplemented in diffusers' order. Sana-Sprint follows
+`models/transformers/sana_transformer.py` (`sana.rs`: the
+linear-attention transformer, AdaLN-single, `GLUMBConv`),
+`models/autoencoders/autoencoder_dc.py` and `attention_processor.py`
+(`dc_ae.rs`: DC-AE's decoder and `SanaMultiscaleLinearAttention`),
+`schedulers/scheduling_scm.py` and `pipelines/sana/pipeline_sana_sprint.py`
+(the SCM sampler in `diffusion/mod.rs`, the prompt handling of
+`sana_prompt` in `crates/webslm-core/src/diffusion.rs`). Each file's header
+names its upstream files. One string is copied verbatim:
+
+| webslm file | Upstream file |
+| ----------- | ------------- |
+| `crates/webslm-core/src/diffusion.rs` (`SANA_INSTRUCTION`) | `src/diffusers/pipelines/sana/pipeline_sana_sprint.py` (`complex_human_instruction`) |
+
+`scripts/fixtures/make_diffusion_fixtures.py` runs diffusers to produce
+`fixtures/golden/diffusion_*.json`.
+
+## mit-han-lab/efficientvit
+
+- Source: <https://github.com/mit-han-lab/efficientvit>
+- License: Apache-2.0
+- Copyright: MIT HAN Lab
+
+DC-AE and its EfficientViT blocks (multi-scale linear attention,
+`GLUMBConv`) come from this repository; `dc_ae.rs` follows diffusers' port
+of them (see above), as its header says. No weights are redistributed.
 
 ## madebyollin/taesd
 

@@ -1,34 +1,42 @@
 //! Text-to-image generation with latent diffusion pipelines in the
-//! `diffusers` layout (Stable Diffusion 1.x / 2.x UNets and their few-step
-//! distillations: SDXS, SD-Turbo, LCM).
+//! `diffusers` layout: Stable Diffusion 1.x / 2.x UNets and their few-step
+//! distillations (SDXS, SD-Turbo, LCM), and Sana-Sprint, a few-step
+//! linear-attention diffusion transformer.
 //!
 //! [`DiffusionModel::load`] reads `model_index.json`, the tokenizer, the
 //! scheduler and three networks, each from its own folder:
 //!
-//! - the CLIP text encoder ([`clip`]), run once per prompt (twice with
-//!   classifier-free guidance, for the negative prompt);
-//! - the UNet ([`unet`]), run once per step (twice with guidance);
-//! - the image decoder ([`autoencoder`]): TAESD (`AutoencoderTiny`) or the
-//!   full VAE (`AutoencoderKL`); another decoder can replace the
-//!   pipeline's own ([`DiffusionLoadOptions::decoder`]).
+//! - the text encoder: CLIP ([`clip`]) for UNets, run once per prompt
+//!   (twice with classifier-free guidance, for the negative prompt), or
+//!   Gemma 2 ([`gemma`]) for Sana;
+//! - the denoiser, run once per step: the UNet ([`unet`]) or Sana's
+//!   transformer ([`sana`]);
+//! - the image decoder ([`autoencoder`]): TAESD (`AutoencoderTiny`), the
+//!   full VAE (`AutoencoderKL`) or DC-AE (`AutoencoderDC`, [`dc_ae`]); for
+//!   UNet pipelines another decoder can replace the pipeline's own.
 //!
 //! Latents live on the host between steps (a 512x512 image has 64x64x4 of
-//! them): the scheduler ([`webslm_core::diffusion::Scheduler`]) and the
-//! guidance mix run in f32 on the host, the networks on the backend.
-//! Initial latents come from [`webslm_core::diffusion::gaussian_noise`],
-//! so a seed gives the same image on the CPU, the GPU and in WebAssembly
-//! (up to each backend's rounding).
+//! them): the scheduler ([`webslm_core::diffusion::Scheduler`], or the
+//! TrigFlow updates of Sana-Sprint's `SCMScheduler`) and the guidance mix
+//! run in f32 on the host, the networks on the backend. Initial latents
+//! come from [`webslm_core::diffusion::gaussian_noise`], so a seed gives
+//! the same image on the CPU, the GPU and in WebAssembly (up to each
+//! backend's rounding).
 
 pub mod autoencoder;
 pub mod clip;
+pub mod dc_ae;
+pub mod gemma;
 pub mod layers;
+pub mod sana;
 pub mod unet;
 
 use serde_json::Value;
 use webslm_core::checkpoint::Checkpoint;
 use webslm_core::diffusion::{
     CLIP_MAX_TOKENS, MODEL_INDEX_FILE, PipelineIndex, Scheduler, SchedulerConfig, clip_input_ids,
-    clip_pad_token, clip_tokenizer, component_weight_candidates, gaussian_noise, to_rgba,
+    clip_pad_token, clip_tokenizer, component_shard_index, component_weight_candidates,
+    gaussian_noise, sana_prompt, scm_network_time, scm_sin_cos, scm_timesteps, to_rgba,
 };
 use webslm_core::source::read_optional;
 use webslm_core::{Tokenizer, WeightFormat, WeightSource};
@@ -36,7 +44,9 @@ use webslm_ops::Backend;
 
 use self::autoencoder::Decoder;
 use self::clip::ClipTextEncoder;
+use self::gemma::GemmaTextEncoder;
 use self::layers::Image;
+use self::sana::SanaTransformer;
 use self::unet::UNet;
 use crate::blocks::Loader;
 use crate::error::{ModelError, Result, backend};
@@ -48,13 +58,33 @@ pub struct DiffusionLoadOptions {
     /// fill whole blocks fall back to f16). Half precision halves the
     /// memory of f32 checkpoints for a negligible change in the image.
     pub weight_format: WeightFormat,
+    /// Storage format of the text encoder's weights, when it differs:
+    /// Sana's Gemma 2 encoder takes 5.2 GB in f16, 2.8 GB in Q8_0 and
+    /// 1.5 GB in Q4_0. `None`: [`DiffusionLoadOptions::weight_format`].
+    pub text_encoder_format: Option<WeightFormat>,
 }
 
 impl Default for DiffusionLoadOptions {
     fn default() -> Self {
         Self {
             weight_format: WeightFormat::F16,
+            text_encoder_format: None,
         }
+    }
+}
+
+impl DiffusionLoadOptions {
+    /// Every component in `format`.
+    pub fn with_format(format: WeightFormat) -> Self {
+        Self {
+            weight_format: format,
+            text_encoder_format: None,
+        }
+    }
+
+    /// The format of the text encoder's weights.
+    pub fn text_format(&self) -> WeightFormat {
+        self.text_encoder_format.unwrap_or(self.weight_format)
     }
 }
 
@@ -178,29 +208,73 @@ pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Static facts about a loaded pipeline.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DiffusionInfo {
     /// `model_index.json`'s `_class_name`.
     pub pipeline: String,
-    /// `"tiny"` (TAESD) or `"kl"` (full VAE).
+    /// `"tiny"` (TAESD), `"kl"` (full VAE) or `"dc"` (DC-AE).
     pub decoder: &'static str,
     /// The scheduler's class.
     pub scheduler: String,
     /// Image sizes must be multiples of this.
     pub size_multiple: usize,
-    /// Text encoder width (the UNet's context).
+    /// Text encoder width (the denoiser's context).
     pub text_hidden: usize,
+    /// The side the model was trained at, in pixels (512 for SD 1.5 and
+    /// SDXS, 1024 for Sana-Sprint): the default width and height.
+    pub default_size: usize,
+    /// The pipeline's default number of steps (1 for SDXS and UNets
+    /// generally, 2 for Sana-Sprint).
+    pub default_steps: usize,
+    /// The pipeline's default guidance scale (0 for distilled UNets: no
+    /// classifier-free guidance; 4.5 for Sana-Sprint, whose transformer
+    /// embeds it).
+    pub default_guidance: f32,
+}
+
+impl DiffusionInfo {
+    /// [`ImageOptions::default`] with this pipeline's size, steps and
+    /// guidance.
+    pub fn default_options(&self) -> ImageOptions {
+        ImageOptions {
+            width: self.default_size,
+            height: self.default_size,
+            steps: self.default_steps,
+            guidance: self.default_guidance,
+            ..ImageOptions::default()
+        }
+    }
+}
+
+/// A UNet pipeline's own parts.
+struct UnetParts<B: Backend> {
+    tokenizer: Tokenizer,
+    pad_id: u32,
+    text_encoder: ClipTextEncoder<B>,
+    unet: UNet<B>,
+    scheduler: SchedulerConfig,
+}
+
+/// Sana-Sprint's own parts.
+struct SanaParts<B: Backend> {
+    tokenizer: Tokenizer,
+    text_encoder: GemmaTextEncoder<B>,
+    transformer: SanaTransformer<B>,
+    /// `SCMScheduler`'s `sigma_data`: the standard deviation of the noise.
+    sigma_data: f32,
+}
+
+/// The text encoder and denoiser of a pipeline.
+enum Denoiser<B: Backend> {
+    Unet(Box<UnetParts<B>>),
+    Sana(Box<SanaParts<B>>),
 }
 
 /// A text-to-image pipeline on a backend.
 pub struct DiffusionModel<B: Backend> {
     backend: B,
-    tokenizer: Tokenizer,
-    pad_id: u32,
-    text_encoder: ClipTextEncoder<B>,
-    unet: UNet<B>,
+    denoiser: Denoiser<B>,
     decoder: Decoder<B>,
-    scheduler: SchedulerConfig,
     /// Pixels per latent along each axis.
     vae_scale: usize,
     info: DiffusionInfo,
@@ -216,18 +290,53 @@ async fn read_json<S: WeightSource>(source: &S, file: &str) -> Result<Value> {
     })
 }
 
-/// The first weight file of `component` the source has.
-async fn component_file<S: WeightSource>(source: &S, component: &str) -> Result<String> {
+/// The weight files of `component` the source has: its single file (half
+/// precision first), else the shards its index lists.
+async fn component_files<S: WeightSource>(source: &S, component: &str) -> Result<Vec<String>> {
     let candidates = component_weight_candidates(component);
     for file in &candidates {
         match source.read(file, Some(0..8)).await {
-            Ok(_) => return Ok(file.clone()),
+            Ok(_) => return Ok(vec![file.clone()]),
             Err(e) if e.is_not_found() => {}
             Err(e) => return Err(e.into()),
         }
     }
+    let index = component_shard_index(component);
+    if let Some(bytes) = read_optional(source, &index).await? {
+        let json: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            ModelError::Core(webslm_core::Error::InvalidFile {
+                file: index.clone(),
+                reason: e.to_string(),
+            })
+        })?;
+        let dir = index.rsplit_once('/').map_or("", |(d, _)| d);
+        let mut files: Vec<String> = json
+            .get("weight_map")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.values()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        files.dedup();
+        if !files.is_empty() {
+            return Ok(files
+                .into_iter()
+                .map(|f| {
+                    if dir.is_empty() {
+                        f
+                    } else {
+                        format!("{dir}/{f}")
+                    }
+                })
+                .collect());
+        }
+    }
     Err(ModelError::Core(webslm_core::Error::NoWeights {
-        looked_for: candidates.join(", "),
+        looked_for: format!("{}, {index}", candidates.join(", ")),
     }))
 }
 
@@ -236,8 +345,33 @@ async fn open_component<'a, S: WeightSource>(
     source: &'a S,
     component: &str,
 ) -> Result<Checkpoint<&'a S>> {
-    let file = component_file(source, component).await?;
-    Ok(Checkpoint::open_files(source, vec![file]).await?)
+    let files = component_files(source, component).await?;
+    Ok(Checkpoint::open_files(source, files).await?)
+}
+
+/// The image decoder: `decoder`'s when given, else the pipeline's `vae/`.
+async fn load_decoder<S: WeightSource, D: WeightSource, B: Backend>(
+    source: &S,
+    decoder: Option<&D>,
+    backend: &B,
+    format: WeightFormat,
+) -> Result<(Value, Decoder<B>)> {
+    match decoder {
+        Some(d) => {
+            let config = read_json(d, "config.json").await?;
+            let checkpoint = open_component(d, "").await?;
+            let loader = Loader::new(&checkpoint, backend, format);
+            let decoder = Decoder::load(&loader, &config).await?;
+            Ok((config, decoder))
+        }
+        None => {
+            let config = read_json(source, "vae/config.json").await?;
+            let checkpoint = open_component(source, "vae").await?;
+            let loader = Loader::new(&checkpoint, backend, format);
+            let decoder = Decoder::load(&loader, &config).await?;
+            Ok((config, decoder))
+        }
+    }
 }
 
 /// The tokenizer of a pipeline: `tokenizer/tokenizer.json` when present,
@@ -297,6 +431,9 @@ impl<B: Backend> DiffusionModel<B> {
         options: &DiffusionLoadOptions,
     ) -> Result<Self> {
         let index = PipelineIndex::parse(&source.read(MODEL_INDEX_FILE, None).await?)?;
+        if index.class_of("transformer") == Some("SanaTransformer2DModel") {
+            return Self::load_sana(source, decoder, backend, options, &index).await;
+        }
         let (tokenizer, pad_id) = load_tokenizer(source).await?;
         let mut scheduler =
             SchedulerConfig::parse(&source.read("scheduler/scheduler_config.json", None).await?)?;
@@ -311,7 +448,7 @@ impl<B: Backend> DiffusionModel<B> {
 
         let text_config = read_json(source, "text_encoder/config.json").await?;
         let checkpoint = open_component(source, "text_encoder").await?;
-        let loader = Loader::new(&checkpoint, &backend, format);
+        let loader = Loader::new(&checkpoint, &backend, options.text_format());
         let text_encoder = ClipTextEncoder::load(&loader, &text_config).await?;
         drop(checkpoint);
 
@@ -321,20 +458,7 @@ impl<B: Backend> DiffusionModel<B> {
         let unet = UNet::load(&loader, &unet_config).await?;
         drop(checkpoint);
 
-        let (vae_config, decoder) = match decoder {
-            Some(d) => {
-                let config = read_json(d, "config.json").await?;
-                let checkpoint = open_component(d, "").await?;
-                let loader = Loader::new(&checkpoint, &backend, format);
-                (config.clone(), Decoder::load(&loader, &config).await?)
-            }
-            None => {
-                let config = read_json(source, "vae/config.json").await?;
-                let checkpoint = open_component(source, "vae").await?;
-                let loader = Loader::new(&checkpoint, &backend, format);
-                (config.clone(), Decoder::load(&loader, &config).await?)
-            }
-        };
+        let (vae_config, decoder) = load_decoder(source, decoder, &backend, format).await?;
         if decoder.latent_channels() != unet.in_channels() {
             return Err(ModelError::Weights(format!(
                 "the decoder reads {} latent channels, the UNet makes {}",
@@ -344,21 +468,115 @@ impl<B: Backend> DiffusionModel<B> {
         }
         backend.synchronize().await.map_err(backend_error)?;
         let vae_scale = vae_scale(&vae_config);
+        let sample_size = unet_config
+            .get("sample_size")
+            .and_then(Value::as_u64)
+            .map_or(64, |v| v as usize);
         let info = DiffusionInfo {
             pipeline: index.class_name.clone(),
             decoder: decoder.kind(),
             scheduler: scheduler.class_name.clone(),
             size_multiple: vae_scale * unet.size_multiple(),
             text_hidden: text_encoder.hidden(),
+            default_size: sample_size * vae_scale,
+            default_steps: 1,
+            default_guidance: 0.0,
         };
         Ok(Self {
             backend,
-            tokenizer,
-            pad_id,
-            text_encoder,
-            unet,
+            denoiser: Denoiser::Unet(Box::new(UnetParts {
+                tokenizer,
+                pad_id,
+                text_encoder,
+                unet,
+                scheduler,
+            })),
             decoder,
-            scheduler,
+            vae_scale,
+            info,
+        })
+    }
+
+    /// Loads a Sana-Sprint pipeline: Gemma 2, the Sana transformer and
+    /// DC-AE (or `decoder`).
+    async fn load_sana<S: WeightSource, D: WeightSource>(
+        source: &S,
+        decoder: Option<&D>,
+        backend: B,
+        options: &DiffusionLoadOptions,
+        index: &PipelineIndex,
+    ) -> Result<Self> {
+        let scheduler_class = index.class_of("scheduler").unwrap_or("SCMScheduler");
+        let scheduler = read_json(source, "scheduler/scheduler_config.json").await?;
+        let prediction = scheduler
+            .get("prediction_type")
+            .and_then(Value::as_str)
+            .unwrap_or("trigflow");
+        if scheduler_class != "SCMScheduler" || prediction != "trigflow" {
+            return Err(ModelError::UnsupportedArchitecture(format!(
+                "Sana with `{scheduler_class}` ({prediction}): only Sana-Sprint's SCMScheduler is supported"
+            )));
+        }
+        let sigma_data = scheduler
+            .get("sigma_data")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.5) as f32;
+        let tokenizer =
+            Tokenizer::from_bytes(&source.read("tokenizer/tokenizer.json", None).await?)?;
+        let format = options.weight_format;
+
+        let text_config = read_json(source, "text_encoder/config.json").await?;
+        let checkpoint = open_component(source, "text_encoder").await?;
+        let loader = Loader::new(&checkpoint, &backend, options.text_format());
+        let text_encoder = GemmaTextEncoder::load(&loader, &text_config).await?;
+        drop(checkpoint);
+
+        let config = read_json(source, "transformer/config.json").await?;
+        let checkpoint = open_component(source, "transformer").await?;
+        let loader = Loader::new(&checkpoint, &backend, format);
+        let transformer = SanaTransformer::load(&loader, &config).await?;
+        drop(checkpoint);
+        if transformer.caption_channels() != text_encoder.hidden() {
+            return Err(ModelError::Weights(format!(
+                "the transformer reads text of {} values, the text encoder makes {}",
+                transformer.caption_channels(),
+                text_encoder.hidden()
+            )));
+        }
+
+        let (vae_config, decoder) = load_decoder(source, decoder, &backend, format).await?;
+        if decoder.latent_channels() != transformer.in_channels() {
+            return Err(ModelError::Weights(format!(
+                "the decoder reads {} latent channels, the transformer makes {}",
+                decoder.latent_channels(),
+                transformer.in_channels()
+            )));
+        }
+        backend.synchronize().await.map_err(backend_error)?;
+        let vae_scale = vae_scale(&vae_config);
+        let sample_size = config
+            .get("sample_size")
+            .and_then(Value::as_u64)
+            .map_or(32, |v| v as usize);
+        let info = DiffusionInfo {
+            pipeline: index.class_name.clone(),
+            decoder: decoder.kind(),
+            scheduler: scheduler_class.to_owned(),
+            size_multiple: vae_scale,
+            text_hidden: text_encoder.hidden(),
+            default_size: sample_size * vae_scale,
+            default_steps: 2,
+            default_guidance: 4.5,
+        };
+        Ok(Self {
+            backend,
+            denoiser: Denoiser::Sana(Box::new(SanaParts {
+                tokenizer,
+                text_encoder,
+                transformer,
+                sigma_data,
+            })),
+            decoder,
             vae_scale,
             info,
         })
@@ -374,34 +592,48 @@ impl<B: Backend> DiffusionModel<B> {
         &self.info
     }
 
-    /// Image sizes must be multiples of this (8 pixels per latent times
-    /// the UNet's downsampling).
+    /// Image sizes must be multiples of this (pixels per latent times the
+    /// denoiser's downsampling).
     pub fn size_multiple(&self) -> usize {
         self.info.size_multiple
     }
 
-    /// The text encoder's hidden states for `prompt`.
-    fn encode(&self, prompt: &str) -> Result<B::Tensor> {
-        let ids = clip_input_ids(&self.tokenizer, prompt, CLIP_MAX_TOKENS, self.pad_id)?;
-        self.text_encoder.forward(&self.backend, &ids)
+    /// The text encoder's hidden states the denoiser reads for `prompt`.
+    async fn encode(&self, prompt: &str) -> Result<B::Tensor> {
+        let b = &self.backend;
+        match &self.denoiser {
+            Denoiser::Unet(p) => {
+                let ids = clip_input_ids(&p.tokenizer, prompt, CLIP_MAX_TOKENS, p.pad_id)?;
+                p.text_encoder.forward(b, &ids)
+            }
+            Denoiser::Sana(p) => {
+                let prompt = sana_prompt(&p.tokenizer, prompt)?;
+                let hidden = p.text_encoder.forward(b, &prompt.ids)?;
+                select_rows(b, &hidden, &prompt.rows)
+            }
+        }
     }
 
-    /// The text encoder's last hidden states for `prompt`, `[77, hidden]`
-    /// row-major: what the UNet attends to.
+    /// The text encoder's last hidden states for `prompt`, row-major: what
+    /// the denoiser attends to (`[77, hidden]` for CLIP; for Sana, Gemma's
+    /// rows of the start token and of the prompt's end, padding left out).
     pub async fn text_embeddings(&self, prompt: &str) -> Result<Vec<f32>> {
-        let context = self.encode(prompt)?;
+        let context = self.encode(prompt).await?;
         self.backend.read(&context).await.map_err(backend)
     }
 
-    /// The prompt's token ids (start, prompt, end, padding), as the text
-    /// encoder reads them.
+    /// The prompt's token ids as the text encoder reads them: CLIP's start,
+    /// prompt, end and padding; for Sana, the instruction and the prompt.
     pub fn input_ids(&self, prompt: &str) -> Result<Vec<u32>> {
-        Ok(clip_input_ids(
-            &self.tokenizer,
-            prompt,
-            CLIP_MAX_TOKENS,
-            self.pad_id,
-        )?)
+        match &self.denoiser {
+            Denoiser::Unet(p) => Ok(clip_input_ids(
+                &p.tokenizer,
+                prompt,
+                CLIP_MAX_TOKENS,
+                p.pad_id,
+            )?),
+            Denoiser::Sana(p) => Ok(sana_prompt(&p.tokenizer, prompt)?.ids),
+        }
     }
 
     /// Generates an image for `prompt`. `progress` is called before each
@@ -429,15 +661,14 @@ impl<B: Backend> DiffusionModel<B> {
         })
     }
 
-    /// The final latents of `prompt` (`[h/8 * w/8, channels]`, channels
-    /// last), before decoding.
+    /// The final latents of `prompt` (`[h / s * w / s, channels]`, channels
+    /// last, `s` pixels per latent), before decoding.
     pub async fn denoise(
         &self,
         prompt: &str,
         options: &ImageOptions,
         progress: &mut dyn FnMut(ImageProgress) -> bool,
     ) -> Result<Vec<f32>> {
-        let b = &self.backend;
         options.validate()?;
         let m = self.size_multiple();
         if options.width == 0
@@ -450,21 +681,36 @@ impl<B: Backend> DiffusionModel<B> {
                 options.width, options.height
             )));
         }
-        let mut schedule = Scheduler::new(&self.scheduler, options.steps)?;
-        let guidance_dim = self.unet.guidance_embedding_dim();
+        match &self.denoiser {
+            Denoiser::Unet(p) => self.denoise_unet(p, prompt, options, progress).await,
+            Denoiser::Sana(p) => self.denoise_sana(p, prompt, options, progress).await,
+        }
+    }
+
+    async fn denoise_unet(
+        &self,
+        parts: &UnetParts<B>,
+        prompt: &str,
+        options: &ImageOptions,
+        progress: &mut dyn FnMut(ImageProgress) -> bool,
+    ) -> Result<Vec<f32>> {
+        let b = &self.backend;
+        let unet = &parts.unet;
+        let mut schedule = Scheduler::new(&parts.scheduler, options.steps)?;
+        let guidance_dim = unet.guidance_embedding_dim();
         // LCM models read the guidance scale; others mix two predictions.
         let cfg = options.guidance > 1.0 && guidance_dim.is_none();
         if !progress(ImageProgress::Encoding) {
             return Err(ModelError::Cancelled);
         }
-        let context = self.encode(prompt)?;
+        let context = self.encode(prompt).await?;
         let uncond = if cfg {
-            Some(self.encode(&options.negative_prompt)?)
+            Some(self.encode(&options.negative_prompt).await?)
         } else {
             None
         };
 
-        let channels = self.unet.in_channels();
+        let channels = unet.in_channels();
         let (lh, lw) = (
             options.height / self.vae_scale,
             options.width / self.vae_scale,
@@ -494,17 +740,17 @@ impl<B: Backend> DiffusionModel<B> {
                 width: lw,
             };
             let guidance = guidance_dim.map(|_| options.guidance);
-            let cond = self.unet.forward(b, &input, t, &context, guidance)?;
+            let cond = unet.forward(b, &input, t, &context, guidance)?;
             let mut output = b.read(&cond.data).await.map_err(backend)?;
             if let Some(uncond) = &uncond {
-                let u = self.unet.forward(b, &input, t, uncond, None)?;
+                let u = unet.forward(b, &input, t, uncond, None)?;
                 let u = b.read(&u.data).await.map_err(backend)?;
                 for (o, u) in output.iter_mut().zip(u) {
                     *o = u + options.guidance * (*o - u);
                 }
             }
             let fresh = if schedule.needs_noise(step) {
-                extra = extra.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                extra = extra.wrapping_add(NOISE_STREAM_STEP);
                 let noise = gaussian_noise(extra, n);
                 Some(to_channels_last(&noise, channels, lh * lw))
             } else {
@@ -513,6 +759,89 @@ impl<B: Backend> DiffusionModel<B> {
             schedule.step(step, &output, &mut latents, fresh.as_deref())?;
         }
         Ok(latents)
+    }
+
+    /// Sana-Sprint's sampling (`SanaSprintPipeline` with `SCMScheduler`):
+    /// TrigFlow angles from about π/2 down to 0; at each angle `t` the
+    /// transformer reads the latents scaled to unit variance at network
+    /// time `s = sin t / (sin t + cos t)`, its output becomes a velocity,
+    /// then a clean prediction `x₀ = cos t · x - sin t · v`, renoised to
+    /// the next angle with fresh noise. The guidance scale is an input of
+    /// the transformer (no negative prompt).
+    async fn denoise_sana(
+        &self,
+        parts: &SanaParts<B>,
+        prompt: &str,
+        options: &ImageOptions,
+        progress: &mut dyn FnMut(ImageProgress) -> bool,
+    ) -> Result<Vec<f32>> {
+        let b = &self.backend;
+        let transformer = &parts.transformer;
+        let sigma = parts.sigma_data;
+        if !progress(ImageProgress::Encoding) {
+            return Err(ModelError::Cancelled);
+        }
+        let text = self.encode(prompt).await?;
+        let context = transformer.context(b, &text)?;
+        drop(text);
+
+        let channels = transformer.in_channels();
+        let (lh, lw) = (
+            options.height / self.vae_scale,
+            options.width / self.vae_scale,
+        );
+        let n = channels * lh * lw;
+        let noise = gaussian_noise(options.seed, n);
+        let mut latents = to_channels_last(&noise, channels, lh * lw);
+        for v in &mut latents {
+            *v *= sigma;
+        }
+        let angles = scm_timesteps(options.steps);
+        let steps = options.steps;
+        let mut extra = options.seed.wrapping_add(1);
+        let mut denoised = Vec::new();
+        for step in 0..steps {
+            if !progress(ImageProgress::Denoising { step, steps }) {
+                return Err(ModelError::Cancelled);
+            }
+            let (t, next) = (angles[step], angles[step + 1]);
+            let s = scm_network_time(t);
+            let norm = (s * s + (1.0 - s) * (1.0 - s)).sqrt();
+            let input: Vec<f32> = latents.iter().map(|v| v / sigma * norm).collect();
+            let image = Image {
+                data: b.tensor(&input, [lh * lw, channels]).map_err(backend)?,
+                height: lh,
+                width: lw,
+            };
+            let out = transformer
+                .forward(b, &image, s, options.guidance, &context)
+                .await?;
+            let out = b.read(&out).await.map_err(backend)?;
+            let (a, c) = (1.0 - 2.0 * s, 1.0 - 2.0 * s + 2.0 * s * s);
+            let (sin, cos) = scm_sin_cos(t);
+            denoised = latents
+                .iter()
+                .zip(&input)
+                .zip(&out)
+                .map(|((&x, &i), &o)| {
+                    let v = (a * i + c * o) / norm * sigma;
+                    cos * x - sin * v
+                })
+                .collect();
+            if next > 0.0 {
+                extra = extra.wrapping_add(NOISE_STREAM_STEP);
+                let fresh = to_channels_last(&gaussian_noise(extra, n), channels, lh * lw);
+                let (sin, cos) = scm_sin_cos(next);
+                latents = denoised
+                    .iter()
+                    .zip(&fresh)
+                    .map(|(&x0, &z)| cos * x0 + sin * (z * sigma))
+                    .collect();
+            } else {
+                latents.clone_from(&denoised);
+            }
+        }
+        Ok(denoised.iter().map(|v| v / sigma).collect())
     }
 
     /// Decodes final latents (channels last) into RGBA pixels.
@@ -541,6 +870,29 @@ impl<B: Backend> DiffusionModel<B> {
         }
         self.decoder.decode(&self.backend, latents, lh, lw).await
     }
+}
+
+/// The seed increment between two draws of fresh noise (LCM and SCM steps).
+const NOISE_STREAM_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Rows `rows` of `x`, in order (runs of consecutive rows are sliced at
+/// once).
+fn select_rows<B: Backend>(b: &B, x: &B::Tensor, rows: &[usize]) -> Result<B::Tensor> {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let start = rows[i];
+        let mut len = 1;
+        while i + len < rows.len() && rows[i + len] == start + len {
+            len += 1;
+        }
+        parts.push(b.slice_rows(x, start, len).map_err(backend)?);
+        i += len;
+    }
+    if parts.len() == 1 {
+        return Ok(parts.remove(0));
+    }
+    b.concat_rows(&parts).map_err(backend)
 }
 
 fn backend_error<E: std::error::Error + Send + Sync + 'static>(e: E) -> ModelError {

@@ -1,10 +1,10 @@
 /**
  * The image generation page: `loadImageModel` and `ImageModel.generate` on a
- * one-step diffusion model, with load and denoising progress, the image
+ * few-step diffusion model (SDXS or Sana-Sprint), with load and denoising progress, the image
  * drawn on a canvas and a PNG download.
  */
 
-import { DEFAULT_IMAGE_MODEL, loadImageModel, type Device, type ImageModel } from "webslm";
+import { DEFAULT_IMAGE_MODEL, loadImageModel, type Device, type ImageModel, type ImageTextQuant } from "webslm";
 
 import { formatBytes } from "./catalog";
 import "./styles.css";
@@ -22,6 +22,7 @@ const prompt = element<HTMLTextAreaElement>("prompt");
 const size = element<HTMLSelectElement>("size");
 const steps = element<HTMLInputElement>("steps");
 const seed = element<HTMLInputElement>("seed");
+const textQuant = element<HTMLSelectElement>("text-quant");
 const device = element<HTMLSelectElement>("device");
 const run = element<HTMLButtonElement>("run");
 const stop = element<HTMLButtonElement>("stop");
@@ -45,12 +46,13 @@ form.addEventListener("submit", (event) => {
 
 async function model(signal: AbortSignal): Promise<ImageModel> {
   const repo = modelInput.value.trim();
-  const key = `${repo}:${device.value}`;
+  const key = `${repo}:${textQuant.value}:${device.value}`;
   if (loaded?.key === key) return loaded.model;
   await loaded?.model.unload();
   loaded = undefined;
   const model = await loadImageModel(repo, {
     device: device.value as Device,
+    ...(textQuant.value === "" ? {} : { textQuant: textQuant.value as ImageTextQuant }),
     signal,
     onProgress: (p) => {
       status.textContent =

@@ -39,8 +39,12 @@ pub const MODEL_INDEX_FILE: &str = "model_index.json";
 /// Prompt length of CLIP text encoders, in tokens (start and end included).
 pub const CLIP_MAX_TOKENS: usize = 77;
 
-/// Components a text-to-image pipeline reads, in loading order.
+/// Components a Stable Diffusion pipeline reads, in loading order.
 pub const COMPONENTS: &[&str] = &["text_encoder", "unet", "vae"];
+
+/// Folders of a pipeline's denoising network: a UNet (Stable Diffusion
+/// and its distillations) or a transformer (Sana).
+pub const DENOISERS: &[&str] = &["unet", "transformer"];
 
 /// Small files of a pipeline, besides each component's `config.json`.
 pub const PIPELINE_METADATA_FILES: &[&str] = &[
@@ -48,67 +52,142 @@ pub const PIPELINE_METADATA_FILES: &[&str] = &[
     "scheduler/scheduler_config.json",
     "tokenizer/vocab.json",
     "tokenizer/merges.txt",
+    "tokenizer/tokenizer.json",
     "tokenizer/tokenizer_config.json",
     "tokenizer/special_tokens_map.json",
     "text_encoder/config.json",
+    "text_encoder/model.safetensors.index.json",
     "unet/config.json",
+    "transformer/config.json",
     "vae/config.json",
 ];
+
+/// The file name stem of a component's weights: `model` for the text
+/// encoder (a `transformers` model), `diffusion_pytorch_model` otherwise.
+fn weight_stem(component: &str) -> &'static str {
+    if component == "text_encoder" {
+        "model"
+    } else {
+        "diffusion_pytorch_model"
+    }
+}
+
+fn component_prefix(component: &str) -> String {
+    if component.is_empty() {
+        String::new()
+    } else {
+        format!("{component}/")
+    }
+}
 
 /// Weight files of a component, preferred first: the half-precision
 /// variant (half the download), then the full one.
 pub fn component_weight_candidates(component: &str) -> Vec<String> {
-    let stem = if component == "text_encoder" {
-        "model"
-    } else {
-        "diffusion_pytorch_model"
-    };
-    let prefix = if component.is_empty() {
-        String::new()
-    } else {
-        format!("{component}/")
-    };
+    let stem = weight_stem(component);
+    let prefix = component_prefix(component);
     vec![
         format!("{prefix}{stem}.fp16.safetensors"),
         format!("{prefix}{stem}.safetensors"),
     ]
 }
 
+/// The shard index of a component split across several files
+/// (`text_encoder/model.safetensors.index.json`).
+pub fn component_shard_index(component: &str) -> String {
+    format!(
+        "{}{}.safetensors.index.json",
+        component_prefix(component),
+        weight_stem(component)
+    )
+}
+
+/// Whether `file` is a shard of `component`'s weights:
+/// `{component}/{stem}-00001-of-00002.safetensors`.
+pub fn is_component_shard(component: &str, file: &str) -> bool {
+    let prefix = format!("{}{}-", component_prefix(component), weight_stem(component));
+    file.strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_suffix(".safetensors"))
+        .and_then(|rest| rest.split_once("-of-"))
+        .is_some_and(|(i, n)| {
+            !i.is_empty()
+                && !n.is_empty()
+                && i.bytes().all(|b| b.is_ascii_digit())
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// The weight files of `component` among `available`: its single file
+/// ([`component_weight_candidates`], half precision first), else, next to
+/// its shard index, every shard. `None` when there is neither.
+pub fn component_weight_files(component: &str, available: &[String]) -> Option<Vec<String>> {
+    let has = |name: &str| available.iter().any(|f| f == name);
+    if let Some(file) = component_weight_candidates(component)
+        .into_iter()
+        .find(|f| has(f))
+    {
+        return Some(vec![file]);
+    }
+    if !has(&component_shard_index(component)) {
+        return None;
+    }
+    let mut shards: Vec<String> = available
+        .iter()
+        .filter(|f| is_component_shard(component, f))
+        .cloned()
+        .collect();
+    shards.sort();
+    (!shards.is_empty()).then_some(shards)
+}
+
 /// The files to download from a repository whose files are `available`:
 /// `None` when it is not a diffusers pipeline or component. A pipeline
-/// (`model_index.json`) needs its metadata and one weight file per
-/// component ([`component_weight_candidates`]); a standalone component
-/// (an autoencoder such as `madebyollin/taesd`: a `config.json` naming a
-/// diffusers class and `diffusion_pytorch_model.safetensors`) its config and
-/// weights. Returns `(metadata, weights)`.
+/// (`model_index.json`) needs its metadata and the weights of its text
+/// encoder, its denoiser (`unet/` or `transformer/`) and its autoencoder
+/// ([`component_weight_files`]); a standalone component (an autoencoder
+/// such as `madebyollin/taesd`: a `config.json` naming a diffusers class
+/// and `diffusion_pytorch_model.safetensors`) its config and weights.
+/// Returns `(metadata, weights)`.
 pub fn needed_files(available: &[String]) -> Option<Result<(Vec<String>, Vec<String>)>> {
     let has = |name: &str| available.iter().any(|f| f == name);
-    let pick = |component: &str| {
-        component_weight_candidates(component)
-            .into_iter()
-            .find(|f| has(f))
-    };
     if has(MODEL_INDEX_FILE) {
         let metadata = PIPELINE_METADATA_FILES
             .iter()
             .filter(|f| has(f))
             .map(|f| (*f).to_owned())
             .collect();
+        let missing = |component: &str| Error::NoWeights {
+            looked_for: component_weight_candidates(component).join(", "),
+        };
         let mut weights = Vec::new();
-        for component in COMPONENTS {
-            match pick(component) {
-                Some(file) => weights.push(file),
-                None => {
-                    return Some(Err(Error::NoWeights {
-                        looked_for: component_weight_candidates(component).join(", "),
-                    }));
-                }
+        match component_weight_files("text_encoder", available) {
+            Some(files) => weights.extend(files),
+            None => return Some(Err(missing("text_encoder"))),
+        }
+        match DENOISERS
+            .iter()
+            .find_map(|d| component_weight_files(d, available))
+        {
+            Some(files) => weights.extend(files),
+            None => {
+                return Some(Err(Error::NoWeights {
+                    looked_for: DENOISERS
+                        .iter()
+                        .flat_map(|d| component_weight_candidates(d))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                }));
             }
+        }
+        match component_weight_files("vae", available) {
+            Some(files) => weights.extend(files),
+            None => return Some(Err(missing("vae"))),
         }
         return Some(Ok((metadata, weights)));
     }
     if has("config.json") && !has("tokenizer.json") {
-        let weights = pick("")?;
+        let weights = component_weight_candidates("")
+            .into_iter()
+            .find(|f| has(f))?;
         return Some(Ok((vec!["config.json".to_owned()], vec![weights])));
     }
     None
@@ -828,6 +907,92 @@ pub fn guidance_embedding(w: f32, dim: usize) -> Vec<f32> {
     out
 }
 
+/// The first angle of Sana-Sprint's TrigFlow schedule (`SCMScheduler`'s
+/// `max_timesteps`, about π/2: pure noise). The pipeline's rounded value,
+/// not `FRAC_PI_2`, so that the angles match it.
+#[allow(clippy::approx_constant)]
+pub const SCM_MAX_TIMESTEP: f32 = 1.57080;
+
+/// The middle angle of a two-step TrigFlow schedule
+/// (`intermediate_timesteps`).
+pub const SCM_INTERMEDIATE_TIMESTEP: f32 = 1.3;
+
+/// The angles `t` of `SCMScheduler` for `steps` steps: `steps + 1` values
+/// from [`SCM_MAX_TIMESTEP`] down to 0, `[max, 1.3, 0]` for two steps (the
+/// pipeline's default) and `torch.linspace(max, 0, steps + 1)` otherwise.
+/// Step `i` runs the network at `t[i]` and moves the sample to `t[i + 1]`.
+pub fn scm_timesteps(steps: usize) -> Vec<f32> {
+    if steps == 2 {
+        return vec![SCM_MAX_TIMESTEP, SCM_INTERMEDIATE_TIMESTEP, 0.0];
+    }
+    linspace_f32(f64::from(SCM_MAX_TIMESTEP), 0.0, steps + 1)
+}
+
+/// The network's time input at angle `t` (`SanaSprintPipeline`): `sin t /
+/// (sin t + cos t)`, in `[0, 1]`.
+pub fn scm_network_time(t: f32) -> f32 {
+    let (s, c) = scm_sin_cos(t);
+    s / (c + s)
+}
+
+/// `(sin t, cos t)` with the same rounding on every target (`libm`).
+pub fn scm_sin_cos(t: f32) -> (f32, f32) {
+    (libm::sinf(t), libm::cosf(t))
+}
+
+/// The instruction `SanaSprintPipeline` puts before every prompt
+/// (`complex_human_instruction`), one line per entry, joined with `\n`.
+pub const SANA_INSTRUCTION: &[&str] = &[
+    "Given a user prompt, generate an 'Enhanced prompt' that provides detailed visual descriptions suitable for image generation. Evaluate the level of detail in the user prompt:",
+    "- If the prompt is simple, focus on adding specifics about colors, shapes, sizes, textures, and spatial relationships to create vivid and concrete scenes.",
+    "- If the prompt is already detailed, refine and enhance the existing details slightly without overcomplicating.",
+    "Here are examples of how to transform or refine prompts:",
+    "- User Prompt: A cat sleeping -> Enhanced: A small, fluffy white cat curled up in a round shape, sleeping peacefully on a warm sunny windowsill, surrounded by pots of blooming red flowers.",
+    "- User Prompt: A busy city street -> Enhanced: A bustling city street scene at dusk, featuring glowing street lamps, a diverse crowd of people in colorful clothing, and a double-decker bus passing by towering glass skyscrapers.",
+    "Please generate only the enhanced description for the prompt below and avoid including any additional commentary or evaluations:",
+    "User Prompt: ",
+];
+
+/// Prompt length the Sana transformer reads, in tokens
+/// (`max_sequence_length`).
+pub const SANA_MAX_TOKENS: usize = 300;
+
+/// A prompt as Sana's text encoder and transformer read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanaPrompt {
+    /// The text encoder's input: the instruction and the prompt, start
+    /// token first, truncated to the padded length (the padding itself is
+    /// left out: a causal encoder's real tokens never see it).
+    pub ids: Vec<u32>,
+    /// The rows of the text encoder's output the transformer attends to:
+    /// the start token, then the last `SANA_MAX_TOKENS - 1` positions of
+    /// the padded sequence that hold tokens (padding is masked out).
+    pub rows: Vec<usize>,
+}
+
+/// Encodes `prompt` like `SanaSprintPipeline.encode_prompt` with its
+/// default instruction: lowercased and trimmed, put after the instruction,
+/// tokenized with the start token and truncated to `instruction tokens +
+/// SANA_MAX_TOKENS - 2`; the transformer reads row 0 and the last
+/// `SANA_MAX_TOKENS - 1` positions of that length (`select_index`), of
+/// which the ones past the prompt are padding and dropped.
+pub fn sana_prompt(tokenizer: &Tokenizer, prompt: &str) -> Result<SanaPrompt> {
+    let instruction = SANA_INSTRUCTION.join("\n");
+    let instruction_tokens = tokenizer.encode(&instruction, true)?.len();
+    let total = instruction_tokens + SANA_MAX_TOKENS - 2;
+    let text = format!("{instruction}{}", prompt.to_lowercase().trim());
+    let mut ids = tokenizer.encode(&text, true)?;
+    ids.truncate(total);
+    // `[0] + list(range(-(max - 1), 0))` over the padded length, real tokens
+    // only.
+    let first = total + 1 - SANA_MAX_TOKENS;
+    let rows = std::iter::once(0)
+        .chain(first..total)
+        .filter(|&r| r < ids.len())
+        .collect();
+    Ok(SanaPrompt { ids, rows })
+}
+
 /// Pre-tokenization of CLIP's tokenizer: special tokens, English
 /// contractions, letter runs, single digits and other symbol runs.
 const CLIP_PATTERN: &str =
@@ -1157,6 +1322,69 @@ mod tests {
         );
         let llm = listing(&["config.json", "tokenizer.json", "model.safetensors"]);
         assert!(needed_files(&llm).is_none());
+    }
+
+    #[test]
+    fn picks_transformer_and_sharded_weights() {
+        let listing = |files: &[&str]| files.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>();
+        let available = listing(&[
+            "model_index.json",
+            "scheduler/scheduler_config.json",
+            "tokenizer/tokenizer.json",
+            "text_encoder/config.json",
+            "text_encoder/model.safetensors.index.json",
+            "text_encoder/model-00002-of-00002.safetensors",
+            "text_encoder/model-00001-of-00002.safetensors",
+            "text_encoder/model-extra.safetensors",
+            "transformer/config.json",
+            "transformer/diffusion_pytorch_model.safetensors",
+            "vae/config.json",
+            "vae/diffusion_pytorch_model.safetensors",
+        ]);
+        let (metadata, weights) = needed_files(&available).unwrap().unwrap();
+        assert!(metadata.contains(&"tokenizer/tokenizer.json".to_owned()));
+        assert!(metadata.contains(&"text_encoder/model.safetensors.index.json".to_owned()));
+        assert!(metadata.contains(&"transformer/config.json".to_owned()));
+        assert_eq!(
+            weights,
+            [
+                "text_encoder/model-00001-of-00002.safetensors",
+                "text_encoder/model-00002-of-00002.safetensors",
+                "transformer/diffusion_pytorch_model.safetensors",
+                "vae/diffusion_pytorch_model.safetensors"
+            ]
+        );
+        // Shards without their index are not a checkpoint.
+        let no_index: Vec<String> = available
+            .iter()
+            .filter(|f| !f.ends_with(".index.json"))
+            .cloned()
+            .collect();
+        assert!(needed_files(&no_index).unwrap().is_err());
+        assert!(is_component_shard(
+            "text_encoder",
+            "text_encoder/model-00001-of-00002.safetensors"
+        ));
+        assert!(!is_component_shard(
+            "text_encoder",
+            "text_encoder/model-a-of-2.safetensors"
+        ));
+        assert!(!is_component_shard(
+            "vae",
+            "text_encoder/model-00001-of-00002.safetensors"
+        ));
+    }
+
+    #[test]
+    fn scm_schedules_match_diffusers() {
+        assert_eq!(scm_timesteps(2), [SCM_MAX_TIMESTEP, 1.3, 0.0]);
+        assert_eq!(scm_timesteps(1), [SCM_MAX_TIMESTEP, 0.0]);
+        let four = scm_timesteps(4);
+        assert_eq!(four.len(), 5);
+        assert!((four[1] - 1.1781).abs() < 1e-6 && four[4] == 0.0);
+        // Pure noise: a network time of about 1; the end: 0.
+        assert!((scm_network_time(SCM_MAX_TIMESTEP) - 1.0).abs() < 1e-4);
+        assert_eq!(scm_network_time(0.0), 0.0);
     }
 
     #[test]

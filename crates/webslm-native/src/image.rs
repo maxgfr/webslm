@@ -67,6 +67,8 @@ pub struct ImageLoadRequest {
     pub decoder: Option<PathBuf>,
     /// Weight format (`None`: f16).
     pub format: Option<WeightFormat>,
+    /// The text encoder's weight format (`None`: `format`).
+    pub text_format: Option<WeightFormat>,
     /// Device to run on.
     pub device: Device,
 }
@@ -80,6 +82,8 @@ pub struct LoadedImage {
     pub note: Option<String>,
     /// The weight format it was loaded in.
     pub format: WeightFormat,
+    /// The weight formats of its components.
+    pub options: DiffusionLoadOptions,
 }
 
 /// Loads a pipeline (see [`ImageLoadRequest`]).
@@ -95,6 +99,7 @@ pub fn load_image(request: &ImageLoadRequest) -> Result<LoadedImage, LoadError> 
     let format = request.format.unwrap_or(WeightFormat::F16);
     let options = DiffusionLoadOptions {
         weight_format: format,
+        text_encoder_format: request.text_format,
     };
     let source = LocalDirSource::new(&request.dir);
     let decoder = request.decoder.as_ref().map(LocalDirSource::new);
@@ -139,6 +144,7 @@ pub fn load_image(request: &ImageLoadRequest) -> Result<LoadedImage, LoadError> 
         device,
         note,
         format,
+        options,
     })
 }
 

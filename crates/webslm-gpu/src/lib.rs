@@ -42,7 +42,7 @@ use std::rc::Rc;
 use webslm_core::{HostWeight, WeightFormat};
 use webslm_ops::{
     AttentionParams, Backend, Conv2dParams, DeltaNetParams, EncoderAttentionParams, Gelu,
-    KvCacheOptions, KvDtype, Rope, Shape, Unary,
+    KvCacheOptions, KvDtype, LinearAttentionParams, Rope, SequenceAttentionParams, Shape, Unary,
 };
 
 mod kv;
@@ -360,6 +360,43 @@ impl GpuBackend {
             buf: Rc::new(self.rt.alloc((shape[0] * shape[1] * 4) as u64)),
             offset: 0,
         }
+    }
+
+    /// `attention_wide.wgsl`: attention of `q` over `k`, `v` into `y` for
+    /// heads wider than 256 values. `sizes` is `[heads, kv_heads, head_dim,
+    /// keys]`; `window` 0 or the band half-width; `causal` 0 or 1 + the
+    /// first query's position; `softcap` 0 for none.
+    fn wide_attention(
+        &self,
+        [q, k, v, y]: [&GpuTensor; 4],
+        [h, kvh, d, n]: [usize; 4],
+        window: u32,
+        causal: u32,
+        scale: f32,
+        softcap: f32,
+    ) -> Result<(), GpuError> {
+        let kernel = self.kernel(
+            "attention_wide",
+            include_str!("shaders/attention_wide.wgsl"),
+            &[Read, Read, Read, Write, Uniform],
+            &[],
+        );
+        let params = self.params(&[
+            h as u32,
+            kvh as u32,
+            d as u32,
+            to_u32("attention", n)?,
+            window,
+            scale.to_bits(),
+            causal,
+            softcap.to_bits(),
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[q.bind(), k.bind(), v.bind(), y.bind(), Bind::Arena(params)],
+            [d.div_ceil(256) as u32, h as u32, q.rows() as u32],
+        );
+        Ok(())
     }
 
     fn params(&self, words: &[u32]) -> ArenaSlice {
@@ -1734,9 +1771,6 @@ impl Backend for GpuBackend {
                 ),
             ));
         }
-        if d > 256 {
-            return Err(GpuError::Unsupported(format!("head_dim {d} > 256")));
-        }
         let (m, n) = (q.rows(), k.rows());
         if m > self.rt.limits.max_compute_workgroups_per_dimension as usize {
             return Err(GpuError::Unsupported(format!(
@@ -1745,6 +1779,16 @@ impl Backend for GpuBackend {
         }
         let y = self.output(q.shape);
         if m == 0 || n == 0 {
+            return Ok(y);
+        }
+        if d > 256 {
+            // Heads wider than the prefill kernel's query buffer (the full
+            // VAE's single 512-channel head).
+            let window = match p.window {
+                Some(w) => to_u32("encoder_attention", w.min(m + n))?,
+                None => 0,
+            };
+            self.wide_attention([q, k, v, &y], [h, h, d, n], window, 0, p.scale, 0.0)?;
             return Ok(y);
         }
         // The prefill attention kernel, one split, every key visible.
@@ -1778,6 +1822,214 @@ impl Backend for GpuBackend {
             &kernel,
             &[q.bind(), k.bind(), v.bind(), y.bind(), Bind::Arena(params)],
             [1, h as u32, m as u32],
+        );
+        Ok(y)
+    }
+
+    fn sequence_attention(
+        &self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        p: &SequenceAttentionParams,
+    ) -> Result<GpuTensor, GpuError> {
+        let (h, kvh, d) = (p.num_heads, p.num_kv_heads, p.head_dim);
+        if h == 0
+            || d == 0
+            || kvh == 0
+            || !h.is_multiple_of(kvh)
+            || q.cols() != h * d
+            || k.shape != v.shape
+            || k.cols() != kvh * d
+        {
+            return Err(shape_error(
+                "sequence_attention",
+                format!(
+                    "q {:?}, k {:?}, v {:?}, {h} heads / {kvh} kv heads of {d}",
+                    q.shape, k.shape, v.shape
+                ),
+            ));
+        }
+        let (m, n) = (q.rows(), k.rows());
+        if m > self.rt.limits.max_compute_workgroups_per_dimension as usize {
+            return Err(GpuError::Unsupported(format!(
+                "{m} queries in one attention"
+            )));
+        }
+        if p.causal && m > n {
+            return Err(GpuError::Unsupported(format!(
+                "causal attention of {m} queries over {n} keys"
+            )));
+        }
+        let y = self.output(q.shape);
+        if m == 0 || n == 0 {
+            return Ok(y);
+        }
+        let softcap = p.softcap.filter(|&c| c > 0.0).unwrap_or(0.0);
+        // The first query's position.
+        let start = if p.causal { n - m } else { 0 };
+        if d > 256 {
+            let causal = if p.causal {
+                to_u32("sequence_attention", start + 1)?
+            } else {
+                0
+            };
+            self.wide_attention([q, k, v, &y], [h, kvh, d, n], 0, causal, p.scale, softcap)?;
+            return Ok(y);
+        }
+        let kernel = self.kernel(
+            "attention",
+            include_str!("shaders/attention.wgsl"),
+            &[Read, Read, Read, Write, Uniform],
+            &[],
+        );
+        let keys = to_u32("sequence_attention", n)?;
+        let params = self.params(&[
+            h as u32,
+            kvh as u32,
+            d as u32,
+            to_u32("sequence_attention", start)?,
+            0,
+            1,
+            keys,
+            p.scale.to_bits(),
+            1,
+            0,
+            if p.causal { 0 } else { keys },
+            softcap.to_bits(),
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[q.bind(), k.bind(), v.bind(), y.bind(), Bind::Arena(params)],
+            [1, h as u32, m as u32],
+        );
+        Ok(y)
+    }
+
+    fn linear_attention(
+        &self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        p: &LinearAttentionParams,
+    ) -> Result<GpuTensor, GpuError> {
+        let (h, d) = (p.num_heads, p.head_dim);
+        let width = h * d;
+        if width == 0 || q.cols() != width || k.shape != v.shape || k.cols() != width {
+            return Err(shape_error(
+                "linear_attention",
+                format!(
+                    "q {:?}, k {:?}, v {:?}, {h} heads of {d}",
+                    q.shape, k.shape, v.shape
+                ),
+            ));
+        }
+        let (m, n) = (q.rows(), k.rows());
+        let y = self.output(q.shape);
+        if m == 0 {
+            return Ok(y);
+        }
+        let entries = h * d * (d + 1);
+        let state = self.output([1, entries]);
+        let kernel = self.kernel(
+            "linear_attention_state",
+            include_str!("shaders/linear_attention_state.wgsl"),
+            &[Read, Read, Write, Uniform],
+            &[],
+        );
+        let params = self.params(&[
+            h as u32,
+            d as u32,
+            to_u32("linear_attention", n)?,
+            to_u32("linear_attention", entries)?,
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[k.bind(), v.bind(), state.bind(), Bind::Arena(params)],
+            self.rt.grid(entries.div_ceil(256) as u64),
+        );
+        let total = m * width;
+        let kernel = self.kernel(
+            "linear_attention_out",
+            include_str!("shaders/linear_attention_out.wgsl"),
+            &[Read, Read, Write, Uniform],
+            &[],
+        );
+        let params = self.params(&[
+            h as u32,
+            d as u32,
+            to_u32("linear_attention", total)?,
+            p.eps.to_bits(),
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[q.bind(), state.bind(), y.bind(), Bind::Arena(params)],
+            self.rt.grid(total.div_ceil(256) as u64),
+        );
+        Ok(y)
+    }
+
+    fn depthwise_conv2d(
+        &self,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        bias: Option<&GpuTensor>,
+        p: &Conv2dParams,
+    ) -> Result<GpuTensor, GpuError> {
+        let (c, k) = (p.in_channels, p.kernel);
+        if !p.is_valid()
+            || x.shape != [p.height * p.width, c]
+            || weight.shape != [c, k * k]
+            || bias.is_some_and(|b| b.shape != [1, c])
+        {
+            return Err(shape_error(
+                "depthwise_conv2d",
+                format!(
+                    "x {:?}, weight {:?}, bias {:?} for {p:?}",
+                    x.shape,
+                    weight.shape,
+                    bias.map(|b| b.shape)
+                ),
+            ));
+        }
+        let (oh, ow) = (p.out_height(), p.out_width());
+        let y = self.output([oh * ow, c]);
+        let n = y.len();
+        if n == 0 {
+            return Ok(y);
+        }
+        let kernel = self.kernel(
+            "depthwise_conv2d",
+            include_str!("shaders/depthwise_conv2d.wgsl"),
+            &[Read, Read, Read, Write, Uniform],
+            &[],
+        );
+        let params = self.params(&[
+            to_u32("depthwise_conv2d", n)?,
+            c as u32,
+            p.height as u32,
+            p.width as u32,
+            ow as u32,
+            k as u32,
+            p.stride as u32,
+            p.padding as u32,
+            u32::from(bias.is_some()),
+            0,
+            0,
+            0,
+        ]);
+        // Without a bias, the weight is bound in its place (never read).
+        let b = bias.unwrap_or(weight);
+        self.rt.dispatch(
+            &kernel,
+            &[
+                x.bind(),
+                weight.bind(),
+                b.bind(),
+                y.bind(),
+                Bind::Arena(params),
+            ],
+            self.rt.grid(n.div_ceil(256) as u64),
         );
         Ok(y)
     }

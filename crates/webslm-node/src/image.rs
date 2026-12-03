@@ -59,14 +59,17 @@ struct GenerateCommand {
 pub struct NativeImageModel {
     commands: Option<mpsc::Sender<GenerateCommand>>,
     info: Value,
+    /// The pipeline's default size, steps and guidance.
+    defaults: ImageOptions,
 }
 
 #[napi]
 impl NativeImageModel {
     /// Loads the pipeline in directory `dir` (`model_index.json` and its
     /// component folders) on a new thread. `options_json`: `{ format?,
-    /// device?: "auto" | "gpu" | "webgpu" | "cpu" }` (defaults: f16
-    /// weights, `auto`, which takes any GPU). Resolves to the model.
+    /// textFormat?, device?: "auto" | "gpu" | "webgpu" | "cpu" }`
+    /// (defaults: f16 weights, the text encoder's as the others, `auto`,
+    /// which takes any GPU). Resolves to the model.
     #[napi(ts_return_type = "Promise<NativeImageModel>")]
     pub fn load<'env>(
         env: &'env Env,
@@ -104,7 +107,8 @@ impl NativeImageModel {
         cancel: Option<&CancelToken>,
     ) -> napi::Result<Object<'env>> {
         let (reply, promise) = Responder::new(env)?;
-        let options = match ImageOptionsJs::parse(&options_json).and_then(|o| o.to_image_options())
+        let options = match ImageOptionsJs::parse(&options_json)
+            .and_then(|o| o.to_image_options(&self.defaults))
         {
             Ok(options) => options,
             Err(error) => {
@@ -174,6 +178,7 @@ fn load_request(
         dir: PathBuf::from(dir),
         decoder: args.decoder_dir.map(PathBuf::from),
         format: Some(options.weight_format),
+        text_format: options.text_encoder_format,
         device,
     };
     Ok((request, args.threads.map(|t| t as usize)))
@@ -191,7 +196,7 @@ fn spawn_image_model(request: ImageLoadRequest, threads: Option<usize>, reply: R
                 Err(e) => return reply.reject(load_error(e)),
             };
             let gpu = loaded.engine.is_gpu();
-            let mut info = ImageModelInfo::new(loaded.engine.info(), gpu, loaded.format);
+            let mut info = ImageModelInfo::new(loaded.engine.info(), gpu, &loaded.options);
             info.device = if gpu { "gpu" } else { "cpu" };
             info.adapter = Some(loaded.device.clone());
             info.device_note = loaded.note.clone();
@@ -200,6 +205,7 @@ fn spawn_image_model(request: ImageLoadRequest, threads: Option<usize>, reply: R
             reply.resolve(Reply::ImageModel(NativeImageModel {
                 commands: Some(commands),
                 info,
+                defaults: loaded.engine.info().default_options(),
             }));
             for command in receiver {
                 let GenerateCommand {

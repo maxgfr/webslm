@@ -6,7 +6,8 @@
 //! against.
 
 use crate::{
-    AttentionParams, Conv2dParams, DeltaNetParams, EncoderAttentionParams, Gelu, Rope, Unary,
+    AttentionParams, Conv2dParams, DeltaNetParams, EncoderAttentionParams, Gelu,
+    LinearAttentionParams, Rope, SequenceAttentionParams, Unary,
 };
 
 /// `x · Wᵀ` with `x: [m, k]` and `w: [n, k]`.
@@ -540,6 +541,125 @@ pub fn encoder_attention(q: &[f32], k: &[f32], v: &[f32], p: &EncoderAttentionPa
         }
     }
     out
+}
+
+/// Attention over a whole sequence (see
+/// [`Backend::sequence_attention`](crate::Backend::sequence_attention)), in
+/// f64 (the soft cap in f32, as backends apply it).
+pub fn sequence_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    p: &SequenceAttentionParams,
+) -> Vec<f32> {
+    let (h, kvh, d) = (p.num_heads, p.num_kv_heads, p.head_dim);
+    let (width, kv_width) = (h * d, kvh * d);
+    let (m, n) = (q.len() / width, k.len() / kv_width);
+    let group = h / kvh;
+    let mut out = vec![0f32; q.len()];
+    for i in 0..m {
+        let end = p.key_end(i, m, n);
+        for head in 0..h {
+            let kv = head / group;
+            let qrow = &q[i * width + head * d..][..d];
+            let scores: Vec<f64> = (0..end)
+                .map(|j| {
+                    let krow = &k[j * kv_width + kv * d..][..d];
+                    let dot = qrow
+                        .iter()
+                        .zip(krow)
+                        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                        .sum::<f64>()
+                        * f64::from(p.scale);
+                    f64::from(p.cap(dot as f32))
+                })
+                .collect();
+            if scores.is_empty() {
+                continue;
+            }
+            let max = scores.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
+            let exps: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+            let total: f64 = exps.iter().sum();
+            for t in 0..d {
+                let acc: f64 = exps
+                    .iter()
+                    .enumerate()
+                    .map(|(j, e)| e * f64::from(v[j * kv_width + kv * d + t]))
+                    .sum();
+                out[i * width + head * d + t] = (acc / total) as f32;
+            }
+        }
+    }
+    out
+}
+
+/// Linear attention (see
+/// [`Backend::linear_attention`](crate::Backend::linear_attention)), in
+/// f64.
+pub fn linear_attention(q: &[f32], k: &[f32], v: &[f32], p: &LinearAttentionParams) -> Vec<f32> {
+    let (h, d) = (p.num_heads, p.head_dim);
+    let width = h * d;
+    let (m, n) = (q.len() / width, k.len() / width);
+    let mut out = vec![0f32; q.len()];
+    for head in 0..h {
+        // State `S[a][b] = Σ_j k[j][a] v[j][b]` and `z[a] = Σ_j k[j][a]`.
+        let mut state = vec![0f64; d * d];
+        let mut z = vec![0f64; d];
+        for j in 0..n {
+            let krow = &k[j * width + head * d..][..d];
+            let vrow = &v[j * width + head * d..][..d];
+            for a in 0..d {
+                let ka = f64::from(krow[a]);
+                z[a] += ka;
+                for b in 0..d {
+                    state[a * d + b] += ka * f64::from(vrow[b]);
+                }
+            }
+        }
+        for i in 0..m {
+            let qrow = &q[i * width + head * d..][..d];
+            let den: f64 = qrow.iter().zip(&z).map(|(&a, b)| f64::from(a) * b).sum();
+            let den = den + f64::from(p.eps);
+            for b in 0..d {
+                let num: f64 = (0..d).map(|a| f64::from(qrow[a]) * state[a * d + b]).sum();
+                out[i * width + head * d + b] = (num / den) as f32;
+            }
+        }
+    }
+    out
+}
+
+/// Depthwise 2-D convolution of a channels-last image (see
+/// [`Backend::depthwise_conv2d`](crate::Backend::depthwise_conv2d)), in
+/// f64.
+pub fn depthwise_conv2d(
+    x: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    p: &Conv2dParams,
+) -> Vec<f32> {
+    let (oh, ow, c, k) = (p.out_height(), p.out_width(), p.in_channels, p.kernel);
+    let mut y = vec![0f32; oh * ow * c];
+    for oy in 0..oh {
+        for ox in 0..ow {
+            for ch in 0..c {
+                let mut acc = bias.map_or(0.0, |b| f64::from(b[ch]));
+                for ky in 0..k {
+                    for kx in 0..k {
+                        let iy = (oy * p.stride + ky) as isize - p.padding as isize;
+                        let ix = (ox * p.stride + kx) as isize - p.padding as isize;
+                        if iy < 0 || ix < 0 || iy >= p.height as isize || ix >= p.width as isize {
+                            continue;
+                        }
+                        let px = (iy as usize * p.width + ix as usize) * c;
+                        acc += f64::from(x[px + ch]) * f64::from(weight[ch * k * k + ky * k + kx]);
+                    }
+                }
+                y[(oy * ow + ox) * c + ch] = acc as f32;
+            }
+        }
+    }
+    y
 }
 
 /// 2-D convolution of a channels-last image (see
