@@ -1,6 +1,6 @@
 # webslm
 
-Run small language and vision-language models (and small [text-to-image models](#image-generation)) in the browser, straight from their original Hugging Face checkpoints, on WebGPU or the CPU (Rust compiled to WebAssembly).
+Run small language and vision-language models (and small [embedding](#embeddings), [speech recognition](#speech-recognition) and [text-to-image](#image-generation) models) in the browser, straight from their original Hugging Face checkpoints, on WebGPU or the CPU (Rust compiled to WebAssembly).
 
 ```sh
 npm install webslm
@@ -16,7 +16,7 @@ This runs as is in a browser bundle, a plain Node 20+ script, Bun or Deno (in No
 
 No conversion step, no custom format: webslm reads `config.json`, `tokenizer.json` and `*.safetensors` from the Hub, streaming weights with HTTP Range requests. It also reads GGUF files and Q8_0 checkpoints as they are (see [GGUF and pre-quantized checkpoints](#gguf-and-pre-quantized-checkpoints)).
 
-**Status: early development.** The engine runs SmolLM2, Qwen2/Qwen3, Qwen3.5, LFM2.5 and LFM3 on WebGPU (in the browser, and natively on Metal, Vulkan or DX12) and on the CPU, natively (multithreaded) and in the browser through WebAssembly, matching the `transformers` reference on both backends (golden tests). The `webslm` and `webslm-react` npm packages wrap it in a worker with an offline cache; the `webslm` command-line tool searches, downloads and runs models and serves them over an OpenAI-compatible API. The CPU kernels use NEON, AVX2 and WebAssembly SIMD (relaxed SIMD and Web Worker threads where the browser allows). Demo: <https://maxgfr.github.io/webslm/>.
+**Status: early development.** The engine runs SmolLM2, Qwen2/Qwen3, Qwen3.5, LFM2.5 and LFM3 on WebGPU (in the browser, and natively on Metal, Vulkan or DX12) and on the CPU, natively (multithreaded) and in the browser through WebAssembly, matching the `transformers` reference on both backends (golden tests). Beyond text, it runs vision-language models on images and video (SmolVLM / SmolVLM2, LFM2-VL / LFM2.5-VL, Qwen3.5), text encoders for embeddings (BERT / MiniLM, ModernBERT, model2vec), Whisper for speech recognition and small text-to-image pipelines (SDXS and other Stable Diffusion style UNets, Sana-Sprint), and [trains](#on-device-training) LoRA adapters or dense deltas on the device. The `webslm` and `webslm-react` npm packages wrap it in a worker with an offline cache; the `webslm` command-line tool searches, downloads and runs models and serves them over an OpenAI-compatible API. The CPU kernels use NEON, AVX2 and WebAssembly SIMD (relaxed SIMD and Web Worker threads where the browser allows). Demo: <https://maxgfr.github.io/webslm/>.
 
 ## Command-line tool
 
