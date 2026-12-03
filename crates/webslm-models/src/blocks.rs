@@ -1114,6 +1114,187 @@ impl<B: Backend> ShortConv<B> {
     }
 }
 
+/// A 1-D convolution over time (`nn.Conv1d`, no dilation, one group):
+/// `y[t] = bias + Σ_j W[:, :, j] · x[stride · t + j - padding]`, inputs
+/// outside the sequence being zeros. Activations are time-major,
+/// `[time, in_channels]` in and `[time_out, out_channels]` out (Whisper's
+/// audio stem: kernel 3, padding 1, strides 1 then 2).
+///
+/// It runs as matmuls over shifted views of the zero-padded input, built
+/// from row slices and a reshape, so it needs no backend op of its own:
+/// the padded input `[rows, in]` seen as `[rows / stride, stride · in]`
+/// holds `stride` consecutive time steps per row, and the taps
+/// `stride · q .. stride · (q + 1)` read row `t + q` of that view. Each
+/// such group of taps is one matmul against its slice of the kernel,
+/// stored tap-major (`[out, taps · in]`) at load.
+pub struct Conv1d<B: Backend> {
+    /// One weight per group of `stride` taps, `[out, taps · in]`.
+    groups: Vec<(B::Weight, usize)>,
+    bias: Option<B::Tensor>,
+    in_channels: usize,
+    out_channels: usize,
+    kernel: usize,
+    stride: usize,
+    padding: usize,
+}
+
+impl<B: Backend> Conv1d<B> {
+    /// Loads `{prefix}.weight` (`[out, in, kernel]`) and, when present,
+    /// `{prefix}.bias`. The kernel stays in f32.
+    pub async fn load<S: WeightSource>(
+        loader: &Loader<'_, S, B>,
+        prefix: &str,
+        stride: usize,
+        padding: usize,
+    ) -> Result<Self> {
+        let name = format!("{prefix}.weight");
+        let shape = loader.shape(&name)?;
+        let [out, input, kernel] = shape[..] else {
+            return Err(ModelError::Weights(format!(
+                "`{name}` has shape {shape:?}, expected [out, in, kernel]"
+            )));
+        };
+        if stride == 0 || kernel == 0 {
+            return Err(ModelError::Weights(format!(
+                "`{name}`: a kernel of {kernel} with a stride of {stride}"
+            )));
+        }
+        let values = loader.checkpoint.read_f32(&name).await?;
+        let bias = loader.optional_vector(&format!("{prefix}.bias")).await?;
+        Self::from_values(
+            loader.backend,
+            &values,
+            [out, input, kernel],
+            bias,
+            stride,
+            padding,
+        )
+    }
+
+    /// A convolution from its kernel values (`[out, in, kernel]`,
+    /// row-major, PyTorch's layout) and an optional `[1, out]` bias.
+    pub fn from_values(
+        b: &B,
+        weight: &[f32],
+        [out, input, kernel]: [usize; 3],
+        bias: Option<B::Tensor>,
+        stride: usize,
+        padding: usize,
+    ) -> Result<Self> {
+        if weight.len() != out * input * kernel || stride == 0 || kernel == 0 {
+            return Err(ModelError::Weights(format!(
+                "a convolution kernel of {} values for [{out}, {input}, {kernel}], stride {stride}",
+                weight.len()
+            )));
+        }
+        let mut groups = Vec::new();
+        for first in (0..kernel).step_by(stride) {
+            let taps = stride.min(kernel - first);
+            let cols = taps * input;
+            let mut values = vec![0f32; out * cols];
+            for o in 0..out {
+                for r in 0..taps {
+                    for c in 0..input {
+                        values[o * cols + r * input + c] =
+                            weight[(o * input + c) * kernel + first + r];
+                    }
+                }
+            }
+            let host = HostWeight::from_f32(out, cols, &values, WeightFormat::F32)?;
+            groups.push((b.upload_weight(host).map_err(backend)?, taps));
+        }
+        Ok(Self {
+            groups,
+            bias,
+            in_channels: input,
+            out_channels: out,
+            kernel,
+            stride,
+            padding,
+        })
+    }
+
+    /// Input channels.
+    pub fn in_channels(&self) -> usize {
+        self.in_channels
+    }
+
+    /// Output channels.
+    pub fn out_channels(&self) -> usize {
+        self.out_channels
+    }
+
+    /// Output length for `len` input steps.
+    pub fn output_len(&self, len: usize) -> usize {
+        (len + 2 * self.padding)
+            .checked_sub(self.kernel)
+            .map_or(0, |n| n / self.stride + 1)
+    }
+
+    /// The convolution of `x` (`[time, in_channels]`).
+    pub fn forward(&self, b: &B, x: &B::Tensor) -> Result<B::Tensor> {
+        let [len, channels] = b.shape(x);
+        if channels != self.in_channels {
+            return Err(ModelError::State(format!(
+                "a convolution over {} channels fed {channels}",
+                self.in_channels
+            )));
+        }
+        let out_len = self.output_len(len);
+        if out_len == 0 {
+            return Err(ModelError::State(format!(
+                "{len} steps are too few for a kernel of {}",
+                self.kernel
+            )));
+        }
+        let s = self.stride;
+        // Rows of the padded input: enough for every group's view.
+        let rows = s * (out_len + self.groups.len() - 1);
+        let right = rows - self.padding - len.min(rows - self.padding);
+        let mut parts = Vec::with_capacity(3);
+        let zeros = |n: usize| b.tensor(&vec![0f32; n * channels], [n, channels]);
+        if self.padding > 0 {
+            parts.push(zeros(self.padding).map_err(backend)?);
+        }
+        let kept = len.min(rows - self.padding);
+        parts.push(if kept == len {
+            x.clone()
+        } else {
+            b.slice_rows(x, 0, kept).map_err(backend)?
+        });
+        if right > 0 {
+            parts.push(zeros(right).map_err(backend)?);
+        }
+        let padded = if parts.len() == 1 {
+            parts.pop().unwrap_or_else(|| x.clone())
+        } else {
+            b.concat_rows(&parts).map_err(backend)?
+        };
+        let view = if s == 1 {
+            padded
+        } else {
+            b.reshape(&padded, [rows / s, s * channels])
+                .map_err(backend)?
+        };
+        let mut y: Option<B::Tensor> = None;
+        for (q, (weight, taps)) in self.groups.iter().enumerate() {
+            let mut input = b.slice_rows(&view, q, out_len).map_err(backend)?;
+            if *taps < s {
+                input = b.slice_cols(&input, 0, taps * channels).map_err(backend)?;
+            }
+            y = Some(match y {
+                None => b.matmul(&input, weight).map_err(backend)?,
+                Some(acc) => b.matmul_add(&input, weight, &acc).map_err(backend)?,
+            });
+        }
+        let y = y.ok_or_else(|| ModelError::State("a convolution without taps".to_owned()))?;
+        match &self.bias {
+            Some(bias) => b.add(&y, bias).map_err(backend),
+            None => Ok(y),
+        }
+    }
+}
+
 /// Tensor names of a Gated DeltaNet block, relative to its prefix.
 pub(crate) const DELTA_NET_NAMES: [&str; 4] =
     ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"];

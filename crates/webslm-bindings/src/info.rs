@@ -2,7 +2,9 @@
 //! serializable structs with camelCase keys.
 
 use serde::Serialize;
-use webslm_models::{AdapterReport, EncoderModel, KvDtype, LanguageModel, MemoryReport};
+use webslm_models::{
+    AdapterReport, EncoderModel, KvDtype, LanguageModel, MemoryReport, SpeechModel,
+};
 use webslm_ops::{Activations, Backend};
 
 /// Summary returned by `info()`.
@@ -53,6 +55,9 @@ pub struct ModelInfo {
     /// The embeddings of an encoder (absent for a language model).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding: Option<EmbeddingInfo>,
+    /// What a speech recognition model reads (absent for other models).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speech: Option<SpeechInfo>,
 }
 
 /// The memory of a loaded model, in bytes (estimated before loading, see
@@ -144,6 +149,73 @@ impl MemoryInfo {
             max_buffer: None,
         }
     }
+}
+
+impl MemoryInfo {
+    /// The memory of a speech model: its weights, the decoder's KV caches
+    /// (self-attention over its positions, cross-attention keys and values
+    /// over the 1500 encoder states) and the encoder's activations over one
+    /// 30 s window.
+    pub fn speech<B: Backend>(model: &SpeechModel<B>) -> Self {
+        let linears = model.linears();
+        let matrix_values: u64 = linears
+            .iter()
+            .map(|l| (l.out_features() * l.in_features()) as u64)
+            .sum();
+        let weights = linears
+            .iter()
+            .map(|l| {
+                webslm_models::memory::matrix_bytes(
+                    l.out_features() as u64,
+                    l.in_features() as u64,
+                    l.format(),
+                )
+            })
+            .sum::<u64>()
+            + model.num_parameters().saturating_sub(matrix_values) * 4;
+        let hidden = model.hidden_size() as u64;
+        let decoder = model.decoder();
+        let layers = decoder.num_layers() as u64;
+        let positions = decoder.max_positions() as u64;
+        let states = model.encoder().max_positions() as u64;
+        // Keys and values in f32, per layer.
+        let kv_per_token = layers * 2 * hidden * 4;
+        let kv_cache = kv_per_token * (positions + states);
+        // The widest encoder activations: the MLP's 4x expansion and the
+        // attention scores of every head, a few times over.
+        let scratch = states * hidden * 4 * 8 + 2 * states * hidden * 4;
+        Self {
+            weights,
+            kv_cache,
+            kv_per_token,
+            kv_cache_type: KvDtype::F32.as_str(),
+            kv_residual: None,
+            kv_budget: None,
+            scratch,
+            total: weights + kv_cache + scratch,
+            context_length: positions as usize,
+            device_budget: None,
+            max_buffer: None,
+        }
+    }
+}
+
+/// What `transcribe` reads, in `info().speech`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechInfo {
+    /// Sample rate the model reads (16000); other rates are resampled.
+    pub sample_rate: u32,
+    /// Mel bins of the features (80, or 128 for large-v3 checkpoints).
+    pub mel_bins: usize,
+    /// Seconds of audio per window (30): longer audio is transcribed one
+    /// window after the other.
+    pub window_seconds: f64,
+    /// Whether the model knows several languages and translates.
+    pub multilingual: bool,
+    /// Codes of the languages it has tokens for (empty for English-only
+    /// models).
+    pub languages: Vec<String>,
 }
 
 /// What `embed` returns by default, in `info().embedding`.
@@ -328,6 +400,7 @@ impl ModelInfo {
             }),
             memory: MemoryInfo::new(&net.memory_report()),
             embedding: None,
+            speech: None,
         }
     }
 
@@ -394,6 +467,72 @@ impl ModelInfo {
                     .collect(),
                 normalize: model.normalizes(),
                 max_length: model.max_length(),
+            }),
+            speech: None,
+        }
+    }
+
+    /// The summary of a speech recognition model: no chat template or
+    /// sampling defaults; `contextLength` is the decoder's positions per
+    /// window.
+    pub fn speech<B: Backend>(
+        model: &SpeechModel<B>,
+        (kernels, deterministic, threads): (&'static str, bool, usize),
+    ) -> Self {
+        let vocab_size = model.decoder().vocab_size();
+        let mel = model.mel().config();
+        Self {
+            model_type: model.config.model_type.clone(),
+            architecture: model.config.model_type.clone(),
+            backend: model.backend().name(),
+            kernels,
+            deterministic,
+            activations: Activations::Quantized.as_str(),
+            threads,
+            weight_format: model.weight_format().as_str(),
+            hidden_size: model.hidden_size(),
+            num_layers: model.encoder().num_layers() + model.decoder().num_layers(),
+            vocab_size,
+            context_length: model.decoder().max_positions(),
+            ties_embeddings: true,
+            has_recurrent_state: false,
+            has_chat_template: false,
+            stop_tokens: Vec::new(),
+            tokenizer: TokenizerInfo {
+                vocab_size: model.tokenizer().vocab_size(),
+                stop_token_strings: Vec::new(),
+            },
+            generation_config: GenerationConfigInfo {
+                do_sample: None,
+                temperature: None,
+                top_k: None,
+                top_p: None,
+                min_p: None,
+                repetition_penalty: None,
+            },
+            files: model
+                .files
+                .iter()
+                .map(|f| FileInfo {
+                    file: f.file.clone(),
+                    sha256: f.sha256.clone(),
+                    bytes_read: f.bytes_read,
+                    reads: f.reads,
+                })
+                .collect(),
+            device_note: None,
+            weight_cache: WeightCacheOutcome::default(),
+            adapter: None,
+            lora: None,
+            vision: None,
+            memory: MemoryInfo::speech(model),
+            embedding: None,
+            speech: Some(SpeechInfo {
+                sample_rate: mel.sample_rate,
+                mel_bins: mel.n_mels,
+                window_seconds: mel.n_samples as f64 / f64::from(mel.sample_rate),
+                multilingual: model.is_multilingual(),
+                languages: model.languages().iter().map(|l| (*l).to_owned()).collect(),
             }),
         }
     }

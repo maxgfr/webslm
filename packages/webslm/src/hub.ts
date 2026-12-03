@@ -35,6 +35,9 @@ export const SUPPORTED_MODEL_TYPES: readonly string[] = [
  */
 export const ENCODER_MODEL_TYPES: readonly string[] = ["bert", "modernbert", "model2vec"];
 
+/** `model_type` values of the speech recognition models the engine transcribes with (Whisper). */
+export const SPEECH_MODEL_TYPES: readonly string[] = ["whisper"];
+
 /** Files read besides the weights, when the repository has them. */
 export const CHECKPOINT_SIDE_FILES: readonly string[] = [
   "config.json",
@@ -383,6 +386,11 @@ export interface HubModel {
    * {@link ENCODER_MODEL_TYPES} (load it and call `embed`), refused otherwise.
    */
   readonly embedding?: boolean;
+  /**
+   * Whether it is a speech recognition model (one of
+   * {@link SPEECH_MODEL_TYPES}: load it and call `transcribe`).
+   */
+  readonly speech?: boolean;
   /** Why it is not supported. */
   readonly reason?: string;
   readonly downloads?: number;
@@ -481,7 +489,13 @@ export function estimateMemory(params: number): { q8: number; q4: number; f32: n
 /** Why a model type cannot run, or `undefined` when it can. */
 export function unsupportedReason(modelType: string | undefined): string | undefined {
   if (modelType === undefined) return "no config.json model_type published";
-  if (SUPPORTED_MODEL_TYPES.includes(modelType) || ENCODER_MODEL_TYPES.includes(modelType)) return undefined;
+  if (
+    SUPPORTED_MODEL_TYPES.includes(modelType) ||
+    ENCODER_MODEL_TYPES.includes(modelType) ||
+    SPEECH_MODEL_TYPES.includes(modelType)
+  ) {
+    return undefined;
+  }
   return `architecture "${modelType}" is not supported yet`;
 }
 
@@ -568,6 +582,7 @@ function toHubModel(entry: SearchEntry, maxParams: number): HubModel | undefined
   else if (gguf) model.modelType = ggufType;
   if (gguf) model.gguf = true;
   if (embedding) model.embedding = true;
+  if (modelType !== undefined && SPEECH_MODEL_TYPES.includes(modelType)) model.speech = true;
   if (architectures !== undefined) model.architectures = architectures;
   if (params !== undefined) {
     model.params = params;
@@ -605,6 +620,8 @@ export interface ModelCheck {
    * one of {@link ENCODER_MODEL_TYPES} (load it and call `embed`).
    */
   readonly embedding?: boolean;
+  /** Whether it is a speech recognition model (load it and call `transcribe`). */
+  readonly speech?: boolean;
   readonly modelType?: string;
   readonly gated: false | "auto" | "manual";
   readonly hasTokenizer: boolean;
@@ -732,7 +749,8 @@ export async function checkModel(repo: string, options: CheckModelOptions = {}):
       if (name === "model.embed_tokens.weight") hasEmbeddings = true;
     }
   }
-  if (selected.weights.length > 0 && !hasEmbeddings && !encoder) {
+  const speech = modelType !== undefined && SPEECH_MODEL_TYPES.includes(modelType);
+  if (selected.weights.length > 0 && !hasEmbeddings && !encoder && !speech) {
     reasons.push("unexpected weight layout (no model.embed_tokens.weight)");
   }
   const packed = packedWeightsReason(dtypes);
@@ -758,6 +776,7 @@ export async function checkModel(repo: string, options: CheckModelOptions = {}):
   };
   if (modelType !== undefined) check.modelType = modelType;
   if (embedding) check.embedding = true;
+  if (speech) check.speech = true;
   if (config !== undefined) {
     check.config = config;
     if (shapes.length > 0) {

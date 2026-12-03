@@ -243,6 +243,12 @@ impl<B: Backend> EncoderModel<B> {
         let config = ModelConfig::from_slice(&source.read("config.json", None).await?)?;
         let architecture = match EncoderArchitecture::from_model_type(&config.model_type) {
             Some(architecture) => architecture,
+            None if crate::speech::is_speech_type(&config.model_type) => {
+                return Err(ModelError::UnsupportedTask(format!(
+                    "`{}` is a speech recognition model, not an encoder: it has no `embed`",
+                    config.model_type
+                )));
+            }
             None if crate::supported_model_types().contains(&config.model_type.as_str())
                 || crate::family::family(&config.model_type).is_some() =>
             {

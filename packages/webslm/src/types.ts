@@ -661,6 +661,74 @@ export interface Embeddings {
   readonly tokens: readonly number[];
 }
 
+/** What a speech recognition model (Whisper) reads, in {@link ModelInfo.speech}. */
+export interface SpeechInfo {
+  /** Sample rate the model reads (16000); other rates are resampled. */
+  readonly sampleRate: number;
+  /** Mel bins of the features (80, or 128 for large-v3 checkpoints). */
+  readonly melBins: number;
+  /** Seconds of audio per window (30): longer audio is transcribed one window after the other. */
+  readonly windowSeconds: number;
+  /** Whether the model knows several languages (and translates into English). */
+  readonly multilingual: boolean;
+  /** Codes of the languages it has tokens for (empty for English-only models). */
+  readonly languages: readonly string[];
+}
+
+/**
+ * Audio for {@link Model.transcribe}: mono PCM samples (`Float32Array`, at
+ * {@link TranscribeOptions.sampleRate}, 16 kHz by default), or an encoded
+ * file (`ArrayBuffer`, `Uint8Array` or `Blob`). WAV files are decoded by the
+ * engine everywhere; browsers decode the other formats (MP3, Ogg, WebM, M4A...)
+ * with Web Audio first. In Node, pass PCM or WAV (convert other formats with
+ * ffmpeg, e.g. `ffmpeg -i in.mp3 -ac 1 -ar 16000 out.wav`).
+ */
+export type AudioInput = Float32Array | ArrayBuffer | Uint8Array | Blob;
+
+/** Options of {@link Model.transcribe}. */
+export interface TranscribeOptions {
+  /**
+   * The spoken language: a code (`"en"`), an English name (`"french"`) or a
+   * token (`"<|fr|>"`). Default: detected from the first 30 s (ignored by
+   * English-only models, which take only English).
+   */
+  readonly language?: string;
+  /** `"transcribe"` (default), or `"translate"` into English (multilingual models). */
+  readonly task?: "transcribe" | "translate";
+  /** Largest number of tokens per 30 s window (default: the model's limit, 448 positions). */
+  readonly maxNewTokens?: number;
+  /** Sample rate of PCM input (default 16000; other rates are resampled). Ignored for files. */
+  readonly sampleRate?: number;
+  /** Stops the transcription: the promise rejects with an `ABORTED` error. */
+  readonly signal?: AbortSignal;
+  /** Receives the text as it is generated, piece by piece. */
+  readonly onToken?: (text: string) => void;
+}
+
+/** One 30 s window of a {@link Transcription}. */
+export interface TranscriptionSegment {
+  readonly id: number;
+  /** Start and end of the window, in seconds. */
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+  /** Token ids generated for the window (no prompt, no end token). */
+  readonly tokens: readonly number[];
+}
+
+/** What {@link Model.transcribe} resolves to. */
+export interface Transcription {
+  /** The whole text, trimmed. */
+  readonly text: string;
+  /** The language code used (given or detected); absent for English-only models. */
+  readonly language?: string;
+  /** Length of the audio, in seconds. */
+  readonly duration: number;
+  readonly segments: readonly TranscriptionSegment[];
+  /** Tokens generated, over every window. */
+  readonly tokens: number;
+}
+
 export interface ModelInfo {
   /** Hub repository id, when loaded from the hub. */
   readonly repo?: string;
@@ -711,6 +779,11 @@ export interface ModelInfo {
    * BERT, ModernBERT, model2vec); absent for language models.
    */
   readonly embedding?: EmbeddingInfo;
+  /**
+   * What `transcribe` reads, for a speech recognition model (Whisper);
+   * absent for other models.
+   */
+  readonly speech?: SpeechInfo;
   readonly stopTokens: readonly number[];
   readonly tokenizer: { readonly vocabSize: number; readonly stopTokenStrings: readonly string[] };
   /** Sampling defaults from the checkpoint's `generation_config.json` (empty when it has none). */

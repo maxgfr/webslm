@@ -147,7 +147,7 @@ pub fn core_error_code(error: &webslm_core::Error) -> &'static str {
         E::Read { .. } => READ_FAILED,
         E::Unsupported(_) => UNSUPPORTED_MODEL,
         E::Adapter(_) => INVALID_ADAPTER,
-        E::Media(_) => INVALID_ARGUMENT,
+        E::Media(_) | E::Audio(_) => INVALID_ARGUMENT,
         E::MissingHeaderLength { .. }
         | E::HeaderTooLarge { .. }
         | E::TruncatedHeader { .. }

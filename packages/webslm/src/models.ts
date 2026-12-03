@@ -1,6 +1,7 @@
 /** Public model API: {@link loadModel}, {@link Model} and {@link Session}. */
 
 import { AsyncQueue } from "./async-queue.js";
+import { prepareAudio } from "./audio.js";
 import { EngineClient, type RequestBody } from "./client.js";
 import { recommendedSampling, type CheckpointTraits, type SamplingDefaults } from "./curated.js";
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
@@ -17,6 +18,7 @@ import type {
   WireMessage,
   WireScoreResult,
   WireSource,
+  WireTranscription,
 } from "./protocol.js";
 import { isNode } from "./runtime.js";
 import type {
@@ -24,6 +26,7 @@ import type {
   AdapterSource,
   Backend,
   ApplyAdapterOptions,
+  AudioInput,
   ChatInputMessage,
   ChatStream,
   CompletionOptions,
@@ -42,6 +45,8 @@ import type {
   ScoreOptions,
   ScoreOutput,
   StepOptions,
+  TranscribeOptions,
+  Transcription,
 } from "./types.js";
 
 const QUANTS: readonly Quant[] = ["q8", "q4", "f32"];
@@ -894,9 +899,10 @@ export class Model extends Conversation {
       throw new WebslmError("INVALID_ARGUMENT", "embed takes a string or an array of strings");
     }
     if (this.#info.embedding === undefined) {
+      const kind = this.#info.speech === undefined ? "a language model" : "a speech recognition model";
       throw new WebslmError(
         "UNSUPPORTED_TASK",
-        `${this.#info.repo ?? this.#info.modelType} is a language model; embed needs an embedding model`,
+        `${this.#info.repo ?? this.#info.modelType} is ${kind}; embed needs an embedding model`,
       );
     }
     const result = await this.client.request<WireEmbedResult>(
@@ -914,6 +920,63 @@ export class Model extends Conversation {
     const { data, dimensions } = result;
     const vectors = list.map((_, i) => data.subarray(i * dimensions, (i + 1) * dimensions));
     return { vectors, data, dimensions, tokens: Array.from(result.tokens) };
+  }
+
+  /**
+   * Transcribes speech with a speech recognition model (Whisper; see
+   * {@link ModelInfo.speech}), 30 s at a time, decoding greedily as
+   * `transformers` does. `audio` is mono PCM (`Float32Array`, at
+   * `options.sampleRate`, 16 kHz by default) or an audio file: WAV
+   * everywhere, any format the browser decodes in a page (see
+   * {@link AudioInput}). The language is detected unless given;
+   * `task: "translate"` translates into English. Rejects with
+   * `UNSUPPORTED_TASK` on other models, and with `ABORTED` when
+   * `options.signal` fires.
+   *
+   * ```ts
+   * const model = await loadModel("openai/whisper-tiny");
+   * const file = await fetch("/speech.mp3").then((r) => r.blob());
+   * const { text, language } = await model.transcribe(file, { onToken: (t) => output.append(t) });
+   * ```
+   */
+  async transcribe(audio: AudioInput, options: TranscribeOptions = {}): Promise<Transcription> {
+    if (this.#info.speech === undefined) {
+      throw new WebslmError(
+        "UNSUPPORTED_TASK",
+        `${this.#info.repo ?? this.#info.modelType} is not a speech recognition model; transcribe needs one (Whisper)`,
+      );
+    }
+    if (options.task !== undefined && options.task !== "transcribe" && options.task !== "translate") {
+      throw new WebslmError("INVALID_ARGUMENT", 'task must be "transcribe" or "translate"');
+    }
+    if (isAborted(options.signal)) throw abortError(options.signal);
+    const prepared = await prepareAudio(audio, options.sampleRate);
+    const onToken = options.onToken;
+    const result = await this.client.request<WireTranscription>(
+      {
+        type: "transcribe",
+        model: this.modelId,
+        audio: prepared.audio,
+        options: {
+          ...(options.language === undefined ? {} : { language: options.language }),
+          ...(options.task === undefined ? {} : { task: options.task }),
+          ...(options.maxNewTokens === undefined ? {} : { maxNewTokens: options.maxNewTokens }),
+          ...(prepared.sampleRate === undefined ? {} : { sampleRate: prepared.sampleRate }),
+        },
+      },
+      {
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+        ...(onToken === undefined ? {} : { onDelta: (delta) => onToken(delta.text) }),
+      },
+    );
+    if (result.stopped && isAborted(options.signal)) throw abortError(options.signal);
+    return {
+      text: result.text,
+      ...(result.language === null ? {} : { language: result.language }),
+      duration: result.duration,
+      segments: result.segments,
+      tokens: result.tokens,
+    };
   }
 
   /** Starts an independent session (its own KV cache) for low-level use. */

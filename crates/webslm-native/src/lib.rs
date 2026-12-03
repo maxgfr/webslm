@@ -7,7 +7,8 @@
 //!   CPU backend), in the weight format asked for (`auto`: Q8_0 unless it
 //!   does not fit), with a LoRA adapter, the converted-weight cache of Hub
 //!   snapshots, and the fallback to the CPU when the GPU fails under
-//!   `auto`; encoders (embedding models) through [`load_encoder`];
+//!   `auto`; encoders (embedding models) through [`load_encoder`], speech
+//!   recognition models through [`load_speech`];
 //! - [`fit`]: the memory of the machine (measured with maxgfr/sift's
 //!   `sift-core`) and of the GPU against the estimate of a model, and the
 //!   `auto` choices made from them;
@@ -25,7 +26,8 @@ pub mod threads;
 
 pub use load::{
     AdapterSpec, Device, EncoderEngine, Engine, LoadError, LoadRequest, Loaded, LoadedEncoder,
-    Quant, QuantizedRoot, is_encoder, load, load_encoder,
+    LoadedSpeech, Quant, QuantizedRoot, SpeechEngine, is_encoder, is_speech, load, load_encoder,
+    load_speech,
 };
 
 /// Sizes the CPU thread pool: `threads` when given, else the available

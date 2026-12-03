@@ -461,6 +461,9 @@ pub struct Compatibility {
     /// Whether it is an embedding model (it runs, when supported, with
     /// `embed` rather than for text generation).
     pub embedding: bool,
+    /// Whether it is a supported speech recognition model (it runs with
+    /// `transcribe`).
+    pub speech: bool,
 }
 
 impl Compatibility {
@@ -477,6 +480,8 @@ pub struct Architectures<'a> {
     pub generative: &'a [&'a str],
     /// Embeddings (`supported_encoder_types()`).
     pub encoders: &'a [&'a str],
+    /// Speech recognition (`supported_speech_types()`).
+    pub speech: &'a [&'a str],
 }
 
 /// Checks the Hub metadata of a model against the architectures this build
@@ -497,7 +502,12 @@ pub fn check_compatibility(
         .model_type
         .as_deref()
         .is_some_and(|t| architectures.encoders.contains(&t));
-    let embedding = encoder || is_embedding_model(info);
+    let speech = info
+        .model_type
+        .as_deref()
+        .is_some_and(|t| architectures.speech.contains(&t));
+    out.speech = speech;
+    let embedding = !speech && (encoder || is_embedding_model(info));
     out.embedding = embedding;
     if embedding && !encoder {
         out.problems.push(EMBEDDING_REASON.to_owned());
@@ -522,7 +532,7 @@ pub fn check_compatibility(
         None => out
             .problems
             .push("no config.json model_type (not a transformers checkpoint?)".to_owned()),
-        Some(t) if !supported_model_types.contains(&t) && !encoder => out
+        Some(t) if !supported_model_types.contains(&t) && !encoder && !speech => out
             .problems
             .push(format!("model_type `{t}` is not supported yet")),
         Some(_) => {}
@@ -566,7 +576,13 @@ pub fn check_compatibility(
             }
         }
     }
-    common_checks(info, embedding, max_params, &mut out);
+    common_checks(info, embedding || speech, max_params, &mut out);
+    if speech {
+        out.notes.push(
+            "speech recognition model: load it and call `transcribe` (`webslm transcribe`)"
+                .to_owned(),
+        );
+    }
     if encoder {
         out.notes
             .push("embedding model: load it and call `embed`".to_owned());
@@ -589,6 +605,7 @@ pub const PREQUANT_TAG: &str = "webslm";
 /// The size limit, gating and task checks every repository gets.
 fn common_checks(
     info: &ModelInfo,
+    // Not a text generation model (embeddings, speech recognition).
     embedding: bool,
     max_params: Option<u64>,
     out: &mut Compatibility,
@@ -948,6 +965,7 @@ mod tests {
     const SUPPORTED: Architectures<'static> = Architectures {
         generative: &["llama", "qwen3"],
         encoders: &["bert", "modernbert"],
+        speech: &["whisper"],
     };
 
     #[test]
@@ -991,6 +1009,30 @@ mod tests {
             );
         }
         assert!(search_path("qwen", 5).contains("expand[]=tags"));
+    }
+
+    #[test]
+    fn whisper_is_a_speech_model() {
+        let whisper = ModelInfo::from_json(&json!({
+            "id": "openai/whisper-tiny",
+            "config": {"model_type": "whisper"},
+            "pipeline_tag": "automatic-speech-recognition",
+            "safetensors": {"total": 37_760_640, "parameters": {"F32": 37_760_640}},
+        }))
+        .unwrap();
+        let verdict = check_compatibility(&whisper, SUPPORTED, None);
+        assert!(verdict.is_supported(), "{verdict:?}");
+        assert!(verdict.speech && !verdict.embedding, "{verdict:?}");
+        assert!(
+            verdict.notes.iter().any(|n| n.contains("transcribe"))
+                && !verdict.notes.iter().any(|n| n.contains("pipeline")),
+            "{verdict:?}"
+        );
+        let none = Architectures {
+            speech: &[],
+            ..SUPPORTED
+        };
+        assert!(!check_compatibility(&whisper, none, None).is_supported());
     }
 
     #[test]
@@ -1388,7 +1430,8 @@ mod tests {
                 &custom,
                 Architectures {
                     generative: &["poucet"],
-                    encoders: &[]
+                    encoders: &[],
+                    speech: &[]
                 },
                 None
             )

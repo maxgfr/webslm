@@ -13,7 +13,7 @@ vi.mock("webslm", async (importOriginal) => {
 });
 
 import { WebslmError } from "webslm";
-import { useChat, useEmbeddings, useModel, useModelSearch } from "../src/index.js";
+import { useChat, useEmbeddings, useModel, useModelSearch, useTranscription } from "../src/index.js";
 
 const RESULT: GenerationResult = {
   text: "",
@@ -144,6 +144,31 @@ describe("useEmbeddings", () => {
   it("rejects without a source", async () => {
     const { result } = renderHook(() => useEmbeddings(null));
     await expect(result.current.embed("x")).rejects.toMatchObject({ code: "INVALID_STATE" });
+  });
+});
+
+describe("useTranscription", () => {
+  it("transcribes once the model is loaded, waiting for the load", async () => {
+    const transcription = { text: "Hello.", language: "en", duration: 1, segments: [], tokens: 3 };
+    const transcribe = vi.fn(async () => transcription);
+    let finish: (m: unknown) => void = () => {};
+    const model = { transcribe, unload: vi.fn(async () => {}) };
+    loadModel.mockImplementation(() => new Promise((resolve) => (finish = resolve)));
+    const { result, unmount } = renderHook(() => useTranscription("openai/whisper-tiny"));
+    expect(result.current.status).toBe("loading");
+    const audio = new Float32Array(16);
+    const early = result.current.transcribe(audio, { language: "en" });
+    finish(model);
+    await expect(early).resolves.toEqual(transcription);
+    expect(transcribe).toHaveBeenCalledWith(audio, { language: "en" });
+    await waitFor(() => expect(result.current.status).toBe("ready"));
+    unmount();
+    expect(model.unload).toHaveBeenCalledOnce();
+  });
+
+  it("rejects without a source", async () => {
+    const { result } = renderHook(() => useTranscription(null));
+    await expect(result.current.transcribe(new Float32Array(1))).rejects.toMatchObject({ code: "INVALID_STATE" });
   });
 });
 

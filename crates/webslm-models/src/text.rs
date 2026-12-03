@@ -456,6 +456,12 @@ impl<B: Backend> TextModel<B> {
         }
         // A registered family wins over webslm's own.
         let custom = crate::family::family(&config.model_type);
+        if custom.is_none() && crate::speech::is_speech_type(&config.model_type) {
+            return Err(ModelError::UnsupportedTask(format!(
+                "`{}` is a speech recognition model: load it as `SpeechModel` and call `transcribe`",
+                config.model_type
+            )));
+        }
         if custom.is_none() && crate::encoder::is_encoder_type(&config.model_type) {
             return Err(ModelError::UnsupportedTask(format!(
                 "`{}` is an embedding model: load it as an encoder (`EncoderModel`) and call `embed`",

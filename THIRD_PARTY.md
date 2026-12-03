@@ -126,6 +126,18 @@ outputs match; one string is copied verbatim:
 `crates/webslm-core/src/diffusion.rs` its `models/clip/tokenization_clip.py`
 (byte-level BPE with `</w>` word ends, lowercasing); their headers say so.
 
+The speech recognition code reimplements transformers' Whisper so that its
+outputs match (golden tests); no code is copied.
+`crates/webslm-core/src/audio.rs` computes the features of
+`WhisperFeatureExtractor` (`models/whisper/feature_extraction_whisper.py`)
+with the helpers of `audio_utils.py` (`mel_filter_bank` with Slaney scale
+and norm, the periodic Hann `window_function`, `spectrogram` with reflect
+padding). `crates/webslm-models/src/speech/` follows
+`WhisperForConditionalGeneration` and its `generate` (the encoder and
+decoder layers, the prompt of start, language, task and no-timestamps
+tokens, `suppress_tokens` and `begin_suppress_tokens`, language detection,
+30 s windows).
+
 ## huggingface/diffusers
 
 - Source: <https://github.com/huggingface/diffusers>
@@ -156,6 +168,16 @@ The tiny autoencoder decoder (`TinyDecoder` in
 `crates/webslm-models/src/diffusion/autoencoder.rs`) follows `taesd.py`
 (block layout, `tanh` latent clamp); its header says so. No weights are
 redistributed: they are downloaded from the Hub like any checkpoint.
+
+## openai/whisper
+
+- Source: <https://github.com/openai/whisper>
+- License: MIT
+- Copyright: 2022 OpenAI
+
+`crates/webslm-models/src/speech/languages.rs` copies the table of language
+codes and names of `whisper/tokenizer.py` (`LANGUAGES`), in token order, and
+says so in its header.
 
 ## Pillow
 
@@ -231,6 +253,17 @@ are those of sift's `Regime::classify`.
 Jane Austen's *Pride and Prejudice* (1813, public domain), from the Project
 Gutenberg transcription (eBook #1342) with the illustration captions and
 italics markers removed and each paragraph on one line.
+
+## Speech clip
+
+`fixtures/audio/librispeech_1272-128104-0000.wav` (5.9 s, 16 kHz, 16-bit
+mono) is utterance `1272-128104-0000` of LibriSpeech (Vassil Panayotov,
+Guoguo Chen, Daniel Povey and Sanjeev Khudanpur; <https://www.openslr.org/12>),
+licensed under CC BY 4.0, itself read from LibriVox recordings in the public
+domain. It was taken unmodified (decoded to WAV) from the
+`hf-internal-testing/librispeech_asr_dummy` dataset at the revision pinned in
+`scripts/fixtures/make_audio_fixtures.py`, and is used by the Whisper golden
+tests.
 
 ## Rust and npm dependencies
 

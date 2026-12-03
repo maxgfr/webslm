@@ -38,6 +38,17 @@
  * });
  * ```
  *
+ * Whisper checkpoints are transcription models, behind `transcribe`:
+ *
+ * ```ts
+ * import { transcribe } from "ai";
+ *
+ * const { text } = await transcribe({
+ *   model: webslm.transcriptionModel("openai/whisper-tiny"),
+ *   audio: wavBytes,
+ * });
+ * ```
+ *
  * `ai` (v7) and `@ai-sdk/provider` (v4) are optional peer dependencies of
  * `webslm`: install them to use this entry point.
  *
@@ -61,6 +72,11 @@ import {
   type WebslmImageModelSettings,
 } from "./image-model.js";
 import { CALL_SETTING_KEYS, WebslmLanguageModel, type WebslmModelSettings } from "./language-model.js";
+import {
+  TRANSCRIPTION_SETTING_KEYS,
+  WebslmTranscriptionModel,
+  type WebslmTranscriptionSettings,
+} from "./transcription-model.js";
 import {
   ModelSlot,
   pickLoadOptions,
@@ -93,6 +109,11 @@ export {
   type WebslmEmbeddingCallSettings,
   type WebslmEmbeddingSettings,
 } from "./embedding-model.js";
+export {
+  WebslmTranscriptionModel,
+  type WebslmTranscriptionCallSettings,
+  type WebslmTranscriptionSettings,
+} from "./transcription-model.js";
 export type { WebslmEngine, WebslmLoadOptions } from "./loader.js";
 export {
   MAX_IMAGES_PER_CALL,
@@ -131,6 +152,8 @@ export interface WebslmProvider extends ProviderV4 {
    * models of one id and the same load options share one loaded model.
    */
   imageModel(modelId: string, settings?: WebslmImageModelSettings): WebslmImageModel;
+  /** A speech recognition model (Whisper) as a transcription model, for `transcribe`. */
+  transcriptionModel(modelId: string, settings?: WebslmTranscriptionSettings): WebslmTranscriptionModel;
   /** Frees every model this provider loaded (each loads again on its next call). */
   unloadAll(): Promise<void>;
 }
@@ -195,12 +218,22 @@ export function createWebslm(options: WebslmProviderSettings = {}): WebslmProvid
     return new WebslmEmbeddingModel(id, slotFor(id, loadOptions), settings);
   };
 
+  const transcriptionModel = (
+    modelId: string,
+    settings: WebslmTranscriptionSettings = {},
+  ): WebslmTranscriptionModel => {
+    const id = checkModelId(modelId);
+    const loadOptions = { ...options.loadOptions, ...pickLoadOptions(settings, TRANSCRIPTION_SETTING_KEYS) };
+    return new WebslmTranscriptionModel(id, slotFor(id, loadOptions), settings);
+  };
+
   const provider = (modelId: string, settings?: WebslmModelSettings) => languageModel(modelId, settings);
   return Object.assign(provider, {
     specificationVersion: "v4" as const,
     languageModel,
     embeddingModel,
     imageModel,
+    transcriptionModel,
     unloadAll: async () => {
       const all = [...slots.values()];
       await Promise.all([...all.map((slot) => slot.unload()), ...[...imageSlots.values()].map((slot) => slot.unload())]);

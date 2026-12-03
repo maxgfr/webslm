@@ -120,6 +120,17 @@ export interface NativeModel {
     textsJson: string,
     optionsJson: string,
   ): Promise<{ data: Float32Array; dimensions: number; tokens: Uint32Array }>;
+  /**
+   * Speech recognition models only (`UNSUPPORTED_TASK` otherwise). Resolves
+   * to the transcription and `pieces`, the number of `onText` calls (they
+   * can arrive after the result).
+   */
+  transcribe?(
+    audio: Float32Array | Uint8Array,
+    optionsJson: string,
+    onText: ((text: string) => void) | null,
+    cancel: NativeCancelToken | null,
+  ): Promise<unknown>;
   free(): void;
 }
 

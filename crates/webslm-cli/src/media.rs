@@ -1,5 +1,7 @@
 //! Images and videos for vision-language models: image files decoded with
 //! the `image` crate (PNG, JPEG, WebP, GIF), videos sampled with `ffmpeg`,
+//! audio for speech models (WAV decoded natively, other formats with
+//! `ffmpeg`),
 //! and the `image_url` / `video_url` content parts of the server (`data:`
 //! URLs, and `http(s):` URLs with `--allow-media-urls`, fetched from public
 //! addresses only: see [`webslm_hub::fetch_public_url`]).
@@ -9,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use base64::Engine as _;
-use webslm_core::{Image, Video};
+use webslm_core::{Audio, Image, Video};
 
 /// Largest image or video the server downloads or decodes from a data URL.
 pub const MAX_MEDIA_BYTES: u64 = 64 << 20;
@@ -29,6 +31,60 @@ pub const VIDEO_CAPTURE_EDGE: u32 = 768;
 pub fn load_image(path: &Path) -> Result<Image, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Image::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Largest audio file the server reads (OpenAI's limit).
+pub const MAX_AUDIO_BYTES: usize = 25 << 20;
+
+/// Audio from the bytes of a file: a WAV file is decoded natively, any
+/// other format by `ffmpeg` (to 16 kHz mono), which must be installed.
+/// `name` is for messages.
+pub fn decode_audio(bytes: &[u8], name: &str) -> Result<Audio, String> {
+    if webslm_core::audio::is_wav(bytes) {
+        return Audio::decode_wav(bytes).map_err(|e| format!("{name}: {e}"));
+    }
+    let mut child = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i", "pipe:0"])
+        .args(["-ac", "1", "-ar", "16000", "-f", "f32le", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "{name} is not a WAV file; other formats are decoded with ffmpeg, which could not run ({e})"
+            )
+        })?;
+    let mut stdin = child.stdin.take().ok_or("ffmpeg has no input")?;
+    let input = bytes.to_vec();
+    // Writes on another thread: ffmpeg's output would otherwise fill its
+    // pipe while the input is still being written.
+    let writer = std::thread::spawn(move || {
+        use std::io::Write as _;
+        let _ = stdin.write_all(&input);
+    });
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let _ = writer.join();
+    if !output.status.success() {
+        return Err(format!(
+            "ffmpeg cannot read {name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let samples = output
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
+    Audio::new(samples, webslm_core::audio::SPEECH_SAMPLE_RATE).map_err(|e| e.to_string())
+}
+
+/// An audio file (see [`decode_audio`]).
+pub fn load_audio(path: &Path) -> Result<Audio, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    decode_audio(&bytes, &path.display().to_string())
 }
 
 /// The flag that lets `webslm serve` fetch `http(s):` media URLs.

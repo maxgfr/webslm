@@ -18,7 +18,8 @@
 //! `webslm_models::supported_encoder_types`) loads through the same
 //! [`WasmModel::load`] and answers [`WasmModel::embed`]; the calls of
 //! language models reject on it with `UNSUPPORTED_TASK`, and `embed`
-//! rejects the same way on a language model.
+//! rejects the same way on a language model. A speech recognition
+//! checkpoint (Whisper) answers [`WasmModel::transcribe`] the same way.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -29,13 +30,17 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 use webslm_bindings::generation::check_room;
 use webslm_bindings::options::{EmbedOptionsJs, parse_texts};
-use webslm_bindings::{GenerationSink, drive, is_encoder_source, parse_media, wrong_task};
+use webslm_bindings::speech::{TranscribeOptionsJs, decode_audio_file};
+use webslm_bindings::{
+    GenerationSink, ModelKind, drive, model_kind, parse_media, unsupported_call, wrong_task,
+};
 use webslm_core::LoraAdapter;
 use webslm_core::checkpoint::Checkpoint;
 use webslm_cpu::CpuBackend;
 use webslm_gpu::GpuBackend;
 use webslm_models::{
-    AdapterOptions, EncoderModel, ForwardOutput, LanguageModel, LoadOptions, Logits, Session, Step,
+    AdapterOptions, EncoderModel, ForwardOutput, LanguageModel, LoadOptions, Logits, Session,
+    SpeechModel, Step,
 };
 use webslm_ops::{Activations, Backend};
 
@@ -86,14 +91,32 @@ macro_rules! with_encoder {
     };
 }
 
+/// A loaded speech model on one of the backends.
+#[derive(Clone)]
+enum SpeechEngine {
+    Cpu(Rc<SpeechModel<CpuBackend>>),
+    Gpu(Rc<SpeechModel<GpuBackend>>),
+}
+
+/// Runs `$body` with `$m` bound to the speech model, whatever its backend.
+macro_rules! with_speech {
+    ($engine:expr, $m:ident => $body:expr) => {
+        match $engine {
+            SpeechEngine::Cpu($m) => $body,
+            SpeechEngine::Gpu($m) => $body,
+        }
+    };
+}
+
 /// What a [`WasmModel`] holds: a language model and its default session,
-/// or an encoder.
+/// an encoder or a speech model.
 enum Kind {
     Language {
         model: Engine,
         default_session: WasmSession,
     },
     Encoder(EncoderEngine),
+    Speech(SpeechEngine),
 }
 
 /// A loaded checkpoint, with a default session used by `chat` and
@@ -117,65 +140,112 @@ fn reject(error: BindingError) -> Promise {
     Promise::reject(&JsValue::from(error))
 }
 
-/// Loads the encoder of `source` on the requested device (the CPU unless
-/// asked otherwise; `auto` keeps models up to [`AUTO_GPU_MIN_PARAMETERS`]
-/// parameters, every encoder webslm lists, on the CPU), falling back to
-/// the CPU under `auto` as language models do. Returns the encoder, the
-/// device note and the GPU adapter's name.
+/// The WebGPU backend a model that is not a language model (an encoder, a
+/// speech model) runs on, if any: the CPU unless asked otherwise, `auto`
+/// keeping models up to [`AUTO_GPU_MIN_PARAMETERS`] parameters on the CPU.
+/// Returns the backend and the device note.
+async fn auxiliary_gpu(
+    source: &ModelSource,
+    options: &LoadOptions,
+    device: Device,
+) -> Result<(Option<GpuBackend>, Option<String>), BindingError> {
+    let use_gpu = match device {
+        Device::Cpu => false,
+        _ if options.deterministic => {
+            return Ok((None, Some("deterministic mode runs on the CPU".to_owned())));
+        }
+        Device::WebGpu => true,
+        Device::Auto => {
+            let parameters = count_parameters(source).await?;
+            if parameters <= AUTO_GPU_MIN_PARAMETERS {
+                let note = format!(
+                    "auto: {parameters} parameters, at most {AUTO_GPU_MIN_PARAMETERS} run on the CPU"
+                );
+                return Ok((None, Some(note)));
+            }
+            true
+        }
+    };
+    if !use_gpu {
+        return Ok((None, None));
+    }
+    match GpuBackend::new().await {
+        Ok(gpu) => Ok((Some(gpu), None)),
+        Err(e) => Ok((
+            None,
+            Some(format!("WebGPU unavailable ({e}); running on the CPU")),
+        )),
+    }
+}
+
+/// The note of a GPU load that failed under `auto` (`None`: the error is
+/// returned as is).
+fn gpu_fallback(error: &BindingError, device: Device) -> Option<String> {
+    (device == Device::Auto && is_gpu_failure(error.code)).then(|| {
+        format!(
+            "auto: WebGPU could not hold the model ({}); running on the CPU",
+            error.message
+        )
+    })
+}
+
+/// The adapter name of a GPU backend, when it has one.
+fn adapter_name(gpu: &GpuBackend) -> Option<String> {
+    let info = gpu.adapter_info();
+    (!info.name.is_empty()).then(|| info.name.clone())
+}
+
+/// Loads the encoder of `source` on the requested device (see
+/// [`auxiliary_gpu`]), falling back to the CPU under `auto` as language
+/// models do. Returns the encoder, the device note and the GPU adapter's
+/// name.
 async fn load_encoder(
     source: &ModelSource,
     options: &LoadOptions,
     device: Device,
 ) -> Result<(EncoderEngine, Option<String>, Option<String>), BindingError> {
-    let mut device_note = None;
-    let use_gpu = match device {
-        Device::Cpu => false,
-        _ if options.deterministic => {
-            device_note = Some("deterministic mode runs on the CPU".to_owned());
-            false
-        }
-        Device::WebGpu => true,
-        Device::Auto => {
-            let parameters = count_parameters(source).await?;
-            if parameters > AUTO_GPU_MIN_PARAMETERS {
-                true
-            } else {
-                device_note = Some(format!(
-                    "auto: {parameters} parameters, at most {AUTO_GPU_MIN_PARAMETERS} run on the CPU"
-                ));
-                false
-            }
-        }
-    };
     let load_cpu = || async {
         Ok::<_, BindingError>(EncoderEngine::Cpu(Rc::new(
             EncoderModel::load(source, CpuBackend, options).await?,
         )))
     };
-    if !use_gpu {
-        return Ok((load_cpu().await?, device_note, None));
-    }
-    match GpuBackend::new().await {
-        Ok(gpu) => {
-            let info = gpu.adapter_info();
-            let name = (!info.name.is_empty()).then(|| info.name.clone());
-            match EncoderModel::load(source, gpu, options).await {
-                Ok(model) => Ok((EncoderEngine::Gpu(Rc::new(model)), device_note, name)),
-                Err(e) => {
-                    let error = BindingError::from(e);
-                    if device != Device::Auto || !is_gpu_failure(error.code) {
-                        return Err(error);
-                    }
-                    let note = format!(
-                        "auto: WebGPU could not hold the model ({}); running on the CPU",
-                        error.message
-                    );
-                    Ok((load_cpu().await?, Some(note), None))
-                }
-            }
-        }
+    let (gpu, note) = auxiliary_gpu(source, options, device).await?;
+    let Some(gpu) = gpu else {
+        return Ok((load_cpu().await?, note, None));
+    };
+    let name = adapter_name(&gpu);
+    match EncoderModel::load(source, gpu, options).await {
+        Ok(model) => Ok((EncoderEngine::Gpu(Rc::new(model)), note, name)),
         Err(e) => {
-            let note = format!("WebGPU unavailable ({e}); running on the CPU");
+            let error = BindingError::from(e);
+            let note = gpu_fallback(&error, device).ok_or(error)?;
+            Ok((load_cpu().await?, Some(note), None))
+        }
+    }
+}
+
+/// Loads the speech model of `source` as [`load_encoder`] loads an
+/// encoder.
+async fn load_speech(
+    source: &ModelSource,
+    options: &LoadOptions,
+    device: Device,
+) -> Result<(SpeechEngine, Option<String>, Option<String>), BindingError> {
+    let load_cpu = || async {
+        Ok::<_, BindingError>(SpeechEngine::Cpu(Rc::new(
+            SpeechModel::load(source, CpuBackend, options).await?,
+        )))
+    };
+    let (gpu, note) = auxiliary_gpu(source, options, device).await?;
+    let Some(gpu) = gpu else {
+        return Ok((load_cpu().await?, note, None));
+    };
+    let name = adapter_name(&gpu);
+    match SpeechModel::load(source, gpu, options).await {
+        Ok(model) => Ok((SpeechEngine::Gpu(Rc::new(model)), note, name)),
+        Err(e) => {
+            let error = BindingError::from(e);
+            let note = gpu_fallback(&error, device).ok_or(error)?;
             Ok((load_cpu().await?, Some(note), None))
         }
     }
@@ -233,7 +303,33 @@ impl WasmModel {
         let source = ModelSource::open(source, parsed.gguf_file.as_deref())
             .await
             .map_err(BindingError::from)?;
-        if is_encoder_source(&source).await? {
+        let kind = model_kind(&source).await?;
+        if kind == ModelKind::Speech {
+            if lora.is_some() {
+                return Err(BindingError::invalid_argument(
+                    "LoRA adapters apply to language models, not speech models",
+                )
+                .into());
+            }
+            let mut options = parsed.to_encoder_load_options()?;
+            if let Some(cache) = &weight_cache {
+                options.weight_cache = cache.open(options.weight_format).await;
+            }
+            let (model, device_note, adapter) =
+                load_speech(&source, &options, parsed.device()?).await?;
+            let weight_cache = match &weight_cache {
+                Some(cache) => cache.finish(options.weight_format).await,
+                None => WeightCacheOutcome::default(),
+            };
+            return Ok(WasmModel {
+                kind: Kind::Speech(model),
+                device_note,
+                adapter,
+                source,
+                weight_cache,
+            });
+        }
+        if kind == ModelKind::Encoder {
             if lora.is_some() {
                 return Err(BindingError::invalid_argument(
                     "LoRA adapters apply to language models, not encoders",
@@ -365,6 +461,79 @@ impl WasmModel {
         matches!(self.kind, Kind::Encoder(_))
     }
 
+    /// Whether the model recognizes speech (it answers `transcribe`).
+    #[wasm_bindgen(getter, js_name = isSpeech)]
+    pub fn is_speech(&self) -> bool {
+        matches!(self.kind, Kind::Speech(_))
+    }
+
+    /// The kind of model, for the errors of calls it does not answer.
+    fn kind(&self) -> ModelKind {
+        match self.kind {
+            Kind::Language { .. } => ModelKind::Language,
+            Kind::Encoder(_) => ModelKind::Encoder,
+            Kind::Speech(_) => ModelKind::Speech,
+        }
+    }
+
+    /// Transcribes speech with a speech recognition model (Whisper).
+    /// `audio` is mono PCM (`Float32Array`, at `sampleRate`, 16 kHz by
+    /// default) or the bytes of a WAV file (`Uint8Array`; browsers decode
+    /// other formats with `AudioContext` first). `options_json`:
+    /// `{ language?: string, task?: "transcribe" | "translate",
+    /// maxNewTokens?: number, sampleRate?: number }` (no language: detected).
+    /// `on_text(text)` receives the text as it is generated and stops the
+    /// transcription by returning `false` (or a promise resolving to
+    /// `false`). Resolves to `{ text, language,
+    /// duration, segments: [{ id, start, end, text, tokens }], tokens,
+    /// stopped }`. Rejects with `UNSUPPORTED_TASK` on other models.
+    pub fn transcribe(
+        &self,
+        audio: JsValue,
+        options_json: String,
+        on_text: Option<Function>,
+    ) -> Promise {
+        let model = match &self.kind {
+            Kind::Speech(model) => model.clone(),
+            _ => return reject(unsupported_call("transcribe", self.kind())),
+        };
+        future_to_promise(async move {
+            let options = TranscribeOptionsJs::parse(&options_json)?;
+            let audio = if audio.is_instance_of::<Float32Array>() {
+                options.pcm(Float32Array::from(audio).to_vec())?
+            } else if audio.is_instance_of::<js_sys::Uint8Array>() {
+                decode_audio_file(&js_sys::Uint8Array::from(audio).to_vec())?
+            } else {
+                return Err(BindingError::invalid_argument(
+                    "audio must be a Float32Array of samples or a Uint8Array holding a WAV file",
+                )
+                .into());
+            };
+            let mut failure = None;
+            let result = with_speech!(&model, m => {
+                webslm_bindings::speech::transcribe(m, &audio, &options, async |text: &str| {
+                    let Some(f) = &on_text else { return true };
+                    let verdict = match f.call1(&JsValue::NULL, &JsValue::from_str(text)) {
+                        Ok(verdict) => await_value(verdict).await,
+                        Err(e) => Err(e),
+                    };
+                    match verdict {
+                        Ok(verdict) => verdict != JsValue::FALSE,
+                        Err(e) => {
+                            failure = Some(e);
+                            false
+                        }
+                    }
+                })
+                .await
+            })?;
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            Ok(to_js(&result)?)
+        })
+    }
+
     /// Embeds texts with an encoder. `texts_json` is a JSON array of
     /// strings; `options_json`: `{ pooling?: "cls" | "mean" | "max" |
     /// "mean_sqrt_len_tokens" | "weightedmean" | "lasttoken", normalize?:
@@ -377,6 +546,7 @@ impl WasmModel {
         let encoder = match &self.kind {
             Kind::Encoder(encoder) => encoder.clone(),
             Kind::Language { .. } => return reject(wrong_task("embed", false)),
+            Kind::Speech(_) => return reject(unsupported_call("embed", ModelKind::Speech)),
         };
         future_to_promise(async move {
             let texts = parse_texts(&texts_json)?;
@@ -407,6 +577,7 @@ impl WasmModel {
                 default_session,
             } => Ok((model, default_session)),
             Kind::Encoder(_) => Err(wrong_task(call, true)),
+            Kind::Speech(_) => Err(unsupported_call(call, ModelKind::Speech)),
         }
     }
 
@@ -456,6 +627,30 @@ impl WasmModel {
     pub fn info(&self) -> Result<JsValue, JsValue> {
         let model = match &self.kind {
             Kind::Language { model, .. } => model,
+            Kind::Speech(speech) => {
+                let mut info = match speech {
+                    SpeechEngine::Cpu(m) => {
+                        let cpu = m.backend();
+                        let run = (
+                            cpu.isa().name(),
+                            cpu.is_deterministic(),
+                            webslm_cpu::num_threads(),
+                        );
+                        let mut info = ModelInfo::speech(m, run);
+                        info.activations = cpu.activations().as_str();
+                        info
+                    }
+                    SpeechEngine::Gpu(m) => {
+                        let mut info = ModelInfo::speech(m, ("webgpu", false, 1));
+                        info.activations = Activations::F32.as_str();
+                        info
+                    }
+                };
+                info.device_note = self.device_note.clone();
+                info.adapter = self.adapter.clone();
+                info.weight_cache = self.weight_cache.clone();
+                return Ok(to_js(&info)?);
+            }
             Kind::Encoder(encoder) => {
                 let mut info = match encoder {
                     EncoderEngine::Cpu(enc) => {
@@ -574,7 +769,7 @@ impl WasmModel {
             Kind::Language {
                 default_session, ..
             } => default_session.reset(),
-            Kind::Encoder(_) => Ok(()),
+            Kind::Encoder(_) | Kind::Speech(_) => Ok(()),
         }
     }
 
@@ -583,6 +778,7 @@ impl WasmModel {
         match &self.kind {
             Kind::Language { model, .. } => with_lm!(model, lm => &lm.tokenizer),
             Kind::Encoder(encoder) => with_encoder!(encoder, enc => enc.tokenizer()),
+            Kind::Speech(speech) => with_speech!(speech, m => m.tokenizer()),
         }
     }
 

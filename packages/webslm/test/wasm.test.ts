@@ -58,6 +58,8 @@ describe.skipIf(!existsSync(wasmFile))("wasm engine", () => {
     expect(wasm.supportedModelTypes()).toEqual(SUPPORTED_MODEL_TYPES);
     const { ENCODER_MODEL_TYPES } = await import("../src/hub.js");
     expect(wasm.supportedEncoderTypes()).toEqual(ENCODER_MODEL_TYPES);
+    const { SPEECH_MODEL_TYPES } = await import("../src/hub.js");
+    expect(wasm.supportedSpeechTypes()).toEqual(SPEECH_MODEL_TYPES);
   });
 
   it("hashes incrementally", async () => {

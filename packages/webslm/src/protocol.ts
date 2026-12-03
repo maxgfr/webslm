@@ -237,6 +237,13 @@ export type Request = WithId<
       readonly prompt: string;
       readonly options: WireImageOptions;
     }
+  | {
+      readonly type: "transcribe";
+      readonly model: number;
+      /** Mono PCM samples, or the bytes of a WAV file. */
+      readonly audio: Float32Array | Uint8Array;
+      readonly options: WireTranscribeOptions;
+    }
   | { readonly type: "unload"; readonly model: number }
   | { readonly type: "abort"; readonly target: number }
   | {
@@ -287,6 +294,33 @@ export type Response =
 
 /** Value of an `applyAdapter` result (`removeAdapter` resolves to it or `null`). */
 export type WireLoraResult = LoraInfo;
+
+/** Options of a `transcribe` request (no signal, no callback). */
+export interface WireTranscribeOptions {
+  readonly language?: string;
+  readonly task?: "transcribe" | "translate";
+  readonly maxNewTokens?: number;
+  readonly sampleRate?: number;
+}
+
+/**
+ * Value of a `transcribe` result. Its text streams as `delta` messages
+ * (`token` is -1: pieces of text, not tokens).
+ */
+export interface WireTranscription {
+  readonly text: string;
+  readonly language: string | null;
+  readonly duration: number;
+  readonly segments: readonly {
+    readonly id: number;
+    readonly start: number;
+    readonly end: number;
+    readonly text: string;
+    readonly tokens: readonly number[];
+  }[];
+  readonly tokens: number;
+  readonly stopped: boolean;
+}
 
 /** Value of an `embed` result. */
 export interface WireEmbedResult {

@@ -1,6 +1,7 @@
 /**
  * React bindings for webslm: load a model, ask it, chat with it, embed texts
- * with an encoder and search the Hugging Face Hub from components.
+ * with an encoder, transcribe speech with Whisper and search the Hugging
+ * Face Hub from components.
  *
  * ```tsx
  * const { ask, status } = useLLM();
@@ -11,6 +12,7 @@
 
 export { useCapabilities } from "./use-capabilities.js";
 export { useEmbeddings, type UseEmbeddingsResult } from "./use-embeddings.js";
+export { useTranscription, type UseTranscriptionResult } from "./use-transcription.js";
 export { useChat, type UseChatOptions, type UseChatResult } from "./use-chat.js";
 export { useLLM, type UseLLMAsk, type UseLLMResult } from "./use-llm.js";
 export {
@@ -27,6 +29,7 @@ export {
 export type {
   Answer,
   AskOptions,
+  AudioInput,
   Capabilities,
   Chat,
   ChatOptions,
@@ -43,5 +46,7 @@ export type {
   ModelSource,
   PromptOptions,
   TextStream,
+  TranscribeOptions,
+  Transcription,
   WebslmError,
 } from "webslm";

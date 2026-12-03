@@ -76,6 +76,10 @@ pub enum Error {
     #[error("invalid image or video: {0}")]
     Media(String),
 
+    /// Audio the host passed is malformed or in an unsupported encoding.
+    #[error("invalid audio: {0}")]
+    Audio(String),
+
     /// The checkpoint uses a feature this build does not implement.
     #[error("unsupported: {0}")]
     Unsupported(String),

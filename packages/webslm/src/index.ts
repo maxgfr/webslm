@@ -77,6 +77,7 @@ export type {
   Activations,
   AdapterMode,
   AdapterSource,
+  AudioInput,
   ApplyAdapterOptions,
   Backend,
   ChatInputMessage,
@@ -115,8 +116,13 @@ export type {
   Quant,
   ScoreOptions,
   ScoreOutput,
+  SpeechInfo,
   StepOptions,
+  TranscribeOptions,
+  Transcription,
+  TranscriptionSegment,
 } from "./types.js";
+export { decodeAudio, SPEECH_SAMPLE_RATE } from "./audio.js";
 export { WebslmError, type WebslmErrorCode } from "./errors.js";
 export {
   CURATED_MODELS,
@@ -134,6 +140,7 @@ export {
   EMBEDDING_REASON,
   ENCODER_MODEL_TYPES,
   isEmbeddingModel,
+  SPEECH_MODEL_TYPES,
   formatParams,
   searchModels,
   SUPPORTED_MODEL_TYPES,

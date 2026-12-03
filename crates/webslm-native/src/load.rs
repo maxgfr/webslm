@@ -18,7 +18,7 @@ use webslm_gpu::{GpuBackend, GpuOptions};
 use webslm_hub::{QuantizedOutcome, QuantizedWeights};
 use webslm_models::{
     Activations, AdapterMode, AdapterOptions, EncoderModel, KvCacheOptions, KvEviction,
-    LanguageModel, LoadOptions, ModelError,
+    LanguageModel, LoadOptions, ModelError, SpeechModel,
 };
 
 use crate::fit::{Target, auto_gpu, load_plan};
@@ -458,10 +458,41 @@ pub fn is_encoder(dir: &Path) -> bool {
 /// small; Q8_0 moves embeddings by about 1e-3), no adapter applies, and
 /// there is no context length nor converted-weight cache.
 pub fn load_encoder(request: &LoadRequest) -> Result<LoadedEncoder, LoadError> {
+    let (engine, device, note, format) = load_auxiliary(
+        request,
+        "encoders",
+        |source, options| {
+            Ok(EncoderEngine::Cpu(pollster::block_on(EncoderModel::load(
+                source, CpuBackend, options,
+            ))?))
+        },
+        |source, gpu, options| {
+            pollster::block_on(EncoderModel::load(source, gpu, options)).map(EncoderEngine::Gpu)
+        },
+    )?;
+    Ok(LoadedEncoder {
+        engine,
+        device,
+        note,
+        format,
+    })
+}
+
+/// Loads a model that is not a language model (an encoder, a speech
+/// model) on the device `request` asks for: `auto` weights mean f32, no
+/// adapter applies, and there is no context length nor converted-weight
+/// cache; under `auto` a GPU failure falls back to the CPU. Returns the
+/// model, its device label, the note and the format.
+fn load_auxiliary<T>(
+    request: &LoadRequest,
+    kind: &str,
+    load_cpu: impl Fn(crate::source::ModelSource, &LoadOptions) -> Result<T, ModelError>,
+    load_gpu: impl FnOnce(crate::source::ModelSource, GpuBackend, &LoadOptions) -> Result<T, ModelError>,
+) -> Result<(T, String, Option<String>, WeightFormat), LoadError> {
     if request.adapter.is_some() {
-        return Err(LoadError::Settings(
-            "LoRA adapters apply to language models, not encoders".to_owned(),
-        ));
+        return Err(LoadError::Settings(format!(
+            "LoRA adapters apply to language models, not {kind}"
+        )));
     }
     let format = match request.format {
         Quant::Auto => WeightFormat::F32,
@@ -494,28 +525,78 @@ pub fn load_encoder(request: &LoadRequest) -> Result<LoadedEncoder, LoadError> {
         ..LoadOptions::default()
     };
     let source = || open_source(&request.dir).map_err(ModelError::from);
-    let load_cpu = || -> Result<EncoderEngine, LoadError> {
-        Ok(EncoderEngine::Cpu(pollster::block_on(EncoderModel::load(
-            source()?,
-            CpuBackend,
-            &options,
-        ))?))
-    };
     let (engine, device) = match gpu {
-        None => (load_cpu()?, cpu_label()),
+        None => (load_cpu(source()?, &options)?, cpu_label()),
         Some(gpu) => {
             let label = gpu_label(&gpu);
-            match pollster::block_on(EncoderModel::load(source()?, gpu, &options)) {
-                Ok(encoder) => (EncoderEngine::Gpu(encoder), label),
+            match load_gpu(source()?, gpu, &options) {
+                Ok(model) => (model, label),
                 Err(e) if device == Device::Auto && is_gpu_failure(&e) => {
                     note = Some(format!("auto: the GPU could not hold the model ({e})"));
-                    (load_cpu()?, cpu_label())
+                    (load_cpu(source()?, &options)?, cpu_label())
                 }
                 Err(e) => return Err(e.into()),
             }
         }
     };
-    Ok(LoadedEncoder {
+    Ok((engine, device, note, format))
+}
+
+/// A loaded speech recognition model, on the backend it runs on.
+pub enum SpeechEngine {
+    Cpu(SpeechModel<CpuBackend>),
+    Gpu(SpeechModel<GpuBackend>),
+}
+
+/// Runs `$body` with `$model` bound to the speech model, whatever its
+/// backend.
+#[macro_export]
+macro_rules! with_speech {
+    ($engine:expr, $model:ident => $body:expr) => {
+        match $engine {
+            $crate::load::SpeechEngine::Cpu($model) => $body,
+            $crate::load::SpeechEngine::Gpu($model) => $body,
+        }
+    };
+}
+
+/// A speech model loaded by [`load_speech`].
+pub struct LoadedSpeech {
+    pub engine: SpeechEngine,
+    /// The device it runs on (see [`Loaded::device`]).
+    pub device: String,
+    /// Why `auto` picked another device, if it did.
+    pub note: Option<String>,
+    /// The weight format it was loaded in.
+    pub format: WeightFormat,
+}
+
+/// Whether `dir` holds a speech recognition model: its `config.json` names
+/// a `model_type` of [`webslm_models::supported_speech_types`].
+pub fn is_speech(dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(dir.join("config.json")) else {
+        return false;
+    };
+    webslm_core::ModelConfig::from_slice(&bytes)
+        .is_ok_and(|config| webslm_models::is_speech_type(&config.model_type))
+}
+
+/// Loads a speech recognition model (Whisper) as [`load_encoder`] loads an
+/// encoder: `auto` means f32 weights, no adapter applies.
+pub fn load_speech(request: &LoadRequest) -> Result<LoadedSpeech, LoadError> {
+    let (engine, device, note, format) = load_auxiliary(
+        request,
+        "speech models",
+        |source, options| {
+            Ok(SpeechEngine::Cpu(pollster::block_on(SpeechModel::load(
+                source, CpuBackend, options,
+            ))?))
+        },
+        |source, gpu, options| {
+            pollster::block_on(SpeechModel::load(source, gpu, options)).map(SpeechEngine::Gpu)
+        },
+    )?;
+    Ok(LoadedSpeech {
         engine,
         device,
         note,

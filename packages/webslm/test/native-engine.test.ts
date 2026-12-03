@@ -250,3 +250,65 @@ describe.skipIf(!ready)("SmolLM2-135M on the native engine (Node)", () => {
     300_000,
   );
 });
+
+const WHISPER = "openai/whisper-tiny";
+const whisperDir = fileURLToPath(new URL("fixtures/cache/openai__whisper-tiny/", root));
+const whisperReady = addon !== undefined && existsSync(`${whisperDir}model.safetensors`);
+
+describe.skipIf(!whisperReady)("whisper-tiny on the native engine (Node)", () => {
+  const golden = JSON.parse(readFileSync(fileURLToPath(new URL("fixtures/golden/whisper_tiny.json", root)), "utf8")) as {
+    clip: string;
+    cases: { name: string; sequence?: number[]; text?: string; detected_language?: string }[];
+  };
+  const english = golden.cases.find((c) => c.name === "en_transcribe")!;
+  const wav = whisperReady
+    ? new Uint8Array(readFileSync(fileURLToPath(new URL(`fixtures/audio/${golden.clip}`, root))))
+    : new Uint8Array(0);
+  let hub: HubServer;
+  let cacheDir: string;
+  let api: typeof import("../src/index.js");
+
+  beforeAll(async () => {
+    process.env["WEBSLM_NATIVE_PATH"] = addon;
+    hub = await serveCheckpoint(whisperDir, WHISPER, SHA);
+    cacheDir = await mkdtemp(join(tmpdir(), "webslm-native-whisper-"));
+    api = await import("../src/index.js");
+  }, 60_000);
+
+  afterAll(async () => {
+    await hub?.close();
+    if (cacheDir !== undefined) await rm(cacheDir, { recursive: true, force: true });
+  });
+
+  it("transcribes like transformers, streams the text and stops on a signal", async () => {
+    const model = await api.loadModel(
+      { hub: WHISPER, revision: SHA, hubUrl: hub.url },
+      { cacheDir, worker: false, backend: "native", device: "cpu" },
+    );
+    try {
+      const info = model.info();
+      expect(info).toMatchObject({ runtime: "native", device: "cpu", quant: "f32" });
+      expect(info.speech?.multilingual).toBe(true);
+      let streamed = "";
+      const result = await model.transcribe(wav, {
+        language: "en",
+        onToken: (text) => {
+          streamed += text;
+        },
+      });
+      expect(result.text).toBe(english.text!.trim());
+      expect(result.segments[0]!.tokens).toEqual(english.sequence);
+      expect(streamed.trim()).toBe(result.text);
+      const detected = await model.transcribe(wav);
+      expect(detected.language).toBe("en");
+
+      const controller = new AbortController();
+      await expect(
+        model.transcribe(wav, { onToken: () => controller.abort(), signal: controller.signal }),
+      ).rejects.toMatchObject({ code: "ABORTED" });
+      await expect(model.generate("x", { maxTokens: 1 })).rejects.toMatchObject({ code: "UNSUPPORTED_TASK" });
+    } finally {
+      await model.unload();
+    }
+  }, 300_000);
+});
