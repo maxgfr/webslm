@@ -55,9 +55,9 @@ On nine windows (pseudo-random features of 8, 13, 57, 200, 399, 400 and
 - the same number of positions and the same decision at both thresholds of
   the file (0.5 and `threshold_p85`) on every window;
 - the probability within 3.6e-7 on eight windows and 1.07e-6 on the
-  one-position `remainder` window (13 hops; 1.43e-6 with the scalar
-  kernels). That window is ill-conditioned: its pooled vectors agree within
-  5e-7 relative, but its logit moves by about ten times as much. sky-infer's own two exact modes
+  one-position `remainder` window (13 hops). That window is ill-conditioned:
+  its pooled vectors agree within 5.5e-7 relative, but its logit moves by
+  about ten times as much. sky-infer's own two exact modes
   (`TernaryCompute::F32` and `Packed`, which differ only in summation
   order) are 9.5e-7 apart on it, and 1.8e-7 at most on the others;
 - on the GPU (WebGPU through wgpu), the probability within 8.3e-7.
@@ -78,19 +78,23 @@ of 1,000 after a warm-up, Apple M5, one thread, wasm32 under Node 24's WASI
 
 | | webslm | sky-infer |
 | --- | --- | --- |
-| wasm32, SIMD128 | 2.49 ms | 2.35 ms |
-| wasm32, relaxed SIMD | 1.71 ms | 1.79 ms |
-| native, one thread (`WEBSLM_THREADS=1`) | 1.42 ms | 1.40 ms |
-| native, webslm's threads | 0.67 ms | |
+| wasm32, SIMD128 | 2.55 ms | 2.36 ms |
+| wasm32, relaxed SIMD | 2.21 ms | 1.79 ms |
+| native, one thread (`WEBSLM_THREADS=1`) | 1.62 ms | 1.40 ms |
+| native, webslm's threads | 0.76 ms | |
 
-sky-infer's 2.35 ms is the 2.39 ms skycmd publishes for this model. Nearly
+sky-infer's 2.36 ms is the 2.39 ms skycmd publishes for this model. Nearly
 all of the time goes to f32 matmuls of 50 rows (about 65 million
 multiply-adds per decision), which run on webslm's f32 GEMM tiles from
 three activation rows on (`webslm_cpu::kernels::gemm`: activation rows
 packed into panels, outer-product register tiles, each output summed in
-index order), as do the scores and outputs of the encoder's attention.
-GELU, LayerNorm and RoPE are vectorized (a polynomial normal tail for the
-erf GELU, sums in f64 lanes, RoPE tables cached between calls).
+the 16-lane order of the one-row kernels), as do the scores and outputs
+of the encoder's attention. That order (16 sums per output, combined at
+the end) is what keeps a matmul's bits independent of its row count; it
+costs four passes per tile and 15 additions per four outputs, where
+sky-infer sums each output in one chain. GELU, LayerNorm and RoPE are
+vectorized (a polynomial normal tail for the erf GELU, sums in f64 lanes,
+RoPE tables cached between calls).
 
 ```sh
 cargo run --release -p webslm-example-skycmd-turn --example bench
