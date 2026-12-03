@@ -473,6 +473,36 @@ fn fusions_record_one_dispatch_each() {
         created.push(g.counters().bind_groups_created);
     }
     assert_eq!(created[3], created[5], "bind groups created: {created:?}");
+
+    // A DeltaNet state alternates between two buffers, unless a snapshot
+    // still holds the older one.
+    let p = DeltaNetParams {
+        num_k_heads: 1,
+        num_v_heads: 2,
+        k_head_dim: 16,
+        v_head_dim: 8,
+    };
+    let (nv, width) = (p.num_v_heads, p.qkv_width());
+    let shape = p.state_shape();
+    let gates = g.tensor(&random(nv, 11, 1.0), [1, nv]).unwrap();
+    let qkv = g.tensor(&random(width, 12, 1.0), [1, width]).unwrap();
+    let step = |state: GpuTensor| {
+        g.gated_delta_net(&qkv, &gates, &gates, &gates, &gates, state, &p)
+            .unwrap()
+            .1
+    };
+    let s1 = step(g.tensor(&vec![0.0; shape[0] * shape[1]], shape).unwrap());
+    let first = s1.buffer().clone();
+    let s2 = step(s1);
+    let s3 = step(s2);
+    assert!(s3.buffer() == &first, "the state before last is reused");
+    let snapshot = s3.clone();
+    let s4 = step(s3);
+    let s5 = step(s4);
+    assert!(
+        !Rc::ptr_eq(&s5.buf, &snapshot.buf),
+        "a snapshot's buffer is never written"
+    );
 }
 
 /// Throughput of the main kernels (`cargo test --release -p webslm-gpu

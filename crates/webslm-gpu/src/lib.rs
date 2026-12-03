@@ -171,6 +171,10 @@ pub struct GpuTensor {
     buf: Rc<PooledBuffer>,
     /// Byte offset of the first value.
     offset: u64,
+    /// A buffer the next step of a recurrent state may write (the state
+    /// before this one, see [`Backend::gated_delta_net`]): the two swap
+    /// at every step, so its bind groups are cached.
+    spare: Option<Rc<PooledBuffer>>,
 }
 
 impl GpuTensor {
@@ -393,6 +397,7 @@ impl GpuBackend {
             shape,
             buf: Rc::new(self.rt.alloc((shape[0] * shape[1] * 4) as u64)),
             offset: 0,
+            spare: None,
         }
     }
 
@@ -462,6 +467,7 @@ impl GpuBackend {
             shape,
             buf: Rc::clone(&x.buf),
             offset,
+            spare: None,
         })
     }
 
@@ -1113,6 +1119,7 @@ impl Backend for GpuBackend {
             shape,
             buf: Rc::new(self.rt.upload_pooled(&f32_bytes(data))?),
             offset: 0,
+            spare: None,
         })
     }
 
@@ -2099,6 +2106,7 @@ impl Backend for GpuBackend {
                 shape: [rows, width],
                 buf: Rc::clone(&buf),
                 offset: u64::from(offsets[i]) * 4,
+                spare: None,
             })
             .collect())
     }
@@ -2185,6 +2193,7 @@ impl Backend for GpuBackend {
             shape,
             buf: Rc::clone(&x.buf),
             offset: x.offset,
+            spare: None,
         })
     }
 
@@ -2826,7 +2835,25 @@ impl Backend for GpuBackend {
             )));
         }
         let y = self.output([m, nv * dv]);
-        let new_state = self.output(p.state_shape());
+        // The state before `state` is the output buffer when nothing else
+        // holds it (no snapshot): a layer's state alternates between two
+        // buffers, and warm steps reuse their bind groups.
+        let shape = p.state_shape();
+        let bytes = (shape[0] * shape[1] * 4) as u64;
+        let mut new_state = match &state.spare {
+            Some(spare) if Rc::strong_count(spare) == 1 && spare.buffer().size() >= bytes => {
+                GpuTensor {
+                    shape,
+                    buf: Rc::clone(spare),
+                    offset: 0,
+                    spare: None,
+                }
+            }
+            _ => self.output(shape),
+        };
+        if state.offset == 0 && !Rc::ptr_eq(&state.buf, &new_state.buf) {
+            new_state.spare = Some(Rc::clone(&state.buf));
+        }
         if m == 0 {
             let n = state.len();
             self.copy(state.bind(), new_state.bind(), 1, n, (n, 0), (n, 0))?;

@@ -57,6 +57,11 @@ pub struct GenerationSummary {
     /// Drafted tokens the model confirmed (`acceptedTokens /
     /// draftedTokens` is the acceptance rate).
     pub accepted_tokens: usize,
+    /// Kernel dispatches recorded for the tokens after the first, on a GPU
+    /// (`decodeDispatches / (generatedTokens - 1)` per decoded token);
+    /// absent on the CPU.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_dispatches: Option<u64>,
     /// Positions in the session's cache afterwards.
     pub length: usize,
 }
@@ -126,6 +131,7 @@ pub async fn drive<B: Backend, S: GenerationSink>(
         speculative_passes: stats.speculative_passes,
         drafted_tokens: stats.drafted_tokens,
         accepted_tokens: stats.accepted_tokens,
+        decode_dispatches: stats.decode_dispatches,
         length: 0,
     })
 }
@@ -181,6 +187,7 @@ mod tests {
             speculative_passes: 1,
             drafted_tokens: 4,
             accepted_tokens: 3,
+            decode_dispatches: None,
             length: 5,
         };
         let json = serde_json::to_value(&summary).unwrap();
@@ -188,5 +195,14 @@ mod tests {
         assert_eq!(json["acceptedTokens"], 3);
         assert_eq!(json["promptTokens"], 3);
         assert_eq!(json["length"], 5);
+        assert!(json.get("decodeDispatches").is_none());
+        let on_gpu = GenerationSummary {
+            decode_dispatches: Some(165),
+            ..summary
+        };
+        assert_eq!(
+            serde_json::to_value(&on_gpu).unwrap()["decodeDispatches"],
+            165
+        );
     }
 }

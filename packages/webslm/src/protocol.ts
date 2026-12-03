@@ -377,6 +377,7 @@ export interface WireGenerationResult {
   readonly speculativePasses: number;
   readonly draftedTokens: number;
   readonly acceptedTokens: number;
+  readonly decodeDispatches?: number;
   readonly length: number;
   readonly timeToFirstTokenMs: number;
   readonly tokensPerSecond: number;

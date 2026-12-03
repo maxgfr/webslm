@@ -338,6 +338,8 @@ const text = await model.generate("What is the capital of France?"); // whole an
 await model.unload();
 ```
 
+On WebGPU the result also holds `decodeDispatches`, the kernel dispatches recorded for the tokens after the first (`decodeDispatches / (generatedTokens - 1)` per decoded token; see [dispatches per decoded token](../../README.md#dispatches-per-decoded-token)).
+
 `chat` reuses the session's cache across turns, so a follow-up only processes the new message. Stop a stream with `stream.stop()`, by breaking out of the loop, or with `signal`. Sampling options left unset come from the model card for the [curated models](#sampling-defaults), else from the checkpoint's `generation_config.json` (`model.info().generationConfig`) when it enables sampling, else decoding is greedy; `temperature: 0` is greedy. Chat template variables go through `templateKwargs`, e.g. `{ enable_thinking: false }` for Qwen3. Output is returned as generated, `<think>` blocks included.
 
 ### Sampling defaults

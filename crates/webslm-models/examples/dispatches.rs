@@ -11,7 +11,11 @@
 //! tokens ignored). Prints a Markdown row per model: decode tokens per
 //! second (best run, from the first token to the last), then per decoded
 //! token the dispatches, pipeline switches, bind-group switches, compute
-//! passes and submissions, and bind groups created (0 once warm).
+//! passes and submissions, and bind groups created (0 once warm). Then the
+//! CPU time to record one decode step (from the token to the recorded
+//! logits, before the submission: what a browser's per-dispatch
+//! validation adds to) and the whole step with its top-1 readback, median
+//! of `--tokens` steps after a 64-token context.
 //! `--breakdown` adds the dispatches per decoded token of each kernel.
 //!
 //! Native only: the GPU backend is not built for the wasm32 test targets.
@@ -26,7 +30,10 @@ mod native {
     use pollster::block_on;
     use webslm_core::{ChatMessage, LocalDirSource, WeightFormat};
     use webslm_gpu::{Counters, GpuBackend};
-    use webslm_models::{GenerateOptions, LanguageModel, LoadOptions, Session};
+    use webslm_models::{
+        ForwardOptions, GenerateOptions, LanguageModel, LoadOptions, Logits, Session,
+    };
+    use webslm_ops::Backend;
 
     const PROMPT: &str =
         "Write a short story about a lighthouse keeper who finds a message in a bottle.";
@@ -116,12 +123,45 @@ mod native {
         }
     }
 
+    /// Median microseconds to record a decode step, and to run it with its
+    /// top-1 readback.
+    fn step_costs(lm: &Rc<LanguageModel<GpuBackend>>, steps: usize) -> (f64, f64) {
+        let model = &lm.model;
+        let b = model.backend();
+        let mut state = model.new_state().expect("state");
+        let context: Vec<u32> = (0..64).map(|i| 100 + i).collect();
+        block_on(model.forward(&mut state, &context, 0)).expect("context");
+        let options = ForwardOptions {
+            logits: Logits::Last,
+            hidden_states: Vec::new(),
+        };
+        let (mut record, mut total) = (Vec::new(), Vec::new());
+        let mut token = 200;
+        for _ in 0..steps.max(1) {
+            let pos = state.len();
+            let start = Instant::now();
+            let logits = model
+                .forward_tensors(&mut state, &[token], pos, &options)
+                .expect("forward")
+                .logits
+                .expect("logits");
+            record.push(start.elapsed().as_secs_f64() * 1e6);
+            token = block_on(b.top_k(&logits, 1)).expect("top_k")[0][0].0;
+            total.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        (median(&mut record), median(&mut total))
+    }
+
     pub fn main() {
         let args = parse();
         println!(
-            "| model | format | decode tok/s | dispatches / token | pipeline switches | bind-group switches | passes | submits | bind groups created |"
+            "| model | format | decode tok/s | dispatches / token | pipeline switches | bind-group switches | passes | submits | bind groups created | record µs / step | step µs |"
         );
-        println!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
+        println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         let mut breakdowns = Vec::new();
         for dir in &args.dirs {
             let backend = block_on(GpuBackend::new()).expect("GPU");
@@ -150,10 +190,11 @@ mod native {
                 }
             }
             let run = best.expect("a run");
+            let (record, step) = step_costs(&lm, args.tokens);
             let per = |n: u64| n as f64 / run.decoded as f64;
             let c = run.counters;
             println!(
-                "| {name} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.2} | {:.2} | {} |",
+                "| {name} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.2} | {:.2} | {} | {record:.0} | {step:.0} |",
                 args.format,
                 run.decode_tps,
                 per(c.dispatches),

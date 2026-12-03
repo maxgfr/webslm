@@ -528,6 +528,12 @@ export interface GenerationResult {
   readonly draftedTokens: number;
   /** Drafted tokens the model confirmed: `acceptedTokens / draftedTokens` is the acceptance rate. */
   readonly acceptedTokens: number;
+  /**
+   * WebGPU kernel dispatches recorded for the tokens after the first
+   * (`decodeDispatches / (generatedTokens - 1)` per decoded token, the
+   * number decode speed follows on small models); absent on the CPU.
+   */
+  readonly decodeDispatches?: number;
   /** Milliseconds from the call to the first token. */
   readonly timeToFirstTokenMs: number;
   /** Decode speed after the first token. */
