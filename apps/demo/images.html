@@ -20,13 +20,18 @@
       <p class="sdk-lead">
         <code>loadImageModel</code> and <code>generate</code> from <code>webslm</code>: a one-step
         diffusion model from its original Hugging Face checkpoint, running in this page on WebGPU
-        (or the CPU, slowly). The first load downloads about 1.8 GB.
+        (or the CPU, slowly). The first load downloads about 1.8 GB (SDXS) or 7.7 GB (Sana-Sprint,
+        whose Gemma 2 text encoder fits a tab in q4).
         <a href="./">Back to the chat demo</a>
       </p>
       <form id="form" class="sdk-form">
         <label>
           Model (a diffusers repository)
-          <input id="model" name="model" type="text" required spellcheck="false" />
+          <input id="model" name="model" type="text" required spellcheck="false" list="models" />
+          <datalist id="models">
+            <option value="IDKiro/sdxs-512-dreamshaper"></option>
+            <option value="Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers"></option>
+          </datalist>
         </label>
         <label>
           Prompt
@@ -36,7 +41,8 @@
           <label>
             Size
             <select id="size" name="size">
-              <option value="512">512 × 512</option>
+              <option value="1024">1024 × 1024</option>
+              <option value="512" selected>512 × 512</option>
               <option value="384">384 × 384</option>
               <option value="256">256 × 256</option>
             </select>
@@ -48,6 +54,14 @@
           <label>
             Seed
             <input id="seed" name="seed" type="number" min="0" step="1" placeholder="random" />
+          </label>
+          <label>
+            Text encoder
+            <select id="text-quant" name="text-quant">
+              <option value="">Same as the weights</option>
+              <option value="q8">q8</option>
+              <option value="q4">q4</option>
+            </select>
           </label>
           <label>
             Device
