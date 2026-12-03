@@ -60,6 +60,28 @@ fn main() {
             },
         );
     }
+    // A few activation rows at once (speculative verification passes):
+    // the weights are read once for every row.
+    for (n, k, format) in [
+        (2560usize, 960usize, WeightFormat::Q8_0),
+        (49152, 960, WeightFormat::Q8_0),
+    ] {
+        let w = b
+            .upload_weight(HostWeight::from_f32(n, k, &vec![0.01f32; n * k], format).unwrap())
+            .unwrap();
+        let bytes = n * k * 34 / 32;
+        for m in [1usize, 2, 3, 4, 8, 16] {
+            let xm = b.tensor(&vec![0.01f32; m * k], [m, k]).unwrap();
+            time(
+                &format!("matvec {format} [{n}, {k}] x {m} rows"),
+                500,
+                bytes,
+                &mut || {
+                    let _ = b.matmul(&xm, &w).unwrap();
+                },
+            );
+        }
+    }
     drop(x);
 
     // Attention of one query against 192 cached positions (SmolLM2-360M:

@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! cargo run --release -p webslm-models --example speculative -- \
-//!     [--backend cpu|gpu] [--threads N] [--tokens 128] [--modes off,auto,4] [--format q8_0] MODEL_DIR
+//!     [--backend cpu|gpu] [--threads N] [--tokens 128] [--modes off,auto,4] [--format q8_0] [--no-think] MODEL_DIR
 //! ```
 //!
 //! Greedy chat answers to prompts whose answers copy or echo their context
@@ -10,7 +10,9 @@
 //! for each speculation mode: decode tokens per second (from the first
 //! token to the last), forward passes, drafted and accepted tokens. Every
 //! mode must produce the same tokens as `off` (checked). One untimed
-//! warm-up generation compiles the kernels. Prints a Markdown table.
+//! warm-up generation compiles the kernels. Prints a Markdown table, after
+//! the cost of a forward pass over 1 to 16 positions (logits of every
+//! position reduced to their best token, as a verification pass does).
 //!
 //! Native only: the GPU backend is not built for the wasm32 test targets.
 
@@ -24,7 +26,9 @@ mod native {
     use webslm_core::{ChatMessage, LocalDirSource, WeightFormat};
     use webslm_cpu::CpuBackend;
     use webslm_gpu::GpuBackend;
-    use webslm_models::{GenerateOptions, LanguageModel, LoadOptions, Session, Speculative};
+    use webslm_models::{
+        ForwardOptions, GenerateOptions, LanguageModel, LoadOptions, Logits, Session, Speculative,
+    };
     use webslm_ops::Backend;
 
     const CODE: &str = "Rename the variable `total` to `sum` in this function and return the whole function, nothing else.\n\n\
@@ -53,6 +57,7 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
         tokens: usize,
         modes: Vec<Speculative>,
         format: WeightFormat,
+        no_think: bool,
         dir: PathBuf,
     }
 
@@ -63,12 +68,14 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
             tokens: 128,
             modes: vec![Speculative::Off, Speculative::Auto, Speculative::Draft(4)],
             format: WeightFormat::Q8_0,
+            no_think: false,
             dir: PathBuf::new(),
         };
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
             match arg.as_str() {
                 "--backend" => args.gpu = it.next().as_deref() != Some("cpu"),
+                "--no-think" => args.no_think = true,
                 "--threads" => args.threads = it.next().and_then(|t| t.parse().ok()),
                 "--tokens" => args.tokens = it.next().and_then(|t| t.parse().ok()).expect("tokens"),
                 "--format" => args.format = it.next().unwrap_or_default().parse().expect("format"),
@@ -99,14 +106,20 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
         prompt: &str,
         tokens: usize,
         mode: Speculative,
+        no_think: bool,
     ) -> Measure {
         let mut session = Session::new(Rc::clone(lm)).expect("session");
-        let options = GenerateOptions {
+        let mut options = GenerateOptions {
             max_new_tokens: tokens,
             ignore_stop_tokens: true,
             speculative: mode,
             ..GenerateOptions::default()
         };
+        if no_think {
+            options
+                .template_kwargs
+                .insert("enable_thinking".into(), false.into());
+        }
         let mut generation = session
             .chat(&[ChatMessage::user(prompt)], options)
             .expect("start");
@@ -147,8 +160,9 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
             .unwrap_or_default();
         // Warm-up: kernels and pipelines for every pass width.
         for &mode in &args.modes {
-            measure(&lm, CODE, 32, mode);
+            measure(&lm, CODE, 32, mode, args.no_think);
         }
+        pass_costs(&lm);
         println!(
             "| model | backend | prompt | mode | decode tok/s | speed-up | passes | accepted / drafted |"
         );
@@ -162,7 +176,7 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
         ] {
             let mut base: Option<Measure> = None;
             for &mode in &args.modes {
-                let m = measure(&lm, prompt, args.tokens, mode);
+                let m = measure(&lm, prompt, args.tokens, mode, args.no_think);
                 let speedup = base.as_ref().map_or(1.0, |b| m.decode_tps / b.decode_tps);
                 if let Some(b) = &base {
                     assert_eq!(m.tokens, b.tokens, "{label}/{mode}: output differs");
@@ -174,6 +188,46 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
                 base.get_or_insert(m);
             }
         }
+    }
+
+    /// Milliseconds of a forward pass over `rows` positions after a
+    /// 64-token context, with the best token of every position read back.
+    fn pass_costs<B: Backend>(lm: &Rc<LanguageModel<B>>) {
+        let model = &lm.model;
+        let b = model.backend();
+        let mut state = model.new_state().expect("state");
+        let context: Vec<u32> = (0..64).map(|i| 100 + i).collect();
+        block_on(model.forward(&mut state, &context, 0)).expect("context");
+        let options = ForwardOptions {
+            logits: Logits::All,
+            hidden_states: Vec::new(),
+        };
+        let mut line = String::from("pass cost (ms) by positions:");
+        let mut plain = 0.0;
+        for rows in [1, 2, 3, 4, 5, 6, 8, 12, 16] {
+            let tokens: Vec<u32> = (0..rows as u32).map(|i| 200 + i).collect();
+            let runs = 20;
+            let mut total = 0.0;
+            for run in 0..=runs {
+                let start = Instant::now();
+                let logits = model
+                    .forward_tensors(&mut state, &tokens, 64, &options)
+                    .expect("forward")
+                    .logits
+                    .expect("logits");
+                block_on(b.top_k(&logits, 1)).expect("top_k");
+                if run > 0 {
+                    total += start.elapsed().as_secs_f64() * 1e3;
+                }
+                model.truncate_state(&mut state, 64);
+            }
+            let ms = total / runs as f64;
+            if rows == 1 {
+                plain = ms;
+            }
+            line.push_str(&format!(" {rows}: {ms:.2} ({:.2}x)", ms / plain));
+        }
+        println!("{line}\n");
     }
 
     pub fn main() {
