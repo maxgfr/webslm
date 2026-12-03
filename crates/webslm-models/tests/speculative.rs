@@ -275,7 +275,13 @@ fn repetition_is_mostly_accepted() {
         ..GenerateOptions::default()
     };
     let (run, stats) = generate(&mut session, &prompt, options);
-    eprintln!("REPEAT {:?} {stats:?}", run.text);
+    eprintln!(
+        "REPORT repetition: {} tokens, {} passes, accepted {}/{}",
+        run.tokens.len(),
+        stats.speculative_passes,
+        stats.accepted_tokens,
+        stats.drafted_tokens
+    );
     // At least two tokens per pass on average, most drafts confirmed.
     let passes = run.tokens.len() - stats.accepted_tokens;
     assert!(

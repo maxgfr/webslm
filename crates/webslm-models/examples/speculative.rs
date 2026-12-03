@@ -192,12 +192,18 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
 
     /// Milliseconds of a forward pass over `rows` positions after a
     /// 64-token context, with the best token of every position read back.
+    /// For hybrid models this is the pass alone: a speculative window also
+    /// copies the recurrent state first and, after a rejection, restores it
+    /// and runs the accepted tokens again.
     fn pass_costs<B: Backend>(lm: &Rc<LanguageModel<B>>) {
         let model = &lm.model;
         let b = model.backend();
         let mut state = model.new_state().expect("state");
         let context: Vec<u32> = (0..64).map(|i| 100 + i).collect();
         block_on(model.forward(&mut state, &context, 0)).expect("context");
+        // Hybrid models rewind their recurrent layers from this copy
+        // instead of running the context again.
+        model.checkpoint_state(&mut state);
         let options = ForwardOptions {
             logits: Logits::All,
             hidden_states: Vec::new(),
@@ -220,6 +226,8 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
                     total += start.elapsed().as_secs_f64() * 1e3;
                 }
                 model.truncate_state(&mut state, 64);
+                // The rewind's GPU work is not part of the next pass.
+                block_on(b.synchronize()).expect("synchronize");
             }
             let ms = total / runs as f64;
             if rows == 1 {

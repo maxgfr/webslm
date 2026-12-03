@@ -51,6 +51,7 @@ Options, all optional:
 | `thinkingBudget` | | Most reasoning tokens before the model must answer |
 | `loopDetection` | `false` | Stop when the answer starts repeating itself |
 | `contextShift` | `false` | When the context is full, drop the oldest turns (the system prompt stays) |
+| `speculative` | `"off"` | `"auto"` or a number of tokens to guess per forward pass: same answer, faster when it repeats the prompt (see [Generation controls](#generation-controls)) |
 | `templateKwargs` | | Extra chat template variables |
 | `signal` | | `AbortSignal`; `ask` then rejects with code `"ABORTED"` |
 | `onToken` | | Called with each piece of the answer |
@@ -391,6 +392,7 @@ const stream = model.chat(messages, {
 
 - **JSON**: `json: true` constrains the output to a JSON object; `schema` to a JSON Schema subset: `type` (or a list), `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `enum`, `const`. Properties come in any order; an object with `properties` only accepts those unless `additionalProperties` says otherwise. Keywords that cannot be enforced (`pattern`, `format`, `minimum`, `minLength`, `anyOf`, `$ref`...) are rejected with `INVALID_ARGUMENT`. Whitespace runs are capped at 24 characters. Generation ends when the document closes; `maxTokens` can still cut it. A reasoning block before the JSON stays free.
 - **Log-probabilities** are the model's own (before temperature, penalties and constraints). Without them, and without other controls that need every logit (penalties, JSON), greedy and top-k sampling read back only the best candidates (the fast path on WebGPU).
+- **Speculative decoding**: `speculative: "auto"` (or a number of tokens from 1 to 15; `true` is `"auto"`) guesses the next tokens from the text so far (an n-gram model over the prompt, earlier turns and the answer; no draft model) and checks them all in one forward pass. Each token is sampled as plain decoding samples it, so greedy answers, and seeded answers on the same backend, are the same tokens as with `"off"`. It pays off when the answer copies its context (code edits, extraction, summaries that reuse the wording) and mostly on WebGPU, where a pass over a few positions costs little more than one. `"auto"` measures the device and the acceptance, and stops guessing when it does not pay. The result reports `speculativePasses`, `draftedTokens` and `acceptedTokens`. It is not combined with `logprobs`, `json` / `schema` or logits processors. See [speculative decoding](../../README.md#speculative-decoding) for measurements.
 - **`onToken`** returning `false` stops the generation at that token: the result ends there, even if the worker had computed more.
 
 Sessions can reuse one computed prefix for several continuations:
