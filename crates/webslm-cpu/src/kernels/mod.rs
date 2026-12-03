@@ -19,18 +19,17 @@
 //! work, so results are bit-identical for any number of threads.
 //!
 //! - **f32 dot products** (f32 weights, F16/BF16 weights converted to f32,
-//!   attention scores) of one or two activation rows accumulate 16 lanes:
-//!   lane `l` sums the products of indices `≡ l (mod 16)` in index order,
-//!   the lanes are combined as `v8[i] = l[i] + l[i+8]`, `v4[i] = v8[i] +
-//!   v8[i+4]`, `(v4[0] + v4[2]) + (v4[1] + v4[3])`, and the `len % 16`
-//!   trailing products are summed in order and added last.
+//!   attention scores) accumulate 16 lanes: lane `l` sums the products of
+//!   indices `≡ l (mod 16)` in index order, the lanes are combined as
+//!   `v8[i] = l[i] + l[i+8]`, `v4[i] = v8[i] + v8[i+4]`, `(v4[0] + v4[2]) +
+//!   (v4[1] + v4[3])`, and the `len % 16` trailing products are summed in
+//!   order and added last.
 //! - **f32 matmuls of [`GEMM_MIN_ROWS`] activation rows or more** (prefill,
 //!   encoders, and the scores and outputs of encoder attention without a
-//!   window) run on the register tiles of [`gemm`]: each output is summed
-//!   in index order from `0.0`, one multiply-add per product. The order
-//!   depends on the row count's side of [`GEMM_MIN_ROWS`] (so one row of a
-//!   batch can differ in its last bits from the same row alone), never on
-//!   the tiles or the thread count.
+//!   window) run on the register tiles of [`gemm`], in that same order: an
+//!   output has the same bits whatever the number of activation rows (a
+//!   prefill and the same positions decoded one at a time agree), the
+//!   tiles or the thread count.
 //! - **`y += a·x`** (attention values) updates each element independently.
 //! - **Quantized weights**: activations are quantized once per matmul, in
 //!   blocks of 32 with an f32 scale and rounding to nearest even, like
@@ -99,7 +98,7 @@ mod x86;
 mod tests;
 
 pub use act::{BlockQ8x, BlockQ8x16, BlockQ14x};
-pub use gemm::{F32Gemm, GEMM_MIN_ROWS, GEMM_PANEL, GemmRows};
+pub use gemm::{F32Gemm, GEMM_MIN_ROWS, GEMM_PANEL, GemmRows, gemm_slot};
 pub use packed::{
     BlockQ4_0_16x4, BlockQ4_0_16x8, BlockQ4_0x4, BlockQ4_0x8, BlockQ8_0x4, BlockQ8_0x8, BlockQ8h,
     BlockQ14s, PackedData, PackedOut, PackedPanel, PackedWeight, Packing, Pair8, Pair14,

@@ -235,8 +235,6 @@ fn q8_0_f32_panel<const RELAXED: bool>(w: &[BlockQ8_0], x: &[f32], k: usize, out
 /// a multiply by element (`fmul v.4s, v.4s, v.s[l]` on arm64); a relaxed
 /// multiply-add cannot take a lane, so there each value is loaded as a
 /// splat (`v128.load32_splat`), which costs a load rather than a shuffle.
-/// Tiles of up to six vectors (24 activation rows) against three weight
-/// rows keep the broadcasts few.
 struct WasmGemm<const RELAXED: bool>;
 
 /// `[a, b, c, d]` transposed: lane `j` of vector `q` becomes lane `q` of
@@ -255,41 +253,47 @@ fn transpose4([a, b, c, d]: [v128; 4]) -> [v128; 4] {
     ]
 }
 
-/// Stores a tile's outputs: `y[r][v][j]` is output `(i0 + 4v + j, r0 +
-/// r)`. Four weight rows at a time are transposed in registers and stored
-/// as one vector per activation row.
+/// Stores a tile's outputs: `y[r][v]` holds outputs `(i0 + 4v + j, r0 +
+/// r)` in lane `j`. Up to four weight rows at a time are transposed in
+/// registers and stored as one vector (or its first lanes) per activation
+/// row.
 #[inline(always)]
 fn store_tile<const R: usize, const V: usize>(
     out: &mut PackedOut<'_>,
-    y: &[[[f32; 4]; V]; R],
+    y: &[[v128; V]; R],
     r0: usize,
     i0: usize,
 ) {
-    // SAFETY: four floats from a four-float array.
-    let load = |r: usize, v: usize| unsafe { v128_load(y[r][v].as_ptr().cast()) };
     for v in 0..V {
-        let mut r = 0;
-        while r + 4 <= R {
-            let t = transpose4([load(r, v), load(r + 1, v), load(r + 2, v), load(r + 3, v)]);
+        for r in (0..R).step_by(4) {
+            let n = (R - r).min(4);
+            let at = |q: usize| if q < n { y[r + q][v] } else { f32x4_splat(0.0) };
+            let t = transpose4([at(0), at(1), at(2), at(3)]);
             for (j, t) in t.into_iter().enumerate() {
                 let i = i0 + 4 * v + j;
-                match out.rows_ptr::<4>(r0 + r, i) {
-                    // SAFETY: `rows_ptr` points to four writable values.
-                    Some(p) => unsafe { v128_store(p.cast(), t) },
-                    None => {
-                        for (q, y) in lanes4(t).into_iter().enumerate() {
-                            out.set(r0 + r + q, i, y);
-                        }
+                // SAFETY: each pointer of `rows_ptr::<N>` points to `N`
+                // writable values, the stores write the first `N` lanes.
+                let stored = unsafe {
+                    match n {
+                        4 => out
+                            .rows_ptr::<4>(r0 + r, i)
+                            .map(|p| v128_store(p.cast(), t)),
+                        3 => out.rows_ptr::<3>(r0 + r, i).map(|p| {
+                            v128_store64_lane::<0>(t, p.cast());
+                            v128_store32_lane::<2>(t, p.add(2).cast());
+                        }),
+                        2 => out
+                            .rows_ptr::<2>(r0 + r, i)
+                            .map(|p| v128_store64_lane::<0>(t, p.cast())),
+                        _ => None,
+                    }
+                };
+                if stored.is_none() {
+                    for (q, y) in lanes4(t).into_iter().enumerate().take(n) {
+                        out.set(r0 + r + q, i, y);
                     }
                 }
             }
-            r += 4;
-        }
-        while r < R {
-            for (j, &y) in y[r][v].iter().enumerate() {
-                out.set(r0 + r, i0 + 4 * v + j, y);
-            }
-            r += 1;
         }
     }
 }
@@ -303,38 +307,38 @@ fn lanes4(v: v128) -> [f32; 4] {
     y
 }
 
-/// The accumulators of a SIMD128 GEMM tile: `acc[r][v]` holds the outputs
-/// of weight row `r` for the four activation rows of vector `v`.
+/// Pass `G` of a SIMD128 GEMM tile over the first `full` values (a
+/// multiple of 16): `acc[q][r][v]` holds lane `4G + q`'s sums of weight row
+/// `r` for the four activation rows of vector `v`.
 ///
 /// # Safety
 ///
-/// As [`GemmTile::tile`].
+/// As [`GemmTile::tile`], with `full <= k`.
 #[inline(always)]
-unsafe fn gemm_acc<const RELAXED: bool, const R: usize, const V: usize>(
+unsafe fn gemm_pass<const RELAXED: bool, const R: usize, const V: usize, const G: usize>(
     w: [*const f32; R],
     x: [*const f32; V],
-    k: usize,
-) -> [[v128; V]; R] {
-    let mut acc = [[f32x4_splat(0.0); V]; R];
-    // Steps of four values with lane shuffles for separate multiplies and
-    // adds, splats one value at a time for relaxed multiply-adds (see
-    // `WasmGemm`).
-    let k4 = if RELAXED { 0 } else { k / 4 * 4 };
-    let mut j = 0;
-    while j < k4 {
-        // SAFETY: `j + 4 <= k`, and the caller guarantees `k` values per
-        // weight row.
+    full: usize,
+) -> [[[v128; V]; R]; 4] {
+    let mut acc = [[[f32x4_splat(0.0); V]; R]; 4];
+    // Value `j` of the weight rows, slot `s` of the packed activations
+    // (`gemm_slot(j, k)`, the pass's values in order).
+    let (mut j, mut s) = (4 * G, G * full / 4);
+    while s < (G + 1) * full / 4 {
+        // Four values of each weight row for the lane shuffles (see
+        // `WasmGemm`).
+        // SAFETY: `j + 4 <= full <= k` values per weight row.
         let w4: [v128; R] = core::array::from_fn(|r| unsafe { v128_load(w[r].add(j).cast()) });
         macro_rules! step {
-            ($l:literal) => {{
-                // SAFETY: `j + l < k` packed activation values.
+            ($q:literal) => {{
+                // SAFETY: `s + q < full` packed activation values.
                 let xv: [v128; V] = core::array::from_fn(|v| unsafe {
-                    v128_load(x[v].add((j + $l) * GEMM_PANEL).cast())
+                    v128_load(x[v].add((s + $q) * GEMM_PANEL).cast())
                 });
                 for r in 0..R {
-                    let b = i32x4_shuffle::<$l, $l, $l, $l>(w4[r], w4[r]);
+                    let b = i32x4_shuffle::<$q, $q, $q, $q>(w4[r], w4[r]);
                     for v in 0..V {
-                        acc[r][v] = madd::<RELAXED>(acc[r][v], xv[v], b);
+                        acc[$q][r][v] = madd::<RELAXED>(acc[$q][r][v], xv[v], b);
                     }
                 }
             }};
@@ -343,33 +347,20 @@ unsafe fn gemm_acc<const RELAXED: bool, const R: usize, const V: usize>(
         step!(1);
         step!(2);
         step!(3);
-        j += 4;
-    }
-    while j < k {
-        // SAFETY: the caller guarantees `k` values per weight row and the
-        // packed activation values.
-        let (xv, wv): ([v128; V], [v128; R]) = unsafe {
-            (
-                core::array::from_fn(|v| v128_load(x[v].add(j * GEMM_PANEL).cast())),
-                core::array::from_fn(|r| v128_load32_splat(w[r].add(j).cast())),
-            )
-        };
-        for r in 0..R {
-            for v in 0..V {
-                acc[r][v] = madd::<RELAXED>(acc[r][v], xv[v], wv[r]);
-            }
-        }
-        j += 1;
+        j += 16;
+        s += 4;
     }
     acc
 }
 
 impl<const RELAXED: bool> GemmTile for WasmGemm<RELAXED> {
     const WIDTH: usize = 4;
-    const VECS: usize = 6;
+    const VECS: usize = 2;
 
     fn rows(v: usize) -> usize {
-        [12, 8, 6, 4, 3, 3][v.clamp(1, 6) - 1]
+        // The 4 · R · V accumulators of a pass, the weight values and the
+        // activation vectors within the engine's registers.
+        [4, 2][v.clamp(1, 2) - 1]
     }
 
     #[inline(always)]
@@ -381,12 +372,48 @@ impl<const RELAXED: bool> GemmTile for WasmGemm<RELAXED> {
         r0: usize,
         i0: usize,
     ) {
+        let full = k - k % 16;
+        // `v8[i] = lane i + lane i + 8` of `scalar::reduce16` adds pass
+        // `g + 2` to pass `g`: passes 0 and 2, then 1 and 3.
+        let sum = |a: [[[v128; V]; R]; 4], b: [[[v128; V]; R]; 4]| {
+            core::array::from_fn::<_, 4, _>(|q| {
+                core::array::from_fn::<_, R, _>(|r| {
+                    core::array::from_fn::<_, V, _>(|v| f32x4_add(a[q][r][v], b[q][r][v]))
+                })
+            })
+        };
+        // The sums kept across a pass go through memory (`black_box`):
+        // engines would otherwise keep them in registers and spill the
+        // pass's accumulators instead.
+        let keep = core::hint::black_box::<[[[v128; V]; R]; 4]>;
         // SAFETY: the caller's contract.
-        let acc = unsafe { gemm_acc::<RELAXED, R, V>(w, x, k) };
-        // Copied out by value first: a reference to the accumulators, or an
-        // index the compiler cannot resolve, would keep them in memory
-        // through the loop.
-        let y: [[[f32; 4]; V]; R] = acc.map(|a| a.map(lanes4));
+        let (lo, hi) = unsafe {
+            let p0 = keep(gemm_pass::<RELAXED, R, V, 0>(w, x, full));
+            let lo = keep(sum(p0, gemm_pass::<RELAXED, R, V, 2>(w, x, full)));
+            let p1 = keep(gemm_pass::<RELAXED, R, V, 1>(w, x, full));
+            (lo, sum(p1, gemm_pass::<RELAXED, R, V, 3>(w, x, full)))
+        };
+        let y: [[v128; V]; R] = core::array::from_fn(|r| {
+            core::array::from_fn(|v| {
+                // The rest of `scalar::reduce16`, one activation row per
+                // lane.
+                let v4: [v128; 4] = core::array::from_fn(|i| f32x4_add(lo[i][r][v], hi[i][r][v]));
+                let head = f32x4_add(f32x4_add(v4[0], v4[2]), f32x4_add(v4[1], v4[3]));
+                let mut tail = f32x4_splat(0.0);
+                for j in full..k {
+                    // SAFETY: the caller guarantees `k` values per weight row
+                    // and the packed activation values.
+                    let (xv, wv) = unsafe {
+                        (
+                            v128_load(x[v].add(j * GEMM_PANEL).cast()),
+                            v128_load32_splat(w[r].add(j).cast()),
+                        )
+                    };
+                    tail = f32x4_add(tail, f32x4_mul(xv, wv));
+                }
+                f32x4_add(head, tail)
+            })
+        });
         store_tile(out, &y, r0, i0);
     }
 }

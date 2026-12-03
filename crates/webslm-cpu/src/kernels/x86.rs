@@ -302,31 +302,40 @@ unsafe fn q8_0_f32_panel_avx<const FMA: bool>(
 /// one value of a weight row (`vbroadcastss`).
 struct AvxGemm<const FMA: bool>;
 
-/// The accumulators of an AVX2 GEMM tile: `acc[r][v]` holds the outputs
-/// of weight row `r` for the eight activation rows of vector `v`.
+/// Pass `G` of an AVX2 GEMM tile over the first `full` values (a multiple
+/// of 16): `acc[q][r][v]` holds lane `4G + q`'s sums of weight row `r` for
+/// the eight activation rows of vector `v`.
 ///
 /// # Safety
 ///
-/// As [`GemmTile::tile`], and the CPU must support AVX2 and FMA.
+/// As [`GemmTile::tile`], with `full <= k`, and the CPU must support AVX2
+/// and FMA.
 #[inline(always)]
-unsafe fn gemm_acc<const FMA: bool, const R: usize, const V: usize>(
+unsafe fn gemm_pass<const FMA: bool, const R: usize, const V: usize, const G: usize>(
     w: [*const f32; R],
     x: [*const f32; V],
-    k: usize,
-) -> [[__m256; V]; R] {
-    // SAFETY: the caller guarantees `k` values per weight row, the packed
-    // activation values, AVX2 and FMA.
+    full: usize,
+) -> [[[__m256; V]; R]; 4] {
+    // SAFETY: the caller guarantees `full <= k` values per weight row, the
+    // packed activation values, AVX2 and FMA.
     unsafe {
-        let mut acc = [[_mm256_setzero_ps(); V]; R];
-        for j in 0..k {
-            let xv: [__m256; V] =
-                core::array::from_fn(|v| _mm256_loadu_ps(x[v].add(j * GEMM_PANEL)));
-            for r in 0..R {
-                let wv = _mm256_broadcast_ss(&*w[r].add(j));
-                for v in 0..V {
-                    acc[r][v] = madd::<FMA>(acc[r][v], xv[v], wv);
+        let mut acc = [[[_mm256_setzero_ps(); V]; R]; 4];
+        // Value `j` of the weight rows, slot `s` of the packed activations
+        // (`gemm_slot(j, k)`, the pass's values in order).
+        let (mut j, mut s) = (4 * G, G * full / 4);
+        while s < (G + 1) * full / 4 {
+            for (q, acc) in acc.iter_mut().enumerate() {
+                let xv: [__m256; V] =
+                    core::array::from_fn(|v| _mm256_loadu_ps(x[v].add((s + q) * GEMM_PANEL)));
+                for (r, acc) in acc.iter_mut().enumerate() {
+                    let wv = _mm256_broadcast_ss(&*w[r].add(j + q));
+                    for (a, &xv) in acc.iter_mut().zip(&xv) {
+                        *a = madd::<FMA>(*a, xv, wv);
+                    }
                 }
             }
+            j += 16;
+            s += 4;
         }
         acc
     }
@@ -334,12 +343,12 @@ unsafe fn gemm_acc<const FMA: bool, const R: usize, const V: usize>(
 
 impl<const FMA: bool> GemmTile for AvxGemm<FMA> {
     const WIDTH: usize = 8;
-    const VECS: usize = 3;
+    const VECS: usize = 2;
 
     fn rows(v: usize) -> usize {
-        // 12 accumulators, the activation vectors and one broadcast within
-        // the 16 registers.
-        [12, 6, 4][v.clamp(1, 3) - 1]
+        // The 4 · R · V accumulators of a pass, the activation vectors and
+        // one broadcast within the 16 registers: 12 + 1 + 1, 8 + 2 + 1.
+        [3, 1][v.clamp(1, 2) - 1]
     }
 
     #[inline(always)]
@@ -351,31 +360,62 @@ impl<const FMA: bool> GemmTile for AvxGemm<FMA> {
         r0: usize,
         i0: usize,
     ) {
+        let full = k - k % 16;
+        // `v8[i] = lane i + lane i + 8` of `scalar::reduce16` adds pass
+        // `g + 2` to pass `g`: passes 0 and 2, then 1 and 3.
+        let sum = |a: [[[__m256; V]; R]; 4], b: [[[__m256; V]; R]; 4]| {
+            core::array::from_fn::<_, 4, _>(|q| {
+                core::array::from_fn::<_, R, _>(|r| {
+                    // SAFETY: AVX (the caller's contract).
+                    core::array::from_fn::<_, V, _>(|v| unsafe {
+                        _mm256_add_ps(a[q][r][v], b[q][r][v])
+                    })
+                })
+            })
+        };
         // SAFETY: the caller's contract (AVX2 and FMA included).
-        let acc = unsafe { gemm_acc::<FMA, R, V>(w, x, k) };
-        // Plain floats taken by value (a reference to the accumulators
-        // would keep them in memory through the loop).
-        let y: [[[f32; 8]; V]; R] = acc.map(|a| {
-            a.map(|v| {
-                let mut y = [0f32; 8];
-                // SAFETY: eight floats into an eight-float array; AVX.
-                unsafe { _mm256_storeu_ps(y.as_mut_ptr(), v) };
-                y
+        let (lo, hi) = unsafe {
+            let lo = sum(
+                gemm_pass::<FMA, R, V, 0>(w, x, full),
+                gemm_pass::<FMA, R, V, 2>(w, x, full),
+            );
+            let hi = sum(
+                gemm_pass::<FMA, R, V, 1>(w, x, full),
+                gemm_pass::<FMA, R, V, 3>(w, x, full),
+            );
+            (lo, hi)
+        };
+        // Plain floats taken by value (a reference to the vectors would keep
+        // them in memory).
+        let y: [[[f32; 8]; V]; R] = core::array::from_fn(|r| {
+            core::array::from_fn(|v| {
+                // SAFETY: the caller guarantees `k` values per weight row,
+                // the packed activation values and AVX2; eight floats into
+                // an eight-float array.
+                unsafe {
+                    // The rest of `scalar::reduce16`, one activation row per
+                    // lane.
+                    let v4: [__m256; 4] =
+                        core::array::from_fn(|i| _mm256_add_ps(lo[i][r][v], hi[i][r][v]));
+                    let head =
+                        _mm256_add_ps(_mm256_add_ps(v4[0], v4[2]), _mm256_add_ps(v4[1], v4[3]));
+                    let mut tail = _mm256_setzero_ps();
+                    for j in full..k {
+                        let xv = _mm256_loadu_ps(x[v].add(j * GEMM_PANEL));
+                        tail = _mm256_add_ps(tail, _mm256_mul_ps(xv, _mm256_set1_ps(*w[r].add(j))));
+                    }
+                    let mut y = [0f32; 8];
+                    _mm256_storeu_ps(y.as_mut_ptr(), _mm256_add_ps(head, tail));
+                    y
+                }
             })
         });
         // Indices across three dimensions of `y`, not one slice.
         #[allow(clippy::needless_range_loop)]
         for v in 0..V {
             for j in 0..8 {
-                let i = i0 + 8 * v + j;
-                let mut r = 0;
-                while r + 4 <= R {
-                    out.set_rows::<4>(r0 + r, i, &core::array::from_fn(|q| y[r + q][v][j]));
-                    r += 4;
-                }
-                while r < R {
-                    out.set(r0 + r, i, y[r][v][j]);
-                    r += 1;
+                for r in 0..R {
+                    out.set(r0 + r, i0 + 8 * v + j, y[r][v][j]);
                 }
             }
         }

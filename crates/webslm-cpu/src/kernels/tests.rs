@@ -115,23 +115,31 @@ fn gemm_with(t: &Kernels, w: &[f32], x: &[f32], m: usize, k: usize) -> Vec<f32> 
     y
 }
 
-/// The GEMM order by definition: each output summed in index order from
-/// `0.0`, a multiply then an add (or one fused multiply-add) per product.
+/// The f32 order by definition: lane `l` of 16 sums the products of the
+/// values `j ≡ l (mod 16)` in index order (a multiply then an add, or one
+/// fused multiply-add), the lanes combine by `scalar::reduce16`, and the
+/// trailing products are summed in order (unfused) and added last.
 fn gemm_by_definition(w: &[f32], x: &[f32], m: usize, k: usize, fused: bool) -> Vec<f32> {
     let n = w.len() / k;
+    let full = k - k % 16;
     let mut y = vec![0f32; m * n];
     for i in 0..m {
         for r in 0..n {
-            let mut acc = 0f32;
-            for j in 0..k {
-                let (a, b) = (x[i * k + j], w[r * k + j]);
-                acc = if fused {
-                    a.mul_add(b, acc)
+            let (xi, wr) = (&x[i * k..(i + 1) * k], &w[r * k..(r + 1) * k]);
+            let mut lanes = [0f32; 16];
+            for j in 0..full {
+                let (a, b, l) = (xi[j], wr[j], j % 16);
+                lanes[l] = if fused {
+                    a.mul_add(b, lanes[l])
                 } else {
-                    acc + a * b
+                    lanes[l] + a * b
                 };
             }
-            y[i * n + r] = acc;
+            let mut tail = 0f32;
+            for j in full..k {
+                tail += xi[j] * wr[j];
+            }
+            y[i * n + r] = scalar::reduce16(&lanes) + tail;
         }
     }
     y
@@ -190,50 +198,56 @@ fn f32_gemm_matches_its_definition() {
 }
 
 /// From [`GEMM_MIN_ROWS`] activation rows on, f32 matmuls run on the GEMM
-/// (the same bits as calling it), whatever the weight format; below, on
-/// the dot-product tiles. Both stay close to the exact products.
+/// (the same bits as calling it), and every row gives the bits of the same
+/// row alone (on the dot-product tiles), whatever the weight format: a
+/// prefill gives the bits of decoding its positions one at a time.
 #[test]
-fn f32_matmul_switches_to_the_gemm_from_its_row_count() {
-    let (n, k) = (11, 64);
-    let w = random(n * k, 5, 0.5);
-    let host = HostWeight::from_f32(n, k, &w, WeightFormat::F32).unwrap();
-    for t in tables() {
-        for m in 1..=6 {
-            let x = random(m * k, 6 + m as u64, 1.0);
-            let got = matmul(t, &x, m, &host);
-            let gemm = gemm_with(t, &w, &x, m, k);
-            assert_eq!(
-                bits(&got) == bits(&gemm),
-                m >= GEMM_MIN_ROWS,
-                "{} m={m}",
-                t.isa
-            );
-            let exact: Vec<f32> = (0..m * n)
-                .map(|o| {
-                    let (i, r) = (o / n, o % n);
-                    (0..k)
-                        .map(|j| f64::from(x[i * k + j]) * f64::from(w[r * k + j]))
-                        .sum::<f64>() as f32
-                })
-                .collect();
-            assert_close(&format!("{} m={m}", t.isa), &got, &exact, 1e-5);
+fn f32_matmul_rows_do_not_depend_on_the_row_count() {
+    let n = 11;
+    // A tail past the 16-lane steps for f32; whole blocks for Q8_0.
+    for (format, k) in [(WeightFormat::F32, 64 + 13), (WeightFormat::Q8_0, 96)] {
+        let host = HostWeight::from_f32(n, k, &random(n * k, 5, 0.5), format).unwrap();
+        let w = webslm_core::quant::dequantize(&host.data);
+        for t in tables() {
+            for m in 1..=9 {
+                let what = format!("{} {format} m={m}", t.isa);
+                let x = random(m * k, 6 + m as u64, 1.0);
+                let got = matmul_with(t, Activations::F32, &x, m, &host);
+                if m >= GEMM_MIN_ROWS {
+                    assert_eq!(bits(&got), bits(&gemm_with(t, &w, &x, m, k)), "{what}");
+                }
+                for (i, row) in got.chunks_exact(n).enumerate() {
+                    let alone = matmul_with(t, Activations::F32, &x[i * k..(i + 1) * k], 1, &host);
+                    assert_eq!(bits(row), bits(&alone), "{what} row {i}");
+                }
+            }
         }
     }
 }
 
 #[test]
 fn gemm_rows_pack_values_by_panel() {
-    let (m, k) = (11, 3);
-    let x: Vec<f32> = (0..m * k).map(|v| v as f32 + 1.0).collect();
-    let xp = GemmRows::pack(&x, m, k);
-    assert_eq!((xp.m(), xp.k()), (m, k));
-    assert_eq!(xp.data().len(), 2 * k * GEMM_PANEL);
-    for p in 0..2 {
-        for j in 0..k {
-            for i in 0..GEMM_PANEL {
-                let row = p * GEMM_PANEL + i;
-                let expected = if row < m { x[row * k + j] } else { 0.0 };
-                assert_eq!(xp.data()[(p * k + j) * GEMM_PANEL + i], expected);
+    for (m, k) in [(11, 3), (11, 35), (8, 32), (3, 16)] {
+        let x: Vec<f32> = (0..m * k).map(|v| v as f32 + 1.0).collect();
+        let xp = GemmRows::pack(&x, m, k);
+        assert_eq!((xp.m(), xp.k()), (m, k));
+        let panels = m.div_ceil(GEMM_PANEL);
+        assert_eq!(xp.data().len(), panels * k * GEMM_PANEL);
+        let mut slots: Vec<usize> = (0..k).map(|j| gemm_slot(j, k)).collect();
+        // Pass 1 of the first chunk follows pass 0 of every chunk.
+        if k >= 32 {
+            assert_eq!(slots[4], (k - k % 16) / 4);
+        }
+        slots.sort_unstable();
+        assert!(slots.iter().copied().eq(0..k), "a permutation");
+        for p in 0..panels {
+            for j in 0..k {
+                for i in 0..GEMM_PANEL {
+                    let row = p * GEMM_PANEL + i;
+                    let expected = if row < m { x[row * k + j] } else { 0.0 };
+                    let at = (p * k + gemm_slot(j, k)) * GEMM_PANEL + i;
+                    assert_eq!(xp.data()[at], expected);
+                }
             }
         }
     }

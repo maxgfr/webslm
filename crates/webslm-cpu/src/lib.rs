@@ -1663,8 +1663,8 @@ const ATTENTION_ROWS: usize = 128;
 
 /// [`Backend::encoder_attention`] without a window, `out` zeroed: per head
 /// and block of query rows, the scores `q kᵀ` and the outputs `softmax(q
-/// kᵀ · scale) v` on the f32 GEMM (each score summed in index order, each
-/// output too, in key order: the order of `axpy` over the keys).
+/// kᵀ · scale) v` on the f32 GEMM (each score and each output in the
+/// 16-lane order of the f32 dot products, the outputs over the keys).
 fn full_attention(
     kern: &Kernels,
     q: &CpuTensor,
