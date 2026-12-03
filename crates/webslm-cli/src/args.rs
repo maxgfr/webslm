@@ -616,18 +616,22 @@ pub struct ImageArgs {
     /// Output PNG file.
     #[arg(short, long, value_name = "FILE.png", default_value = "image.png")]
     pub output: std::path::PathBuf,
-    /// Denoising steps (one-step models such as SDXS use 1).
-    #[arg(long, default_value_t = 1)]
-    pub steps: usize,
+    /// Denoising steps (default: the model's, 1 for SDXS, 2 for
+    /// Sana-Sprint).
+    #[arg(long)]
+    pub steps: Option<usize>,
     /// Seed of the initial noise (default: random, printed).
     #[arg(long)]
     pub seed: Option<u64>,
-    /// Image size, `WIDTHxHEIGHT` or one number for a square.
-    #[arg(long, default_value = "512", value_parser = parse_size)]
-    pub size: (usize, usize),
-    /// Classifier-free guidance scale (0 or 1: none, for distilled models).
-    #[arg(long, default_value_t = 0.0)]
-    pub guidance: f32,
+    /// Image size, `WIDTHxHEIGHT` or one number for a square (default: the
+    /// model's, 512 for SDXS, 1024 for Sana-Sprint).
+    #[arg(long, value_parser = parse_size)]
+    pub size: Option<(usize, usize)>,
+    /// Guidance scale (default: the model's; 0 or 1 turns classifier-free
+    /// guidance off, for distilled UNets; Sana-Sprint reads it as an input,
+    /// 4.5 by default).
+    #[arg(long)]
+    pub guidance: Option<f32>,
     /// What the image should not show (with --guidance above 1).
     #[arg(long, default_value = "")]
     pub negative_prompt: String,
@@ -641,6 +645,11 @@ pub struct ImageArgs {
     /// Storage format of the weights.
     #[arg(long, default_value = "f16", value_parser = parse_format)]
     pub quant: WeightFormat,
+    /// Storage format of the text encoder's weights (default: --quant).
+    /// Sana-Sprint's Gemma 2 encoder takes 5.2 GB in f16, 2.8 GB in q8 and
+    /// 1.5 GB in q4.
+    #[arg(long, value_parser = parse_format)]
+    pub text_quant: Option<WeightFormat>,
 }
 
 /// `WIDTHxHEIGHT`, or `N` for `NxN`.
@@ -789,10 +798,11 @@ mod tests {
         let Command::Image(args) = cli.command else {
             panic!("not image");
         };
-        assert_eq!(args.size, (768, 512));
+        assert_eq!(args.size, Some((768, 512)));
         assert_eq!(args.seed, Some(42));
-        assert_eq!(args.steps, 1);
+        assert_eq!((args.steps, args.guidance), (None, None));
         assert_eq!(args.quant, WeightFormat::F16);
+        assert_eq!(args.text_quant, None);
         assert_eq!(args.output, std::path::PathBuf::from("fox.png"));
         assert_eq!(parse_size("256"), Ok((256, 256)));
         assert!(parse_size("0x5").is_err());

@@ -53,6 +53,7 @@ export {
   type ImagePhase,
   type ImageProgress,
   type ImageQuant,
+  type ImageTextQuant,
   type LoadImageModelOptions,
 } from "./image.js";
 export {

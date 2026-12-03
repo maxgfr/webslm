@@ -15,10 +15,14 @@ const IMAGE_INFO: ImageModelInfo = {
   decoder: "tiny",
   scheduler: "EulerDiscreteScheduler",
   sizeMultiple: 8,
+  defaultSize: 512,
+  defaultSteps: 1,
+  defaultGuidance: 0,
   device: "cpu",
   backend: "WebAssembly CPU",
   runtime: "wasm",
   quant: "f16",
+  textQuant: "f16",
   fromCache: true,
   loadTimeMs: 1,
 };
@@ -208,6 +212,36 @@ describe("Hub files of a pipeline", () => {
       "unet/diffusion_pytorch_model.fp16.safetensors",
       "vae/diffusion_pytorch_model.safetensors",
     ]);
+    // Sana-Sprint: a transformer and a sharded text encoder.
+    expect(
+      selectCheckpointFiles([
+        "model_index.json",
+        "tokenizer/tokenizer.json",
+        "text_encoder/config.json",
+        "text_encoder/model.safetensors.index.json",
+        "text_encoder/model-00002-of-00002.safetensors",
+        "text_encoder/model-00001-of-00002.safetensors",
+        "transformer/config.json",
+        "transformer/diffusion_pytorch_model.safetensors",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors",
+      ]),
+    ).toEqual({
+      side: [
+        "model_index.json",
+        "tokenizer/tokenizer.json",
+        "text_encoder/config.json",
+        "text_encoder/model.safetensors.index.json",
+        "transformer/config.json",
+        "vae/config.json",
+      ],
+      weights: [
+        "text_encoder/model-00001-of-00002.safetensors",
+        "text_encoder/model-00002-of-00002.safetensors",
+        "transformer/diffusion_pytorch_model.safetensors",
+        "vae/diffusion_pytorch_model.safetensors",
+      ],
+    });
     // A component without weights: nothing to load.
     expect(selectCheckpointFiles(["model_index.json", "unet/diffusion_pytorch_model.safetensors"]).weights).toEqual([]);
   });

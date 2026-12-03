@@ -1206,7 +1206,11 @@ export class Engine {
     let handle: ImageHandle;
     let raw: Record<string, unknown>;
     let opened: OpenedSource;
-    const loadOptions = JSON.stringify({ format: options.quant, device: options.device ?? "auto" });
+    const loadOptions = JSON.stringify({
+      format: options.quant,
+      ...(options.textQuant === undefined ? {} : { textFormat: options.textQuant }),
+      device: options.device ?? "auto",
+    });
     if (native.addon?.NativeImageModel !== undefined) {
       const createHasher = await nodeSha256();
       opened = await this.#openSource(active, request.source, options.cacheDir, progress, createHasher);
@@ -1351,15 +1355,22 @@ function imageModelInfo(
       : device === "cpu"
         ? "WebAssembly CPU"
         : `WebGPU${adapter === undefined ? "" : ` (${adapter})`}`;
+  const num = (key: string, fallback: number) => (typeof raw[key] === "number" ? (raw[key] as number) : fallback);
+  const decoder = str("decoder");
+  const quant = str("weightFormat") ?? "f16";
   return {
     pipeline: str("pipeline") ?? "",
-    decoder: str("decoder") === "kl" ? "kl" : "tiny",
+    decoder: decoder === "kl" || decoder === "dc" ? decoder : "tiny",
     scheduler: str("scheduler") ?? "",
-    sizeMultiple: typeof raw["sizeMultiple"] === "number" ? raw["sizeMultiple"] : 8,
+    sizeMultiple: num("sizeMultiple", 8),
+    defaultSize: num("defaultSize", 512),
+    defaultSteps: num("defaultSteps", 1),
+    defaultGuidance: num("defaultGuidance", 0),
     device,
     backend,
     runtime,
-    quant: str("weightFormat") ?? "f16",
+    quant,
+    textQuant: str("textFormat") ?? quant,
     ...(opened.repo === undefined ? {} : { repo: opened.repo }),
     ...(opened.revision === undefined ? {} : { revision: opened.revision }),
     ...(deviceNote === undefined ? {} : { deviceNote }),

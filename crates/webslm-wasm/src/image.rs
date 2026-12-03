@@ -50,8 +50,9 @@ pub struct WasmImageModel {
 #[wasm_bindgen]
 impl WasmImageModel {
     /// Loads a pipeline from `source`. `options_json`:
-    /// `{ format?: "f16" | "f32" | "bf16" | "q8" | ..., device?: "cpu" |
-    /// "webgpu" | "auto" }` (defaults: f16 weights, `auto`). `decoder`,
+    /// `{ format?: "f16" | "f32" | "bf16" | "q8" | ..., textFormat?,
+    /// device?: "cpu" | "webgpu" | "auto" }` (defaults: f16 weights, the
+    /// text encoder's as the others, `auto`). `decoder`,
     /// when given, serves a standalone autoencoder (`config.json` and
     /// `diffusion_pytorch_model.safetensors`, e.g. `madebyollin/taesd`)
     /// that replaces the pipeline's decoder.
@@ -111,7 +112,7 @@ impl WasmImageModel {
         let mut info = ImageModelInfo::new(
             engine.info(),
             matches!(engine, ImageEngine::Gpu(_)),
-            options.weight_format,
+            &options,
         );
         info.adapter = adapter;
         info.device_note = device_note;
@@ -142,8 +143,9 @@ impl WasmImageModel {
     ) -> Promise {
         let engine = self.engine.clone();
         let busy = Rc::clone(&self.busy);
+        let defaults = self.engine.info().default_options();
         future_to_promise(async move {
-            let options = ImageOptionsJs::parse(&options_json)?.to_image_options()?;
+            let options = ImageOptionsJs::parse(&options_json)?.to_image_options(&defaults)?;
             if busy.replace(true) {
                 return Err(
                     BindingError::new(BUSY, "this image model is already generating").into(),

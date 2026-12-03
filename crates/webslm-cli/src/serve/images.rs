@@ -45,6 +45,8 @@ pub(super) struct ImageHandle {
     pub(super) device: String,
     /// Width and height must be multiples of it.
     size_multiple: usize,
+    /// The pipeline's default size, steps and guidance.
+    defaults: ImageOptions,
     jobs: mpsc::UnboundedSender<ImageJob>,
 }
 
@@ -61,9 +63,11 @@ pub(super) fn spawn_image_model(
             Quant::Format(format) => Some(format),
             Quant::Auto => None,
         },
+        text_format: None,
         device: options.device,
     };
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(String, usize), String>>();
+    let (ready_tx, ready_rx) =
+        std::sync::mpsc::channel::<Result<(String, usize, ImageOptions), String>>();
     let (jobs_tx, mut jobs_rx) = mpsc::unbounded_channel::<ImageJob>();
     let id = spec.id.clone();
     std::thread::Builder::new()
@@ -79,8 +83,13 @@ pub(super) fn spawn_image_model(
             if let Some(note) = &loaded.note {
                 eprintln!("{id}: {note}");
             }
-            let size_multiple = loaded.engine.info().size_multiple;
-            let _ = ready_tx.send(Ok((loaded.device, size_multiple)));
+            let info = loaded.engine.info();
+            let ready = (
+                loaded.device.clone(),
+                info.size_multiple,
+                info.default_options(),
+            );
+            let _ = ready_tx.send(Ok(ready));
             while let Some(job) = jobs_rx.blocking_recv() {
                 let mut images = Vec::with_capacity(job.n);
                 let mut result = Ok(());
@@ -109,7 +118,7 @@ pub(super) fn spawn_image_model(
                 }));
             }
         })?;
-    let (device, size_multiple) = ready_rx
+    let (device, size_multiple, defaults) = ready_rx
         .recv()
         .map_err(|_| format!("the thread loading {} stopped", spec.id))?
         .map_err(|e| format!("cannot load {}: {e}", spec.id))?;
@@ -118,6 +127,7 @@ pub(super) fn spawn_image_model(
         created: unix_now(),
         device,
         size_multiple,
+        defaults,
         jobs: jobs_tx,
     })
 }
@@ -138,8 +148,8 @@ pub(super) struct ImageRequest {
     negative_prompt: Option<String>,
 }
 
-/// `"WIDTHxHEIGHT"`; `None` or `"auto"` is 512x512.
-fn parse_size(size: Option<&str>) -> Result<(usize, usize), ApiError> {
+/// `"WIDTHxHEIGHT"`; `None` or `"auto"` is `default`.
+fn parse_size(size: Option<&str>, default: (usize, usize)) -> Result<(usize, usize), ApiError> {
     let bad = || {
         ApiError::bad_request(
             format!(
@@ -150,7 +160,7 @@ fn parse_size(size: Option<&str>) -> Result<(usize, usize), ApiError> {
         )
     };
     match size {
-        None | Some("auto") => Ok((512, 512)),
+        None | Some("auto") => Ok(default),
         Some(size) => {
             let (w, h) = size.split_once('x').ok_or_else(bad)?;
             let w = w.trim().parse::<usize>().map_err(|_| bad())?;
@@ -161,9 +171,10 @@ fn parse_size(size: Option<&str>) -> Result<(usize, usize), ApiError> {
 }
 
 impl ImageRequest {
-    /// The prompt, image count and options; refuses `url` responses and
-    /// output formats other than PNG.
-    fn parse(self) -> Result<(Option<String>, String, usize, ImageOptions), ApiError> {
+    /// The prompt, image count and options (unset ones from `defaults`,
+    /// the model's); refuses `url` responses and output formats other than
+    /// PNG.
+    fn parse(self, defaults: &ImageOptions) -> Result<(String, usize, ImageOptions), ApiError> {
         let prompt = self
             .prompt
             .ok_or_else(|| ApiError::bad_request("`prompt` is required", Some("prompt")))?;
@@ -198,19 +209,19 @@ impl ImageRequest {
                 Some("n"),
             ));
         }
-        let (width, height) = parse_size(self.size.as_deref())?;
+        let (width, height) = parse_size(self.size.as_deref(), (defaults.width, defaults.height))?;
         let options = ImageOptions {
             width,
             height,
-            steps: self.steps.unwrap_or(1),
-            guidance: self.guidance_scale.unwrap_or(0.0),
+            steps: self.steps.unwrap_or(defaults.steps),
+            guidance: self.guidance_scale.unwrap_or(defaults.guidance),
             seed: self.seed.unwrap_or_else(random_seed),
             negative_prompt: self.negative_prompt.unwrap_or_default(),
         };
         options
             .validate()
             .map_err(|e| ApiError::bad_request(e.to_string(), None))?;
-        Ok((self.model, prompt, n, options))
+        Ok((prompt, n, options))
     }
 }
 
@@ -276,8 +287,8 @@ pub(super) fn list_entries(images: &[ImageHandle]) -> Vec<Value> {
 pub(super) async fn generations(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let result = async {
         let request: ImageRequest = parse_json(&body)?;
-        let (model, prompt, n, options) = request.parse()?;
-        let handle = state.find_image(model.as_deref())?;
+        let handle = state.find_image(request.model.as_deref())?;
+        let (prompt, n, options) = request.parse(&handle.defaults)?;
         let m = handle.size_multiple;
         if !options.width.is_multiple_of(m) || !options.height.is_multiple_of(m) {
             return Err(ApiError::bad_request(
@@ -328,30 +339,42 @@ pub(super) async fn generations(State(state): State<Arc<AppState>>, body: Bytes)
 mod tests {
     use super::*;
 
-    fn request(value: Value) -> Result<(Option<String>, String, usize, ImageOptions), ApiError> {
+    fn request(value: Value) -> Result<(String, usize, ImageOptions), ApiError> {
         serde_json::from_value::<ImageRequest>(value)
             .unwrap()
-            .parse()
+            .parse(&ImageOptions::default())
     }
 
     #[test]
     fn parses_image_requests() {
-        let (model, prompt, n, options) = request(json!({
+        let (prompt, n, options) = request(json!({
             "model": "m", "prompt": "a fox", "n": 2, "size": "768x512",
             "response_format": "b64_json", "seed": 7, "steps": 2,
             "guidance_scale": 1.5, "negative_prompt": "blur", "quality": "hd", "user": "u"
         }))
         .unwrap();
-        assert_eq!(
-            (model.as_deref(), prompt.as_str(), n),
-            (Some("m"), "a fox", 2)
-        );
+        assert_eq!((prompt.as_str(), n), ("a fox", 2));
         assert_eq!((options.width, options.height), (768, 512));
         assert_eq!((options.seed, options.steps, options.guidance), (7, 2, 1.5));
-        let (_, _, n, options) = request(json!({"prompt": "x", "size": "auto"})).unwrap();
+        let (_, n, options) = request(json!({"prompt": "x", "size": "auto"})).unwrap();
         assert_eq!(
             (n, options.width, options.height, options.steps),
             (1, 512, 512, 1)
+        );
+        let sana = ImageOptions {
+            width: 1024,
+            height: 1024,
+            steps: 2,
+            guidance: 4.5,
+            ..ImageOptions::default()
+        };
+        let parsed = serde_json::from_value::<ImageRequest>(json!({"prompt": "x", "steps": 1}))
+            .unwrap()
+            .parse(&sana)
+            .unwrap();
+        assert_eq!(
+            (parsed.2.width, parsed.2.steps, parsed.2.guidance),
+            (1024, 1, 4.5)
         );
     }
 

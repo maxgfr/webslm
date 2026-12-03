@@ -98,8 +98,6 @@ export function sizeOfAspectRatio(aspectRatio: string, base: number, multiple: n
     : { width: roundTo((base * w) / h, multiple), height: roundTo(base, multiple) };
 }
 
-/** Default side of the images, in pixels. */
-const DEFAULT_SIDE = 512;
 
 /**
  * A webslm text-to-image model for the AI SDK's `generateImage`. Images are
@@ -133,7 +131,7 @@ export class WebslmImageModel implements ImageModelV4 {
     }
     try {
       const model = await this.#slot.get(options.abortSignal);
-      const multiple = model.info().sizeMultiple;
+      const { sizeMultiple: multiple, defaultSize } = model.info();
       let size: { width: number; height: number } | undefined;
       if (options.size !== undefined) {
         const [w, h] = options.size.split("x").map(Number);
@@ -142,7 +140,7 @@ export class WebslmImageModel implements ImageModelV4 {
           warnings.push({ type: "unsupported", feature: "aspectRatio", details: "size takes precedence" });
         }
       } else if (options.aspectRatio !== undefined) {
-        size = sizeOfAspectRatio(options.aspectRatio, DEFAULT_SIDE, multiple);
+        size = sizeOfAspectRatio(options.aspectRatio, defaultSize, multiple);
         if (size === undefined) {
           warnings.push({ type: "unsupported", feature: "aspectRatio", details: `invalid ${options.aspectRatio}` });
         }

@@ -114,8 +114,8 @@ export function isAdapterListing(names: readonly string[]): boolean {
 /** The pipeline description at the root of a `diffusers` repository. */
 export const MODEL_INDEX = "model_index.json";
 
-/** Components a text-to-image pipeline reads (one weight file each). */
-const PIPELINE_COMPONENTS = ["text_encoder", "unet", "vae"] as const;
+/** Folders of a pipeline's denoising network: a UNet or a transformer (Sana). */
+const PIPELINE_DENOISERS = ["unet", "transformer"] as const;
 
 /** Small files of a text-to-image pipeline (`diffusion::PIPELINE_METADATA_FILES` in Rust). */
 const PIPELINE_METADATA_FILES: readonly string[] = [
@@ -123,10 +123,13 @@ const PIPELINE_METADATA_FILES: readonly string[] = [
   "scheduler/scheduler_config.json",
   "tokenizer/vocab.json",
   "tokenizer/merges.txt",
+  "tokenizer/tokenizer.json",
   "tokenizer/tokenizer_config.json",
   "tokenizer/special_tokens_map.json",
   "text_encoder/config.json",
+  "text_encoder/model.safetensors.index.json",
   "unet/config.json",
+  "transformer/config.json",
   "vae/config.json",
 ];
 
@@ -140,6 +143,23 @@ function componentWeightCandidates(component: string): string[] {
   return [`${prefix}${stem}.fp16.safetensors`, `${prefix}${stem}.safetensors`];
 }
 
+/**
+ * The weight files of a pipeline component among `present`
+ * (`diffusion::component_weight_files` in Rust): its single file, half
+ * precision first, else every shard next to its index
+ * (`text_encoder/model.safetensors.index.json` and
+ * `text_encoder/model-00001-of-00002.safetensors`...).
+ */
+function componentWeightFiles(component: string, present: ReadonlySet<string>): string[] | undefined {
+  const single = componentWeightCandidates(component).find((f) => present.has(f));
+  if (single !== undefined) return [single];
+  const stem = component === "text_encoder" ? "model" : "diffusion_pytorch_model";
+  if (!present.has(`${component}/${stem}.safetensors.index.json`)) return undefined;
+  const shard = new RegExp(`^${component}/${stem}-\\d+-of-\\d+\\.safetensors$`);
+  const shards = [...present].filter((f) => shard.test(f)).sort();
+  return shards.length > 0 ? shards : undefined;
+}
+
 /** Whether a repository file list is a `diffusers` text-to-image pipeline. */
 export function isImagePipelineListing(names: readonly string[]): boolean {
   return names.includes(MODEL_INDEX);
@@ -148,7 +168,8 @@ export function isImagePipelineListing(names: readonly string[]): boolean {
 /**
  * The files of a `diffusers` pipeline or standalone component to download
  * (`diffusion::needed_files` in Rust): a pipeline needs its metadata and
- * one weight file per component, preferring half precision; a standalone
+ * the weights of its text encoder, its denoiser (`unet/` or `transformer/`)
+ * and its autoencoder, preferring half precision; a standalone
  * autoencoder (`madebyollin/taesd`: a `config.json`, no tokenizer, and
  * `diffusion_pytorch_model.safetensors`) its config and weights. `undefined`
  * for other repositories; `weights` is empty when a component has none.
@@ -158,8 +179,11 @@ export function selectDiffusionFiles(names: readonly string[]): { side: string[]
   const pick = (component: string) => componentWeightCandidates(component).find((f) => present.has(f));
   if (present.has(MODEL_INDEX)) {
     const side = PIPELINE_METADATA_FILES.filter((f) => present.has(f));
-    const weights = PIPELINE_COMPONENTS.map(pick);
-    return { side, weights: weights.every((w) => w !== undefined) ? weights : [] };
+    const text = componentWeightFiles("text_encoder", present);
+    const denoiser = PIPELINE_DENOISERS.map((d) => componentWeightFiles(d, present)).find((w) => w !== undefined);
+    const vae = componentWeightFiles("vae", present);
+    if (text === undefined || denoiser === undefined || vae === undefined) return { side, weights: [] };
+    return { side, weights: [...text, ...denoiser, ...vae] };
   }
   if (present.has("config.json") && !present.has("tokenizer.json")) {
     const weights = pick("");
