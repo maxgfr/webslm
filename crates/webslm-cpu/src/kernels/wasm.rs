@@ -1296,9 +1296,12 @@ fn nibbles8(qs: &[u8; 128], c: usize) -> ([v128; 2], [v128; 2]) {
     (v.map(|v| v128_and(v, mask)), v.map(|v| u8x16_shr(v, 4)))
 }
 
-/// SIMD128 nibble sums: 16-bit products summed over the whole block in 16
-/// bits (at most 4 · 2 · 15 · 128 per lane), widened once per block, then
-/// the two lane pairs of each row added.
+/// SIMD128 nibble sums: widening multiplies of the signed values `n - 8`
+/// (on the unsigned nibbles, LLVM proves them non-negative and replaces
+/// the widening multiplies with far slower extensions and 16-bit
+/// multiplies, see [`Q4x16Simd`]), summed over the whole block in 16 bits
+/// (at most 4 · 2 · 8 · 128 per lane), widened once per block, then the
+/// two lane pairs of each row added. The offsets `8 · Σ x` go unused.
 struct Nib8Simd;
 
 impl Nib8 for Nib8Simd {
@@ -1310,8 +1313,13 @@ impl Nib8 for Nib8Simd {
         // `acc[j][k][q]`: part `k`, rows `2q` and `2q + 1`, four 16-bit
         // lanes each.
         let mut acc = [[[i16x8_splat(0); 4]; H]; C];
+        let eight = i8x16_splat(8);
         for c in 0..4 {
             let (nl, nh) = nibbles8(qs, c);
+            let (nl, nh) = (
+                nl.map(|n| i8x16_sub(n, eight)),
+                nh.map(|n| i8x16_sub(n, eight)),
+            );
             for j in 0..C {
                 let (xl, xh) = (splat4(x[j].0, c), splat4(x[j].0, c + 4));
                 for h in 0..2 {
@@ -1338,11 +1346,7 @@ impl Nib8 for Nib8Simd {
         core::array::from_fn(|j| {
             core::array::from_fn(|k| {
                 let w = acc[j][k].map(|v| i32x4_extadd_pairwise_i16x8(v));
-                let off = i32x4_splat(x[j].1[k]);
-                [
-                    i32x4_sub(row_pairs(w[0], w[1]), off),
-                    i32x4_sub(row_pairs(w[2], w[3]), off),
-                ]
+                [row_pairs(w[0], w[1]), row_pairs(w[2], w[3])]
             })
         })
     }

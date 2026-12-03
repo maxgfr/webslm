@@ -79,10 +79,10 @@ median of three runs each:
 
 | | webslm | sky-infer |
 | --- | --- | --- |
-| wasm32, SIMD128 | 2.64 ms | 2.50 ms |
-| wasm32, relaxed SIMD | 2.33 ms | 1.92 ms |
-| native, one thread (`WEBSLM_THREADS=1`) | 1.65 ms | 1.42 ms |
-| native, webslm's threads | 0.74 ms | |
+| wasm32, SIMD128 | 2.66 ms | 2.54 ms |
+| wasm32, relaxed SIMD | 2.32 ms | 2.05 ms |
+| native, one thread (`WEBSLM_THREADS=1`) | 1.65 ms | 1.50 ms |
+| native, webslm's threads | 0.70 ms | |
 
 On a quieter machine sky-infer's SIMD128 time is the 2.39 ms skycmd
 publishes for this model. Nearly
@@ -91,10 +91,14 @@ multiply-adds per decision), which run on webslm's f32 GEMM tiles from
 three activation rows on (`webslm_cpu::kernels::gemm`: activation rows
 packed into panels, outer-product register tiles, each output summed in
 the 16-lane order of the one-row kernels), as do the scores and outputs
-of the encoder's attention. That order (16 sums per output, combined at
-the end) is what keeps a matmul's bits independent of its row count; it
-costs four passes per tile and 15 additions per four outputs, where
-sky-infer sums each output in one chain. With 160 values per row (most of
+of the encoder's attention. That order (16 sums per output, combined in
+a fixed tree) is what keeps a matmul's bits independent of its row
+count; it costs four passes per tile and 15 additions per four outputs,
+where sky-infer sums each output in one chain. The weights are stored in
+a lane layout so that each pass ends with the sum of its four lanes
+rather than keeping them for the last pass: under V8, which spilled the
+kept sums to memory, that made the relaxed SIMD build 4 to 6% faster
+(2.47 to 2.32 ms; SIMD128 and native within 2%). With 160 values per row (most of
 this model's matmuls) that is about a sixth of the GEMM's time natively,
 more under V8, and up to two fifths for the attention's 80- and 50-value
 rows; at 640 values the native tiles run as fast as sky-infer's. The last
