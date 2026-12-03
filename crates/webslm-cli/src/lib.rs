@@ -12,6 +12,7 @@
 //! webslm fit <repo>                memory per format, CPU and GPU fit, decode speed
 //! webslm embed <repo> "text"...    embeddings of texts with an encoder, as JSON
 //! webslm transcribe <repo> <file>  speech to text with a Whisper model
+//! webslm train <repo> --data f.jsonl  LoRA or dense training, PEFT adapter out
 //! ```
 //!
 //! A `<repo>` is a Hugging Face repository (`org/name`, optionally
@@ -39,6 +40,7 @@ pub mod image;
 pub mod media;
 pub mod model;
 pub mod serve;
+pub mod train;
 pub mod transcribe;
 
 /// The CPU thread count (shared with the Node addon).

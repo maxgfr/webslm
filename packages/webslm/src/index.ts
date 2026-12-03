@@ -123,6 +123,17 @@ export type {
   TranscriptionSegment,
 } from "./types.js";
 export { decodeAudio, SPEECH_SAMPLE_RATE } from "./audio.js";
+export type {
+  TrainExample,
+  TrainGroup,
+  TrainLoss,
+  TrainOptimizer,
+  TrainOptions,
+  TrainParams,
+  TrainResult,
+  TrainStep,
+  TrainTeacher,
+} from "./train.js";
 export { WebslmError, type WebslmErrorCode } from "./errors.js";
 export {
   CURATED_MODELS,

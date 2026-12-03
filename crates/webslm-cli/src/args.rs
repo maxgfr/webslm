@@ -65,6 +65,91 @@ pub enum Command {
     /// WAV files natively, other formats through ffmpeg. Prints the text
     /// as it is recognized, or JSON with `--json`.
     Transcribe(TranscribeArgs),
+    /// Train LoRA factors or dense deltas of chosen layers of a llama-like
+    /// model (Llama, SmolLM2) on token sequences, and write a PEFT adapter
+    /// loadable with `--adapter`. Prints one JSON line per step.
+    Train(TrainArgs),
+}
+
+/// `webslm train`.
+#[derive(Debug, Args)]
+pub struct TrainArgs {
+    /// Repository (`org/name[@revision]`) or local directory of a
+    /// llama-like model.
+    pub repo: String,
+    /// Training sequences: a JSONL file, one `{"ids": [..]}` or
+    /// `{"text": ".."}` object per line, with optional `"weights"` (one per
+    /// prediction).
+    #[arg(long)]
+    pub data: Option<std::path::PathBuf>,
+    /// Random sequences instead of `--data`, `COUNT,LEN` (to measure step
+    /// time).
+    #[arg(long, value_parser = crate::train::parse_synthetic)]
+    pub synthetic: Option<(usize, usize)>,
+    /// Train LoRA factors of this rank (the default, rank 8).
+    #[arg(long)]
+    pub lora: Option<usize>,
+    /// Train dense deltas of the whole matrices instead of LoRA factors.
+    #[arg(long)]
+    pub full: bool,
+    /// LoRA alpha (default: twice the rank).
+    #[arg(long)]
+    pub alpha: Option<f32>,
+    /// Projections to train, comma-separated: q_proj, k_proj, v_proj,
+    /// o_proj, gate_proj, up_proj, down_proj, or attention, mlp, all.
+    #[arg(long, default_value = "all")]
+    pub targets: String,
+    /// Layers to train: indices and ranges, `4-7` or `0,2,5-6` (default:
+    /// all).
+    #[arg(long)]
+    pub layers: Option<String>,
+    /// Optimizer steps.
+    #[arg(long, default_value_t = 100)]
+    pub steps: usize,
+    /// Sequences per step.
+    #[arg(long, default_value_t = 8)]
+    pub batch: usize,
+    /// Rows (tokens) per micro-batch: gradients accumulate over the
+    /// micro-batches of a step (default: about 4096).
+    #[arg(long)]
+    pub micro_batch: Option<usize>,
+    /// Truncate `--data` sequences to this many tokens.
+    #[arg(long)]
+    pub max_len: Option<usize>,
+    /// Peak learning rate (AdamW).
+    #[arg(long, default_value_t = 5e-4)]
+    pub lr: f32,
+    /// Linear warmup steps.
+    #[arg(long, default_value_t = 0)]
+    pub warmup: usize,
+    /// Learning-rate schedule after warmup: cosine, linear or constant.
+    #[arg(long, default_value = "cosine", value_parser = crate::train::parse_schedule)]
+    pub schedule: webslm_models::train::Schedule,
+    /// Decoupled weight decay (AdamW).
+    #[arg(long, default_value_t = 0.0)]
+    pub weight_decay: f32,
+    /// Bound on the norm of each trained matrix relative to the base
+    /// matrix: after each step, a delta whose `‖W + Δ‖ / ‖W‖` exceeds
+    /// `1 + ratio` is scaled back.
+    #[arg(long)]
+    pub norm_ratio: Option<f32>,
+    /// Weight of the cross-entropy term.
+    #[arg(long, default_value_t = 1.0)]
+    pub ce: f32,
+    /// Weight of a KL(base ‖ trained) term that keeps the model close to
+    /// the base model.
+    #[arg(long, default_value_t = 0.0)]
+    pub kl: f32,
+    /// Seed of the LoRA initialization and of the sampling.
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+    /// Output directory of the adapter (adapter_config.json and
+    /// adapter_model.safetensors).
+    #[arg(long)]
+    pub out: Option<std::path::PathBuf>,
+    /// Where training runs: auto (the GPU when there is one), gpu or cpu.
+    #[arg(long, value_enum, default_value_t = Device::Auto, env = "WEBSLM_DEVICE")]
+    pub device: Device,
 }
 
 /// `webslm transcribe`.

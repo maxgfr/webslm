@@ -249,6 +249,32 @@ describe.skipIf(!ready)("SmolLM2-135M on the native engine (Node)", () => {
     },
     300_000,
   );
+
+  it("trains LoRA factors on the native engine and applies them back", async () => {
+    const model = await load({ backend: "native", device: "cpu", quant: "f32" });
+    try {
+      const steps: number[] = [];
+      const result = await model.train({
+        steps: 3,
+        params: { rank: 2, targets: ["q_proj"], layers: [29] },
+        optimizer: { lr: 5e-2, schedule: "constant" },
+        dataset: [{ ids: g!.input_ids }],
+        batchSize: 1,
+        device: "cpu",
+        onStep: (s) => steps.push(s.loss),
+      });
+      expect(steps).toHaveLength(3);
+      expect(steps[2]!).toBeLessThan(steps[0]!);
+      expect(result).toMatchObject({ method: "lora", device: "cpu", modules: ["model.layers.29.self_attn.q_proj"] });
+      expect(result.trainableParameters).toBe(2 * (576 + 576));
+      const config = JSON.parse(new TextDecoder().decode(result.files["adapter_config.json"])) as Record<string, unknown>;
+      expect(config).toMatchObject({ r: 2, base_model_name_or_path: REPO });
+      const lora = await model.applyAdapter({ files: result.files }, { scale: 0.5 });
+      expect(lora.modules).toEqual(["model.layers.29.self_attn.q_proj"]);
+    } finally {
+      await model.unload();
+    }
+  }, 300_000);
 });
 
 const WHISPER = "openai/whisper-tiny";

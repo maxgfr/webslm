@@ -6,6 +6,7 @@
 import { WebslmError, abortError, deserializeError, serializeError } from "./errors.js";
 import type { Request, Response } from "./protocol.js";
 import { importingWorkerUrl, importNode, isNode, isSecurityError } from "./runtime.js";
+import type { TrainStep } from "./train.js";
 import type { FetchFile, LoadProgress } from "./types.js";
 
 export type RequestBody = Request extends infer R ? (R extends Request ? Omit<R, "id"> : never) : never;
@@ -43,6 +44,8 @@ export interface RequestHooks {
   readonly onDecoderRead?: FetchFile;
   /** Progress of an image generation. */
   readonly onImageProgress?: (progress: Extract<Response, { type: "imageProgress" }>) => void;
+  /** A training step done. */
+  readonly onTrainStep?: (step: TrainStep) => void;
   readonly signal?: AbortSignal;
   readonly transfer?: Transferable[];
 }
@@ -141,6 +144,9 @@ export class EngineClient {
         break;
       case "imageProgress":
         pending.hooks.onImageProgress?.(message);
+        break;
+      case "trainStep":
+        pending.hooks.onTrainStep?.(message.step);
         break;
       case "read":
         void this.#serveRead(

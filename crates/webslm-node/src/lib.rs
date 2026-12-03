@@ -24,6 +24,9 @@
 //! Text-to-image pipelines load as [`NativeImageModel`]s, on a thread of
 //! their own too.
 //!
+//! Training runs in [`NativeTrainer`]s, each on a thread of its own as
+//! well.
+//!
 //! Errors are JavaScript `Error`s named `"WebslmError"` with the stable
 //! `code` of `webslm_bindings::error`.
 
@@ -35,9 +38,11 @@ use serde_json::{Value, json};
 pub mod image;
 pub mod model;
 pub mod reply;
+pub mod train;
 
 pub use image::NativeImageModel;
 pub use model::{CancelToken, NativeModel, NativeSession};
+pub use train::NativeTrainer;
 
 /// Version of the Rust engine, as declared in `Cargo.toml`: the platform
 /// packages are published with the same version as `webslm`.

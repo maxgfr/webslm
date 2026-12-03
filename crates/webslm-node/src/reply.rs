@@ -25,6 +25,9 @@ pub enum Reply {
     /// `{ width, height, seed, rgba: Uint8Array }`.
     Image(webslm_models::GeneratedImage),
     ImageModel(crate::image::NativeImageModel),
+    Trainer(crate::train::NativeTrainer),
+    /// `{ [name]: Uint8Array }`.
+    Files(Vec<(String, Vec<u8>)>),
 }
 
 /// The result of `score` and `step`: `{ logits?, hidden: { [i]: Float32Array },
@@ -69,6 +72,8 @@ impl ToNapiValue for Reply {
                 Reply::ImageModel(model) => {
                     crate::image::NativeImageModel::to_napi_value(env, model)
                 }
+                Reply::Trainer(trainer) => crate::train::NativeTrainer::to_napi_value(env, trainer),
+                Reply::Files(files) => files_to_napi(env, files),
             }
         }
     }
@@ -126,6 +131,22 @@ unsafe fn image_to_napi(
     // Seeds are below 2^53.
     result.set("seed", image.seed as f64)?;
     result.set("rgba", napi::bindgen_prelude::Uint8Array::new(image.rgba))?;
+    // SAFETY: `result` was created in `env`, which is the current one.
+    unsafe { napi::bindgen_prelude::Object::to_napi_value(env.raw(), result) }
+}
+
+/// # Safety
+///
+/// `env` must be the environment of the current napi call.
+unsafe fn files_to_napi(
+    env: sys::napi_env,
+    files: Vec<(String, Vec<u8>)>,
+) -> napi::Result<sys::napi_value> {
+    let env = Env::from_raw(env);
+    let mut result = napi::bindgen_prelude::Object::new(&env)?;
+    for (name, bytes) in files {
+        result.set(name, napi::bindgen_prelude::Uint8Array::new(bytes))?;
+    }
     // SAFETY: `result` was created in `env`, which is the current one.
     unsafe { napi::bindgen_prelude::Object::to_napi_value(env.raw(), result) }
 }

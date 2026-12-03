@@ -55,6 +55,11 @@ pub enum ModelError {
     #[error("cancelled")]
     Cancelled,
 
+    /// A training run was set up or fed wrongly (unknown target module,
+    /// malformed example...).
+    #[error("invalid training input: {0}")]
+    InvalidTraining(String),
+
     /// Deterministic execution was requested on a backend without it.
     #[error("the `{0}` backend has no deterministic mode")]
     NoDeterministicMode(&'static str),

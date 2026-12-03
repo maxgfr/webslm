@@ -16,7 +16,7 @@
  * descriptions: the requests below are served the same way for both.
  */
 
-import type { WasmImageModel, WasmModel, WasmSession } from "../wasm/simd/webslm_wasm.js";
+import type { WasmImageModel, WasmModel, WasmSession, WasmTrainer } from "../wasm/simd/webslm_wasm.js";
 import { openStore, type CacheStore, type CacheWriter } from "./cache/index.js";
 import { weightCachePath } from "./cache/models.js";
 import { prepareHubCheckpoint } from "./download.js";
@@ -61,10 +61,12 @@ import type {
   NativeModel,
   NativeModelInfo,
   NativeSession,
+  NativeTrainer,
 } from "./native.js";
 import { installNodeWebWorker, nodePoolAvailable } from "./node-web-worker.js";
 import { installPoolWorkerFactory } from "./pool.js";
 import { importNode, isNode, now, yieldToEventLoop } from "./runtime.js";
+import type { TrainStep, WireTrainResult } from "./train.js";
 import type {
   Activations,
   Backend,
@@ -139,6 +141,10 @@ interface LoadedModel {
   readonly active: ActiveRequest;
   /** Applies and removals of adapters, one at a time. */
   adapterQueue: Promise<unknown>;
+  /** What a trainer loads the weights from: the source opened (WebAssembly engine) or the checkpoint directory (native). */
+  readonly trainSource?: OpenedSource;
+  readonly trainDir?: string;
+  readonly threads?: number;
 }
 
 /** A source opened for the engine: reads, and what is known of its files. */
@@ -406,6 +412,8 @@ export class Engine {
       }
       case "transcribe":
         return [await this.#transcribe(request, signal)];
+      case "train":
+        return [await this.#train(request, signal)];
       case "unload": {
         const image = this.#imageModels.get(request.model);
         if (image !== undefined) {
@@ -960,6 +968,7 @@ export class Engine {
       info,
       active,
       adapterQueue: Promise.resolve(),
+      ...(gguf === undefined ? { trainSource: opened } : {}),
     });
     progress({
       phase: "ready",
@@ -1051,6 +1060,8 @@ export class Engine {
       info,
       active,
       adapterQueue: Promise.resolve(),
+      ...(gguf === undefined ? { trainDir: dir } : {}),
+      ...(options.threads === undefined ? {} : { threads: options.threads }),
     });
     progress({
       phase: "ready",
@@ -1115,6 +1126,56 @@ export class Engine {
       const { lora, ...info } = model.info;
       model.info = info;
       return removed === null ? null : (lora ?? removed);
+    });
+  }
+
+  /**
+   * Trains on the model's weights: a trainer loads its own f32 copy from
+   * the model's source, takes the groups, runs the steps (reporting each)
+   * and exports the delta. The model itself is left unchanged.
+   */
+  async #train(request: Extract<Request, { type: "train" }>, signal: AbortSignal): Promise<WireTrainResult> {
+    const model = this.#model(request.model);
+    return this.#exclusive(model, request.id, signal, async () => {
+      let trainer: WasmTrainer | NativeTrainer;
+      if (model.handle.runtime === "native") {
+        const { addon } = model.handle;
+        if (addon.NativeTrainer === undefined) {
+          throw new WebslmError("UNSUPPORTED_TASK", "this build of the native engine cannot train");
+        }
+        if (model.trainDir === undefined) {
+          throw new WebslmError("UNSUPPORTED_TASK", "training needs a safetensors checkpoint (not a GGUF file)");
+        }
+        trainer = await addon.NativeTrainer.load(model.trainDir, request.options, model.threads ?? null);
+      } else {
+        if (model.trainSource === undefined) {
+          throw new WebslmError("UNSUPPORTED_TASK", "training needs a safetensors checkpoint (not a GGUF file)");
+        }
+        const engine = await initEngineWasm();
+        const { source } = this.#jsSource(model.trainSource, model.active, () => {}, engine.bindings);
+        trainer = await engine.bindings.WasmTrainer.load(source, request.options);
+      }
+      try {
+        for (const group of request.groups) {
+          const index = trainer.addGroup(group.options);
+          for (const e of group.examples) {
+            trainer.addExample(index, e.ids, e.weights, e.teacher, e.k, e.teacherIds, e.teacherValues);
+          }
+        }
+        await trainer.commit();
+        const steps: TrainStep[] = [];
+        for (let i = 0; i < request.steps; i++) {
+          if (signal.aborted) throw abortError(signal);
+          const step = (await trainer.step()) as TrainStep;
+          steps.push(step);
+          this.#host.post({ type: "trainStep", id: request.id, step });
+        }
+        const files = (await trainer.files(request.format ?? "peft", request.baseModel)) as Record<string, Uint8Array>;
+        const info = trainer.info() as WireTrainResult["info"];
+        return { files, steps, info };
+      } finally {
+        trainer.free();
+      }
     });
   }
 
