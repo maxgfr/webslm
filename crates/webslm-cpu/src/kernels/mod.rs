@@ -65,9 +65,9 @@
 //!
 //! Elementwise ops, norms, RoPE and softmax are scalar code without
 //! contraction (Rust never fuses `a * b + c`), with `sin`, `cos` and the
-//! remaining `exp` calls from the pure-Rust `libm` crate, and SiLU and
-//! softmax on [`exp`] (plain IEEE arithmetic that vectorizes), so they
-//! match across targets too.
+//! remaining `exp` calls from the pure-Rust `libm` crate, and SiLU,
+//! softmax and both GELUs on [`exp`] and [`erf`] (plain IEEE arithmetic
+//! without branches, which vectorizes), so they match across targets too.
 
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK, QK_K};
 use webslm_core::{HostWeight, WeightData};
@@ -76,6 +76,7 @@ use webslm_ops::Activations;
 use crate::isa::Isa;
 
 pub(crate) mod act;
+pub mod gemm;
 pub mod packed;
 pub mod scalar;
 
@@ -90,6 +91,7 @@ mod x86;
 mod tests;
 
 pub use act::{BlockQ8x, BlockQ8x16, BlockQ14x};
+pub use gemm::{F32Gemm, GEMM_MIN_ROWS, GEMM_PANEL, GemmRows};
 pub use packed::{
     BlockQ4_0_16x4, BlockQ4_0_16x8, BlockQ4_0x4, BlockQ4_0x8, BlockQ8_0x4, BlockQ8_0x8, BlockQ8h,
     BlockQ14s, PackedData, PackedOut, PackedPanel, PackedWeight, Packing, Pair8, Pair14,
@@ -130,8 +132,12 @@ pub struct Kernels {
     pub quantize8: Quantize<BlockQ8x>,
     /// 14-bit activation quantization.
     pub quantize14: Quantize<BlockQ14x>,
-    /// Matmul against f32 weight rows.
+    /// Matmul against f32 weight rows (decode: fewer than
+    /// [`GEMM_MIN_ROWS`] activation rows; attention scores).
     pub f32_panel: F32Panel,
+    /// Matmul against f32 weight rows, [`GEMM_MIN_ROWS`] activation rows or
+    /// more (see [`gemm`]).
+    pub f32_gemm: F32Gemm,
     /// Matmul against Q8_0 weight rows (14-bit activations).
     pub q8_0: QuantPanel<BlockQ8_0, BlockQ14x>,
     /// Matmul against Q8_0 weight rows with f32 activations: the f32
@@ -227,6 +233,12 @@ pub fn matmul_with(
         return y;
     }
     match &w.data {
+        WeightData::F32(values) if m >= GEMM_MIN_ROWS => {
+            let xp = GemmRows::pack(x, m, k);
+            run_gemm(n, m * k, &mut y, |first, rows, out| {
+                (kernels.f32_gemm)(&values[first * k..(first + rows) * k], k, &xp, out);
+            });
+        }
         WeightData::F32(values) => {
             rows_by_chunk(&mut y, m, n, m * k, |first, rows, out| {
                 (kernels.f32_panel)(&values[first * k..(first + rows) * k], x, k, out);
@@ -356,6 +368,24 @@ fn run_packed<W: Sync, A: Sync>(
     });
 }
 
+/// Calls `f(first, rows, out)` on thread chunks of weight rows, `out`
+/// writing their outputs straight into `y: [m, n]`.
+fn run_gemm(
+    n: usize,
+    work_per_row: usize,
+    y: &mut [f32],
+    f: impl Fn(usize, usize, PackedOut<'_>) + Sync + Send,
+) {
+    let m = y.len() / n;
+    let ptr = crate::parallel::SendPtr::new(y.as_mut_ptr());
+    crate::parallel::for_each_range(n, work_per_row, |range| {
+        // SAFETY: `y` holds `m · n` values and outlives the parallel loop;
+        // chunks own disjoint ranges of weight rows.
+        let out = unsafe { PackedOut::new(ptr.get(), n, m, range.start, range.len()) };
+        f(range.start, range.len(), out);
+    });
+}
+
 /// Calls `f(first, rows, out)` on thread chunks of weight rows, `out` being
 /// the chunk's outputs `[rows, m]` (one weight row's outputs contiguous),
 /// and stores them into `y: [m, n]`.
@@ -407,6 +437,20 @@ fn dequantized(
 ) {
     const ROWS: usize = 16;
     let n = y.len() / m;
+    if m >= GEMM_MIN_ROWS {
+        let xp = GemmRows::pack(x, m, k);
+        run_gemm(n, m * k, y, |first, rows, mut out| {
+            let mut scratch = vec![0f32; ROWS.min(rows) * k];
+            for row0 in (0..rows).step_by(ROWS) {
+                let count = (rows - row0).min(ROWS);
+                for (r, dst) in scratch.chunks_exact_mut(k).take(count).enumerate() {
+                    row(first + row0 + r, dst);
+                }
+                (kernels.f32_gemm)(&scratch[..count * k], k, &xp, out.offset(row0, count));
+            }
+        });
+        return;
+    }
     rows_by_chunk(y, m, n, m * k, |first, rows, out| {
         let mut scratch = vec![0f32; ROWS.min(rows) * k];
         for (c, part) in out.chunks_mut(ROWS * m).enumerate() {
@@ -640,17 +684,71 @@ pub fn exp(x: f32) -> f32 {
     }
 }
 
-/// GELU of one value: `0.5 x (1 + erf(x / √2))` or its tanh
-/// approximation, with `libm`'s f32 `erf` and `tanh` (the same bits on
-/// every target).
+/// `erf(x)` in plain f32 arithmetic: `±1` from `|x| = 3.925` on (where
+/// `erf` rounds to `±1` in f32), `x · P(x²) / Q(x²)` below, with `P` and `Q` of
+/// degree 5 in `x²` fitted (minimax) to `erf` on `[0, 4]`: within 2.2e-8
+/// of `erf` in exact arithmetic, and within 3.5e-7 (6 ulp of 1) in f32,
+/// against 1 ulp for `libm`'s `erff` (`erf_and_gelu_stay_within_their_bounds`). Like [`exp`], every
+/// operation is a correctly rounded IEEE one and there is no branch, so
+/// every target gives the same bits and loops over it vectorize.
+#[inline(always)]
+pub fn erf(x: f32) -> f32 {
+    // Comparisons rather than `f32::clamp`: NaN passes through, and the
+    // selects vectorize on every target.
+    const SATURATED: f32 = 3.925;
+    let xc = if x > SATURATED { SATURATED } else { x };
+    let xc = if xc < -SATURATED { -SATURATED } else { xc };
+    let t = xc * xc;
+    let mut p = 1.974_935_2e-6_f32;
+    p = p * t + 2.879_924_4e-4;
+    p = p * t + 4.002_031e-3;
+    p = p * t + 5.346_243e-2;
+    p = p * t + 1.962_129_5e-1;
+    p = p * t + 1.128_379;
+    let mut q = 3.747_94e-5_f32;
+    q = q * t + 1.215_945_2e-3;
+    q = q * t + 1.544_119_2e-2;
+    q = q * t + 1.164_612_7e-1;
+    q = q * t + 5.072_204e-1;
+    q = q * t + 1.0;
+    let r = xc * p / q;
+    let r = if x >= SATURATED { 1.0 } else { r };
+    if x <= -SATURATED { -1.0 } else { r }
+}
+
+/// The exact GELU, `0.5 x (1 + erf(x / √2))`, on [`erf`]: within 1.8e-7 ·
+/// (1 + |x|) of the exact value; the same bits on every target.
+#[inline(always)]
+pub fn gelu_erf(x: f32) -> f32 {
+    0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2))
+}
+
+/// The tanh GELU, `0.5 x (1 + tanh(u))` with `u = √(2/π) (x + 0.044715
+/// x³)`, computed as `x / (1 + e^(-2u))` (the same function: `(1 +
+/// tanh(u)) / 2 = σ(2u)`) on [`exp`]: within 1e-7 · (1 + |x|) of the exact
+/// value, and 1e-6 relative to it for `x ≥ -3` (where `libm`'s `1 +
+/// tanhf(u)` cancels, this form does not); the same bits on every target.
+#[inline(always)]
+pub fn gelu_tanh(x: f32) -> f32 {
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+    let inner = SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x);
+    x / (1.0 + exp(-2.0 * inner))
+}
+
+/// GELU of one value, [`gelu_erf`] or [`gelu_tanh`].
+#[inline]
 pub fn gelu(x: f32, kind: webslm_ops::Gelu) -> f32 {
     match kind {
-        webslm_ops::Gelu::Erf => 0.5 * x * (1.0 + libm::erff(x * std::f32::consts::FRAC_1_SQRT_2)),
-        webslm_ops::Gelu::Tanh => {
-            const SQRT_2_OVER_PI: f32 = 0.797_884_6;
-            let inner = SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x);
-            0.5 * x * (1.0 + libm::tanhf(inner))
-        }
+        webslm_ops::Gelu::Erf => gelu_erf(x),
+        webslm_ops::Gelu::Tanh => gelu_tanh(x),
+    }
+}
+
+/// [`gelu`] of every value in place (one loop per kind, so it vectorizes).
+pub fn gelu_in_place(values: &mut [f32], kind: webslm_ops::Gelu) {
+    match kind {
+        webslm_ops::Gelu::Erf => values.iter_mut().for_each(|v| *v = gelu_erf(*v)),
+        webslm_ops::Gelu::Tanh => values.iter_mut().for_each(|v| *v = gelu_tanh(*v)),
     }
 }
 
@@ -674,6 +772,45 @@ pub fn softmax_in_place(row: &mut [f32]) {
     for v in row.iter_mut() {
         *v *= inv;
     }
+}
+
+/// Sum in f64, in a fixed order: eight lanes (lane `l` sums indices `≡ l
+/// (mod 8)`), combined pairwise, then the trailing values in order. Every
+/// f32 is exact in f64, so only the additions round; LLVM vectorizes the
+/// lanes on every target without changing their order.
+pub fn sum_f64(x: &[f32]) -> f64 {
+    let mut acc = [0f64; 8];
+    let (chunks, tail) = x.as_chunks::<8>();
+    for c in chunks {
+        for (a, &v) in acc.iter_mut().zip(c) {
+            *a += f64::from(v);
+        }
+    }
+    let mut total =
+        ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for &v in tail {
+        total += f64::from(v);
+    }
+    total
+}
+
+/// `Σ (x - mean)²` in f64, in the order of [`sum_f64`].
+pub fn sum_squares_from(x: &[f32], mean: f64) -> f64 {
+    let mut acc = [0f64; 8];
+    let (chunks, tail) = x.as_chunks::<8>();
+    for c in chunks {
+        for (a, &v) in acc.iter_mut().zip(c) {
+            let d = f64::from(v) - mean;
+            *a += d * d;
+        }
+    }
+    let mut total =
+        ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for &v in tail {
+        let d = f64::from(v) - mean;
+        total += d * d;
+    }
+    total
 }
 
 /// Sum of squares in f64, in a fixed order: eight lanes (lane `l` sums

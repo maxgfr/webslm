@@ -708,6 +708,30 @@ impl PackedOut<'_> {
         self.m
     }
 
+    /// Weight rows (columns of the result) this output holds.
+    #[inline(always)]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The outputs of weight rows `from..from + rows` (counted from this
+    /// one's first), as an output of their own.
+    ///
+    /// # Panics
+    ///
+    /// If the range is not within this output's rows.
+    pub fn offset(&mut self, from: usize, rows: usize) -> PackedOut<'_> {
+        assert!(from + rows <= self.rows, "rows out of range");
+        PackedOut {
+            ptr: self.ptr,
+            n: self.n,
+            row0: self.row0 + from,
+            rows,
+            m: self.m,
+            _out: PhantomData,
+        }
+    }
+
     /// Stores output `(activation row i, weight row r)`, `r` counted from
     /// the first row of the panels; padding rows (`r` past the real rows)
     /// and activation rows past `m` are dropped.

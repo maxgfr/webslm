@@ -16,6 +16,7 @@ use core::arch::x86_64::*;
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK};
 
 use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET, f16_to_f32};
+use super::gemm::{self, GEMM_PANEL, GemmRows, GemmTile};
 use super::packed::{
     self, BlockQ4_0_16x8, BlockQ4_0x8, BlockQ8_0x8, BlockQ8h, BlockQ14s, PackedOut, Packing,
 };
@@ -46,6 +47,7 @@ macro_rules! tables {
             quantize8,
             quantize14,
             f32_panel: f32_panel_fma,
+            f32_gemm: f32_gemm_fma,
             q8_0_f32: q8_0_f32_panel_fma,
             q8_0: q8_0_avx2,
             q4_0: $q4,
@@ -68,6 +70,7 @@ macro_rules! tables {
             quantize8,
             quantize14,
             f32_panel: f32_panel_det,
+            f32_gemm: f32_gemm_det,
             q8_0_f32: q8_0_f32_panel_det,
             q8_0: q8_0_avx2,
             q4_0: $q4,
@@ -290,6 +293,97 @@ unsafe fn q8_0_f32_panel_avx<const FMA: bool>(
 ) {
     // SAFETY: AVX2 and FMA are enabled in this function.
     unsafe { q8_0_f32_panel_tiled::<AvxTile<FMA>>(w, x, k, out) }
+}
+
+// ---- f32 GEMM --------------------------------------------------------
+
+/// AVX2 tiles of the f32 GEMM (see `super::gemm`), fused (`FMA`) or not:
+/// a panel of eight activation rows per vector, each step multiplying it by
+/// one value of a weight row (`vbroadcastss`).
+struct AvxGemm<const FMA: bool>;
+
+/// The accumulators of an AVX2 GEMM tile: `acc[r][v]` holds the outputs
+/// of weight row `r` for the eight activation rows of vector `v`.
+///
+/// # Safety
+///
+/// As [`GemmTile::tile`], and the CPU must support AVX2 and FMA.
+#[inline(always)]
+unsafe fn gemm_acc<const FMA: bool, const R: usize, const V: usize>(
+    w: [*const f32; R],
+    x: [*const f32; V],
+    k: usize,
+) -> [[__m256; V]; R] {
+    // SAFETY: the caller guarantees `k` values per weight row, the packed
+    // activation values, AVX2 and FMA.
+    unsafe {
+        let mut acc = [[_mm256_setzero_ps(); V]; R];
+        for j in 0..k {
+            let xv: [__m256; V] =
+                core::array::from_fn(|v| _mm256_loadu_ps(x[v].add(j * GEMM_PANEL)));
+            for r in 0..R {
+                let wv = _mm256_broadcast_ss(&*w[r].add(j));
+                for v in 0..V {
+                    acc[r][v] = madd::<FMA>(acc[r][v], xv[v], wv);
+                }
+            }
+        }
+        acc
+    }
+}
+
+impl<const FMA: bool> GemmTile for AvxGemm<FMA> {
+    const WIDTH: usize = 8;
+    const VECS: usize = 3;
+
+    fn rows(v: usize) -> usize {
+        // 12 accumulators, the activation vectors and one broadcast within
+        // the 16 registers.
+        [12, 6, 4][v.clamp(1, 3) - 1]
+    }
+
+    #[inline(always)]
+    unsafe fn tile<const R: usize, const V: usize>(
+        w: [*const f32; R],
+        x: [*const f32; V],
+        k: usize,
+        out: &mut PackedOut<'_>,
+        r0: usize,
+        i0: usize,
+    ) {
+        // SAFETY: the caller's contract (AVX2 and FMA included).
+        let acc = unsafe { gemm_acc::<FMA, R, V>(w, x, k) };
+        // Plain floats taken by value (a reference to the accumulators
+        // would keep them in memory through the loop).
+        let y: [[[f32; 8]; V]; R] = acc.map(|a| {
+            a.map(|v| {
+                let mut y = [0f32; 8];
+                // SAFETY: eight floats into an eight-float array; AVX.
+                unsafe { _mm256_storeu_ps(y.as_mut_ptr(), v) };
+                y
+            })
+        });
+        for v in 0..V {
+            for j in 0..8 {
+                let i = i0 + 8 * v + j;
+                let mut r = 0;
+                while r + 4 <= R {
+                    out.set_rows::<4>(r0 + r, i, &core::array::from_fn(|q| y[r + q][v][j]));
+                    r += 4;
+                }
+                while r < R {
+                    out.set(r0 + r, i, y[r][v][j]);
+                    r += 1;
+                }
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn f32_gemm_avx<const FMA: bool>(w: &[f32], ldw: usize, x: &GemmRows, out: PackedOut<'_>) {
+    // SAFETY: AVX2 and FMA are enabled in this function.
+    unsafe { gemm::gemm::<AvxGemm<FMA>>(w, ldw, x, out) }
 }
 
 // ---- Activation quantization -----------------------------------------
@@ -1009,6 +1103,16 @@ fn f32_panel_fma(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
 fn f32_panel_det(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
     // SAFETY: see above.
     unsafe { f32_panel_avx::<false>(w, x, k, out) }
+}
+
+fn f32_gemm_fma(w: &[f32], ldw: usize, x: &GemmRows, out: PackedOut<'_>) {
+    // SAFETY: see above.
+    unsafe { f32_gemm_avx::<true>(w, ldw, x, out) }
+}
+
+fn f32_gemm_det(w: &[f32], ldw: usize, x: &GemmRows, out: PackedOut<'_>) {
+    // SAFETY: see above.
+    unsafe { f32_gemm_avx::<false>(w, ldw, x, out) }
 }
 
 fn q8_0_f32_panel_fma(w: &[BlockQ8_0], x: &[f32], k: usize, out: &mut [f32]) {

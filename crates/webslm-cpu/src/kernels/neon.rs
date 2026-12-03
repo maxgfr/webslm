@@ -20,6 +20,7 @@ use core::arch::asm;
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK};
 
 use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, Q14_MAX, Q14_OFFSET, f16_to_f32};
+use super::gemm::{self, GEMM_PANEL, GemmRows, GemmTile};
 use super::packed::{
     self, BlockQ4_0_16x4, BlockQ4_0x4, BlockQ8_0x4, PackedOut, Packing, Pair8 as PackedPair8,
     Pair14 as PackedPair14,
@@ -51,6 +52,7 @@ macro_rules! tables {
             quantize8,
             quantize14,
             f32_panel: f32_panel::<true>,
+            f32_gemm: f32_gemm::<true>,
             q8_0_f32: q8_0_f32_panel::<true>,
             q8_0: $q8,
             q4_0: $q4,
@@ -73,6 +75,7 @@ macro_rules! tables {
             quantize8,
             quantize14,
             f32_panel: f32_panel::<false>,
+            f32_gemm: f32_gemm::<false>,
             q8_0_f32: q8_0_f32_panel::<false>,
             q8_0: $q8,
             q4_0: $q4,
@@ -303,6 +306,143 @@ fn f32_panel<const FMA: bool>(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
 fn q8_0_f32_panel<const FMA: bool>(w: &[BlockQ8_0], x: &[f32], k: usize, out: &mut [f32]) {
     // SAFETY: NEON is baseline.
     unsafe { q8_0_f32_panel_tiled::<NeonTile<FMA>>(w, x, k, out) }
+}
+
+// ---- f32 GEMM --------------------------------------------------------
+
+/// NEON tiles of the f32 GEMM (see `super::gemm`), fused (`FMA`) or not:
+/// four activation rows per vector, each step multiplying them by one
+/// value of a weight row taken from a lane (`fmla v.4s, v.4s, v.s[l]`),
+/// four values of a weight row loaded at a time.
+struct NeonGemm<const FMA: bool>;
+
+/// `acc + x · w[L]`, fused or as a multiply then an add.
+#[inline(always)]
+unsafe fn madd_lane<const FMA: bool, const L: i32>(
+    acc: float32x4_t,
+    x: float32x4_t,
+    w: float32x4_t,
+) -> float32x4_t {
+    // SAFETY: NEON is part of the aarch64 baseline.
+    unsafe {
+        if FMA {
+            vfmaq_laneq_f32::<L>(acc, x, w)
+        } else {
+            vaddq_f32(acc, vmulq_laneq_f32::<L>(x, w))
+        }
+    }
+}
+
+/// The accumulators of a NEON GEMM tile: `acc[r][v]` holds the outputs of
+/// weight row `r` for the four activation rows of vector `v`.
+///
+/// # Safety
+///
+/// As [`GemmTile::tile`].
+#[inline(always)]
+unsafe fn gemm_acc<const FMA: bool, const R: usize, const V: usize>(
+    w: [*const f32; R],
+    x: [*const f32; V],
+    k: usize,
+) -> [[float32x4_t; V]; R] {
+    // SAFETY: the caller guarantees `k` values per weight row and the
+    // packed activation values; NEON is baseline.
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); V]; R];
+        let k4 = k - k % 4;
+        let mut j = 0;
+        while j < k4 {
+            let wv: [float32x4_t; R] = core::array::from_fn(|r| vld1q_f32(w[r].add(j)));
+            macro_rules! step {
+                ($l:literal) => {{
+                    let xv: [float32x4_t; V] =
+                        core::array::from_fn(|v| vld1q_f32(x[v].add((j + $l) * GEMM_PANEL)));
+                    for r in 0..R {
+                        for v in 0..V {
+                            acc[r][v] = madd_lane::<FMA, $l>(acc[r][v], xv[v], wv[r]);
+                        }
+                    }
+                }};
+            }
+            step!(0);
+            step!(1);
+            step!(2);
+            step!(3);
+            j += 4;
+        }
+        while j < k {
+            let xv: [float32x4_t; V] =
+                core::array::from_fn(|v| vld1q_f32(x[v].add(j * GEMM_PANEL)));
+            for r in 0..R {
+                let wv = vdupq_n_f32(*w[r].add(j));
+                for v in 0..V {
+                    acc[r][v] = madd::<FMA>(acc[r][v], xv[v], wv);
+                }
+            }
+            j += 1;
+        }
+        acc
+    }
+}
+
+/// Stores a tile's outputs: `y[r][v][j]` is output `(i0 + 4v + j, r0 +
+/// r)`.
+#[inline(always)]
+fn store_tile<const R: usize, const V: usize>(
+    out: &mut PackedOut<'_>,
+    y: &[[[f32; 4]; V]; R],
+    r0: usize,
+    i0: usize,
+) {
+    for v in 0..V {
+        for j in 0..4 {
+            let i = i0 + 4 * v + j;
+            let mut r = 0;
+            while r + 4 <= R {
+                let row = [y[r][v][j], y[r + 1][v][j], y[r + 2][v][j], y[r + 3][v][j]];
+                out.set_rows::<4>(r0 + r, i, &row);
+                r += 4;
+            }
+            while r < R {
+                out.set(r0 + r, i, y[r][v][j]);
+                r += 1;
+            }
+        }
+    }
+}
+
+impl<const FMA: bool> GemmTile for NeonGemm<FMA> {
+    const WIDTH: usize = 4;
+    const VECS: usize = 4;
+
+    fn rows(v: usize) -> usize {
+        // Accumulators + weight vectors + activation vectors stay within
+        // the 32 registers: 16 + 4 + 4, 18 + 6 + 3, 16 + 8 + 2, 12 + 12 + 1.
+        [12, 8, 6, 4][v.clamp(1, 4) - 1]
+    }
+
+    #[inline(always)]
+    unsafe fn tile<const R: usize, const V: usize>(
+        w: [*const f32; R],
+        x: [*const f32; V],
+        k: usize,
+        out: &mut PackedOut<'_>,
+        r0: usize,
+        i0: usize,
+    ) {
+        // SAFETY: the caller's contract; NEON is baseline.
+        let acc = unsafe { gemm_acc::<FMA, R, V>(w, x, k) };
+        // Plain floats taken by value (a reference to the accumulators, or
+        // an index the compiler cannot resolve, would keep them in memory
+        // through the loop), stored four weight rows at a time.
+        let y: [[[f32; 4]; V]; R] = acc.map(|a| a.map(|v| unsafe { lanes(v) }));
+        store_tile(out, &y, r0, i0);
+    }
+}
+
+fn f32_gemm<const FMA: bool>(w: &[f32], ldw: usize, x: &GemmRows, out: PackedOut<'_>) {
+    // SAFETY: NEON is baseline.
+    unsafe { gemm::gemm::<NeonGemm<FMA>>(w, ldw, x, out) }
 }
 
 // ---- Activation quantization -----------------------------------------

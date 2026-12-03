@@ -23,6 +23,8 @@ use core::arch::wasm32::*;
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK};
 
 use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET, f16_to_f32};
+use super::gemm::{self, GEMM_PANEL, GemmRows, GemmTile};
+use super::packed::PackedOut;
 use super::{F32Tile, Kernels, TileRow, f32_panel_tiled, q8_0_f32_panel_tiled, scalar};
 use crate::isa::Isa;
 
@@ -45,6 +47,7 @@ static SIMD128: Kernels = Kernels {
     quantize8,
     quantize14,
     f32_panel: f32_panel::<false>,
+    f32_gemm: f32_gemm::<false>,
     q8_0_f32: q8_0_f32_panel::<false>,
     q8_0,
     q4_0: q4_0_simd128,
@@ -219,6 +222,112 @@ fn f32_panel<const RELAXED: bool>(w: &[f32], x: &[f32], k: usize, out: &mut [f32
 fn q8_0_f32_panel<const RELAXED: bool>(w: &[BlockQ8_0], x: &[f32], k: usize, out: &mut [f32]) {
     // SAFETY: SIMD128 is enabled for the whole build.
     unsafe { q8_0_f32_panel_tiled::<WasmTile<RELAXED>>(w, x, k, out) }
+}
+
+// ---- f32 GEMM --------------------------------------------------------
+
+/// SIMD128 tiles of the f32 GEMM (see `super::gemm`), with relaxed (maybe
+/// fused) multiply-adds or not: four activation rows per vector, each
+/// step multiplying them by one value of a weight row loaded as a splat
+/// (`v128.load32_splat`).
+struct WasmGemm<const RELAXED: bool>;
+
+/// Stores a tile's outputs: `y[r][v][j]` is output `(i0 + 4v + j, r0 +
+/// r)`.
+#[inline(always)]
+fn store_tile<const R: usize, const V: usize>(
+    out: &mut PackedOut<'_>,
+    y: &[[[f32; 4]; V]; R],
+    r0: usize,
+    i0: usize,
+) {
+    for v in 0..V {
+        for j in 0..4 {
+            let i = i0 + 4 * v + j;
+            let mut r = 0;
+            while r + 4 <= R {
+                let row = [y[r][v][j], y[r + 1][v][j], y[r + 2][v][j], y[r + 3][v][j]];
+                out.set_rows::<4>(r0 + r, i, &row);
+                r += 4;
+            }
+            while r < R {
+                out.set(r0 + r, i, y[r][v][j]);
+                r += 1;
+            }
+        }
+    }
+}
+
+/// The four lanes of `v`.
+#[inline(always)]
+fn lanes4(v: v128) -> [f32; 4] {
+    let mut y = [0f32; 4];
+    // SAFETY: four floats into a four-float array.
+    unsafe { v128_store(y.as_mut_ptr().cast(), v) };
+    y
+}
+
+/// The accumulators of a SIMD128 GEMM tile: `acc[r][v]` holds the outputs
+/// of weight row `r` for the four activation rows of vector `v`.
+///
+/// # Safety
+///
+/// As [`GemmTile::tile`].
+#[inline(always)]
+unsafe fn gemm_acc<const RELAXED: bool, const R: usize, const V: usize>(
+    w: [*const f32; R],
+    x: [*const f32; V],
+    k: usize,
+) -> [[v128; V]; R] {
+    let mut acc = [[f32x4_splat(0.0); V]; R];
+    for j in 0..k {
+        // SAFETY: the caller guarantees `k` values per weight row and the
+        // packed activation values.
+        let (xv, wv): ([v128; V], [v128; R]) = unsafe {
+            (
+                core::array::from_fn(|v| v128_load(x[v].add(j * GEMM_PANEL).cast())),
+                core::array::from_fn(|r| v128_load32_splat(w[r].add(j).cast())),
+            )
+        };
+        for r in 0..R {
+            for v in 0..V {
+                acc[r][v] = madd::<RELAXED>(acc[r][v], xv[v], wv[r]);
+            }
+        }
+    }
+    acc
+}
+
+impl<const RELAXED: bool> GemmTile for WasmGemm<RELAXED> {
+    const WIDTH: usize = 4;
+    const VECS: usize = 4;
+
+    fn rows(v: usize) -> usize {
+        [12, 8, 6, 4][v.clamp(1, 4) - 1]
+    }
+
+    #[inline(always)]
+    unsafe fn tile<const R: usize, const V: usize>(
+        w: [*const f32; R],
+        x: [*const f32; V],
+        k: usize,
+        out: &mut PackedOut<'_>,
+        r0: usize,
+        i0: usize,
+    ) {
+        // SAFETY: the caller's contract.
+        let acc = unsafe { gemm_acc::<RELAXED, R, V>(w, x, k) };
+        // Plain floats taken by value (a reference to the accumulators, or
+        // an index the compiler cannot resolve, would keep them in memory
+        // through the loop), stored four weight rows at a time.
+        let y: [[[f32; 4]; V]; R] = acc.map(|a| a.map(|v| lanes4(v)));
+        store_tile(out, &y, r0, i0);
+    }
+}
+
+fn f32_gemm<const RELAXED: bool>(w: &[f32], ldw: usize, x: &GemmRows, out: PackedOut<'_>) {
+    // SAFETY: SIMD128 is enabled for the whole build.
+    unsafe { gemm::gemm::<WasmGemm<RELAXED>>(w, ldw, x, out) }
 }
 
 // ---- Activation quantization -----------------------------------------
@@ -945,6 +1054,7 @@ mod relaxed {
         quantize8,
         quantize14,
         f32_panel: f32_panel::<true>,
+        f32_gemm: f32_gemm::<true>,
         q8_0_f32: q8_0_f32_panel::<true>,
         q8_0: q8_0_relaxed,
         q4_0,
@@ -970,6 +1080,7 @@ mod relaxed {
         quantize8,
         quantize14,
         f32_panel: f32_panel::<false>,
+        f32_gemm: f32_gemm::<false>,
         q8_0_f32: q8_0_f32_panel::<false>,
         q8_0: q8_0_relaxed,
         q4_0,

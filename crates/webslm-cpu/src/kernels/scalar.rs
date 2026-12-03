@@ -22,6 +22,7 @@ pub(crate) static KERNELS: Kernels = Kernels {
     quantize8,
     quantize14,
     f32_panel,
+    f32_gemm: super::gemm::f32_gemm,
     q8_0: q8_0_panel,
     q8_0_f32: q8_0_f32_panel,
     q4_0: q4_0_panel,
