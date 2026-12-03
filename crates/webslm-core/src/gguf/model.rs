@@ -23,8 +23,9 @@
 
 use serde_json::{Map, Value, json};
 
-use super::{GgufFile, GgufTensor, GgufValue};
+use super::{GgmlType, GgufFile, GgufTensor, GgufValue};
 use crate::error::{Error, Result};
+use crate::quant::{bf16_to_f32, f16_to_f32};
 
 /// The `config.json` `model_type` of a GGUF architecture webslm maps to
 /// Hugging Face names, `None` for others.
@@ -134,9 +135,83 @@ fn layer_of(name: &str) -> Option<usize> {
     name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
 }
 
+/// llama.cpp's RoPE frequency factors tensor: Llama 3 `rope_scaling`
+/// (`rope_type: llama3`) as one divisor per rotated frequency, which
+/// llama.cpp's converter computes from the checkpoint's `factor`,
+/// `low_freq_factor`, `high_freq_factor` and
+/// `original_max_position_embeddings`.
+pub const ROPE_FREQS: &str = "rope_freqs.weight";
+
+/// The [`ROPE_FREQS`] tensor of a file whose architecture webslm maps.
+/// Its values belong in the `config.json` ([`config_json_with_rope_freqs`],
+/// decoded by [`decode_rope_freqs`]), not among the weights:
+/// [`map_tensors`] leaves it out.
+pub fn rope_freqs_tensor(file: &GgufFile) -> Option<&GgufTensor> {
+    file.architecture()
+        .and_then(hf_model_type)
+        .and_then(|_| file.tensor(ROPE_FREQS))
+}
+
+/// The values of the [`ROPE_FREQS`] tensor from its `bytes` (F32, F16 or
+/// BF16, little-endian).
+pub fn decode_rope_freqs(tensor: &GgufTensor, bytes: &[u8]) -> Result<Vec<f32>> {
+    let invalid = |reason: String| Error::InvalidTensor {
+        name: tensor.name.clone(),
+        reason,
+    };
+    let n = usize::try_from(tensor.num_elements()).map_err(|e| invalid(e.to_string()))?;
+    if tensor.dims.len() != 1 {
+        return Err(invalid(format!(
+            "expected one dimension, got {:?}",
+            tensor.dims
+        )));
+    }
+    let width = match tensor.ggml_type {
+        GgmlType::F32 => 4,
+        GgmlType::F16 | GgmlType::BF16 => 2,
+        other => {
+            return Err(invalid(format!(
+                "expected F32, F16 or BF16, got {}",
+                other.name()
+            )));
+        }
+    };
+    if bytes.len() != n * width {
+        return Err(invalid(format!(
+            "{} bytes for {n} values of {width} bytes",
+            bytes.len()
+        )));
+    }
+    let values: Vec<f32> = match tensor.ggml_type {
+        GgmlType::F32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect(),
+        GgmlType::F16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| f16_to_f32(u16::from_le_bytes(*b)))
+            .collect(),
+        _ => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| bf16_to_f32(u16::from_le_bytes(*b)))
+            .collect(),
+    };
+    if let Some(bad) = values.iter().find(|v| !(v.is_finite() && **v > 0.0)) {
+        return Err(invalid(format!("factor {bad} is not a positive number")));
+    }
+    Ok(values)
+}
+
 /// The tensors of `file` under the names webslm reads them by, with the
-/// row reorders of `llama` files. Fails on tensor types webslm cannot read
-/// and on Llama 3 RoPE frequency factors (`rope_freqs`), not supported yet.
+/// row reorders of `llama` files. Fails on tensor types webslm cannot
+/// read. The RoPE frequency factors ([`ROPE_FREQS`]) of mapped
+/// architectures are left out: they go into the `config.json`.
 pub fn map_tensors(file: &GgufFile) -> Result<Vec<MappedTensor>> {
     let architecture = file.architecture().unwrap_or_default();
     let mapped = hf_model_type(architecture).is_some();
@@ -159,10 +234,8 @@ pub fn map_tensors(file: &GgufFile) -> Result<Vec<MappedTensor>> {
             });
             continue;
         }
-        if tensor.name == "rope_freqs.weight" {
-            return Err(Error::Unsupported(
-                "GGUF files with Llama 3 RoPE frequency factors (rope_freqs)".to_owned(),
-            ));
+        if tensor.name == ROPE_FREQS {
+            continue;
         }
         let name = hf_name(lfm2, &tensor.name).unwrap_or_else(|| tensor.name.clone());
         let shape = tensor.shape();
@@ -240,7 +313,23 @@ fn is_bulky(key: &str) -> bool {
 /// architectures, `model_type` set to `general.architecture` otherwise, and
 /// for every file its metadata under `gguf_metadata` (without the
 /// vocabulary; arrays of up to 65,536 values).
+///
+/// Fails on files with RoPE frequency factors ([`rope_freqs_tensor`]),
+/// whose values are not in the header: read them and call
+/// [`config_json_with_rope_freqs`] instead.
 pub fn config_json(file: &GgufFile) -> Result<Map<String, Value>> {
+    config_json_with_rope_freqs(file, None)
+}
+
+/// [`config_json`] for a file with RoPE frequency factors: `rope_freqs` are
+/// the values of its [`ROPE_FREQS`] tensor ([`decode_rope_freqs`]), written
+/// as `rope_scaling: {"rope_type": "freq_factors", "freq_factors": [...]}`
+/// (see [`RopeScaling::FreqFactors`](crate::RopeScaling::FreqFactors)).
+/// They are ignored for a file without the tensor.
+pub fn config_json_with_rope_freqs(
+    file: &GgufFile,
+    rope_freqs: Option<&[f32]>,
+) -> Result<Map<String, Value>> {
     let architecture = file.architecture().ok_or_else(|| Error::InvalidFile {
         file: "GGUF metadata".to_owned(),
         reason: "no general.architecture".to_owned(),
@@ -302,8 +391,26 @@ pub fn config_json(file: &GgufFile) -> Result<Map<String, Value>> {
             );
         }
     }
+    // Llama 3 scaling: llama.cpp's converter writes no `rope.scaling.type`
+    // but the per-frequency divisors it computes.
+    let freq_factors = match (rope_freqs_tensor(file), rope_freqs) {
+        (None, _) => None,
+        (Some(_), Some(factors)) => {
+            Some(json!({"rope_type": "freq_factors", "freq_factors": factors}))
+        }
+        (Some(_), None) => {
+            return Err(Error::Unsupported(format!(
+                "the RoPE frequency factors ({ROPE_FREQS}) of this GGUF file are not read: use config_json_with_rope_freqs"
+            )));
+        }
+    };
     match arch("rope.scaling.type").and_then(GgufValue::as_str) {
-        None | Some("none") => {}
+        None | Some("none") => set("rope_scaling", freq_factors),
+        Some(_) if freq_factors.is_some() => {
+            return Err(Error::Unsupported(format!(
+                "GGUF files with both rope.scaling.type and RoPE frequency factors ({ROPE_FREQS})"
+            )));
+        }
         Some(kind) => {
             let mut scaling = Map::new();
             scaling.insert("rope_type".to_owned(), kind.into());
@@ -593,6 +700,72 @@ mod tests {
         );
         assert_eq!(config["num_key_value_heads"], 1);
         assert_eq!(config["conv_L_cache"], 3);
+    }
+
+    #[test]
+    fn rope_freqs_go_into_the_config() {
+        let mut w = GgufWriter::new();
+        let base = llama_file("llama");
+        for (key, value) in &base.metadata {
+            w.metadata(key.clone(), value.clone());
+        }
+        let factors = [1.0f32, 2.5];
+        let bytes: Vec<u8> = factors.iter().flat_map(|f| f.to_le_bytes()).collect();
+        w.tensor(ROPE_FREQS, &[2], GgmlType::F32, bytes.clone())
+            .tensor("output_norm.weight", &[8], GgmlType::F32, vec![0; 32]);
+        let file = GgufFile::parse(&w.to_bytes()).unwrap();
+
+        // Not a weight: left out of the mapping.
+        let names: Vec<String> = map_tensors(&file)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, ["model.norm.weight"]);
+
+        // The factors are needed to describe the model.
+        let err = config_json(&file).unwrap_err().to_string();
+        assert!(err.contains("rope_freqs"), "{err}");
+        let tensor = rope_freqs_tensor(&file).unwrap();
+        let decoded = decode_rope_freqs(tensor, &bytes).unwrap();
+        assert_eq!(decoded, factors);
+        let config = config_json_with_rope_freqs(&file, Some(&decoded)).unwrap();
+        assert_eq!(config["rope_scaling"]["rope_type"], "freq_factors");
+        let text = ModelConfig::from_slice(&serde_json::to_vec(&config).unwrap())
+            .unwrap()
+            .text()
+            .unwrap();
+        assert_eq!(
+            text.rope.scaling,
+            crate::RopeScaling::FreqFactors {
+                factors: factors.to_vec()
+            }
+        );
+        let plain = crate::RopeConfig {
+            scaling: crate::RopeScaling::None,
+            ..text.rope.clone()
+        }
+        .inv_freq(4);
+        assert_eq!(text.rope.inv_freq(4), [plain[0], plain[1] / 2.5]);
+
+        // Other encodings, and bad values.
+        let half: Vec<u8> = [0x3c00u16, 0x4100]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let f16 = GgufTensor {
+            ggml_type: GgmlType::F16,
+            ..tensor.clone()
+        };
+        assert_eq!(decode_rope_freqs(&f16, &half).unwrap(), factors);
+        assert!(decode_rope_freqs(tensor, &bytes[..4]).is_err());
+        let zero = [0u8; 8];
+        assert!(decode_rope_freqs(tensor, &zero).is_err());
+        let q8 = GgufTensor {
+            ggml_type: GgmlType::Q8_0,
+            ..tensor.clone()
+        };
+        assert!(decode_rope_freqs(&q8, &bytes).is_err());
     }
 
     #[test]

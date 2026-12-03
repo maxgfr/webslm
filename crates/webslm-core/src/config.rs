@@ -74,6 +74,13 @@ pub enum RopeScaling {
         high_freq_factor: f64,
         original_max_position_embeddings: f64,
     },
+    /// One divisor per rotated frequency: frequency `i` is divided by
+    /// `factors[i]`. This is how GGUF files carry Llama 3 scaling
+    /// (llama.cpp's `rope_freqs.weight`, the factors its converter computes
+    /// from `rope_scaling`); a [`GgufSource`](crate::gguf::GgufSource)
+    /// writes them as `rope_scaling: {"rope_type": "freq_factors",
+    /// "freq_factors": [...]}` in the `config.json` it makes up.
+    FreqFactors { factors: Vec<f32> },
 }
 
 /// Rotary position embedding parameters.
@@ -199,6 +206,13 @@ impl RopeConfig {
                     })
                     .collect()
             }
+            RopeScaling::FreqFactors { ref factors } => inv
+                .into_iter()
+                .enumerate()
+                // A missing factor leaves its frequency as is; configs with
+                // the wrong count are refused when parsed.
+                .map(|(i, f)| f / factors.get(i).copied().unwrap_or(1.0))
+                .collect(),
         }
     }
 }
@@ -413,6 +427,18 @@ fn rope_params(map: &Map<String, Value>, params: &Map<String, Value>) -> Result<
             )?
             .unwrap_or(8192.0),
         },
+        "freq_factors" => RopeScaling::FreqFactors {
+            factors: match lookup(&params, &["freq_factors"]) {
+                Some((_, Value::Array(items))) => items
+                    .iter()
+                    .map(|v| v.as_f64().map(|f| f as f32).filter(|f| *f > 0.0))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| {
+                        field_error("rope_scaling.freq_factors", "expected positive numbers")
+                    })?,
+                _ => return Err(field_error("rope_scaling.freq_factors", "missing")),
+            },
+        },
         other => {
             return Err(Error::Unsupported(format!("rope_type `{other}`")));
         }
@@ -497,7 +523,7 @@ fn text_config(map: &Map<String, Value>) -> Result<TextConfig> {
         opt_usize(map, &["sliding_window"])?
     };
 
-    Ok(TextConfig {
+    let config = TextConfig {
         hidden_size: req_usize(map, &["hidden_size", "n_embd", "d_model"])?,
         num_hidden_layers,
         num_attention_heads,
@@ -532,7 +558,20 @@ fn text_config(map: &Map<String, Value>) -> Result<TextConfig> {
         bos_token_id: lookup(map, &["bos_token_id"]).and_then(|(_, v)| token_id(v)),
         eos_token_ids: token_ids(lookup(map, &["eos_token_id"]).map(|(_, v)| v)),
         pad_token_id: lookup(map, &["pad_token_id"]).and_then(|(_, v)| token_id(v)),
-    })
+    };
+    let head_dim = config.head_dim();
+    for rope in std::iter::once(&config.rope).chain(&config.sliding_rope) {
+        if let RopeScaling::FreqFactors { factors } = &rope.scaling {
+            let half = rope.rotary_dim(head_dim) / 2;
+            if factors.len() != half {
+                return Err(field_error(
+                    "rope_scaling.freq_factors",
+                    format!("{} factors for {half} rotated frequencies", factors.len()),
+                ));
+            }
+        }
+    }
+    Ok(config)
 }
 
 /// Sampling defaults and stop tokens from `generation_config.json`.
@@ -724,6 +763,88 @@ mod tests {
         }
         .inv_freq(128);
         assert!((inv[63] - plain[63] / 8.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rope_freq_factors() {
+        // llama.cpp's converter turns Llama 3 scaling into per-frequency
+        // divisors (`rope_freqs`): both give the same frequencies.
+        let (factor, low, high, original) = (8.0, 1.0, 4.0, 64.0);
+        let llama3 = RopeConfig {
+            theta: 10_000.0,
+            partial_rotary_factor: 1.0,
+            scaling: RopeScaling::Llama3 {
+                factor,
+                low_freq_factor: low,
+                high_freq_factor: high,
+                original_max_position_embeddings: original,
+            },
+            mrope_section: None,
+            mrope_interleaved: false,
+        };
+        let plain = RopeConfig {
+            scaling: RopeScaling::None,
+            ..llama3.clone()
+        }
+        .inv_freq(16);
+        let factors: Vec<f32> = plain
+            .iter()
+            .map(|&f| {
+                let wavelen = 2.0 * std::f64::consts::PI / f64::from(f);
+                if wavelen < original / high {
+                    1.0
+                } else if wavelen > original / low {
+                    factor as f32
+                } else {
+                    let smooth = (original / wavelen - low) / (high - low);
+                    (1.0 / ((1.0 - smooth) / factor + smooth)) as f32
+                }
+            })
+            .collect();
+        // High, medium (smoothed) and low frequencies all occur.
+        assert_eq!(factors[0], 1.0);
+        assert!(factors[1] > 1.0 && factors[1] < 8.0);
+        assert_eq!(factors[7], 8.0);
+
+        let json = serde_json::json!({
+            "model_type": "llama", "hidden_size": 32, "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "rope_scaling": {"rope_type": "freq_factors", "freq_factors": factors},
+        });
+        let text = ModelConfig::from_json(&json.to_string())
+            .unwrap()
+            .text()
+            .unwrap();
+        assert_eq!(
+            text.rope.scaling,
+            RopeScaling::FreqFactors {
+                factors: factors.clone()
+            }
+        );
+        let ours = text.rope.inv_freq(16);
+        for (a, b) in ours.iter().zip(llama3.inv_freq(16)) {
+            assert!((a - b).abs() <= 1e-6 * b.abs(), "{a} != {b}");
+        }
+
+        // The count must match the rotated frequencies.
+        let mut short = json.clone();
+        short["rope_scaling"]["freq_factors"] = serde_json::json!([1.0, 2.0]);
+        let err = ModelConfig::from_json(&short.to_string())
+            .unwrap()
+            .text()
+            .unwrap_err();
+        assert!(err.to_string().contains("freq_factors"), "{err}");
+        let mut missing = json;
+        missing["rope_scaling"]
+            .as_object_mut()
+            .unwrap()
+            .remove("freq_factors");
+        assert!(
+            ModelConfig::from_json(&missing.to_string())
+                .unwrap()
+                .text()
+                .is_err()
+        );
     }
 
     #[test]

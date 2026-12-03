@@ -2,7 +2,10 @@
 
 use std::ops::Range;
 
-use super::model::{config_json, hf_model_type, tokenizer_config_json};
+use super::model::{
+    config_json_with_rope_freqs, decode_rope_freqs, hf_model_type, rope_freqs_tensor,
+    tokenizer_config_json,
+};
 use super::tokenizer::tokenizer_json_bytes;
 use super::{GgufFile, read_header};
 use crate::checkpoint::{INDEX_FILE, SINGLE_FILE};
@@ -45,10 +48,31 @@ impl<S: WeightSource> GgufSource<S> {
     pub async fn open(inner: S, file: impl Into<String>) -> Result<Self> {
         let file = file.into();
         let (gguf, prefix) = read_header(&inner, &file).await?;
-        let config = serde_json::to_vec(&config_json(&gguf)?).map_err(|e| Error::InvalidFile {
-            file: file.clone(),
-            reason: e.to_string(),
-        })?;
+        // Llama 3 RoPE frequency factors: a small tensor (one value per
+        // rotated frequency) that goes into the `config.json`.
+        let rope_freqs = match rope_freqs_tensor(&gguf) {
+            Some(tensor) => {
+                let range = gguf
+                    .absolute_range(tensor)
+                    .ok_or_else(|| Error::InvalidTensor {
+                        name: tensor.name.clone(),
+                        reason: format!("unexpected type {}", tensor.ggml_type.name()),
+                    })?;
+                let bytes = if range.end <= prefix.len() as u64 {
+                    slice(&file, &prefix, Some(range))?
+                } else {
+                    inner.read(&file, Some(range)).await?
+                };
+                Some(decode_rope_freqs(tensor, &bytes)?)
+            }
+            None => None,
+        };
+        let config =
+            serde_json::to_vec(&config_json_with_rope_freqs(&gguf, rope_freqs.as_deref())?)
+                .map_err(|e| Error::InvalidFile {
+                    file: file.clone(),
+                    reason: e.to_string(),
+                })?;
         let tokenizer_config =
             serde_json::to_vec(&tokenizer_config_json(&gguf)).map_err(|e| Error::InvalidFile {
                 file: file.clone(),
@@ -192,6 +216,33 @@ mod tests {
             .metadata("tokenizer.chat_template", s("T"));
         w.tensor("token_embd.weight", &[2, 4], GgmlType::F32, vec![0; 32]);
         w.to_bytes()
+    }
+
+    #[test]
+    fn reads_rope_frequency_factors_into_the_config() {
+        let s = |v: &str| GgufValue::String(v.to_owned());
+        let factors: Vec<u8> = [1.0f32, 8.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let mut w = GgufWriter::new();
+        w.metadata("general.architecture", s("llama"))
+            .metadata("llama.block_count", GgufValue::U32(1))
+            .metadata("llama.embedding_length", GgufValue::U32(8))
+            .metadata("llama.attention.head_count", GgufValue::U32(2))
+            .metadata("tokenizer.ggml.model", s("gpt2"))
+            .metadata(
+                "tokenizer.ggml.tokens",
+                GgufValue::Array(vec![s("a"), s("b")]),
+            )
+            .metadata("tokenizer.ggml.merges", GgufValue::Array(vec![]));
+        w.tensor("token_embd.weight", &[2, 8], GgmlType::F32, vec![0; 64])
+            .tensor("rope_freqs.weight", &[2], GgmlType::F32, factors);
+        let inner = FilesSource::from_iter([("m.gguf", w.to_bytes())]);
+        let source = block_on(GgufSource::open(inner, "m.gguf")).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&block_on(source.read("config.json", None)).unwrap()).unwrap();
+        assert_eq!(
+            config["rope_scaling"],
+            serde_json::json!({"rope_type": "freq_factors", "freq_factors": [1.0, 8.0]})
+        );
     }
 
     #[test]

@@ -24,7 +24,7 @@ Conventions for everyone working on this repository, human or automated.
 | `crates/webslm-cli`      | The `webslm` binary: search, pull, ls, rm, info, fit, run, chat, bench, image, train, and the OpenAI-compatible `serve` (axum, `/v1/images/generations` included), on the CPU or the GPU (`--device`); measures the machine with `sift-core` (maxgfr/sift) (not built for wasm32) |
 | `xtask`                  | Build automation: `cargo xtask build-wasm [--release]` (wasm flavours `simd`, `relaxed`, `threads`), `cargo xtask fixtures`, `test-wasm`, `parity`, `bench` |
 | `scripts/wasi`           | Node runner for `wasm32-wasip1` builds (CPU tests, parity checks and benchmarks in wasm) |
-| `scripts/fixtures`       | `uv` scripts producing golden outputs with `transformers`: per-model goldens (`make_fixtures.py`), chat templates and multi-turn conversations (`make_chat_fixtures.py`), vision-language models' processors, encoders and answers on an image and a clip (`make_vision_fixtures.py`), text-to-image pipelines with `diffusers` (`make_diffusion_fixtures.py`), one training step of a tiny llama in PyTorch (`make_train_fixtures.py`: gradients, AdamW, norm bound) |
+| `scripts/fixtures`       | `uv` scripts producing golden outputs with `transformers`: per-model goldens (`make_fixtures.py`), chat templates and multi-turn conversations (`make_chat_fixtures.py`), vision-language models' processors, encoders and answers on an image and a clip (`make_vision_fixtures.py`), text-to-image pipelines with `diffusers` (`make_diffusion_fixtures.py`), one training step of a tiny llama in PyTorch (`make_train_fixtures.py`: gradients, AdamW, norm bound), Llama 3 RoPE scaling on a tiny random llama (`make_llama3_fixtures.py`; `make_gguf_fixtures.py` converts it to GGUF with llama.cpp's converter) |
 | `scripts/release`        | semantic-release tooling: the version bump, npm publishing and their tests (see [Releases](#releases)) |
 | `fixtures/golden`        | Committed golden outputs; checkpoints go to the gitignored `fixtures/cache` |
 | `packages/webslm`        | npm package: TypeScript API around the wasm engine                      |
@@ -60,6 +60,7 @@ cargo test --release -p webslm-models --test golden   # after `cargo xtask fixtu
 cargo test --release -p webslm-models --test chat     # multi-turn greedy answers and cache reuse (same fixtures)
 cargo test --release -p webslm-models --test vision   # vision-language models against fixtures/golden/vision_*.json (checkpoints from make_vision_fixtures.py)
 cargo test --release -p webslm-models --test diffusion   # text-to-image against fixtures/golden/diffusion_*.json (tiny pipelines; SDXS when cached)
+cargo test -p webslm-models --test llama3_rope   # Llama 3 RoPE scaling against fixtures/golden/llama3_rope.json (no checkpoint; the GGUF case after make_gguf_fixtures.py)
 cargo test -p webslm-models --test train   # one training step against PyTorch (fixtures/golden/train.json, from make_train_fixtures.py; no checkpoint)
 cargo test --release -p webslm-cli --test serve       # OpenAI server against SmolLM2-135M (same fixtures)
 cargo xtask test-wasm                                  # ops, CPU kernels and golden tests in wasm32 under Node

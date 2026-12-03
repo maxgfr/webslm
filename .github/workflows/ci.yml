@@ -137,13 +137,14 @@ jobs:
         run: cargo test --release --locked -p webslm-models --test golden -- --nocapture smollm2 lora
 
       # SmolLM2 converted to GGUF (F16 and Q8_0) by llama.cpp's own
-      # converter at a pinned commit, against the safetensors checkpoint.
+      # converter at a pinned commit, against the safetensors checkpoint,
+      # and a tiny Llama 3-style model (rope_freqs) against transformers.
       - name: Cache SmolLM2 GGUF files
         id: gguf
         uses: actions/cache@v6
         with:
           path: fixtures/cache/gguf
-          key: fixtures-gguf-${{ hashFiles('scripts/fixtures/make_gguf_fixtures.py') }}
+          key: fixtures-gguf-${{ hashFiles('scripts/fixtures/make_gguf_fixtures.py', 'scripts/fixtures/make_llama3_fixtures.py') }}
 
       - uses: astral-sh/setup-uv@v10.4.0
         if: steps.gguf.outputs.cache-hit != 'true'
@@ -153,7 +154,7 @@ jobs:
         run: uv run scripts/fixtures/make_gguf_fixtures.py
 
       - name: GGUF tests
-        run: cargo test --release --locked -p webslm-models --test gguf -- --nocapture
+        run: cargo test --release --locked -p webslm-models --test gguf --test llama3_rope -- --nocapture
 
       # Tokenizers and chat templates of the other models (no weights, no
       # config.json: their model tests stay skipped), for the chat template
