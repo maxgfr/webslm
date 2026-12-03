@@ -103,6 +103,25 @@ export interface NativeImageModel {
   free(): void;
 }
 
+/** A model being trained on the native engine. */
+export interface NativeTrainer {
+  info(): Record<string, unknown>;
+  addGroup(groupJson: string): number;
+  addExample(
+    group: number,
+    ids: Uint32Array,
+    weights: Float32Array | undefined | null,
+    teacher: string,
+    k: number,
+    teacherIds?: Uint32Array | null,
+    teacherValues?: Float32Array | null,
+  ): void;
+  commit(): Promise<void>;
+  step(): Promise<Record<string, unknown>>;
+  files(format?: string | null, baseModel?: string | null): Promise<Record<string, Uint8Array>>;
+  free(): void;
+}
+
 export interface NativeModel {
   info(): NativeModelInfo;
   applyAdapter(dir: string, optionsJson: string): Promise<unknown>;
@@ -146,6 +165,10 @@ export interface NativeAddon {
   /** Absent from addons older than text-to-image support. */
   readonly NativeImageModel?: {
     load(dir: string, optionsJson: string, args?: NativeImageLoadArgs | null): Promise<NativeImageModel>;
+  };
+  /** Absent from addons older than training support. */
+  readonly NativeTrainer?: {
+    load(dir: string, optionsJson: string, threads?: number | null): Promise<NativeTrainer>;
   };
   readonly CancelToken: new () => NativeCancelToken;
 }

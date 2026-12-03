@@ -10,6 +10,7 @@ import type { SerializedError } from "./errors.js";
 import type { Activations, AdapterMode, Backend, FileData, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
 import type { ImageModelInfo, ImagePhase, ImageQuant } from "./image.js";
 import type { KvCacheType } from "./memory.js";
+import type { TrainStep, WireTrainGroup } from "./train.js";
 import type { WasmFlavour } from "./wasm-flavour.js";
 
 /** A model source in a form that can be posted to a worker. */
@@ -244,6 +245,16 @@ export type Request = WithId<
       readonly audio: Float32Array | Uint8Array;
       readonly options: WireTranscribeOptions;
     }
+  | {
+      readonly type: "train";
+      readonly model: number;
+      /** `TrainOptionsJs` as JSON. */
+      readonly options: string;
+      readonly steps: number;
+      readonly groups: readonly WireTrainGroup[];
+      readonly format?: "peft" | "dense";
+      readonly baseModel?: string;
+    }
   | { readonly type: "unload"; readonly model: number }
   | { readonly type: "abort"; readonly target: number }
   | {
@@ -278,6 +289,7 @@ export type Response =
       readonly step: number;
       readonly steps: number;
     }
+  | { readonly type: "trainStep"; readonly id: number; readonly step: TrainStep }
   | {
       readonly type: "read";
       readonly id: number;

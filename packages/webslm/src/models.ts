@@ -21,6 +21,7 @@ import type {
   WireTranscription,
 } from "./protocol.js";
 import { isNode } from "./runtime.js";
+import { wireTrainGroups, wireTrainOptions, type TrainOptions, type TrainResult, type WireTrainResult } from "./train.js";
 import type {
   AdapterMode,
   AdapterSource,
@@ -976,6 +977,65 @@ export class Model extends Conversation {
       duration: result.duration,
       segments: result.segments,
       tokens: result.tokens,
+    };
+  }
+
+  /**
+   * Trains LoRA factors (or dense deltas) of chosen layers on token
+   * sequences, everything else frozen, and resolves to the trained delta
+   * as PEFT adapter files. Llama-like models only (Llama, SmolLM2).
+   *
+   * The trainer loads its own f32 copy of the weights from the model's
+   * source, on WebGPU when there is one (`device`), and drops it at the
+   * end: this model is left unchanged until the files are applied with
+   * {@link Model.applyAdapter} (whose `scale` multiplies the delta). Each
+   * step draws `batchSize` sequences from each group, minimizes
+   * `ce · cross-entropy + kl · KL(teacher ‖ model)` with AdamW and calls
+   * `onStep`. Rejects with `UNSUPPORTED_MODEL` for other architectures,
+   * and with `ABORTED` when `options.signal` fires.
+   *
+   * ```ts
+   * const result = await model.train({
+   *   steps: 200,
+   *   params: { method: "lora", rank: 8, targets: ["q_proj", "v_proj"] },
+   *   optimizer: { lr: 1e-3, warmupSteps: 10 },
+   *   dataset: texts.map((text) => ({ text })),
+   *   onStep: (s) => console.log(s.step, s.loss),
+   * });
+   * await model.applyAdapter({ files: result.files }, { scale: 0.5 });
+   * ```
+   */
+  async train(options: TrainOptions): Promise<TrainResult> {
+    const wireOptions = wireTrainOptions(options);
+    if (isAborted(options.signal)) throw abortError(options.signal);
+    const groups = await wireTrainGroups(options, (text) => this.tokenize(text, { addSpecialTokens: true }));
+    const onStep = options.onStep;
+    const baseModel = options.baseModel ?? this.#info.repo;
+    const result = await this.client.request<WireTrainResult>(
+      {
+        type: "train",
+        model: this.modelId,
+        options: wireOptions,
+        steps: options.steps,
+        groups,
+        ...(options.format === undefined ? {} : { format: options.format }),
+        ...(baseModel === undefined ? {} : { baseModel }),
+      },
+      {
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+        ...(this.#base.fetch === undefined ? {} : { onRead: this.#base.fetch }),
+        ...(onStep === undefined ? {} : { onTrainStep: onStep }),
+      },
+    );
+    const { info } = result;
+    return {
+      files: result.files,
+      steps: result.steps,
+      method: info.method,
+      trainableParameters: info.trainableParameters,
+      modules: info.modules,
+      device: info.device,
+      ...(info.deviceNote === undefined ? {} : { deviceNote: info.deviceNote }),
     };
   }
 
