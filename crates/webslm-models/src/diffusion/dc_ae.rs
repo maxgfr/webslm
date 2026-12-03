@@ -110,21 +110,25 @@ impl<B: Backend> GluMbConv<B> {
         })
     }
 
-    /// `x + norm(glu(x))`.
+    /// `x + norm(glu(x))`. Each intermediate is dropped as soon as the
+    /// next is recorded, so that its buffer can be reused (the expansion is
+    /// 8 times as wide as the block).
     fn forward(&self, b: &B, x: &Image<B>) -> Result<Image<B>> {
-        let h = self.inverted.forward(b, &x.data)?;
-        let h = x.with(b.unary(&h, Unary::Silu).map_err(backend)?);
-        let h = self.depth.forward(b, &h)?;
+        let mut h = x.with(self.inverted.forward(b, &x.data)?);
+        h = h.with(b.unary(&h.data, Unary::Silu).map_err(backend)?);
+        h = self.depth.forward(b, &h)?;
         let half = self.depth.channels / 2;
-        let parts = b.split_cols(&h.data, &[half, half]).map_err(backend)?;
+        let mut parts = b.split_cols(&h.data, &[half, half]).map_err(backend)?;
+        drop(h);
         let gate = b.unary(&parts[1], Unary::Silu).map_err(backend)?;
-        let h = b.mul(&parts[0], &gate).map_err(backend)?;
-        let h = self.point.forward(b, &h)?;
-        let h = match &self.norm {
-            Some(norm) => norm.forward(b, &h)?,
-            None => h,
-        };
-        Ok(x.with(b.add(&h, &x.data).map_err(backend)?))
+        let mut y = b.mul(&parts[0], &gate).map_err(backend)?;
+        parts.clear();
+        drop(gate);
+        y = self.point.forward(b, &y)?;
+        if let Some(norm) = &self.norm {
+            y = norm.forward(b, &y)?;
+        }
+        Ok(x.with(b.add(&y, &x.data).map_err(backend)?))
     }
 }
 
@@ -276,11 +280,14 @@ impl<B: Backend> DcBlock<B> {
     fn forward(&self, b: &B, x: &Image<B>) -> Result<Image<B>> {
         match self {
             Self::Res { conv1, conv2, norm } => {
-                let h = conv1.forward(b, x)?;
-                let h = h.with(b.unary(&h.data, Unary::Silu).map_err(backend)?);
-                let h = conv2.forward(b, &h)?;
-                let h = norm.forward(b, &h.data)?;
-                Ok(x.with(b.add(&h, &x.data).map_err(backend)?))
+                // Reassigned so that each intermediate's buffer returns to
+                // the pool once the next is recorded.
+                let mut h = conv1.forward(b, x)?;
+                h = h.with(b.unary(&h.data, Unary::Silu).map_err(backend)?);
+                h = conv2.forward(b, &h)?;
+                let y = norm.forward(b, &h.data)?;
+                drop(h);
+                Ok(x.with(b.add(&y, &x.data).map_err(backend)?))
             }
             Self::Vit { attention, ff } => {
                 let h = attention.forward(b, x)?;
@@ -330,6 +337,7 @@ impl<B: Backend> UpSample<B> {
             // Every sub-pixel reads channel c: nearest upsampling.
             up.data
         } else if cin == 2 * cout {
+            drop(up);
             // Sub-pixel row i reads channel 2c + i.
             let pairs = b.reshape(&x.data, [h * w * cout, 2]).map_err(backend)?;
             let mut rows = Vec::with_capacity(2);
@@ -339,6 +347,7 @@ impl<B: Backend> UpSample<B> {
             }
             interleave(b, [&rows[0], &rows[0], &rows[1], &rows[1]], h, w)?
         } else if cin == 4 * cout {
+            drop(up);
             // Sub-pixel (i, j) reads channel 4c + 2i + j.
             let quads = b.reshape(&x.data, [h * w * cout, 4]).map_err(backend)?;
             let mut parts = Vec::with_capacity(4);
@@ -534,8 +543,17 @@ impl<B: Backend> DcDecoder<B> {
                 h = block.forward(b, &h)?;
             }
         }
-        let n = self.norm_out.forward(b, &h.data)?;
-        let n = h.with(b.unary(&n, Unary::Relu).map_err(backend)?);
-        self.conv_out.forward(b, &n)
+        let (height, width) = (h.height, h.width);
+        let mut n = self.norm_out.forward(b, &h.data)?;
+        drop(h);
+        n = b.unary(&n, Unary::Relu).map_err(backend)?;
+        self.conv_out.forward(
+            b,
+            &Image {
+                data: n,
+                height,
+                width,
+            },
+        )
     }
 }

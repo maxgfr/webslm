@@ -14,7 +14,12 @@
 //!   ([`size_class`]). A buffer returns to the pool when the last tensor
 //!   handle using it is dropped, possibly while commands that use it are
 //!   still being recorded: that is safe because every later user is also
-//!   a recorded GPU command, ordered after them in the same encoder. Host
+//!   a recorded GPU command, ordered after them in the same encoder. While
+//!   a batch is recorded every released buffer stays in the pool: one left
+//!   out would stay alive until the batch is submitted anyway, so dropping
+//!   them would keep every activation of a long batch (an image decoder's,
+//!   512 MiB each at 1024x1024) instead of reusing a few. Each submission
+//!   trims the pool back to [`POOL_LIMIT`]. Host
 //!   data never goes into a pooled buffer directly (a `write_buffer` would
 //!   land before the earlier commands of the batch).
 //! - Small host data needed by one op (uniform parameters, token ids, RoPE
@@ -67,8 +72,9 @@ use crate::GpuError;
 const ARENA_ALIGN: u64 = 256;
 /// Size of one arena chunk.
 const ARENA_CHUNK: u64 = 1 << 20;
-/// Pooled buffers kept beyond this many bytes are released.
-const POOL_LIMIT: u64 = 512 << 20;
+/// Pooled buffers kept beyond this many bytes are released at each
+/// submission.
+pub const POOL_LIMIT: u64 = 512 << 20;
 /// Cached bind groups beyond this count are all dropped.
 const BIND_GROUP_CACHE: usize = 8192;
 
@@ -117,12 +123,37 @@ pub struct Pool {
 impl Pool {
     fn release(&mut self, buffer: wgpu::Buffer) {
         let size = buffer.size();
-        if self.bytes + size > POOL_LIMIT || size != size_class(size) {
+        if size != size_class(size) {
             self.evicted.push(buffer);
             return;
         }
         self.bytes += size;
         self.free.entry(size).or_default().push(buffer);
+    }
+
+    /// Releases the largest buffers until at most [`POOL_LIMIT`] bytes are
+    /// kept.
+    fn trim(&mut self) {
+        while self.bytes > POOL_LIMIT {
+            let Some(&class) = self
+                .free
+                .iter()
+                .filter(|(_, buffers)| !buffers.is_empty())
+                .map(|(class, _)| class)
+                .max()
+            else {
+                return;
+            };
+            if let Some(buffer) = self.free.get_mut(&class).and_then(Vec::pop) {
+                self.bytes -= buffer.size();
+                self.evicted.push(buffer);
+            }
+        }
+    }
+
+    /// Bytes held by free buffers.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     fn take(&mut self, class: u64) -> Option<wgpu::Buffer> {
@@ -373,6 +404,8 @@ pub struct Runtime {
     kernels: RefCell<HashMap<String, Rc<Kernel>>>,
     bind_groups: RefCell<HashMap<(usize, Vec<BindKey>), wgpu::BindGroup>>,
     bind_group_misses: RefCell<usize>,
+    /// Activation buffers created (not taken from the pool).
+    created_buffers: std::cell::Cell<usize>,
     /// Errors from callbacks and resolved scopes.
     faults: SharedFaults,
     /// Error scopes still resolving (browser), checked by the next read.
@@ -451,6 +484,7 @@ impl Runtime {
             kernels: RefCell::default(),
             bind_groups: RefCell::default(),
             bind_group_misses: RefCell::new(0),
+            created_buffers: std::cell::Cell::new(0),
             faults,
             pending: RefCell::default(),
             device,
@@ -516,6 +550,7 @@ impl Runtime {
     pub fn alloc(&self, bytes: u64) -> PooledBuffer {
         let class = size_class(bytes);
         let buffer = self.pool.borrow_mut().take(class).unwrap_or_else(|| {
+            self.created_buffers.set(self.created_buffers.get() + 1);
             let create = || {
                 self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("webslm activation"),
@@ -840,6 +875,18 @@ impl Runtime {
         drop(rec);
         self.queue.submit([encoder.finish()]);
         self.forget(&dropped);
+        self.pool.borrow_mut().trim();
+    }
+
+    /// Bytes of free activation buffers the pool holds.
+    pub fn pooled_bytes(&self) -> u64 {
+        self.pool.borrow().bytes()
+    }
+
+    /// Activation buffers created so far (allocations the pool did not
+    /// serve).
+    pub fn created_buffers(&self) -> usize {
+        self.created_buffers.get()
     }
 
     /// Copies the first `bytes` bytes of `src` to a mappable buffer,
