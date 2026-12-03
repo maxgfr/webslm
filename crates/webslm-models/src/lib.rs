@@ -42,6 +42,7 @@ pub mod memory;
 pub mod session;
 pub mod speech;
 pub mod text;
+pub mod train;
 pub mod vision;
 
 pub use adapter::{AdapterMode, AdapterOptions, AdapterReport};
