@@ -48,6 +48,7 @@ use webslm_ops::{
 mod kv;
 pub mod memory;
 pub mod runtime;
+mod train;
 pub mod weights;
 
 pub use kv::GpuKvCache;

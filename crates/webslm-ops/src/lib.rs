@@ -49,6 +49,7 @@ use std::future::Future;
 
 pub mod conformance;
 pub mod reference;
+pub mod train;
 
 pub use webslm_core::{Dtype, HostWeight, WeightData, WeightFormat};
 

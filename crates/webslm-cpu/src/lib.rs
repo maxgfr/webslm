@@ -46,6 +46,7 @@ use webslm_ops::{
 pub mod isa;
 pub mod kernels;
 pub mod parallel;
+mod train;
 
 pub use isa::Isa;
 pub use kernels::Kernels;

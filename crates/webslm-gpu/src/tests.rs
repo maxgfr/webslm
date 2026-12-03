@@ -676,3 +676,11 @@ fn a_lost_device_fails_reads() {
     ));
     assert!(block_on(b.synchronize()).unwrap_err().is_device_lost());
 }
+
+#[test]
+fn passes_the_training_conformance_suite() {
+    let Some(b) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    block_on(webslm_ops::train::conformance::run(&b)).unwrap();
+}
