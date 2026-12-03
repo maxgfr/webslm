@@ -3,7 +3,7 @@
 //! sliding-window ring) and Qwen3.5 (Gated DeltaNet).
 
 use serde_json::Map;
-use webslm_ops::{KvCacheOptions, KvDtype};
+use webslm_ops::{Backend, KvCacheOptions, KvDtype};
 
 use super::*;
 use crate::prefix_cache::{MemoryStore, PrefixCache, PrefixStore, fingerprint};
@@ -22,8 +22,8 @@ fn prompt(n: usize, seed: u32) -> Vec<u32> {
 }
 
 /// Greedy tokens and the bits of their log-probabilities.
-fn run(
-    lm: &Rc<LanguageModel<CpuBackend>>,
+fn run<B: Backend>(
+    lm: &Rc<LanguageModel<B>>,
     cache: Option<&PrefixCache>,
     prompt: &[u32],
     marks: &[usize],
@@ -211,4 +211,54 @@ fn chat_sessions_store_the_system_prompt() {
     let system_len = marks[0];
     assert!(system_len > 8, "{marks:?}");
     assert_eq!(second.restored_tokens, system_len / 8 * 8);
+}
+
+/// The same on the GPU, whose convolution histories and Gated DeltaNet
+/// states alternate between two buffers: a hit generates the bits of the
+/// run that stored the prefix, for every architecture, from states
+/// exported out of either buffer. Skipped without a GPU adapter.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_cache_hits_generate_bit_identical_tokens() {
+    let gpu = match block_on(webslm_gpu::GpuBackend::new()) {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("SKIPPED: no GPU ({e})");
+            return;
+        }
+    };
+    for source in all_checkpoints() {
+        let lm = Rc::new(
+            block_on(LanguageModel::load(
+                &source,
+                gpu.clone(),
+                &options(KvCacheOptions::default()),
+            ))
+            .unwrap(),
+        );
+        let store = Rc::new(MemoryStore::new(1 << 30));
+        let cache = PrefixCache::new(
+            Rc::clone(&store) as Rc<dyn PrefixStore>,
+            lm.prefix_fingerprint(&["tiny"]),
+        )
+        .with_units(16, 16);
+        // The cold run stores the unit at 96 after one pass over the
+        // prompt (odd: the history and the DeltaNet state sit in their
+        // second buffer) and the one at 144 after two (even).
+        let long = prompt(150, 3);
+        let (cold, stats) = run(&lm, Some(&cache), &long, &[100]);
+        assert_eq!(stats.restored_tokens, 0);
+        assert_eq!(cache.stats().stored, 2);
+        let (warm, stats) = run(&lm, Some(&cache), &long, &[100]);
+        assert_eq!(warm, cold, "a GPU cache hit changed the output");
+        assert_eq!(stats.restored_tokens, 144);
+        // Another prompt sharing the first 100 tokens loads the unit at 96.
+        let mut other = prompt(150, 3)[..100].to_vec();
+        other.extend(prompt(57, 8));
+        let (got, stats) = run(&lm, Some(&cache), &other, &[]);
+        assert_eq!(stats.restored_tokens, 96);
+        let (again, stats) = run(&lm, Some(&cache), &other, &[]);
+        assert_eq!(again, got, "a second GPU hit changed the output");
+        assert_eq!(stats.restored_tokens, 144);
+    }
 }

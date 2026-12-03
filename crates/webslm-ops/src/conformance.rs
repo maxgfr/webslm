@@ -1465,8 +1465,10 @@ pub async fn check_conv<B: Backend>(backend: &B) -> Result<(), String> {
 /// convolution counterparts): a cache exported, imported into a fresh one
 /// and grown further attends exactly like the original, bit for bit, for
 /// every supported layout (f32, int8 across group boundaries, a wrapped
-/// ring); importing into a cache of another shape fails. Backends that
-/// export nothing pass.
+/// ring); importing into a cache of another shape fails. Convolution
+/// histories and Gated DeltaNet states round-trip after an odd and an even
+/// number of steps, since a backend may alternate them between two
+/// buffers. Backends that export nothing pass.
 pub async fn check_kv_export<B: Backend>(backend: &B) -> Result<(), String> {
     let (h, kvh, d) = (4, 2, 16);
     let w = kvh * d;
@@ -1576,44 +1578,135 @@ pub async fn check_kv_export<B: Backend>(backend: &B) -> Result<(), String> {
         }
     }
 
-    // Convolution histories.
+    // Convolution histories, exported after an odd and an even number of
+    // steps (a backend may alternate the history between two buffers),
+    // then stepped further one position and two positions at a time.
     let (c, kernel) = (6, 4);
-    let x = random(9 * c, 93, 1.0);
+    let x = random(12 * c, 93, 1.0);
     let wt = backend
         .tensor(&random(c * kernel, 94, 1.0), [c, kernel])
         .map_err(err("tensor"))?;
-    let mut state = backend.conv_state(c, kernel).map_err(err("conv_state"))?;
-    backend
-        .causal_conv1d(&t(&x, 0, 5, c)?, &wt, None, &mut state)
-        .map_err(err("conv1d"))?;
-    let Some(history) = backend.conv_export(&state).await else {
-        return Ok(());
-    };
-    let history = history.map_err(err("conv_export"))?;
-    if history.len() != (kernel - 1) * c {
-        return Err(format!("conv_export: {} values", history.len()));
-    }
-    let mut imported = backend.conv_state(c, kernel).map_err(err("conv_state"))?;
-    backend
-        .conv_import(&mut imported, &history)
-        .ok_or("conv_export without conv_import")?
-        .map_err(err("conv_import"))?;
-    let mut outputs = Vec::new();
-    for state in [&mut state, &mut imported] {
-        let y = backend
-            .causal_conv1d(&t(&x, 5, 4, c)?, &wt, None, state)
+    for steps in [1, 2] {
+        let mut state = backend.conv_state(c, kernel).map_err(err("conv_state"))?;
+        backend
+            .causal_conv1d(&t(&x, 0, 3, c)?, &wt, None, &mut state)
             .map_err(err("conv1d"))?;
-        outputs.push(read(backend, &y).await?);
+        for row in 3..3 + steps {
+            backend
+                .causal_conv1d(&t(&x, row, 1, c)?, &wt, None, &mut state)
+                .map_err(err("conv1d"))?;
+        }
+        let Some(history) = backend.conv_export(&state).await else {
+            return Ok(());
+        };
+        let history = history.map_err(err("conv_export"))?;
+        if history.len() != (kernel - 1) * c {
+            return Err(format!("conv_export: {} values", history.len()));
+        }
+        let mut imported = backend.conv_state(c, kernel).map_err(err("conv_state"))?;
+        backend
+            .conv_import(&mut imported, &history)
+            .ok_or("conv_export without conv_import")?
+            .map_err(err("conv_import"))?;
+        let mut outputs = vec![Vec::new(), Vec::new()];
+        let mut row = 3 + steps;
+        for len in [1, 1, 1, 2] {
+            for (state, out) in [&mut state, &mut imported].into_iter().zip(&mut outputs) {
+                let y = backend
+                    .causal_conv1d(&t(&x, row, len, c)?, &wt, None, state)
+                    .map_err(err("conv1d"))?;
+                out.extend(read(backend, &y).await?);
+            }
+            row += len;
+        }
+        if outputs[0]
+            .iter()
+            .zip(&outputs[1])
+            .any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            return Err(format!("conv_import after {steps} steps: outputs differ"));
+        }
+        let again = backend
+            .conv_export(&imported)
+            .await
+            .ok_or("conv_export stopped exporting")?
+            .map_err(err("conv_export"))?;
+        let original = backend
+            .conv_export(&state)
+            .await
+            .ok_or("conv_export stopped exporting")?
+            .map_err(err("conv_export"))?;
+        if again
+            .iter()
+            .zip(&original)
+            .any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            return Err(format!("conv_export after {steps} steps: histories differ"));
+        }
+        if let Some(Ok(())) = backend.conv_import(&mut imported, &history[1..]) {
+            return Err("conv_import took a history of the wrong size".to_owned());
+        }
     }
-    if outputs[0]
-        .iter()
-        .zip(&outputs[1])
-        .any(|(a, b)| a.to_bits() != b.to_bits())
-    {
-        return Err("conv_import: outputs differ".to_owned());
-    }
-    if let Some(Ok(())) = backend.conv_import(&mut imported, &history[1..]) {
-        return Err("conv_import took a history of the wrong size".to_owned());
+
+    // A Gated DeltaNet state read after an odd and an even number of
+    // decode steps (a backend may alternate it between two buffers) and
+    // uploaded again continues exactly like the original.
+    let p = DeltaNetParams {
+        num_k_heads: 2,
+        num_v_heads: 4,
+        k_head_dim: 16,
+        v_head_dim: 8,
+    };
+    let (nv, width) = (p.num_v_heads, p.qkv_width());
+    let qkv = random(10 * width, 95, 2.0);
+    let a = random(10 * nv, 96, 3.0);
+    let b = random(10 * nv, 97, 3.0);
+    let shape = p.state_shape();
+    let tensor = |x: &[f32], shape: [usize; 2]| backend.tensor(x, shape).map_err(err("tensor"));
+    let a_log = tensor(&random(nv, 98, 1.0), [1, nv])?;
+    let dt_bias = tensor(&random(nv, 99, 1.0), [1, nv])?;
+    let step = |state: B::Tensor, start: usize, len: usize| {
+        backend
+            .gated_delta_net(
+                &tensor(&qkv[start * width..][..len * width], [len, width])?,
+                &tensor(&a[start * nv..][..len * nv], [len, nv])?,
+                &tensor(&b[start * nv..][..len * nv], [len, nv])?,
+                &a_log,
+                &dt_bias,
+                state,
+                &p,
+            )
+            .map_err(err("gated_delta_net"))
+    };
+    for steps in [1, 2, 3] {
+        let mut state = tensor(&vec![0.0; shape[0] * shape[1]], shape)?;
+        for pos in 0..steps {
+            state = step(state, pos, 1)?.1;
+        }
+        let saved = read(backend, &state).await?;
+        let mut imported = tensor(&saved, shape)?;
+        let mut outputs = [Vec::new(), Vec::new()];
+        let mut pos = steps;
+        for len in [1, 1, 1, 2] {
+            let (y, next) = step(state, pos, len)?;
+            outputs[0].extend(read(backend, &y).await?);
+            state = next;
+            let (y, next) = step(imported, pos, len)?;
+            outputs[1].extend(read(backend, &y).await?);
+            imported = next;
+            pos += len;
+        }
+        outputs[0].extend(read(backend, &state).await?);
+        outputs[1].extend(read(backend, &imported).await?);
+        if outputs[0]
+            .iter()
+            .zip(&outputs[1])
+            .any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            return Err(format!(
+                "a Gated DeltaNet state read after {steps} steps and uploaded again diverged"
+            ));
+        }
     }
     Ok(())
 }
