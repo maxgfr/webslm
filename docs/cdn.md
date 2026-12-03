@@ -4,7 +4,7 @@ A page with no build step can import webslm from [jsDelivr](https://www.jsdelivr
 
 ```html
 <script type="importmap">
-  { "imports": { "webslm": "https://cdn.jsdelivr.net/npm/webslm@0.10/dist/index.js" } }
+  { "imports": { "webslm": "https://cdn.jsdelivr.net/npm/webslm@0.11/dist/index.js" } }
 </script>
 <script type="module">
   import { load } from "webslm";
@@ -14,7 +14,7 @@ A page with no build step can import webslm from [jsDelivr](https://www.jsdelivr
 </script>
 ```
 
-Pin an exact version (`webslm@0.10.0`) in production. `https://unpkg.com/webslm@0.10/dist/index.js` serves the same files.
+Pin an exact version (`webslm@0.11.0`) in production. `https://unpkg.com/webslm@0.11/dist/index.js` serves the same files.
 
 Browsers refuse to start a worker from a script of another origin; webslm then starts a same-origin `blob:` worker that imports its worker script from the CDN (jsDelivr sends CORS headers), for the engine and for its thread pool alike. Cross-origin isolated pages work too, since jsDelivr also sends `Cross-Origin-Resource-Policy: cross-origin`: with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on the page, the CPU backend runs multithreaded.
 
@@ -22,4 +22,4 @@ Browsers refuse to start a worker from a script of another origin; webslm then s
 
 ## How it is tested
 
-webslm is not published yet. The example's test (`examples/cdn/e2e/cdn.spec.ts`) serves the packed package (`npm pack`, unpacked) in place of `https://cdn.jsdelivr.net/npm/webslm@0.10/`, from that origin, so the page loads the worker and the WebAssembly from another origin exactly as it will from jsDelivr, with and without cross-origin isolation.
+webslm is not published yet. The example's test (`examples/cdn/e2e/cdn.spec.ts`) serves the packed package (`npm pack`, unpacked) in place of `https://cdn.jsdelivr.net/npm/webslm@0.11/`, from that origin, so the page loads the worker and the WebAssembly from another origin exactly as it will from jsDelivr, with and without cross-origin isolation.
