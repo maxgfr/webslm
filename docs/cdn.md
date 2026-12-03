@@ -22,4 +22,4 @@ Browsers refuse to start a worker from a script of another origin; webslm then s
 
 ## How it is tested
 
-webslm is not published yet. The example's test (`examples/cdn/e2e/cdn.spec.ts`) serves the packed package (`npm pack`, unpacked) in place of `https://cdn.jsdelivr.net/npm/webslm@0.12/`, from that origin, so the page loads the worker and the WebAssembly from another origin exactly as it will from jsDelivr, with and without cross-origin isolation.
+The example's test (`examples/cdn/e2e/cdn.spec.ts`) checks the package of the checkout rather than the one on npm: it serves the packed package (`npm pack`, unpacked) in place of `https://cdn.jsdelivr.net/npm/webslm@0.12/`, from that origin, so the page loads the worker and the WebAssembly from another origin exactly as it does from jsDelivr, with and without cross-origin isolation.
