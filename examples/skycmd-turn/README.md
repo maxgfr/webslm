@@ -54,10 +54,10 @@ On nine windows (pseudo-random features of 8, 13, 57, 200, 399, 400 and
 
 - the same number of positions and the same decision at both thresholds of
   the file (0.5 and `threshold_p85`) on every window;
-- the probability within 3.6e-7 on eight windows and 1.19e-6 on the
-  one-position `remainder` window (13 hops). That window is ill-conditioned:
-  its pooled vectors agree within 5.5e-7 relative, but its logit moves by
-  about ten times as much. sky-infer's own two exact modes
+- the probability within 3.6e-7 on eight windows and 1.07e-6 on the
+  one-position `remainder` window (13 hops; 1.43e-6 with the scalar
+  kernels). That window is ill-conditioned: its pooled vectors agree within
+  5e-7 relative, but its logit moves by about ten times as much. sky-infer's own two exact modes
   (`TernaryCompute::F32` and `Packed`, which differ only in summation
   order) are 9.5e-7 apart on it, and 1.8e-7 at most on the others;
 - on the GPU (WebGPU through wgpu), the probability within 8.3e-7.
@@ -78,19 +78,19 @@ of 1,000 after a warm-up, Apple M5, one thread, wasm32 under Node 24's WASI
 
 | | webslm | sky-infer |
 | --- | --- | --- |
-| wasm32, SIMD128 | 3.70 ms | 2.37 ms |
-| wasm32, relaxed SIMD | 3.17 ms | 1.81 ms |
-| native, one thread | 2.89 ms | 1.40 ms |
-| native, webslm's threads | 0.99 ms | |
+| wasm32, SIMD128 | 2.49 ms | 2.35 ms |
+| wasm32, relaxed SIMD | 1.71 ms | 1.79 ms |
+| native, one thread (`WEBSLM_THREADS=1`) | 1.42 ms | 1.40 ms |
+| native, webslm's threads | 0.67 ms | |
 
-sky-infer's 2.37 ms is the 2.39 ms skycmd publishes for this model. webslm
-is 1.5 to 2 times slower on one thread: its f32 matmul is built for decode
-(dot products in 2×2 tiles, summed in a fixed order shared by every
-instruction set), where sky-infer repacks f32 matrices into panels for a
-few rows at a time, and its GELU, softmax and RoPE call `libm` (`erff`,
-`exp`, `sincos`) where sky-infer uses vectorized polynomials and
-precomputed tables. In relaxed-SIMD wasm32 the matmuls take about 1.8 ms of
-the 3.2 ms, attention 0.35 ms, GELU 0.28 ms, RoPE 0.09 ms.
+sky-infer's 2.35 ms is the 2.39 ms skycmd publishes for this model. Nearly
+all of the time goes to f32 matmuls of 50 rows (about 65 million
+multiply-adds per decision), which run on webslm's f32 GEMM tiles from
+three activation rows on (`webslm_cpu::kernels::gemm`: activation rows
+packed into panels, outer-product register tiles, each output summed in
+index order), as do the scores and outputs of the encoder's attention.
+GELU, LayerNorm and RoPE are vectorized (a polynomial normal tail for the
+erf GELU, sums in f64 lanes, RoPE tables cached between calls).
 
 ```sh
 cargo run --release -p webslm-example-skycmd-turn --example bench
