@@ -74,16 +74,18 @@ sky-infer like `examples/bench.rs` times webslm.
 
 One decision on a full window (the benchmark signal, 50 positions), median
 of 1,000 after a warm-up, Apple M5, one thread, wasm32 under Node 24's WASI
-(`scripts/wasi/run.mjs`):
+(`scripts/wasi/run.mjs`); both engines alternated in the same session, the
+median of three runs each:
 
 | | webslm | sky-infer |
 | --- | --- | --- |
-| wasm32, SIMD128 | 2.55 ms | 2.36 ms |
-| wasm32, relaxed SIMD | 2.21 ms | 1.79 ms |
-| native, one thread (`WEBSLM_THREADS=1`) | 1.62 ms | 1.40 ms |
-| native, webslm's threads | 0.76 ms | |
+| wasm32, SIMD128 | 2.64 ms | 2.50 ms |
+| wasm32, relaxed SIMD | 2.33 ms | 1.92 ms |
+| native, one thread (`WEBSLM_THREADS=1`) | 1.65 ms | 1.42 ms |
+| native, webslm's threads | 0.74 ms | |
 
-sky-infer's 2.36 ms is the 2.39 ms skycmd publishes for this model. Nearly
+On a quieter machine sky-infer's SIMD128 time is the 2.39 ms skycmd
+publishes for this model. Nearly
 all of the time goes to f32 matmuls of 50 rows (about 65 million
 multiply-adds per decision), which run on webslm's f32 GEMM tiles from
 three activation rows on (`webslm_cpu::kernels::gemm`: activation rows
@@ -92,9 +94,14 @@ the 16-lane order of the one-row kernels), as do the scores and outputs
 of the encoder's attention. That order (16 sums per output, combined at
 the end) is what keeps a matmul's bits independent of its row count; it
 costs four passes per tile and 15 additions per four outputs, where
-sky-infer sums each output in one chain. GELU, LayerNorm and RoPE are
-vectorized (a polynomial normal tail for the erf GELU, sums in f64 lanes,
-RoPE tables cached between calls).
+sky-infer sums each output in one chain. With 160 values per row (most of
+this model's matmuls) that is about a sixth of the GEMM's time natively,
+more under V8, and up to two fifths for the attention's 80- and 50-value
+rows; at 640 values the native tiles run as fast as sky-infer's. The last
+`m % 4` rows (two of 50) go to the one-row tiles rather than to a vector
+padded with zero rows. GELU, LayerNorm and RoPE are vectorized (a
+polynomial normal tail for the erf GELU, sums in f64 lanes, RoPE tables
+cached between calls) and write their outputs once.
 
 ```sh
 cargo run --release -p webslm-example-skycmd-turn --example bench

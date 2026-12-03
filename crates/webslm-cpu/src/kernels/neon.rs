@@ -452,6 +452,8 @@ fn store_tile<const R: usize, const V: usize>(
 impl<const FMA: bool> GemmTile for NeonGemm<FMA> {
     const WIDTH: usize = 4;
     const VECS: usize = 2;
+    const REST: usize = 3;
+    type Rows = NeonTile<FMA>;
 
     fn rows(v: usize) -> usize {
         // Accumulators + weight vectors + activation vectors of a pass

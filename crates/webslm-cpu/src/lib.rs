@@ -34,6 +34,7 @@
 //! run the f32 kernels. See [`kernels`] for the evaluation order.
 
 use std::future::{Future, ready};
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use webslm_core::{HostWeight, WeightFormat};
@@ -489,6 +490,30 @@ fn par_rows(
     }
 }
 
+/// A new tensor's values from `x`'s, row by row: `f(first_row, rows,
+/// out)` must write every value of `out`, the outputs of `rows` (`cols`
+/// values each, `cost` operations per value). The values are written once,
+/// not copied then rewritten in place.
+fn map_rows(
+    x: &[f32],
+    cols: usize,
+    cost: usize,
+    f: impl Fn(usize, &[f32], &mut [MaybeUninit<f32>]) + Sync + Send,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(x.len());
+    if cols > 0 {
+        parallel::for_each_chunk(
+            &mut out.spare_capacity_mut()[..x.len()],
+            cols,
+            cols * cost,
+            |first, rows| f(first, &x[first * cols..][..rows.len()], rows),
+        );
+        // SAFETY: the chunks cover the `x.len()` values and `f` wrote each.
+        unsafe { out.set_len(x.len()) };
+    }
+    out
+}
+
 /// Element-wise `f(a, b)` where `b` has `a`'s shape or is one row.
 fn binary(
     op: &'static str,
@@ -504,16 +529,16 @@ fn binary(
             format!("{:?} and {:?} do not broadcast", a.shape, b.shape),
         ));
     }
-    let mut data = a.data.to_vec();
-    par_rows(&mut data, cols, 1, |first, rows| {
-        for (r, row) in rows.chunks_exact_mut(cols).enumerate() {
+    let data = map_rows(&a.data, cols, 1, |first, rows, out| {
+        let rows = rows.chunks_exact(cols).zip(out.chunks_exact_mut(cols));
+        for (r, (row, out)) in rows.enumerate() {
             let other = if same {
                 &b.data[(first + r) * cols..][..cols]
             } else {
                 &b.data[..cols]
             };
-            for (x, &y) in row.iter_mut().zip(other) {
-                *x = f(*x, y);
+            for ((o, &x), &y) in out.iter_mut().zip(row).zip(other) {
+                o.write(f(x, y));
             }
         }
     });
@@ -613,6 +638,32 @@ impl Backend for CpuBackend {
             }
         };
         Ok(CpuTensor::new(y, [x.rows(), w.rows()]))
+    }
+
+    fn matmul_add(
+        &self,
+        x: &CpuTensor,
+        w: &CpuWeight,
+        residual: &CpuTensor,
+    ) -> Result<CpuTensor, CpuError> {
+        let y = self.matmul(x, w)?;
+        if residual.shape != y.shape {
+            return self.add(residual, &y);
+        }
+        // `residual + y` in the product's own buffer: the bits of `add`
+        // without a copy (operands in `add`'s order, which picks the NaN
+        // that propagates).
+        let mut data = Arc::try_unwrap(y.data).unwrap_or_else(|data| data.to_vec());
+        par_rows(&mut data, y.shape[1], 1, |first, rows| {
+            let start = first * y.shape[1];
+            for (v, &r) in rows.iter_mut().zip(&residual.data[start..]) {
+                #[allow(clippy::assign_op_pattern)]
+                {
+                    *v = r + *v;
+                }
+            }
+        });
+        Ok(CpuTensor::new(data, y.shape))
     }
 
     fn add(&self, a: &CpuTensor, b: &CpuTensor) -> Result<CpuTensor, CpuError> {
@@ -724,21 +775,28 @@ impl Backend for CpuBackend {
                 ),
             ));
         }
-        let mut out = x.data.to_vec();
         let (rows, cols) = (x.rows(), x.cols());
         if half == 0 {
-            return Ok(CpuTensor::new(out, x.shape));
+            return Ok(CpuTensor::new(x.data.to_vec(), x.shape));
         }
         let table = rope_table(rope, positions, rows);
-        par_rows(&mut out, cols, 4, |first, chunk| {
-            for (r, row) in (first..).zip(chunk.chunks_exact_mut(cols)) {
+        let out = map_rows(&x.data, cols, 4, |first, rows, out| {
+            let rows = rows.chunks_exact(cols).zip(out.chunks_exact_mut(cols));
+            for (r, (row, out)) in (first..).zip(rows) {
                 let (cos, sin) = table[r * 2 * half..(r + 1) * 2 * half].split_at(half);
-                for head in row.chunks_exact_mut(rope.head_dim) {
-                    let (first, second) = head[..rope.rotary_dim].split_at_mut(half);
+                let heads = row.chunks_exact(rope.head_dim);
+                for (head, out) in heads.zip(out.chunks_exact_mut(rope.head_dim)) {
+                    let (rotated, rest) = head.split_at(rope.rotary_dim);
+                    let (first, second) = rotated.split_at(half);
+                    let (out_first, out) = out.split_at_mut(half);
+                    let (out_second, out_rest) = out.split_at_mut(half);
                     for i in 0..half {
                         let (a, b) = (first[i], second[i]);
-                        first[i] = a * cos[i] - b * sin[i];
-                        second[i] = b * cos[i] + a * sin[i];
+                        out_first[i].write(a * cos[i] - b * sin[i]);
+                        out_second[i].write(b * cos[i] + a * sin[i]);
+                    }
+                    for (o, &v) in out_rest.iter_mut().zip(rest) {
+                        o.write(v);
                     }
                 }
             }
@@ -1227,9 +1285,8 @@ impl Backend for CpuBackend {
                 ),
             ));
         }
-        let mut out = x.data.to_vec();
-        par_rows(&mut out, cols, 6, |_, rows| {
-            for row in rows.chunks_exact_mut(cols) {
+        let out = map_rows(&x.data, cols, 6, |_, rows, out| {
+            for (row, out) in rows.chunks_exact(cols).zip(out.chunks_exact_mut(cols)) {
                 // Two passes in f64: the mean, then the biased variance.
                 let mean = kernels::sum_f64(row) / cols as f64;
                 let var = kernels::sum_squares_from(row, mean) / cols as f64;
@@ -1237,14 +1294,19 @@ impl Backend for CpuBackend {
                 let mean = mean as f32;
                 match bias {
                     Some(b) => {
-                        for ((v, &w), &b) in row.iter_mut().zip(&weight.data[..]).zip(&b.data[..]) {
-                            *v = (*v - mean) * inv * w + b;
+                        for (((o, &v), &w), &b) in out
+                            .iter_mut()
+                            .zip(row)
+                            .zip(&weight.data[..])
+                            .zip(&b.data[..])
+                        {
+                            o.write((v - mean) * inv * w + b);
                         }
                     }
                     None => {
                         // `+ 0.0` as with a zero bias (`-0` becomes `+0`).
-                        for (v, &w) in row.iter_mut().zip(&weight.data[..]) {
-                            *v = (*v - mean) * inv * w + 0.0;
+                        for ((o, &v), &w) in out.iter_mut().zip(row).zip(&weight.data[..]) {
+                            o.write((v - mean) * inv * w + 0.0);
                         }
                     }
                 }
@@ -1254,9 +1316,8 @@ impl Backend for CpuBackend {
     }
 
     fn gelu(&self, x: &CpuTensor, kind: Gelu) -> Result<CpuTensor, CpuError> {
-        let mut out = x.data.to_vec();
-        par_rows(&mut out, x.cols(), 8, |_, values| {
-            kernels::gelu_in_place(values, kind);
+        let out = map_rows(&x.data, x.cols(), 8, |_, values, out| {
+            kernels::gelu_to(values, out, kind);
         });
         Ok(CpuTensor::new(out, x.shape))
     }
