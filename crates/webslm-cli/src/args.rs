@@ -286,11 +286,24 @@ pub struct PrefixCacheArgs {
         env = "WEBSLM_PREFIX_CACHE"
     )]
     pub prefix_cache: Option<PrefixCacheMode>,
-    /// Size limit of the prefix cache in memory (K, M, G suffixes).
-    #[arg(long, value_name = "SIZE", default_value = "1G", value_parser = parse_count)]
+    /// Size limit of the prefix cache in memory (K, M, G suffixes). It
+    /// counts toward the memory of the process, next to the model.
+    #[arg(
+        long,
+        value_name = "SIZE",
+        default_value = "256M",
+        value_parser = parse_count,
+        env = "WEBSLM_PREFIX_CACHE_SIZE"
+    )]
     pub prefix_cache_size: u64,
     /// Size limit of the prefix cache directory (K, M, G suffixes).
-    #[arg(long, value_name = "SIZE", default_value = "4G", value_parser = parse_count)]
+    #[arg(
+        long,
+        value_name = "SIZE",
+        default_value = "4G",
+        value_parser = parse_count,
+        env = "WEBSLM_PREFIX_CACHE_DISK_SIZE"
+    )]
     pub prefix_cache_disk_size: u64,
     /// The prefix cache directory (default: `<cache>/prefix-kv`).
     #[arg(long, value_name = "DIR", env = "WEBSLM_PREFIX_CACHE_DIR")]
@@ -1183,5 +1196,33 @@ mod tests {
             Cli::try_parse_from(argv(&["webslm", "serve", "a/b", "--max-concurrent", "0"]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn serve_keeps_a_small_prefix_cache_in_memory_by_default() {
+        use webslm_native::prefix::StoreSpec;
+        let parse = |extra: &[&str]| {
+            let mut list = vec!["webslm", "serve", "a/b"];
+            list.extend_from_slice(extra);
+            let Command::Serve(serve) = Cli::try_parse_from(argv(&list)).unwrap().command else {
+                panic!("not serve")
+            };
+            serve.prefix.store(PrefixCacheMode::Memory, true).unwrap()
+        };
+        assert!(matches!(parse(&[]), Some(StoreSpec::Memory(256_000_000))));
+        assert!(matches!(
+            parse(&["--prefix-cache-size", "2G"]),
+            Some(StoreSpec::Memory(2_000_000_000))
+        ));
+        assert!(parse(&["--prefix-cache", "off"]).is_none());
+        let Some(StoreSpec::Tiered {
+            memory_bytes,
+            disk_bytes,
+            ..
+        }) = parse(&["--prefix-cache", "disk", "--prefix-cache-dir", "/tmp/kv"])
+        else {
+            panic!("not tiered")
+        };
+        assert_eq!((memory_bytes, disk_bytes), (256_000_000, 4_000_000_000));
     }
 }

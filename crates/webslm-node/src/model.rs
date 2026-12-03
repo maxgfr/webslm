@@ -107,7 +107,7 @@ pub struct NativeLoadArgs {
     /// Size limit of that directory, in bytes (default 4 GB).
     pub prefix_cache_bytes: Option<f64>,
     /// Size limit of the in-memory copy in front of it, in bytes (default
-    /// 1 GB; 0 reads the directory directly).
+    /// 256 MB; 0 reads the directory directly).
     pub prefix_cache_memory_bytes: Option<f64>,
 }
 

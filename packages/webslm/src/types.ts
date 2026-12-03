@@ -150,7 +150,8 @@ export interface PrefixCacheOptions {
   readonly maxBytes?: number;
   /**
    * Native engine: size limit of the in-memory copy kept in front of the
-   * directory, in bytes (default 1 GB; `0` reads the directory directly).
+   * directory, in bytes (default 256 MB, held in the process's memory; `0`
+   * reads the directory directly).
    */
   readonly memoryBytes?: number;
 }

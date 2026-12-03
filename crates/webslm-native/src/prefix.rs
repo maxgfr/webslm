@@ -25,8 +25,10 @@ use crate::load::{LoadRequest, Loaded};
 /// Default size limit of the directory: 4 GB.
 pub const DEFAULT_DISK_BYTES: u64 = 4_000_000_000;
 
-/// Default size limit of an in-memory prefix cache: 1 GB.
-pub const DEFAULT_MEMORY_BYTES: u64 = 1_000_000_000;
+/// Default size limit of an in-memory prefix cache: 256 MB, which counts
+/// toward the memory of the process (a server in a small container holds
+/// its models too).
+pub const DEFAULT_MEMORY_BYTES: u64 = 256_000_000;
 
 const SUFFIX: &str = ".kv";
 const TEMP_SUFFIX: &str = ".tmp";
