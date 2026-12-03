@@ -35,11 +35,18 @@ use std::path::PathBuf;
 use pollster::block_on;
 use serde::Deserialize;
 use serde_json::Value;
-use webslm_core::diffusion::gaussian_noise;
-use webslm_core::{FilesSource, LocalDirSource, WeightFormat};
+use webslm_core::checkpoint::Checkpoint;
+use webslm_core::diffusion::{gaussian_noise, sana_prompt};
+use webslm_core::{FilesSource, LocalDirSource, Tokenizer, WeightFormat};
 use webslm_cpu::CpuBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use webslm_gpu::GpuBackend;
+use webslm_models::blocks::Loader;
+use webslm_models::diffusion::dc_ae::DcDecoder;
+use webslm_models::diffusion::gemma::GemmaTextEncoder;
+use webslm_models::diffusion::layers::Image;
+use webslm_models::diffusion::sana::SanaTransformer;
+use webslm_models::diffusion::to_channels_last;
 use webslm_models::{
     DiffusionLoadOptions, DiffusionModel, ImageOptions, ImageProgress, ModelError,
 };
@@ -369,6 +376,301 @@ fn progress_reports_phases_and_cancels() {
         Err(ModelError::State(_))
     ));
     assert_eq!(model.size_multiple(), 4);
+}
+
+#[derive(Deserialize)]
+struct Sana {
+    repo: String,
+    prompt: String,
+    seed: u64,
+    steps: usize,
+    guidance: f32,
+    width: usize,
+    height: usize,
+    input_ids: Vec<u32>,
+    rows: Vec<usize>,
+    text_embeddings: Values,
+    step: SanaStep,
+    decode: SanaDecode,
+    latents: LatentStats,
+    image_128: String,
+}
+
+#[derive(Deserialize)]
+struct Values {
+    values: String,
+}
+
+#[derive(Deserialize)]
+struct SanaStep {
+    time: f32,
+    guidance: f32,
+    input: String,
+    output: Values,
+}
+
+#[derive(Deserialize)]
+struct SanaDecode {
+    seed: u64,
+    latent_size: usize,
+    image_64: String,
+}
+
+fn f32_values(text: &str) -> Vec<f32> {
+    base64_decode(text)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
+        .collect()
+}
+
+/// Opens one component of a local pipeline: its single file, else the
+/// shards of its index.
+fn open_component(dir: &std::path::Path, component: &str) -> Checkpoint<LocalDirSource> {
+    let stem = if component == "text_encoder" {
+        "model"
+    } else {
+        "diffusion_pytorch_model"
+    };
+    let single = format!("{component}/{stem}.safetensors");
+    let files = if dir.join(&single).exists() {
+        vec![single]
+    } else {
+        let index: Value = serde_json::from_slice(
+            &std::fs::read(dir.join(format!("{component}/{stem}.safetensors.index.json"))).unwrap(),
+        )
+        .unwrap();
+        let mut files: Vec<String> = index["weight_map"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| format!("{component}/{}", v.as_str().unwrap()))
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    };
+    block_on(Checkpoint::open_files(LocalDirSource::new(dir), files)).unwrap()
+}
+
+fn read_config(dir: &std::path::Path, component: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(dir.join(component).join("config.json")).unwrap())
+        .unwrap()
+}
+
+/// Sana-Sprint against diffusers (`diffusion_sana.json`, f32), each
+/// component alone so that one at a time is in memory: Gemma 2's rows in
+/// `text_format`, one transformer call and a DC-AE decode in `format`,
+/// then the whole 512x512 two-step image (Gemma in Q4 to fit beside the
+/// rest) by PSNR. Errors are relative to the largest reference value.
+fn check_sana<B: Backend + Clone>(
+    backend: &B,
+    format: WeightFormat,
+    text_format: WeightFormat,
+    label: &str,
+    limits: [f32; 3],
+    min_psnr: f64,
+) {
+    let Ok(bytes) = std::fs::read(root().join("fixtures/golden/diffusion_sana.json")) else {
+        eprintln!("SKIPPED: no fixtures/golden/diffusion_sana.json");
+        return;
+    };
+    let golden: Sana = serde_json::from_slice(&bytes).unwrap();
+    let dir = root()
+        .join("fixtures/cache")
+        .join(golden.repo.replace('/', "__"));
+    let complete = [
+        "text_encoder/model-00001-of-00002.safetensors",
+        "text_encoder/model-00002-of-00002.safetensors",
+        "transformer/diffusion_pytorch_model.safetensors",
+        "vae/diffusion_pytorch_model.safetensors",
+    ]
+    .iter()
+    .all(|f| dir.join(f).exists());
+    if !complete {
+        eprintln!("SKIPPED: {} is not in fixtures/cache", golden.repo);
+        return;
+    }
+    let b = backend;
+    let clock = std::time::Instant::now;
+
+    // 1. Gemma 2: the selected rows.
+    let tokenizer =
+        Tokenizer::from_bytes(&std::fs::read(dir.join("tokenizer/tokenizer.json")).unwrap())
+            .unwrap();
+    let prompt = sana_prompt(&tokenizer, &golden.prompt).unwrap();
+    assert_eq!(prompt.ids, golden.input_ids);
+    assert_eq!(prompt.rows, golden.rows);
+    let reference_text = f32_values(&golden.text_embeddings.values);
+    {
+        let checkpoint = open_component(&dir, "text_encoder");
+        let loader = Loader::new(&checkpoint, b, text_format);
+        let start = clock();
+        let gemma = block_on(GemmaTextEncoder::load(
+            &loader,
+            &read_config(&dir, "text_encoder"),
+        ))
+        .unwrap();
+        let loaded = start.elapsed().as_secs_f64();
+        let start = clock();
+        let hidden = gemma.forward(b, &prompt.ids).unwrap();
+        let all = block_on(b.read(&hidden)).unwrap();
+        let elapsed = start.elapsed().as_secs_f64();
+        let width = gemma.hidden();
+        let text: Vec<f32> = prompt
+            .rows
+            .iter()
+            .flat_map(|&r| all[r * width..(r + 1) * width].iter().copied())
+            .collect();
+        let err = relative_error(&text, &reference_text);
+        eprintln!(
+            "{label}: Gemma 2 ({text_format}, loaded in {loaded:.1} s) over {} tokens in {elapsed:.2} s, rows error {err:.2e}",
+            prompt.ids.len()
+        );
+        assert!(err < limits[0], "{label}: text error {err:.2e}");
+    }
+
+    // 2. One transformer call on the first step's input.
+    {
+        let checkpoint = open_component(&dir, "transformer");
+        let loader = Loader::new(&checkpoint, b, format);
+        let transformer = block_on(SanaTransformer::load(
+            &loader,
+            &read_config(&dir, "transformer"),
+        ))
+        .unwrap();
+        let channels = transformer.in_channels();
+        let side = golden.width / 32;
+        let text = b
+            .tensor(
+                &reference_text,
+                [golden.rows.len(), transformer.caption_channels()],
+            )
+            .unwrap();
+        let context = transformer.context(b, &text).unwrap();
+        let input = Image {
+            data: b
+                .tensor(&f32_values(&golden.step.input), [side * side, channels])
+                .unwrap(),
+            height: side,
+            width: side,
+        };
+        let start = clock();
+        let out = block_on(transformer.forward(
+            b,
+            &input,
+            golden.step.time,
+            golden.step.guidance,
+            &context,
+        ))
+        .unwrap();
+        let out = block_on(b.read(&out)).unwrap();
+        let elapsed = start.elapsed().as_secs_f64();
+        let err = relative_error(&out, &f32_values(&golden.step.output.values));
+        eprintln!(
+            "{label}: transformer ({format}) step at {side}x{side} latents in {elapsed:.2} s, error {err:.2e}"
+        );
+        assert!(err < limits[1], "{label}: transformer error {err:.2e}");
+    }
+
+    // 3. DC-AE: a fixed latent, the image averaged over 4x4 blocks.
+    {
+        let checkpoint = open_component(&dir, "vae");
+        let loader = Loader::new(&checkpoint, b, format);
+        let decoder = block_on(DcDecoder::load(&loader, &read_config(&dir, "vae"))).unwrap();
+        let side = golden.decode.latent_size;
+        let channels = decoder.latent_channels;
+        let noise = gaussian_noise(golden.decode.seed, channels * side * side);
+        let z = to_channels_last(&noise, channels, side * side);
+        let latents = Image {
+            data: b.tensor(&z, [side * side, channels]).unwrap(),
+            height: side,
+            width: side,
+        };
+        let start = clock();
+        let image = decoder.forward(b, &latents).unwrap();
+        let pixels = block_on(b.read(&image.data)).unwrap();
+        let elapsed = start.elapsed().as_secs_f64();
+        let (w, small) = (image.width, image.width / 4);
+        let mut pooled = vec![0f32; small * small * 3];
+        for (i, v) in pixels.iter().enumerate() {
+            let (p, c) = (i / 3, i % 3);
+            let (y, x) = (p / w, p % w);
+            pooled[((y / 4) * small + x / 4) * 3 + c] += v / 16.0;
+        }
+        let err = relative_error(&pooled, &f32_values(&golden.decode.image_64));
+        eprintln!(
+            "{label}: DC-AE ({format}) decode of {side}x{side} latents in {elapsed:.2} s, error {err:.2e}"
+        );
+        assert!(err < limits[2], "{label}: DC-AE error {err:.2e}");
+    }
+
+    // 4. The whole pipeline.
+    let source = LocalDirSource::new(&dir);
+    let start = clock();
+    let model = block_on(DiffusionModel::load(
+        &source,
+        None::<&LocalDirSource>,
+        backend.clone(),
+        &DiffusionLoadOptions {
+            weight_format: format,
+            text_encoder_format: Some(WeightFormat::Q4),
+        },
+    ))
+    .unwrap();
+    let loaded = start.elapsed().as_secs_f64();
+    let options = ImageOptions {
+        width: golden.width,
+        height: golden.height,
+        steps: golden.steps,
+        guidance: golden.guidance,
+        seed: golden.seed,
+        negative_prompt: String::new(),
+    };
+    let start = clock();
+    let image = block_on(model.generate(&golden.prompt, &options, &mut |_| true)).unwrap();
+    let elapsed = start.elapsed().as_secs_f64();
+    let ours = downsample(&image.rgba, image.width, image.height, 4);
+    let db = psnr(&ours, &base64_decode(&golden.image_128));
+    eprintln!(
+        "{label}: {}x{} in {} steps in {elapsed:.2} s (loaded in {loaded:.1} s, Gemma in Q4), PSNR {db:.2} dB against diffusers (128x128), latents mean ref {:.4}",
+        golden.width, golden.height, golden.steps, golden.latents.mean
+    );
+    assert!(db >= min_psnr, "{label}: PSNR {db:.2} dB < {min_psnr}");
+}
+
+#[test]
+fn sana_matches_diffusers() {
+    // The CPU run takes minutes: opt in.
+    if std::env::var_os("WEBSLM_SANA_CPU").is_none() {
+        eprintln!("SKIPPED: set WEBSLM_SANA_CPU=1 to check Sana-Sprint on the CPU");
+        return;
+    }
+    check_sana(
+        &CpuBackend,
+        WeightFormat::F32,
+        WeightFormat::Q8_0,
+        "sana cpu",
+        [5e-2, 1e-3, 1e-3],
+        25.0,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sana_matches_diffusers_gpu() {
+    match block_on(GpuBackend::new()) {
+        Ok(gpu) => check_sana(
+            &gpu,
+            WeightFormat::F16,
+            WeightFormat::Q8_0,
+            "sana webgpu",
+            [5e-2, 2e-2, 2e-2],
+            25.0,
+        ),
+        Err(e) => eprintln!("SKIPPED: no GPU ({e})"),
+    }
 }
 
 #[derive(Deserialize)]
