@@ -90,7 +90,7 @@ impl Builder {
 }
 
 /// A byte-level BPE tokenizer with ChatML special tokens (ids 256..259).
-fn tokenizer_json() -> String {
+pub(crate) fn tokenizer_json() -> String {
     let mut vocab = serde_json::Map::new();
     let mut next = 256u32;
     for b in 0u32..256 {

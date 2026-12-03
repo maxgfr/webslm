@@ -22,21 +22,13 @@ const FFN: usize = 24;
 
 /// A tiny llama (GQA, tied embeddings) as in-memory files.
 pub(crate) fn tiny_llama(seed: u64) -> FilesSource {
-    let config = serde_json::json!({
-        "model_type": "llama",
-        "architectures": ["LlamaForCausalLM"],
-        "hidden_size": HIDDEN,
-        "intermediate_size": FFN,
-        "num_hidden_layers": LAYERS,
-        "num_attention_heads": HEADS,
-        "num_key_value_heads": KV_HEADS,
-        "head_dim": HEAD_DIM,
-        "vocab_size": VOCAB,
-        "rms_norm_eps": 1e-5,
-        "rope_theta": 10000.0,
-        "tie_word_embeddings": true,
-        "max_position_embeddings": 64,
-    });
+    llama_files(&tiny_llama_tensors(seed))
+}
+
+type Tensors = BTreeMap<String, (Vec<usize>, Vec<f32>)>;
+
+/// The weights of [`tiny_llama`].
+fn tiny_llama_tensors(seed: u64) -> Tensors {
     let mut tensors = BTreeMap::new();
     let mut s = seed;
     let mut add = |name: String, shape: Vec<usize>, scale: f32, offset: f32| {
@@ -78,7 +70,27 @@ pub(crate) fn tiny_llama(seed: u64) -> FilesSource {
             add(format!("{p}.{name}.weight"), vec![out, inp], 0.5, 0.0);
         }
     }
-    let weights = write_safetensors(&tensors, &BTreeMap::new());
+    tensors
+}
+
+/// A tiny llama checkpoint holding `tensors`.
+fn llama_files(tensors: &Tensors) -> FilesSource {
+    let config = serde_json::json!({
+        "model_type": "llama",
+        "architectures": ["LlamaForCausalLM"],
+        "hidden_size": HIDDEN,
+        "intermediate_size": FFN,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "head_dim": HEAD_DIM,
+        "vocab_size": VOCAB,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": true,
+        "max_position_embeddings": 64,
+    });
+    let weights = write_safetensors(tensors, &BTreeMap::new());
     let files: HashMap<String, Vec<u8>> = [
         ("config.json".to_owned(), config.to_string().into_bytes()),
         ("model.safetensors".to_owned(), weights),
@@ -330,6 +342,101 @@ fn dense_deltas_export_as_an_exact_adapter() {
         let mut w = vec![0f32; m.out_features * m.in_features];
         module.merge_into(&mut w, 1.0);
         assert_eq!(w, m.dense(), "{}", m.module);
+    }
+}
+
+/// Logits at each position of a fixed prompt, one token at a time after
+/// a prefill.
+fn inference_logits(lm: &crate::LanguageModel<CpuBackend>) -> Vec<f32> {
+    let tokens = [5u32, 7, 20, 13, 32, 9, 1, 38];
+    let mut state = lm.model.new_state().unwrap();
+    let mut out = block_on(lm.model.forward(&mut state, &tokens[..4], 0)).unwrap();
+    for (i, &t) in tokens.iter().enumerate().skip(4) {
+        out.extend(block_on(lm.model.forward(&mut state, &[t], i)).unwrap());
+    }
+    out
+}
+
+/// A trained delta applied through the inference adapter path at scale
+/// `a` gives the model whose weights are `W + a·Δ`, for LoRA and dense
+/// deltas, merged or not.
+#[test]
+fn trained_deltas_apply_at_any_scale() {
+    use crate::{AdapterMode, LoadOptions};
+    use webslm_core::WeightFormat;
+    let seed = 11;
+    let with_tokenizer = |mut files: FilesSource| {
+        files.insert("tokenizer.json", crate::tests::tokenizer_json());
+        files
+    };
+    let base = with_tokenizer(tiny_llama(seed));
+    let methods = [
+        (
+            TrainMethod::Lora {
+                rank: 4,
+                alpha: 8.0,
+            },
+            vec!["all".to_owned()],
+        ),
+        (
+            TrainMethod::Full,
+            vec![
+                "k_proj".to_owned(),
+                "o_proj".to_owned(),
+                "up_proj".to_owned(),
+            ],
+        ),
+    ];
+    for (method, targets) in methods {
+        let params = TrainParams {
+            method,
+            targets,
+            layers: Some(vec![0, 2]),
+        };
+        let mut options = TrainOptions::new(params, 4);
+        options.optimizer.lr = 2e-2;
+        let mut trainer = load(&base, CpuBackend, options).unwrap();
+        trainer
+            .set_groups(vec![Group::new(examples(7, 4, 8), 4)])
+            .unwrap();
+        for _ in 0..4 {
+            block_on(trainer.step()).unwrap();
+        }
+        let delta = block_on(trainer.delta()).unwrap();
+        let files: FilesSource = delta.peft_files(None).unwrap().into_iter().collect();
+        let adapter = block_on(LoraAdapter::load(&files)).unwrap();
+        for mode in [AdapterMode::Unmerged, AdapterMode::Merged] {
+            let load_options = LoadOptions {
+                weight_format: WeightFormat::F32,
+                context_length: Some(64),
+                adapter_mode: mode,
+                ..LoadOptions::default()
+            };
+            let plain = inference_logits(&crate::tests::load_lm(&base, load_options.clone()));
+            for a in [1.0f32, 0.5, 0.25] {
+                let mut tensors = tiny_llama_tensors(seed);
+                for m in &delta.matrices {
+                    let (_, w) = tensors.get_mut(&format!("{}.weight", m.module)).unwrap();
+                    for (w, d) in w.iter_mut().zip(m.dense()) {
+                        *w += a * d;
+                    }
+                }
+                let expected = inference_logits(&crate::tests::load_lm(
+                    &with_tokenizer(llama_files(&tensors)),
+                    load_options.clone(),
+                ));
+                let lm = crate::tests::load_lm(&base, load_options.clone());
+                block_on(lm.apply_adapter(&base, &adapter, a)).unwrap();
+                let got = inference_logits(&lm);
+                let moved = crate::tests::max_diff(&expected, &plain);
+                let diff = crate::tests::max_diff(&got, &expected);
+                assert!(moved > 1e-2, "{method:?} a={a}: the delta changes nothing");
+                assert!(
+                    diff < 1e-4 * (1.0 + moved),
+                    "{method:?} {mode:?} a={a}: {diff} (delta moved the logits by {moved})"
+                );
+            }
+        }
     }
 }
 
