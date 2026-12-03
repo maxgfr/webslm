@@ -23,7 +23,7 @@
 """Golden outputs of the text-to-image pipelines, from `diffusers`.
 
 Run with `uv run scripts/fixtures/make_diffusion_fixtures.py [--tiny]
-[--sdxs] [--download-only]`.
+[--sana-tiny] [--sdxs] [--sana] [--download-only]`.
 
 - `--tiny` (the default) writes `fixtures/golden/diffusion_tiny.json`: tiny
   pipelines (a few thousand parameters) whose weights are not stored but
@@ -33,10 +33,21 @@ Run with `uv run scripts/fixtures/make_diffusion_fixtures.py [--tiny]
   classifier-free guidance, a UNet with and without a middle block, TAESD
   and the full VAE decoder, an LCM UNet with its guidance embedding, and
   the DEIS multistep scheduler (first to third order).
+- `--sana-tiny` writes `fixtures/golden/diffusion_sana_tiny.json`: tiny
+  Sana-Sprint pipelines (Gemma 2 text encoder, linear-attention Sana
+  transformer, DC-AE decoder, SCM sampler) with seeded weights, the same
+  way, and a word-level tokenizer.
 - `--sdxs` downloads `IDKiro/sdxs-512-dreamshaper` (1.8 GB, f32) into
   `fixtures/cache/` and writes `fixtures/golden/diffusion_sdxs.json`: a
   512x512 image for a fixed prompt and seed, stored downsampled to 128x128,
   and statistics of the intermediate tensors.
+
+- `--sana` downloads `Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers`
+  (7.7 GB) into `fixtures/cache/` and writes `fixtures/golden/
+  diffusion_sana.json`: Gemma's embeddings of a prompt, one transformer
+  step, a DC-AE decode of a fixed latent and a 512x512 image of two steps.
+  Each component runs alone in f32, so it needs about 12 GB of memory
+  (`.github/workflows/sana-fixtures.yml` runs it by hand on a CI runner).
 
 Initial latents come from webslm's own generator (`gaussian_noise` in
 `crates/webslm-core/src/diffusion.rs`, reimplemented below) and are passed
@@ -386,6 +397,223 @@ def tiny_cases():
     return shared, out
 
 
+def scm_noise_patch(seed):
+    """Makes `SCMScheduler.step` draw its noise from webslm's generator, as
+    `lcm_noise_patch` does for LCM."""
+    import diffusers.schedulers.scheduling_scm as scm
+
+    state = {"seed": (seed + 1) & MASK}
+
+    def randn(shape, generator=None, device=None, dtype=None, layout=None):
+        state["seed"] = (state["seed"] + 0x9E3779B97F4A7C15) & MASK
+        n = int(np.prod(shape))
+        values = torch.from_numpy(gaussian_noise(state["seed"], n).reshape(shape))
+        return values.to(dtype=dtype or torch.float32)
+
+    scm.randn_tensor = randn
+
+
+def sana_instruction():
+    """`SanaSprintPipeline`'s default `complex_human_instruction`."""
+    import inspect
+
+    from diffusers import SanaSprintPipeline
+
+    default = inspect.signature(SanaSprintPipeline.__call__).parameters["complex_human_instruction"]
+    return list(default.default)
+
+
+def sana_kwargs(case, latents):
+    return dict(
+        prompt=case["prompt"],
+        height=case["height"],
+        width=case["width"],
+        num_inference_steps=case["steps"],
+        guidance_scale=case["guidance"],
+        # The pipeline only accepts the intermediate angle with two steps.
+        intermediate_timesteps=1.3 if case["steps"] == 2 else None,
+        latents=latents,
+        use_resolution_binning=False,
+        output_type="latent",
+    )
+
+
+def sana_rows(real, total, max_tokens=300):
+    """The rows the transformer reads (`select_index`), real tokens only."""
+    rows = [0] + list(range(total - (max_tokens - 1), total))
+    return [r for r in rows if r < real]
+
+
+def sana_tiny_cases():
+    from diffusers import AutoencoderDC, SanaSprintPipeline, SanaTransformer2DModel, SCMScheduler
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import Gemma2Config, Gemma2Model, PreTrainedTokenizerFast
+
+    instruction = sana_instruction()
+    cases = [
+        dict(name="sana_two_steps", steps=2, guidance=4.5, prompt="A red cat on the sky", seed=7),
+        dict(name="sana_one_step", steps=1, guidance=3.0, prompt="  The Sky above a FOX  ", seed=3),
+        dict(name="sana_four_steps", steps=4, guidance=5.0, prompt="a cat, red sky", seed=11),
+    ]
+    # Words of the instruction and the prompts, the rest unknown.
+    words = []
+    split = pre_tokenizers.Whitespace()
+    for text in ["\n".join(instruction)] + [c["prompt"].lower() for c in cases]:
+        for word, _ in split.pre_tokenize_str(text):
+            if word not in words and len(words) < 60:
+                words.append(word)
+    specials = ["<pad>", "<eos>", "<bos>", "<unk>"]
+    vocab = {t: i for i, t in enumerate(specials + words)}
+    tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<unk>"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.post_processor = processors.TemplateProcessing(
+        single="<bos> $A", special_tokens=[("<bos>", vocab["<bos>"])]
+    )
+    tokenizer_json = json.loads(tok.to_str())
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tok,
+        bos_token="<bos>",
+        eos_token="<eos>",
+        pad_token="<pad>",
+        unk_token="<unk>",
+    )
+    assert tokenizer("cat").input_ids[0] == vocab["<bos>"], tokenizer("cat").input_ids
+
+    out = []
+    for case in cases:
+        torch.manual_seed(0)
+        te = Gemma2Model(
+            Gemma2Config(
+                vocab_size=len(vocab),
+                hidden_size=16,
+                intermediate_size=24,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=8,
+                query_pre_attn_scalar=8,
+                # Small enough to bend the scores.
+                attn_logit_softcapping=2.0,
+                final_logit_softcapping=30.0,
+                sliding_window=1024,
+                max_position_embeddings=2048,
+                rms_norm_eps=1e-6,
+                rope_theta=10000.0,
+                hidden_activation="gelu_pytorch_tanh",
+                pad_token_id=0,
+                eos_token_id=1,
+                bos_token_id=2,
+                attn_implementation="eager",
+            )
+        ).eval()
+        transformer = SanaTransformer2DModel(
+            in_channels=4,
+            out_channels=4,
+            num_attention_heads=2,
+            attention_head_dim=8,
+            num_layers=2,
+            num_cross_attention_heads=2,
+            cross_attention_head_dim=8,
+            cross_attention_dim=16,
+            caption_channels=16,
+            mlp_ratio=2.5,
+            sample_size=4,
+            patch_size=1,
+            norm_elementwise_affine=False,
+            norm_eps=1e-6,
+            interpolation_scale=None,
+            guidance_embeds=True,
+            guidance_embeds_scale=0.1,
+            qk_norm="rms_norm_across_heads",
+            timestep_scale=1.0,
+        ).eval()
+        vae = AutoencoderDC(
+            in_channels=3,
+            latent_channels=4,
+            attention_head_dim=4,
+            encoder_block_types=("ResBlock", "ResBlock", "EfficientViTBlock", "EfficientViTBlock"),
+            decoder_block_types=("ResBlock", "ResBlock", "EfficientViTBlock", "EfficientViTBlock"),
+            encoder_block_out_channels=(8, 16, 16, 32),
+            decoder_block_out_channels=(8, 16, 16, 32),
+            encoder_layers_per_block=(1, 1, 1, 1),
+            decoder_layers_per_block=(1, 2, 1, 2),
+            encoder_qkv_multiscales=((), (), (5,), (5,)),
+            decoder_qkv_multiscales=((), (), (5,), (5,)),
+            upsample_block_type="interpolate",
+            downsample_block_type="Conv",
+            decoder_norm_types="rms_norm",
+            decoder_act_fns="silu",
+            scaling_factor=0.41407,
+        ).eval()
+        scheduler = SCMScheduler(num_train_timesteps=1000, prediction_type="trigflow", sigma_data=0.5)
+        tensors = {
+            "text_encoder": fill_model(te),
+            "transformer": fill_model(transformer),
+            "vae": fill_model(vae),
+        }
+        pipe = SanaSprintPipeline(
+            tokenizer=tokenizer, text_encoder=te, vae=vae, transformer=transformer, scheduler=scheduler
+        )
+        case.update(width=32, height=32)
+        latents = torch.from_numpy(gaussian_noise(case["seed"], 4 * 4 * 4).reshape(1, 4, 4, 4))
+        scm_noise_patch(case["seed"])
+        with torch.no_grad():
+            embeds, mask = pipe.encode_prompt(
+                case["prompt"], device="cpu", complex_human_instruction=instruction
+            )
+            final = pipe(**sana_kwargs(case, latents)).images
+            image = vae.decode(final / vae.config.scaling_factor, return_dict=False)[0]
+        chi = "\n".join(instruction)
+        total = len(tokenizer.encode(chi)) + 300 - 2
+        ids = tokenizer(
+            chi + case["prompt"].lower().strip(), max_length=total, truncation=True
+        ).input_ids
+        rows = sana_rows(len(ids), total)
+        # `encode_prompt` returns the selected rows and their mask.
+        selected = embeds[0][mask[0].bool()]
+        assert len(selected) == len(rows), (len(selected), rows)
+        files = {
+            "model_index.json": {
+                "_class_name": "SanaSprintPipeline",
+                "scheduler": ["diffusers", "SCMScheduler"],
+                "text_encoder": ["transformers", "Gemma2Model"],
+                "tokenizer": ["transformers", "GemmaTokenizerFast"],
+                "transformer": ["diffusers", "SanaTransformer2DModel"],
+                "vae": ["diffusers", "AutoencoderDC"],
+            },
+            "scheduler/scheduler_config.json": jsonable(scheduler.config)
+            | {"_class_name": "SCMScheduler"},
+            "text_encoder/config.json": te.config.to_dict(),
+            "transformer/config.json": jsonable(transformer.config)
+            | {"_class_name": "SanaTransformer2DModel"},
+            "vae/config.json": jsonable(vae.config) | {"_class_name": "AutoencoderDC"},
+        }
+        out.append(
+            {
+                "name": case["name"],
+                "prompt": case["prompt"],
+                "seed": case["seed"],
+                "steps": case["steps"],
+                "guidance": case["guidance"],
+                "width": case["width"],
+                "height": case["height"],
+                "files": files,
+                "tensors": tensors,
+                "input_ids": ids,
+                "rows": rows,
+                "text_embeddings": [float(f"{v:.7g}") for v in selected.reshape(-1).tolist()],
+                "latents": to_channels_last(final),
+                "image": to_channels_last(image),
+            }
+        )
+        print(
+            f"{case['name']}: {len(ids)} tokens, {len(rows)} rows, "
+            f"latents {final.abs().max():.3f}, image {image.mean():.4f}"
+        )
+    shared = {"tokenizer/tokenizer.json": tokenizer_json}
+    return shared, out
+
+
 def downsample(rgb, factor):
     """Area downsampling of an `[H, W, 3]` uint8 image, means rounded."""
     h, w, _ = rgb.shape
@@ -463,21 +691,172 @@ def sdxs(download_only):
     print(f"wrote {path.relative_to(ROOT)}: latents {out['latents']}")
 
 
+def f32_base64(t):
+    """Little-endian f32 values, base64."""
+    return base64.b64encode(t.detach().float().contiguous().numpy().astype("<f4").tobytes()).decode()
+
+
+SANA_REPO = "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers"
+SANA_FILES = [
+    "model_index.json",
+    "scheduler/scheduler_config.json",
+    "tokenizer/tokenizer.json",
+    "tokenizer/tokenizer_config.json",
+    "tokenizer/special_tokens_map.json",
+    "tokenizer/tokenizer.model",
+    "text_encoder/config.json",
+    "text_encoder/model.safetensors.index.json",
+    "text_encoder/model-00001-of-00002.safetensors",
+    "text_encoder/model-00002-of-00002.safetensors",
+    "transformer/config.json",
+    "transformer/diffusion_pytorch_model.safetensors",
+    "vae/config.json",
+    "vae/diffusion_pytorch_model.safetensors",
+]
+
+
+def sana(download_only):
+    """Sana-Sprint goldens, one component in memory at a time, in f32."""
+    import gc
+
+    from huggingface_hub import snapshot_download
+
+    local = CACHE / SANA_REPO.replace("/", "__")
+    if not all((local / f).exists() for f in SANA_FILES):
+        snapshot_download(SANA_REPO, local_dir=local, allow_patterns=SANA_FILES)
+    if download_only:
+        return
+    from diffusers import AutoencoderDC, SanaSprintPipeline, SanaTransformer2DModel
+
+    case = dict(
+        prompt="a photograph of a red fox sitting in a snowy forest",
+        seed=42,
+        steps=2,
+        guidance=4.5,
+        width=512,
+        height=512,
+    )
+    instruction = sana_instruction()
+
+    # 1. Gemma 2: the rows the transformer reads.
+    pipe = SanaSprintPipeline.from_pretrained(
+        local, transformer=None, vae=None, torch_dtype=torch.float32
+    )
+    tokenizer = pipe.tokenizer
+    with torch.no_grad():
+        embeds, mask = pipe.encode_prompt(
+            case["prompt"], device="cpu", complex_human_instruction=instruction
+        )
+    chi = "\n".join(instruction)
+    total = len(tokenizer.encode(chi)) + 300 - 2
+    ids = tokenizer(chi + case["prompt"].lower().strip(), max_length=total, truncation=True).input_ids
+    rows = sana_rows(len(ids), total)
+    selected = embeds[0][mask[0].bool()]
+    assert len(selected) == len(rows), (len(selected), rows)
+    del pipe
+    gc.collect()
+    print(f"text: {len(ids)} tokens, rows {rows}, {stats(selected)}")
+
+    # 2. The transformer: one call on the first step's input, then the
+    # two-step loop on webslm's noise, from the embeddings above.
+    transformer = SanaTransformer2DModel.from_pretrained(
+        local, subfolder="transformer", torch_dtype=torch.float32
+    ).eval()
+    channels = transformer.config.in_channels
+    lh, lw = case["height"] // 32, case["width"] // 32
+    noise = torch.from_numpy(gaussian_noise(case["seed"], channels * lh * lw).reshape(1, channels, lh, lw))
+    t = torch.tensor([1.57080])
+    s = torch.sin(t) / (torch.cos(t) + torch.sin(t))
+    step_input = noise * torch.sqrt(s**2 + (1 - s) ** 2)
+    guidance = torch.tensor([case["guidance"]]) * transformer.config.guidance_embeds_scale
+    with torch.no_grad():
+        step_output = transformer(
+            step_input,
+            encoder_hidden_states=embeds,
+            encoder_attention_mask=mask,
+            guidance=guidance,
+            timestep=s,
+            return_dict=False,
+        )[0]
+    print(f"step: t {s.item():.6f}, {stats(step_output)}")
+    pipe = SanaSprintPipeline.from_pretrained(
+        local, text_encoder=None, tokenizer=None, vae=None, transformer=transformer,
+        torch_dtype=torch.float32,
+    )
+    scm_noise_patch(case["seed"])
+    with torch.no_grad():
+        kwargs = sana_kwargs(case, noise) | dict(prompt=None, prompt_embeds=embeds,
+                                                 prompt_attention_mask=mask)
+        final = pipe(**kwargs).images
+    del pipe, transformer
+    gc.collect()
+    print(f"latents: {stats(final)}")
+
+    # 3. DC-AE: a fixed latent at 256x256, and the final latents at 512.
+    vae = AutoencoderDC.from_pretrained(local, subfolder="vae", torch_dtype=torch.float32).eval()
+    z = torch.from_numpy(gaussian_noise(5, channels * 8 * 8).reshape(1, channels, 8, 8))
+    with torch.no_grad():
+        decoded = vae.decode(z, return_dict=False)[0]
+        image = vae.decode(final / vae.config.scaling_factor, return_dict=False)[0]
+    print(f"decode: {stats(decoded)}")
+
+    def rgb(x):
+        return ((x[0].permute(1, 2, 0).numpy() / 2 + 0.5).clip(0, 1) * 255).round().astype(np.uint8)
+
+    out = case | {
+        "repo": SANA_REPO,
+        "input_ids": ids,
+        "rows": rows,
+        "text_embeddings": stats(selected) | {"values": f32_base64(selected)},
+        "step": {
+            "time": s.item(),
+            "guidance": case["guidance"],
+            # Channels last, `[16 * 16, 32]`.
+            "input": f32_base64(step_input[0].permute(1, 2, 0)),
+            "output": stats(step_output) | {"values": f32_base64(step_output[0].permute(1, 2, 0))},
+        },
+        "decode": {
+            "seed": 5,
+            "latent_size": 8,
+            # Values in [-1, 1], averaged over 4x4 blocks: `[64 * 64, 3]`.
+            "image_64": f32_base64(
+                torch.nn.functional.avg_pool2d(decoded, 4)[0].permute(1, 2, 0)
+            ),
+            "stats": stats(decoded),
+        },
+        "latents": stats(final) | {"first": to_channels_last(final)[:16]},
+        "image_128": base64.b64encode(downsample(rgb(image), 4).tobytes()).decode(),
+    }
+    path = GOLDEN / "diffusion_sana.json"
+    path.write_text(json.dumps(out, indent=1) + "\n")
+    print(f"wrote {path.relative_to(ROOT)}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tiny", action="store_true")
+    parser.add_argument("--sana-tiny", action="store_true")
     parser.add_argument("--sdxs", action="store_true")
+    parser.add_argument("--sana", action="store_true")
     parser.add_argument("--download-only", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)
-    if args.tiny or not args.sdxs:
+    if args.tiny or not (args.sdxs or args.sana or args.sana_tiny):
         path = GOLDEN / "diffusion_tiny.json"
         shared, cases = tiny_cases()
         body = {"shared_files": shared, "cases": cases}
         path.write_text(json.dumps(body, separators=(",", ":")) + "\n")
         print(f"wrote {path.relative_to(ROOT)} ({path.stat().st_size} bytes)")
+    if args.sana_tiny:
+        path = GOLDEN / "diffusion_sana_tiny.json"
+        shared, cases = sana_tiny_cases()
+        body = {"shared_files": shared, "cases": cases}
+        path.write_text(json.dumps(body, separators=(",", ":")) + "\n")
+        print(f"wrote {path.relative_to(ROOT)} ({path.stat().st_size} bytes)")
     if args.sdxs:
         sdxs(args.download_only)
+    if args.sana:
+        sana(args.download_only)
 
 
 if __name__ == "__main__":

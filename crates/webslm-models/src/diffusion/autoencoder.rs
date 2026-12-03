@@ -5,6 +5,8 @@
 //!   fast enough for previews and the decoder SDXS ships with.
 //! - [`KlDecoder`]: the decoder of `AutoencoderKL`, Stable Diffusion's
 //!   full VAE: ResNet blocks, a middle self-attention and upsamplings.
+//! - [`DcDecoder`]: the decoder of `AutoencoderDC` (DC-AE, Sana's), 32
+//!   pixels per latent ([`super::dc_ae`]).
 
 // After huggingface/diffusers (src/diffusers/models/autoencoders/vae.py,
 // autoencoder_tiny.py, autoencoder_kl.py), Apache-2.0, madebyollin/taesd
@@ -15,6 +17,7 @@ use serde_json::Value;
 use webslm_core::WeightSource;
 use webslm_ops::{Backend, Unary};
 
+use super::dc_ae::DcDecoder;
 use super::layers::{Attention, Conv2d, GroupNorm, Image, ResnetBlock};
 use crate::blocks::{Linear, Loader};
 use crate::error::{ModelError, Result, backend};
@@ -264,6 +267,7 @@ impl<B: Backend> KlDecoder<B> {
 pub enum Decoder<B: Backend> {
     Tiny(TinyDecoder<B>),
     Kl(Box<KlDecoder<B>>),
+    Dc(Box<DcDecoder<B>>),
 }
 
 impl<B: Backend> Decoder<B> {
@@ -272,6 +276,7 @@ impl<B: Backend> Decoder<B> {
         match webslm_core::diffusion::component_class(config) {
             Some("AutoencoderTiny") => Ok(Self::Tiny(TinyDecoder::load(loader, config).await?)),
             Some("AutoencoderKL") => Ok(Self::Kl(Box::new(KlDecoder::load(loader, config).await?))),
+            Some("AutoencoderDC") => Ok(Self::Dc(Box::new(DcDecoder::load(loader, config).await?))),
             other => Err(ModelError::UnsupportedArchitecture(format!(
                 "image decoder `{}`",
                 other.unwrap_or("(no _class_name)")
@@ -279,11 +284,12 @@ impl<B: Backend> Decoder<B> {
         }
     }
 
-    /// `"tiny"` or `"kl"`.
+    /// `"tiny"`, `"kl"` or `"dc"`.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Tiny(_) => "tiny",
             Self::Kl(_) => "kl",
+            Self::Dc(_) => "dc",
         }
     }
 
@@ -292,6 +298,7 @@ impl<B: Backend> Decoder<B> {
         match self {
             Self::Tiny(d) => d.latent_channels,
             Self::Kl(d) => d.latent_channels,
+            Self::Dc(d) => d.latent_channels,
         }
     }
 
@@ -308,6 +315,7 @@ impl<B: Backend> Decoder<B> {
         let scale = match self {
             Self::Tiny(d) => d.scaling_factor,
             Self::Kl(d) => d.scaling_factor,
+            Self::Dc(d) => d.scaling_factor,
         };
         let mut z: Vec<f32> = latents.iter().map(|v| v / scale).collect();
         if let Self::Tiny(_) = self {
@@ -322,6 +330,7 @@ impl<B: Backend> Decoder<B> {
         let out = match self {
             Self::Tiny(d) => d.forward(b, &image)?,
             Self::Kl(d) => d.forward(b, &image)?,
+            Self::Dc(d) => d.forward(b, &image)?,
         };
         let mut values = b.read(&out.data).await.map_err(backend)?;
         if let Self::Tiny(_) = self {

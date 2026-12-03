@@ -59,6 +59,7 @@ struct Tiny {
 struct Case {
     name: String,
     prompt: String,
+    #[serde(default)]
     negative_prompt: String,
     seed: u64,
     steps: usize,
@@ -68,6 +69,11 @@ struct Case {
     files: HashMap<String, Value>,
     tensors: HashMap<String, Vec<(String, Vec<usize>)>>,
     input_ids: Vec<u32>,
+    /// Sana: the Gemma rows the transformer reads, and their values.
+    #[serde(default)]
+    rows: Vec<usize>,
+    #[serde(default)]
+    text_embeddings: Vec<f32>,
     latents: Vec<f32>,
     image: Vec<f32>,
 }
@@ -116,7 +122,13 @@ fn safetensors(tensors: &[(String, Vec<usize>)]) -> Vec<u8> {
     file
 }
 
+/// The files of a tiny pipeline. With `shards`, the text encoder is split
+/// in two files listed by `model.safetensors.index.json`.
 fn source(shared: &HashMap<String, Value>, case: &Case) -> FilesSource {
+    source_with(shared, case, false)
+}
+
+fn source_with(shared: &HashMap<String, Value>, case: &Case, shards: bool) -> FilesSource {
     let mut files = FilesSource::new();
     for (name, value) in shared.iter().chain(&case.files) {
         let bytes = match value {
@@ -126,6 +138,26 @@ fn source(shared: &HashMap<String, Value>, case: &Case) -> FilesSource {
         files.insert(name.clone(), bytes);
     }
     for (component, tensors) in &case.tensors {
+        if component == "text_encoder" && shards {
+            let (first, second) = tensors.split_at(tensors.len() / 2);
+            let names = [
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ];
+            let mut map = serde_json::Map::new();
+            for (part, name) in [first, second].into_iter().zip(names) {
+                for (tensor, _) in part {
+                    map.insert(tensor.clone(), Value::String(name.to_owned()));
+                }
+                files.insert(format!("text_encoder/{name}"), safetensors(part));
+            }
+            let index = serde_json::json!({"metadata": {}, "weight_map": map});
+            files.insert(
+                "text_encoder/model.safetensors.index.json".to_owned(),
+                serde_json::to_vec(&index).unwrap(),
+            );
+            continue;
+        }
         let file = if component == "text_encoder" {
             "text_encoder/model.safetensors".to_owned()
         } else {
@@ -137,7 +169,11 @@ fn source(shared: &HashMap<String, Value>, case: &Case) -> FilesSource {
 }
 
 fn tiny() -> Tiny {
-    let path = root().join("fixtures/golden/diffusion_tiny.json");
+    golden_file("diffusion_tiny.json")
+}
+
+fn golden_file(name: &str) -> Tiny {
+    let path = root().join("fixtures/golden").join(name);
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
@@ -168,9 +204,7 @@ fn check_tiny<B: Backend + Clone>(backend: &B, label: &str) {
     let golden = tiny();
     for case in &golden.cases {
         let files = source(&golden.shared_files, case);
-        let options_f32 = DiffusionLoadOptions {
-            weight_format: WeightFormat::F32,
-        };
+        let options_f32 = DiffusionLoadOptions::with_format(WeightFormat::F32);
         let model = block_on(DiffusionModel::load(
             &files,
             None::<&FilesSource>,
@@ -220,6 +254,69 @@ fn tiny_pipelines_match_diffusers() {
 fn tiny_pipelines_match_diffusers_gpu() {
     match block_on(GpuBackend::new()) {
         Ok(gpu) => check_tiny(&gpu, "webgpu"),
+        Err(e) => eprintln!("SKIPPED: no GPU ({e})"),
+    }
+}
+
+/// Tiny Sana-Sprint pipelines (`diffusion_sana_tiny.json`): Gemma 2's
+/// selected rows, the SCM steps of the transformer and the DC-AE decoder.
+fn check_sana_tiny<B: Backend + Clone>(backend: &B, label: &str) {
+    let golden = golden_file("diffusion_sana_tiny.json");
+    for (i, case) in golden.cases.iter().enumerate() {
+        // The first case loads a sharded text encoder.
+        let files = source_with(&golden.shared_files, case, i == 0);
+        let options_f32 = DiffusionLoadOptions::with_format(WeightFormat::F32);
+        let model = block_on(DiffusionModel::load(
+            &files,
+            None::<&FilesSource>,
+            backend.clone(),
+            &options_f32,
+        ))
+        .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        let info = model.info();
+        assert_eq!(
+            (info.decoder, info.default_steps, info.default_guidance),
+            ("dc", 2, 4.5)
+        );
+        assert_eq!((info.size_multiple, info.default_size), (8, 32));
+        assert_eq!(
+            model.input_ids(&case.prompt).unwrap(),
+            case.input_ids,
+            "{}",
+            case.name
+        );
+        let text = block_on(model.text_embeddings(&case.prompt)).unwrap();
+        assert_eq!(text.len(), case.rows.len() * info.text_hidden);
+        let err = relative_error(&text, &case.text_embeddings);
+        eprintln!("{label} {}: text error {err:.2e}", case.name);
+        assert!(err < 1e-4, "{label} {}: text error {err}", case.name);
+
+        let opts = options(case);
+        let latents = block_on(model.denoise(&case.prompt, &opts, &mut |_| true)).unwrap();
+        let err = relative_error(&latents, &case.latents);
+        eprintln!("{label} {}: latents error {err:.2e}", case.name);
+        assert!(err < 1e-4, "{label} {}: latents error {err}", case.name);
+
+        let pixels = block_on(model.decode_values(&case.latents, case.width, case.height)).unwrap();
+        let err = relative_error(&pixels, &case.image);
+        eprintln!("{label} {}: image error {err:.2e}", case.name);
+        assert!(err < 1e-4, "{label} {}: image error {err}", case.name);
+
+        let image = block_on(model.generate(&case.prompt, &opts, &mut |_| true)).unwrap();
+        assert_eq!(image.rgba.len(), case.width * case.height * 4);
+    }
+}
+
+#[test]
+fn tiny_sana_matches_diffusers() {
+    check_sana_tiny(&CpuBackend, "cpu");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tiny_sana_matches_diffusers_gpu() {
+    match block_on(GpuBackend::new()) {
+        Ok(gpu) => check_sana_tiny(&gpu, "webgpu"),
         Err(e) => eprintln!("SKIPPED: no GPU ({e})"),
     }
 }
@@ -376,9 +473,7 @@ fn check_sdxs<B: Backend>(
         &source,
         None::<&LocalDirSource>,
         backend,
-        &DiffusionLoadOptions {
-            weight_format: format,
-        },
+        &DiffusionLoadOptions::with_format(format),
     ))
     .unwrap();
     assert_eq!(model.input_ids(&golden.prompt).unwrap(), golden.input_ids);
