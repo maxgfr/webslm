@@ -230,11 +230,12 @@ fn q8_0_f32_panel<const RELAXED: bool>(w: &[BlockQ8_0], x: &[f32], k: usize, out
 /// fused) multiply-adds or not: four activation rows per vector, each step
 /// multiplying them by one value of every weight row of the tile.
 ///
-/// With separate multiplies and adds, four values of each weight row are
-/// loaded at once and broadcast by a lane shuffle, which engines fold into
-/// a multiply by element (`fmul v.4s, v.4s, v.s[l]` on arm64); a relaxed
-/// multiply-add cannot take a lane, so there each value is loaded as a
-/// splat (`v128.load32_splat`), which costs a load rather than a shuffle.
+/// Four values of each weight row are loaded at once and broadcast by a
+/// lane shuffle: engines fold it into a multiply by element (`fmul v.4s,
+/// v.4s, v.s[l]` on arm64) when the multiply and the add are separate; a
+/// relaxed multiply-add cannot take a lane, so there the shuffle is an
+/// instruction of its own (`dup`), still faster than a splat load per
+/// value.
 struct WasmGemm<const RELAXED: bool>;
 
 /// `[a, b, c, d]` transposed: lane `j` of vector `q` becomes lane `q` of
@@ -355,12 +356,15 @@ unsafe fn gemm_pass<const RELAXED: bool, const R: usize, const V: usize, const G
 
 impl<const RELAXED: bool> GemmTile for WasmGemm<RELAXED> {
     const WIDTH: usize = 4;
-    const VECS: usize = 2;
+    // Three vectors share each broadcast of a relaxed tile (a lane
+    // shuffle is an instruction of its own there, see `WasmGemm`); two
+    // measured faster for separate multiplies and adds.
+    const VECS: usize = if RELAXED { 3 } else { 2 };
 
     fn rows(v: usize) -> usize {
         // The 4 · R · V accumulators of a pass, the weight values and the
         // activation vectors within the engine's registers.
-        [4, 2][v.clamp(1, 2) - 1]
+        [4, 2, 2][v.clamp(1, 3) - 1]
     }
 
     #[inline(always)]
