@@ -744,6 +744,17 @@ impl PackedOut<'_> {
         }
     }
 
+    /// Where weight rows `r0..r0 + R` of activation row `i` go, when all of
+    /// them are real outputs (`R` consecutive writable values).
+    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn rows_ptr<const R: usize>(&mut self, r0: usize, i: usize) -> Option<*mut f32> {
+        // SAFETY: in bounds (checked here, `new`'s contract), and this
+        // chunk owns weight rows `row0 + r0..row0 + r0 + R`.
+        (r0 + R <= self.rows && i < self.m)
+            .then(|| unsafe { self.ptr.add(i * self.n + self.row0 + r0) })
+    }
+
     /// Stores `R` consecutive weight rows of activation row `i` from `v`.
     #[inline(always)]
     pub fn set_rows<const R: usize>(&mut self, r0: usize, i: usize, v: &[f32; R]) {

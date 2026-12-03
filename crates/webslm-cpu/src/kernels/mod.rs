@@ -691,6 +691,8 @@ pub fn exp(x: f32) -> f32 {
 /// against 1 ulp for `libm`'s `erff` (`erf_and_gelu_stay_within_their_bounds`). Like [`exp`], every
 /// operation is a correctly rounded IEEE one and there is no branch, so
 /// every target gives the same bits and loops over it vectorize.
+// A fitted coefficient, not 2/√π (its last digit differs).
+#[allow(clippy::approx_constant)]
 #[inline(always)]
 pub fn erf(x: f32) -> f32 {
     // Comparisons rather than `f32::clamp`: NaN passes through, and the

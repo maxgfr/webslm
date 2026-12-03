@@ -363,6 +363,8 @@ impl<const FMA: bool> GemmTile for AvxGemm<FMA> {
                 y
             })
         });
+        // Indices across three dimensions of `y`, not one slice.
+        #[allow(clippy::needless_range_loop)]
         for v in 0..V {
             for j in 0..8 {
                 let i = i0 + 8 * v + j;

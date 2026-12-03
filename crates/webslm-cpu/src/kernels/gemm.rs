@@ -120,7 +120,7 @@ pub type F32Gemm = fn(w: &[f32], ldw: usize, x: &GemmRows, out: PackedOut<'_>);
 pub(crate) trait GemmTile {
     /// Activation rows per vector (divides [`GEMM_PANEL`]).
     const WIDTH: usize;
-    /// Most vectors of activation rows per tile (at most 4).
+    /// Most vectors of activation rows per tile (at most 6).
     const VECS: usize;
 
     /// Weight rows per tile against `v` vectors of activation rows (at
@@ -250,6 +250,8 @@ unsafe fn dispatch<T: GemmTile>(
         }};
     }
     match nv {
+        6 if T::VECS >= 6 => go!(6; 1 2 3 4),
+        5 if T::VECS >= 5 => go!(5; 1 2 3 4),
         4 => go!(4; 1 2 3 4),
         3 => go!(3; 1 2 3 4 5 6),
         2 => go!(2; 1 2 3 4 5 6 7 8),

@@ -89,7 +89,7 @@ fn main() {
                 let mut rates = Vec::new();
                 for m in [1, rows] {
                     let x = random(m * k, 2);
-                    let runs = if m == 1 { 200 } else { 10 };
+                    let runs = if m == 1 { 200 } else { 100 };
                     let mut run = || {
                         std::hint::black_box(match &packed {
                             Some(w) => kernels::matmul_packed(table, activations, &x, m, w),

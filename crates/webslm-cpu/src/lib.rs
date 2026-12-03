@@ -1593,12 +1593,6 @@ impl Backend for CpuBackend {
     }
 }
 
-/// The Gated DeltaNet recurrence of value head `h` over every row of
-/// `qkv`: updates its state `s` (`[k_head_dim, v_head_dim]`) and writes its
-/// outputs (`[m, v_head_dim]`) to `out`. Plain scalar code in a fixed order
-/// (vectorized across the value dimension, never reassociated), so results
-/// do not depend on the instruction set or thread count.
-#[allow(clippy::too_many_arguments)]
 /// The inputs of a RoPE table (see [`rope_table`]).
 #[derive(PartialEq)]
 struct RopeKey {
@@ -1725,6 +1719,12 @@ fn full_attention(
     });
 }
 
+/// The Gated DeltaNet recurrence of value head `h` over every row of
+/// `qkv`: updates its state `s` (`[k_head_dim, v_head_dim]`) and writes its
+/// outputs (`[m, v_head_dim]`) to `out`. Plain scalar code in a fixed order
+/// (vectorized across the value dimension, never reassociated), so results
+/// do not depend on the instruction set or thread count.
+#[allow(clippy::too_many_arguments)]
 fn delta_net_head(
     qkv: &CpuTensor,
     a: &CpuTensor,

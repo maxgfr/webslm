@@ -385,8 +385,31 @@ unsafe fn gemm_acc<const FMA: bool, const R: usize, const V: usize>(
     }
 }
 
+/// `[a, b, c, d]` transposed: lane `j` of vector `q` becomes lane `q` of
+/// vector `j`.
+///
+/// # Safety
+///
+/// None beyond NEON, which aarch64 always has.
+#[inline(always)]
+unsafe fn transpose4([a, b, c, d]: [float32x4_t; 4]) -> [float32x4_t; 4] {
+    // SAFETY: NEON is baseline.
+    unsafe {
+        let pairs = |x: float32x4_t| vreinterpretq_f64_f32(x);
+        let (ab_lo, ab_hi) = (pairs(vzip1q_f32(a, b)), pairs(vzip2q_f32(a, b)));
+        let (cd_lo, cd_hi) = (pairs(vzip1q_f32(c, d)), pairs(vzip2q_f32(c, d)));
+        [
+            vreinterpretq_f32_f64(vzip1q_f64(ab_lo, cd_lo)),
+            vreinterpretq_f32_f64(vzip2q_f64(ab_lo, cd_lo)),
+            vreinterpretq_f32_f64(vzip1q_f64(ab_hi, cd_hi)),
+            vreinterpretq_f32_f64(vzip2q_f64(ab_hi, cd_hi)),
+        ]
+    }
+}
+
 /// Stores a tile's outputs: `y[r][v][j]` is output `(i0 + 4v + j, r0 +
-/// r)`.
+/// r)`. Four weight rows at a time are transposed in registers and stored
+/// as one vector per activation row.
 #[inline(always)]
 fn store_tile<const R: usize, const V: usize>(
     out: &mut PackedOut<'_>,
@@ -394,19 +417,34 @@ fn store_tile<const R: usize, const V: usize>(
     r0: usize,
     i0: usize,
 ) {
+    // SAFETY: four floats from a four-float array; NEON is baseline.
+    let load = |r: usize, v: usize| unsafe { vld1q_f32(y[r][v].as_ptr()) };
     for v in 0..V {
-        for j in 0..4 {
-            let i = i0 + 4 * v + j;
-            let mut r = 0;
-            while r + 4 <= R {
-                let row = [y[r][v][j], y[r + 1][v][j], y[r + 2][v][j], y[r + 3][v][j]];
-                out.set_rows::<4>(r0 + r, i, &row);
-                r += 4;
+        let mut r = 0;
+        while r + 4 <= R {
+            // SAFETY: NEON is baseline.
+            let t =
+                unsafe { transpose4([load(r, v), load(r + 1, v), load(r + 2, v), load(r + 3, v)]) };
+            for (j, t) in t.into_iter().enumerate() {
+                let i = i0 + 4 * v + j;
+                match out.rows_ptr::<4>(r0 + r, i) {
+                    // SAFETY: `rows_ptr` points to four writable values.
+                    Some(p) => unsafe { vst1q_f32(p, t) },
+                    None => {
+                        // SAFETY: NEON is baseline.
+                        for (q, y) in unsafe { lanes(t) }.into_iter().enumerate() {
+                            out.set(r0 + r + q, i, y);
+                        }
+                    }
+                }
             }
-            while r < R {
-                out.set(r0 + r, i, y[r][v][j]);
-                r += 1;
+            r += 4;
+        }
+        while r < R {
+            for (j, &y) in y[r][v].iter().enumerate() {
+                out.set(r0 + r, i0 + 4 * v + j, y);
             }
+            r += 1;
         }
     }
 }

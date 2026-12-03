@@ -227,13 +227,37 @@ fn q8_0_f32_panel<const RELAXED: bool>(w: &[BlockQ8_0], x: &[f32], k: usize, out
 // ---- f32 GEMM --------------------------------------------------------
 
 /// SIMD128 tiles of the f32 GEMM (see `super::gemm`), with relaxed (maybe
-/// fused) multiply-adds or not: four activation rows per vector, each
-/// step multiplying them by one value of a weight row loaded as a splat
-/// (`v128.load32_splat`).
+/// fused) multiply-adds or not: four activation rows per vector, each step
+/// multiplying them by one value of every weight row of the tile.
+///
+/// With separate multiplies and adds, four values of each weight row are
+/// loaded at once and broadcast by a lane shuffle, which engines fold into
+/// a multiply by element (`fmul v.4s, v.4s, v.s[l]` on arm64); a relaxed
+/// multiply-add cannot take a lane, so there each value is loaded as a
+/// splat (`v128.load32_splat`), which costs a load rather than a shuffle.
+/// Tiles of up to six vectors (24 activation rows) against three weight
+/// rows keep the broadcasts few.
 struct WasmGemm<const RELAXED: bool>;
 
+/// `[a, b, c, d]` transposed: lane `j` of vector `q` becomes lane `q` of
+/// vector `j`.
+#[inline(always)]
+fn transpose4([a, b, c, d]: [v128; 4]) -> [v128; 4] {
+    let ab_lo = i32x4_shuffle::<0, 4, 1, 5>(a, b);
+    let ab_hi = i32x4_shuffle::<2, 6, 3, 7>(a, b);
+    let cd_lo = i32x4_shuffle::<0, 4, 1, 5>(c, d);
+    let cd_hi = i32x4_shuffle::<2, 6, 3, 7>(c, d);
+    [
+        i64x2_shuffle::<0, 2>(ab_lo, cd_lo),
+        i64x2_shuffle::<1, 3>(ab_lo, cd_lo),
+        i64x2_shuffle::<0, 2>(ab_hi, cd_hi),
+        i64x2_shuffle::<1, 3>(ab_hi, cd_hi),
+    ]
+}
+
 /// Stores a tile's outputs: `y[r][v][j]` is output `(i0 + 4v + j, r0 +
-/// r)`.
+/// r)`. Four weight rows at a time are transposed in registers and stored
+/// as one vector per activation row.
 #[inline(always)]
 fn store_tile<const R: usize, const V: usize>(
     out: &mut PackedOut<'_>,
@@ -241,19 +265,31 @@ fn store_tile<const R: usize, const V: usize>(
     r0: usize,
     i0: usize,
 ) {
+    // SAFETY: four floats from a four-float array.
+    let load = |r: usize, v: usize| unsafe { v128_load(y[r][v].as_ptr().cast()) };
     for v in 0..V {
-        for j in 0..4 {
-            let i = i0 + 4 * v + j;
-            let mut r = 0;
-            while r + 4 <= R {
-                let row = [y[r][v][j], y[r + 1][v][j], y[r + 2][v][j], y[r + 3][v][j]];
-                out.set_rows::<4>(r0 + r, i, &row);
-                r += 4;
+        let mut r = 0;
+        while r + 4 <= R {
+            let t = transpose4([load(r, v), load(r + 1, v), load(r + 2, v), load(r + 3, v)]);
+            for (j, t) in t.into_iter().enumerate() {
+                let i = i0 + 4 * v + j;
+                match out.rows_ptr::<4>(r0 + r, i) {
+                    // SAFETY: `rows_ptr` points to four writable values.
+                    Some(p) => unsafe { v128_store(p.cast(), t) },
+                    None => {
+                        for (q, y) in lanes4(t).into_iter().enumerate() {
+                            out.set(r0 + r + q, i, y);
+                        }
+                    }
+                }
             }
-            while r < R {
-                out.set(r0 + r, i, y[r][v][j]);
-                r += 1;
+            r += 4;
+        }
+        while r < R {
+            for (j, &y) in y[r][v].iter().enumerate() {
+                out.set(r0 + r, i0 + 4 * v + j, y);
             }
+            r += 1;
         }
     }
 }
@@ -280,7 +316,36 @@ unsafe fn gemm_acc<const RELAXED: bool, const R: usize, const V: usize>(
     k: usize,
 ) -> [[v128; V]; R] {
     let mut acc = [[f32x4_splat(0.0); V]; R];
-    for j in 0..k {
+    // Steps of four values with lane shuffles for separate multiplies and
+    // adds, splats one value at a time for relaxed multiply-adds (see
+    // `WasmGemm`).
+    let k4 = if RELAXED { 0 } else { k / 4 * 4 };
+    let mut j = 0;
+    while j < k4 {
+        // SAFETY: `j + 4 <= k`, and the caller guarantees `k` values per
+        // weight row.
+        let w4: [v128; R] = core::array::from_fn(|r| unsafe { v128_load(w[r].add(j).cast()) });
+        macro_rules! step {
+            ($l:literal) => {{
+                // SAFETY: `j + l < k` packed activation values.
+                let xv: [v128; V] = core::array::from_fn(|v| unsafe {
+                    v128_load(x[v].add((j + $l) * GEMM_PANEL).cast())
+                });
+                for r in 0..R {
+                    let b = i32x4_shuffle::<$l, $l, $l, $l>(w4[r], w4[r]);
+                    for v in 0..V {
+                        acc[r][v] = madd::<RELAXED>(acc[r][v], xv[v], b);
+                    }
+                }
+            }};
+        }
+        step!(0);
+        step!(1);
+        step!(2);
+        step!(3);
+        j += 4;
+    }
+    while j < k {
         // SAFETY: the caller guarantees `k` values per weight row and the
         // packed activation values.
         let (xv, wv): ([v128; V], [v128; R]) = unsafe {
@@ -294,16 +359,17 @@ unsafe fn gemm_acc<const RELAXED: bool, const R: usize, const V: usize>(
                 acc[r][v] = madd::<RELAXED>(acc[r][v], xv[v], wv[r]);
             }
         }
+        j += 1;
     }
     acc
 }
 
 impl<const RELAXED: bool> GemmTile for WasmGemm<RELAXED> {
     const WIDTH: usize = 4;
-    const VECS: usize = 4;
+    const VECS: usize = 6;
 
     fn rows(v: usize) -> usize {
-        [12, 8, 6, 4][v.clamp(1, 4) - 1]
+        [12, 8, 6, 4, 3, 3][v.clamp(1, 6) - 1]
     }
 
     #[inline(always)]
@@ -317,10 +383,10 @@ impl<const RELAXED: bool> GemmTile for WasmGemm<RELAXED> {
     ) {
         // SAFETY: the caller's contract.
         let acc = unsafe { gemm_acc::<RELAXED, R, V>(w, x, k) };
-        // Plain floats taken by value (a reference to the accumulators, or
-        // an index the compiler cannot resolve, would keep them in memory
-        // through the loop), stored four weight rows at a time.
-        let y: [[[f32; 4]; V]; R] = acc.map(|a| a.map(|v| lanes4(v)));
+        // Copied out by value first: a reference to the accumulators, or an
+        // index the compiler cannot resolve, would keep them in memory
+        // through the loop.
+        let y: [[[f32; 4]; V]; R] = acc.map(|a| a.map(lanes4));
         store_tile(out, &y, r0, i0);
     }
 }
