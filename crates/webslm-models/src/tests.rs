@@ -14,6 +14,7 @@ use crate::blocks::{DecoderLayer, Mixer};
 
 mod controls;
 mod kv;
+mod prefix;
 
 const HIDDEN: usize = 64;
 const HEADS: usize = 4;

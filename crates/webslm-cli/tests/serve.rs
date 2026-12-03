@@ -148,6 +148,7 @@ async fn start_server(
         device: Device::Cpu,
         allow_media_urls: false,
         speculative: webslm_models::Speculative::Off,
+        prefix_cache: None,
     };
     let spec = ModelSpec {
         id: "HuggingFaceTB/SmolLM2-135M-Instruct".to_owned(),
@@ -700,5 +701,128 @@ async fn generation_controls() {
     let b: Value = sampled().await.unwrap().json().await.unwrap();
     assert_eq!(a["choices"][0]["message"], b["choices"][0]["message"]);
 
+    server.shutdown().await.unwrap();
+}
+
+/// A long system prompt for the prefix cache test (about 400 tokens).
+fn long_system() -> String {
+    "You are the support assistant of a small bakery in Lisbon. The bakery opens at seven \
+in the morning and closes at seven in the evening, every day except Monday. It sells \
+sourdough bread, rye bread, croissants, pastéis de nata, almond cakes and seasonal fruit \
+tarts. Orders for birthday cakes must be placed three days in advance. "
+        .repeat(4)
+}
+
+/// What the engine answers to `messages` directly, greedy, without any
+/// cache.
+fn engine_chat(dir: PathBuf, messages: Vec<ChatMessage>) -> String {
+    std::thread::spawn(move || {
+        let options = LoadOptions {
+            weight_format: WeightFormat::Q8_0,
+            context_length: Some(1024),
+            ..LoadOptions::default()
+        };
+        let lm = pollster::block_on(LanguageModel::load(
+            LocalDirSource::new(&dir),
+            CpuBackend,
+            &options,
+        ))
+        .unwrap();
+        let mut session = Session::new(Rc::new(lm)).unwrap();
+        let options = GenerateOptions {
+            max_new_tokens: MAX_TOKENS,
+            sampling: SamplingParams::greedy(),
+            ..GenerateOptions::default()
+        };
+        let mut generation = session.chat(&messages, options).unwrap();
+        let mut text = String::new();
+        while let Some(step) = pollster::block_on(generation.next()).unwrap() {
+            text.push_str(&step.text);
+        }
+        text
+    })
+    .join()
+    .unwrap()
+}
+
+/// The in-memory prefix cache: a request whose system prompt an earlier
+/// request computed loads it even when no pooled session holds it any
+/// more, reports it in `usage.prompt_tokens_details.cached_tokens`, and
+/// answers exactly what the engine answers without any cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shares_prompt_prefixes_across_requests() {
+    let Some(dir) = model_dir() else { return };
+    let system = long_system();
+    let question = "Can I order a birthday cake for tomorrow?";
+    let expected = engine_chat(
+        dir.clone(),
+        vec![ChatMessage::system(&system), ChatMessage::user(question)],
+    );
+    let options = ServerOptions {
+        addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        api_key: None,
+        weight_format: Quant::Format(WeightFormat::Q8_0),
+        activations: webslm_models::Activations::Quantized,
+        max_concurrent: 1,
+        context_length: Some(1024),
+        kv_cache: webslm_models::KvCacheOptions::default(),
+        kv_eviction: None,
+        cors: false,
+        device: Device::Cpu,
+        allow_media_urls: false,
+        speculative: webslm_models::Speculative::Off,
+        prefix_cache: Some(webslm_native::prefix::SharedStore::open(
+            &webslm_native::prefix::StoreSpec::Memory(1 << 30),
+        )),
+    };
+    let spec = ModelSpec {
+        id: "HuggingFaceTB/SmolLM2-135M-Instruct".to_owned(),
+        dir,
+        adapter: None,
+        quantized_dir: None,
+    };
+    let server = start(vec![spec], options, std::future::pending())
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", server.addr);
+    let ask = |system: String, user: &'static str| {
+        let request = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({
+                "model": "HuggingFaceTB/SmolLM2-135M-Instruct",
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "max_tokens": MAX_TOKENS,
+                "temperature": 0,
+            }))
+            .send();
+        async move {
+            let response = request.await.unwrap();
+            assert_eq!(response.status(), 200);
+            response.json::<Value>().await.unwrap()
+        }
+    };
+    let first = ask(system.clone(), "What time do you open?").await;
+    assert_eq!(first["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    // Another conversation takes the only pooled session...
+    let other = ask("You are terse.".to_owned(), "Hi").await;
+    let prompt_tokens = other["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert!(
+        other["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap()
+            < prompt_tokens
+    );
+    // ...so the system prompt comes from the prefix cache.
+    let body = ask(system, question).await;
+    let cached = body["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(cached >= 256, "{body}");
+    assert_eq!(cached % 64, 0, "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"], expected);
     server.shutdown().await.unwrap();
 }

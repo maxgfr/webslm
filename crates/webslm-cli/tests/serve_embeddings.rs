@@ -80,6 +80,7 @@ async fn serves_embeddings() {
         device: Device::Cpu,
         allow_media_urls: false,
         speculative: webslm_models::Speculative::Off,
+        prefix_cache: None,
     };
     let spec = ModelSpec {
         id: ID.to_owned(),

@@ -41,6 +41,7 @@ pub mod eviction;
 pub mod family;
 pub mod fit;
 pub mod memory;
+pub mod prefix_cache;
 pub mod session;
 pub mod speculative;
 pub mod speech;
@@ -65,6 +66,7 @@ pub use fit::FitLevel;
 pub use memory::{
     KvBreakdown, MemoryEstimate, MemoryReport, estimate_from_shapes, estimate_memory,
 };
+pub use prefix_cache::{MemoryStore, PrefixCache, PrefixCacheStats, PrefixStore, TieredStore};
 pub use session::{
     FinishReason, GenerateOptions, Generation, GenerationOutput, GenerationStats, LanguageModel,
     MediaPrompt, Session, Snapshot, Step,
@@ -75,7 +77,8 @@ pub use speech::{
     supported_speech_types,
 };
 pub use text::{
-    ForwardOptions, ForwardOutput, ForwardTensors, LoadOptions, Logits, MediaSpan, State, TextModel,
+    ForwardOptions, ForwardOutput, ForwardTensors, LayerSnapshot, LoadOptions, Logits, MediaSpan,
+    State, StateSnapshot, TextModel,
 };
 pub use vision::{MediaKind, MediaOptions, PreparedMedia, VisionModel};
 pub use webslm_ops::{Activations, KvCacheOptions, KvDtype};

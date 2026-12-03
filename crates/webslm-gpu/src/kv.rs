@@ -23,10 +23,12 @@
 //! (`kv_gather.wgsl`), then append them anew or score them
 //! (`kv_similarity.wgsl`).
 
-use webslm_ops::{AttentionParams, KV_GROUP, KvCacheOptions, KvDtype};
+use std::future::Future;
+
+use webslm_ops::{AttentionParams, KV_GROUP, KvCacheOptions, KvDtype, KvSnapshot};
 
 use crate::runtime::Kind::{ArenaRead, Read, Uniform, Write};
-use crate::runtime::{Bind, PooledBuffer, size_class};
+use crate::runtime::{Bind, PooledBuffer, ReadFuture, size_class};
 use crate::{GpuBackend, GpuError, GpuTensor, shape_error, to_u32, u32s};
 
 /// Positions of the first int8 page, which grows by doubling up to the
@@ -390,6 +392,138 @@ impl GpuBackend {
             }
             cache.pages.push(page);
         }
+    }
+
+    /// A host copy of an f32 cache or ring ([`KvSnapshot`]), read straight
+    /// from its pages; `None` for an int8 cache.
+    pub(crate) fn kv_export_impl(
+        &self,
+        cache: &GpuKvCache,
+    ) -> Option<impl Future<Output = Result<KvSnapshot, GpuError>> + use<>> {
+        if !cache.is_f32() {
+            return None;
+        }
+        let (w, len, slots) = (cache.width, cache.len, cache.slots);
+        // Rows to read from each page, and the reads.
+        let mut reads: Vec<(usize, ReadFuture, ReadFuture)> = Vec::new();
+        if slots > 0 {
+            if let Some(page) = cache.pages.first() {
+                let rows = len.min(slots);
+                let bytes = (rows.max(1) * w * 4) as u64;
+                reads.push((
+                    rows,
+                    self.rt.read_bytes(page.keys.buffer(), 0, bytes),
+                    self.rt.read_bytes(page.values.buffer(), 0, bytes),
+                ));
+            }
+        } else {
+            let mut pos = 0;
+            for page in &cache.pages {
+                if pos >= len {
+                    break;
+                }
+                let rows = (len - pos).min(cache.page_rows);
+                let bytes = (rows * w * 4) as u64;
+                reads.push((
+                    rows,
+                    self.rt.read_bytes(page.keys.buffer(), 0, bytes),
+                    self.rt.read_bytes(page.values.buffer(), 0, bytes),
+                ));
+                pos += rows;
+            }
+        }
+        let (kv_heads, head_dim) = (cache.kv_heads(), cache.head_dim);
+        Some(async move {
+            let floats = |bytes: Vec<u8>, rows: usize| -> Vec<f32> {
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .take(rows * w)
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect()
+            };
+            let (mut keys, mut values) = (Vec::new(), Vec::new());
+            for (rows, k, v) in reads {
+                keys.extend(floats(k.await?, rows));
+                values.extend(floats(v.await?, rows));
+            }
+            let first = if slots > 0 { len - len.min(slots) } else { 0 };
+            if slots > 0 {
+                // Slot order to position order: position `p` sits in
+                // slot `p % slots`.
+                let rows = len - first;
+                let reorder = |ring: &[f32]| -> Vec<f32> {
+                    (first..len)
+                        .flat_map(|p| ring[(p % slots) * w..][..w].iter().copied())
+                        .collect()
+                };
+                debug_assert_eq!(keys.len(), rows * w);
+                keys = reorder(&keys);
+                values = reorder(&values);
+            }
+            Ok(KvSnapshot {
+                num_kv_heads: kv_heads,
+                head_dim,
+                len,
+                slots,
+                options: KvCacheOptions::default(),
+                first,
+                keys,
+                values,
+                int8: None,
+            })
+        })
+    }
+
+    /// Loads a [`KvSnapshot`] into an empty f32 cache or ring; `None` for
+    /// an int8 cache.
+    pub(crate) fn kv_import_impl(
+        &self,
+        cache: &mut GpuKvCache,
+        s: &KvSnapshot,
+    ) -> Option<Result<(), GpuError>> {
+        if !cache.is_f32() {
+            return None;
+        }
+        Some((|| {
+            s.validate().map_err(|e| shape_error("kv_import", e))?;
+            if s.num_kv_heads != cache.kv_heads()
+                || s.head_dim != cache.head_dim
+                || s.slots != cache.slots
+                || s.options.dtype != KvDtype::F32
+                || s.len > cache.capacity
+                || cache.len != 0
+            {
+                return Err(shape_error(
+                    "kv_import",
+                    format!(
+                        "a snapshot of {} positions ({} heads of {}, {} slots, {}) into an empty f32 cache of {} ({} heads of {}, {} slots), holding {}",
+                        s.len,
+                        s.num_kv_heads,
+                        s.head_dim,
+                        s.slots,
+                        s.options.dtype,
+                        cache.capacity,
+                        cache.kv_heads(),
+                        cache.head_dim,
+                        cache.slots,
+                        cache.len
+                    ),
+                ));
+            }
+            let rows = s.len - s.first;
+            if rows > 0 {
+                let w = cache.width;
+                let k = webslm_ops::Backend::tensor(self, &s.keys, [rows, w])?;
+                let v = webslm_ops::Backend::tensor(self, &s.values, [rows, w])?;
+                // A ring writes position `first + i` to its slot.
+                cache.len = s.first;
+                self.kv_append_f32(cache, &k, &v)?;
+            }
+            cache.len = s.len;
+            Ok(())
+        })())
     }
 
     /// Appends `m` positions to an f32 cache (any number of pages) or a

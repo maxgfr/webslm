@@ -247,7 +247,67 @@ pub struct PullArgs {
 #[derive(Debug, Args)]
 pub struct RmArgs {
     /// Repository, `org/name`.
-    pub repo: String,
+    #[arg(required_unless_present = "prefix_cache")]
+    pub repo: Option<String>,
+    /// Empty the prefix KV cache directory instead (`--prefix-cache-dir`,
+    /// default `<cache>/prefix-kv`).
+    #[arg(long)]
+    pub prefix_cache: bool,
+    /// The prefix KV cache directory to empty.
+    #[arg(long, value_name = "DIR", env = "WEBSLM_PREFIX_CACHE_DIR")]
+    pub prefix_cache_dir: Option<std::path::PathBuf>,
+}
+
+/// Where the prefix KV cache keeps the model states of prompt prefixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum PrefixCacheMode {
+    /// No prefix cache.
+    Off,
+    /// In this process's memory (shared by its requests).
+    Memory,
+    /// In a directory shared by every webslm process (and in memory in
+    /// front of it for `serve`).
+    Disk,
+}
+
+/// The persistent prefix KV cache (`run`, `chat`, `serve`).
+#[derive(Debug, Clone, Args)]
+pub struct PrefixCacheArgs {
+    /// Prefix KV cache: off, memory or disk (`--prefix-cache` alone:
+    /// disk). Prompts starting like an earlier one load its computed state
+    /// instead of prefilling it again. Default: off for run and chat,
+    /// memory for serve.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        num_args = 0..=1,
+        default_missing_value = "disk",
+        env = "WEBSLM_PREFIX_CACHE"
+    )]
+    pub prefix_cache: Option<PrefixCacheMode>,
+    /// Size limit of the prefix cache in memory (K, M, G suffixes). It
+    /// counts toward the memory of the process, next to the model.
+    #[arg(
+        long,
+        value_name = "SIZE",
+        default_value = "256M",
+        value_parser = parse_count,
+        env = "WEBSLM_PREFIX_CACHE_SIZE"
+    )]
+    pub prefix_cache_size: u64,
+    /// Size limit of the prefix cache directory (K, M, G suffixes).
+    #[arg(
+        long,
+        value_name = "SIZE",
+        default_value = "4G",
+        value_parser = parse_count,
+        env = "WEBSLM_PREFIX_CACHE_DISK_SIZE"
+    )]
+    pub prefix_cache_disk_size: u64,
+    /// The prefix cache directory (default: `<cache>/prefix-kv`).
+    #[arg(long, value_name = "DIR", env = "WEBSLM_PREFIX_CACHE_DIR")]
+    pub prefix_cache_dir: Option<std::path::PathBuf>,
 }
 
 /// `webslm info`.
@@ -371,6 +431,8 @@ pub struct GenerationArgs {
     pub max_frames: usize,
     #[command(flatten)]
     pub kv: KvArgs,
+    #[command(flatten)]
+    pub prefix: PrefixCacheArgs,
 }
 
 /// How full-attention layers keep their KV caches (`run`, `chat`, `serve`,
@@ -406,6 +468,38 @@ impl KvArgs {
     /// The eviction policy asked for, if any.
     pub fn kv_eviction(&self) -> Option<KvEviction> {
         self.kv_budget.map(KvEviction::new)
+    }
+}
+
+impl PrefixCacheArgs {
+    /// The store asked for (`default` when `--prefix-cache` is not
+    /// given), `None` when off. `serve` keeps memory in front of a
+    /// directory; one-shot commands read the directory directly.
+    pub fn store(
+        &self,
+        default: PrefixCacheMode,
+        long_lived: bool,
+    ) -> Result<Option<webslm_native::prefix::StoreSpec>, String> {
+        use webslm_native::prefix::StoreSpec;
+        let dir = || {
+            self.prefix_cache_dir
+                .clone()
+                .or_else(webslm_native::prefix::default_dir)
+                .ok_or_else(|| "cannot find the cache directory; set --prefix-cache-dir".to_owned())
+        };
+        Ok(match self.prefix_cache.unwrap_or(default) {
+            PrefixCacheMode::Off => None,
+            PrefixCacheMode::Memory => Some(StoreSpec::Memory(self.prefix_cache_size)),
+            PrefixCacheMode::Disk if long_lived => Some(StoreSpec::Tiered {
+                memory_bytes: self.prefix_cache_size,
+                dir: dir()?,
+                disk_bytes: self.prefix_cache_disk_size,
+            }),
+            PrefixCacheMode::Disk => Some(StoreSpec::Disk {
+                dir: dir()?,
+                max_bytes: self.prefix_cache_disk_size,
+            }),
+        })
     }
 }
 
@@ -528,6 +622,8 @@ pub struct ServeArgs {
     pub allow_media_urls: bool,
     #[command(flatten)]
     pub kv: KvArgs,
+    #[command(flatten)]
+    pub prefix: PrefixCacheArgs,
     /// PEFT LoRA adapter applied to every served model: a repository
     /// (`org/name[@revision]`) or a local directory.
     #[arg(long, env = "WEBSLM_ADAPTER", value_name = "REPO|DIR")]
@@ -1100,5 +1196,33 @@ mod tests {
             Cli::try_parse_from(argv(&["webslm", "serve", "a/b", "--max-concurrent", "0"]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn serve_keeps_a_small_prefix_cache_in_memory_by_default() {
+        use webslm_native::prefix::StoreSpec;
+        let parse = |extra: &[&str]| {
+            let mut list = vec!["webslm", "serve", "a/b"];
+            list.extend_from_slice(extra);
+            let Command::Serve(serve) = Cli::try_parse_from(argv(&list)).unwrap().command else {
+                panic!("not serve")
+            };
+            serve.prefix.store(PrefixCacheMode::Memory, true).unwrap()
+        };
+        assert!(matches!(parse(&[]), Some(StoreSpec::Memory(256_000_000))));
+        assert!(matches!(
+            parse(&["--prefix-cache-size", "2G"]),
+            Some(StoreSpec::Memory(2_000_000_000))
+        ));
+        assert!(parse(&["--prefix-cache", "off"]).is_none());
+        let Some(StoreSpec::Tiered {
+            memory_bytes,
+            disk_bytes,
+            ..
+        }) = parse(&["--prefix-cache", "disk", "--prefix-cache-dir", "/tmp/kv"])
+        else {
+            panic!("not tiered")
+        };
+        assert_eq!((memory_bytes, disk_bytes), (256_000_000, 4_000_000_000));
     }
 }

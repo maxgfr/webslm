@@ -60,12 +60,12 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use webslm_core::{ChatMessage, GenerationConfig, JsonGrammar, Media, SamplingParams, Tokenizer};
 use webslm_models::{
     EmbedOptions, Embeddings, EncoderModel, FinishReason, GenerateOptions, LanguageModel,
-    LoopDetection, MediaOptions, Session, Speculative, SpeechModel, Task, ThinkingBudget,
-    TranscribeOptions, Transcription,
+    LoopDetection, MediaOptions, PrefixCache, Session, Speculative, SpeechModel, Task,
+    ThinkingBudget, TranscribeOptions, Transcription,
 };
 use webslm_ops::Backend;
 
-use crate::args::{Quant, ServeArgs};
+use crate::args::{PrefixCacheMode, Quant, ServeArgs};
 use crate::model::{
     AdapterSpec, CheckpointSampling, Device, LoadRequest, QuantizedRoot, describe_quantized, load,
     locate, locate_adapter,
@@ -102,6 +102,8 @@ pub struct ServerOptions {
     pub allow_media_urls: bool,
     /// Speculative decoding of requests that do not set `speculative`.
     pub speculative: Speculative,
+    /// The prefix KV cache shared by every model (`None`: off).
+    pub prefix_cache: Option<webslm_native::prefix::SharedStore>,
 }
 
 /// A model to serve.
@@ -321,6 +323,7 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
         vision: true,
     };
     let max_concurrent = options.max_concurrent.max(1);
+    let prefix_store = options.prefix_cache.clone();
     let id = spec.id.clone();
     std::thread::Builder::new()
         .name(format!("model {}", spec.id))
@@ -350,10 +353,14 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
                     return;
                 }
             };
+            let fingerprint = webslm_native::prefix::fingerprint_parts(&request, &loaded);
             let device = loaded.device;
             let adapter = request.adapter.as_ref();
             let local = tokio::task::LocalSet::new();
             crate::with_engine!(loaded.engine, lm => {
+                let prefix = prefix_store.as_ref().map(|store| {
+                    webslm_native::prefix::prefix_cache(&lm, &fingerprint, store.local())
+                });
                 let memory = lm.model.memory_report();
                 eprintln!("{id}: memory: {}", memory.describe());
                 let _ = ready_tx.send(Ok(ReadyModel {
@@ -373,7 +380,10 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
                     device,
                     dimensions: None,
                 }));
-                local.block_on(&runtime, model_loop(Rc::new(lm), jobs_rx, max_concurrent));
+                local.block_on(
+                    &runtime,
+                    model_loop(Rc::new(lm), jobs_rx, max_concurrent, prefix),
+                );
             });
         })?;
     let ready = ready_rx
@@ -630,6 +640,7 @@ async fn model_loop<B: Backend + 'static>(
     lm: Rc<LanguageModel<B>>,
     mut jobs: mpsc::UnboundedReceiver<Job>,
     max_concurrent: usize,
+    prefix: Option<PrefixCache>,
 ) {
     let slots = Arc::new(Semaphore::new(max_concurrent));
     let pool: SessionPool<B> = Rc::new(RefCell::new(Vec::new()));
@@ -640,8 +651,9 @@ async fn model_loop<B: Backend + 'static>(
         };
         let lm = Rc::clone(&lm);
         let pool = Rc::clone(&pool);
+        let prefix = prefix.clone();
         tokio::task::spawn_local(async move {
-            run_job(&lm, &pool, job).await;
+            run_job(&lm, &pool, prefix.as_ref(), job).await;
             drop(permit);
         });
     }
@@ -654,6 +666,7 @@ async fn model_loop<B: Backend + 'static>(
 fn take_session<B: Backend>(
     lm: &Rc<LanguageModel<B>>,
     pool: &SessionPool<B>,
+    prefix: Option<&PrefixCache>,
     ids: &[u32],
 ) -> Result<Session<B>, ApiError> {
     let mut pool = pool.borrow_mut();
@@ -671,7 +684,11 @@ fn take_session<B: Backend>(
         .map(|(i, _)| i);
     match best {
         Some(i) => Ok(pool.swap_remove(i)),
-        None => Session::new(Rc::clone(lm)).map_err(ApiError::internal),
+        None => {
+            let mut session = Session::new(Rc::clone(lm)).map_err(ApiError::internal)?;
+            session.set_prefix_cache(prefix.cloned());
+            Ok(session)
+        }
     }
 }
 
@@ -705,7 +722,12 @@ fn prompt_ids<B: Backend>(lm: &LanguageModel<B>, job: &Job) -> Result<Vec<u32>, 
     Ok(ids)
 }
 
-async fn run_job<B: Backend>(lm: &Rc<LanguageModel<B>>, pool: &SessionPool<B>, mut job: Job) {
+async fn run_job<B: Backend>(
+    lm: &Rc<LanguageModel<B>>,
+    pool: &SessionPool<B>,
+    prefix: Option<&PrefixCache>,
+    mut job: Job,
+) {
     if job.events.is_closed() {
         return; // The client left while the request was queued.
     }
@@ -728,7 +750,15 @@ async fn run_job<B: Backend>(lm: &Rc<LanguageModel<B>>, pool: &SessionPool<B>, m
         return;
     }
     job.options.max_new_tokens = job.max_tokens.unwrap_or(capacity - ids.len());
-    let mut session = match take_session(lm, pool, &ids) {
+    // Where the prefix cache stores the state on the way: the end of the
+    // system prompt and of the history of a conversation.
+    let marks = match (&job.prompt, prefix) {
+        (Prompt::Chat(messages, media), Some(_)) if media.is_empty() => {
+            lm.prefix_marks(messages, &job.options.template_kwargs, &ids)
+        }
+        _ => Vec::new(),
+    };
+    let mut session = match take_session(lm, pool, prefix, &ids) {
         Ok(s) => s,
         Err(e) => {
             let _ = job.events.send(Event::Error(e));
@@ -739,7 +769,7 @@ async fn run_job<B: Backend>(lm: &Rc<LanguageModel<B>>, pool: &SessionPool<B>, m
         Prompt::Chat(messages, media) if !media.is_empty() => Some((messages, media)),
         _ => None,
     };
-    let result = generate(&mut session, ids, media, job.options, &job.events).await;
+    let result = generate(&mut session, ids, &marks, media, job.options, &job.events).await;
     match result {
         Ok(()) => pool.borrow_mut().push(session),
         Err(e) => {
@@ -770,6 +800,7 @@ const PREFILL_CHUNK: usize = 256;
 async fn generate<B: Backend>(
     session: &mut Session<B>,
     ids: Vec<u32>,
+    marks: &[usize],
     media: Option<(Vec<ChatMessage>, Vec<Media>)>,
     options: GenerateOptions,
     events: &mpsc::UnboundedSender<Event>,
@@ -783,6 +814,7 @@ async fn generate<B: Backend>(
         None => session.tokens(ids, options),
     }
     .map_err(ApiError::internal)?;
+    generation.cache_prefix_at(marks);
     // A long prompt runs in pieces, so that a client leaving (and the other
     // running generations) need not wait for all of it.
     loop {
@@ -845,6 +877,7 @@ async fn generate<B: Backend>(
             completion_tokens: stats.generated_tokens,
             drafted_tokens: stats.drafted_tokens,
             accepted_tokens: stats.accepted_tokens,
+            cached_tokens: stats.reused_tokens,
         },
     });
     Ok(())
@@ -1544,17 +1577,23 @@ struct Usage {
     /// Tokens drafted by speculative decoding, and those confirmed.
     drafted_tokens: usize,
     accepted_tokens: usize,
+    /// Prompt tokens not computed: reused from a pooled session or loaded
+    /// from the prefix cache.
+    cached_tokens: usize,
 }
 
 impl Usage {
     /// OpenAI's `usage`; speculative decoding reports its drafted tokens
     /// as `completion_tokens_details` (`accepted_prediction_tokens` and
-    /// `rejected_prediction_tokens`, as for predicted outputs).
+    /// `rejected_prediction_tokens`, as for predicted outputs), and
+    /// `prompt_tokens_details.cached_tokens` the prompt tokens not
+    /// computed, as OpenAI reports prompt caching.
     fn to_json(self) -> Value {
         let mut usage = json!({
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.prompt_tokens + self.completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": self.cached_tokens},
         });
         if self.drafted_tokens > 0 {
             usage["completion_tokens_details"] = json!({
@@ -2525,6 +2564,10 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
         device: args.device,
         allow_media_urls: args.allow_media_urls,
         speculative: args.speculative,
+        prefix_cache: args
+            .prefix
+            .store(PrefixCacheMode::Memory, true)?
+            .map(|spec| webslm_native::prefix::SharedStore::open(&spec)),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

@@ -81,6 +81,10 @@ export interface NativeLoadArgs {
   readonly weightCacheDir?: string;
   readonly weightCacheKey?: string;
   readonly threads?: number;
+  /** Directory of the persistent prefix KV cache (unset: off). */
+  readonly prefixCacheDir?: string;
+  readonly prefixCacheBytes?: number;
+  readonly prefixCacheMemoryBytes?: number;
 }
 
 /** A model loaded by the native engine. */

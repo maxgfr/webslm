@@ -572,6 +572,134 @@ impl KvCacheOptions {
     }
 }
 
+/// A KV cache copied to the host ([`Backend::kv_export`]) in a layout every
+/// backend reads back ([`Backend::kv_import`]) bit for bit, so that a cache
+/// can be stored outside the backend (on disk, in another process) and
+/// resumed later as if it had never left.
+///
+/// Positions `first..len` are held in f32 in [`KvSnapshot::keys`] and
+/// [`KvSnapshot::values`], as stored: for a cache that keeps every
+/// position, `first` is 0 (f32) or the positions quantized (int8, whose
+/// codes and scales are in [`KvSnapshot::int8`]); for a ring
+/// ([`Backend::kv_cache_ring`]), the last `min(len, slots)` positions,
+/// read from their slots.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvSnapshot {
+    /// KV heads.
+    pub num_kv_heads: usize,
+    /// Size of one head.
+    pub head_dim: usize,
+    /// Positions appended ([`Backend::kv_len`]).
+    pub len: usize,
+    /// Ring size of a sliding-window cache, 0 for a cache that keeps every
+    /// position.
+    pub slots: usize,
+    /// How the cache stores keys and values.
+    pub options: KvCacheOptions,
+    /// First position of [`KvSnapshot::keys`] and [`KvSnapshot::values`].
+    pub first: usize,
+    /// Keys of positions `first..len`, `[len - first, num_kv_heads *
+    /// head_dim]`, position-major (heads side by side).
+    pub keys: Vec<f32>,
+    /// Values, laid out like [`KvSnapshot::keys`].
+    pub values: Vec<f32>,
+    /// The quantized positions `0..first` of an int8 cache.
+    pub int8: Option<KvInt8Snapshot>,
+}
+
+/// The quantized positions of an int8 [`KvSnapshot`] (the KIVI layout of
+/// [`KvDtype::Int8`]), one vector per KV head: for `n` positions of
+/// `head_dim` channels, key and value codes `[n, head_dim]`; key scales
+/// `[n / KV_GROUP, head_dim, 2]` (`min`, `step` per channel and group);
+/// value scales `[n, 2]` (`min`, `step` per position).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct KvInt8Snapshot {
+    /// Key codes per head.
+    pub key_codes: Vec<Vec<u8>>,
+    /// Key `(min, step)` pairs per head.
+    pub key_scales: Vec<Vec<f32>>,
+    /// Value codes per head.
+    pub value_codes: Vec<Vec<u8>>,
+    /// Value `(min, step)` pairs per head.
+    pub value_scales: Vec<Vec<f32>>,
+}
+
+impl KvSnapshot {
+    /// Checks that the sizes agree with each other, so that importing
+    /// never reads out of bounds (a snapshot may come from a file).
+    pub fn validate(&self) -> Result<(), String> {
+        let (kvh, d) = (self.num_kv_heads, self.head_dim);
+        let width = kvh.checked_mul(d).ok_or("head sizes overflow")?;
+        if width == 0 {
+            return Err("a KV snapshot without heads".to_owned());
+        }
+        if self.first > self.len {
+            return Err(format!(
+                "first position {} after the length {}",
+                self.first, self.len
+            ));
+        }
+        let rows = self.len - self.first;
+        let f32s = rows.checked_mul(width).ok_or("KV snapshot too large")?;
+        if self.keys.len() != f32s || self.values.len() != f32s {
+            return Err(format!(
+                "{} key and {} value floats for {rows} positions of {width}",
+                self.keys.len(),
+                self.values.len()
+            ));
+        }
+        if self.slots > 0 {
+            if self.int8.is_some() || self.options.dtype != KvDtype::F32 {
+                return Err("an int8 ring buffer".to_owned());
+            }
+            if rows != self.len.min(self.slots) {
+                return Err(format!(
+                    "a ring of {} slots holding {rows} of {} positions",
+                    self.slots, self.len
+                ));
+            }
+            return Ok(());
+        }
+        match (&self.int8, self.options.dtype) {
+            (None, KvDtype::F32) if self.first == 0 => Ok(()),
+            (Some(q), KvDtype::Int8) => {
+                // Truncation may leave more positions quantized than
+                // appending alone would, never a partial group.
+                if !self.first.is_multiple_of(KV_GROUP) {
+                    return Err(format!(
+                        "{} quantized positions, not whole groups of {KV_GROUP}",
+                        self.first
+                    ));
+                }
+                let n = self.first;
+                let ok = |v: &Vec<Vec<u8>>, each: usize| {
+                    v.len() == kvh && v.iter().all(|h| h.len() == each)
+                };
+                let ok_f = |v: &Vec<Vec<f32>>, each: usize| {
+                    v.len() == kvh && v.iter().all(|h| h.len() == each)
+                };
+                if ok(&q.key_codes, n * d)
+                    && ok(&q.value_codes, n * d)
+                    && ok_f(&q.key_scales, n / KV_GROUP * 2 * d)
+                    && ok_f(&q.value_scales, 2 * n)
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "int8 codes or scales of the wrong size for {n} positions"
+                    ))
+                }
+            }
+            _ => Err(format!(
+                "a {} snapshot with{} int8 codes from position {}",
+                self.options.dtype,
+                if self.int8.is_some() { "" } else { "out" },
+                self.first
+            )),
+        }
+    }
+}
+
 /// A compute backend able to run model graphs.
 ///
 /// Shape errors (mismatched operands, out-of-range ids...) are reported
@@ -823,6 +951,55 @@ pub trait Backend {
     /// copy caches, which is the default.
     fn kv_copy(&self, cache: &Self::KvCache) -> Option<Result<Self::KvCache, Self::Error>> {
         let _ = cache;
+        None
+    }
+
+    /// A host copy of `cache` ([`KvSnapshot`]), which
+    /// [`kv_import`](Backend::kv_import) loads back bit for bit (persistent
+    /// prefix caches). `None` when the backend cannot export this cache,
+    /// which is the default.
+    fn kv_export(
+        &self,
+        cache: &Self::KvCache,
+    ) -> impl Future<Output = Option<Result<KvSnapshot, Self::Error>>> {
+        let _ = cache;
+        std::future::ready(None)
+    }
+
+    /// Loads `snapshot` into `cache`, an empty cache made like the one
+    /// exported (same heads and head size, ring slots and storage, a
+    /// capacity of at least `snapshot.len`): afterwards it attends, grows
+    /// and exports exactly like the exported cache. An error when they do
+    /// not match; `None` when the backend cannot import, the default.
+    fn kv_import(
+        &self,
+        cache: &mut Self::KvCache,
+        snapshot: &KvSnapshot,
+    ) -> Option<Result<(), Self::Error>> {
+        let _ = (cache, snapshot);
+        None
+    }
+
+    /// The history of a convolution (`[kernel - 1, channels]`, oldest
+    /// first), for [`conv_import`](Backend::conv_import). `None` by
+    /// default.
+    fn conv_export(
+        &self,
+        state: &Self::ConvState,
+    ) -> impl Future<Output = Option<Result<Vec<f32>, Self::Error>>> {
+        let _ = state;
+        std::future::ready(None)
+    }
+
+    /// Replaces the history of `state` with `history` (as
+    /// [`conv_export`](Backend::conv_export) returned it; an error when
+    /// its size does not match). `None` by default.
+    fn conv_import(
+        &self,
+        state: &mut Self::ConvState,
+        history: &[f32],
+    ) -> Option<Result<(), Self::Error>> {
+        let _ = (state, history);
         None
     }
 

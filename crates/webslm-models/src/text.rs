@@ -45,7 +45,7 @@ use webslm_core::checkpoint::Checkpoint;
 use webslm_core::{
     LayerType, ModelConfig, TensorTransform, TextConfig, WeightCache, WeightFormat, WeightSource,
 };
-use webslm_ops::{Activations, Backend, KvCacheOptions};
+use webslm_ops::{Activations, Backend, KvCacheOptions, KvSnapshot, Shape};
 
 use crate::Architecture;
 use crate::adapter::{AdapterMode, AdapterOptions, AdapterReport, ChainTransform};
@@ -297,6 +297,33 @@ pub(crate) struct StateCheckpoint<B: Backend> {
     /// One entry per layer, `None` for layers that rewind on their own
     /// (full attention).
     layers: Vec<Option<LayerState<B>>>,
+}
+
+/// A host copy of a [`State`] ([`TextModel::export_state`]), which
+/// [`TextModel::import_state`] turns back into a state that continues
+/// exactly like the exported one: the persistent prefix cache
+/// ([`crate::prefix_cache`]) stores these.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateSnapshot {
+    /// The tokens the state holds.
+    pub tokens: Vec<u32>,
+    /// One entry per decoder layer.
+    pub layers: Vec<LayerSnapshot>,
+}
+
+/// One layer of a [`StateSnapshot`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayerSnapshot {
+    /// Keys and values (only the window of a sliding-window ring).
+    Attention(KvSnapshot),
+    /// A short-convolution history.
+    Conv(Vec<f32>),
+    /// A Gated DeltaNet layer: its convolution history and recurrent state
+    /// (`None`: zeros, not allocated yet), with its shape.
+    DeltaNet {
+        conv: Vec<f32>,
+        state: Option<(Shape, Vec<f32>)>,
+    },
 }
 
 /// Most checkpoints a state keeps (the latest ones): two per chat turn
@@ -991,6 +1018,158 @@ impl<B: Backend> TextModel<B> {
         };
         self.forward_tensors(state, &tokens, checkpoint.len, &options)
             .map(|_| ())
+    }
+
+    /// Why `state` cannot be exported ([`TextModel::export_state`]), or
+    /// `None` when it can: a stale state, image or video tokens, KV
+    /// eviction, or an adapter applied with unmerged weights changing.
+    pub fn export_blocker(&self, state: &State<B>) -> Option<&'static str> {
+        if state.is_stale() {
+            Some("the weights changed since the state was computed")
+        } else if self.kv_eviction.is_some() {
+            Some("KV eviction is on")
+        } else if !state.media.is_empty() {
+            Some("the sequence holds image or video tokens")
+        } else if self.adapter.borrow().is_some() {
+            Some("an adapter is applied")
+        } else {
+            None
+        }
+    }
+
+    /// A host copy of `state` (every layer: KV caches, the window of
+    /// sliding-window rings, convolution histories and Gated DeltaNet
+    /// states), which [`TextModel::import_state`] loads back bit for bit.
+    /// Fails for the states [`TextModel::export_blocker`] names, and on
+    /// backends that cannot export caches ([`Backend::kv_export`]).
+    pub async fn export_state(&self, state: &State<B>) -> Result<StateSnapshot> {
+        if let Some(reason) = self.export_blocker(state) {
+            return Err(ModelError::State(format!(
+                "cannot export the state: {reason}"
+            )));
+        }
+        let unsupported = || {
+            ModelError::State(format!(
+                "the {} backend cannot export this state",
+                self.backend.name()
+            ))
+        };
+        let mut layers = Vec::with_capacity(state.layers.len());
+        for layer in &state.layers {
+            layers.push(match layer {
+                LayerState::Attention(cache) => LayerSnapshot::Attention(
+                    self.backend
+                        .kv_export(cache)
+                        .await
+                        .ok_or_else(unsupported)?
+                        .map_err(backend)?,
+                ),
+                LayerState::Conv(conv) => LayerSnapshot::Conv(
+                    self.backend
+                        .conv_export(conv)
+                        .await
+                        .ok_or_else(unsupported)?
+                        .map_err(backend)?,
+                ),
+                LayerState::DeltaNet { conv, state } => {
+                    let conv = self
+                        .backend
+                        .conv_export(conv)
+                        .await
+                        .ok_or_else(unsupported)?
+                        .map_err(backend)?;
+                    let state = match state {
+                        Some(tensor) => Some((
+                            self.backend.shape(tensor),
+                            self.backend.read(tensor).await.map_err(backend)?,
+                        )),
+                        None => None,
+                    };
+                    LayerSnapshot::DeltaNet { conv, state }
+                }
+            });
+        }
+        Ok(StateSnapshot {
+            tokens: state.tokens.clone(),
+            layers,
+        })
+    }
+
+    /// A state of `capacity` positions holding `snapshot` (see
+    /// [`TextModel::export_state`]). Fails when the snapshot does not fit
+    /// this model (layers, shapes, KV storage) or the capacity, and on
+    /// backends that cannot import caches.
+    pub fn import_state(&self, snapshot: &StateSnapshot, capacity: usize) -> Result<State<B>> {
+        let mismatch = |what: String| ModelError::State(format!("cannot import the state: {what}"));
+        if snapshot.layers.len() != self.layers.len() {
+            return Err(mismatch(format!(
+                "{} layers for a model of {}",
+                snapshot.layers.len(),
+                self.layers.len()
+            )));
+        }
+        if snapshot.tokens.len() > capacity {
+            return Err(mismatch(format!(
+                "{} positions do not fit in {capacity}",
+                snapshot.tokens.len()
+            )));
+        }
+        let unsupported = || {
+            ModelError::State(format!(
+                "the {} backend cannot import states",
+                self.backend.name()
+            ))
+        };
+        let mut state = self.new_state_with_capacity(capacity)?;
+        let len = snapshot.tokens.len();
+        for (i, (layer, saved)) in state.layers.iter_mut().zip(&snapshot.layers).enumerate() {
+            match (layer, saved) {
+                (LayerState::Attention(cache), LayerSnapshot::Attention(kv)) => {
+                    if kv.len != len {
+                        return Err(mismatch(format!(
+                            "layer {i} holds {} positions, the sequence {len}",
+                            kv.len
+                        )));
+                    }
+                    self.backend
+                        .kv_import(cache, kv)
+                        .ok_or_else(unsupported)?
+                        .map_err(backend)?;
+                }
+                (LayerState::Conv(conv), LayerSnapshot::Conv(history)) => {
+                    self.backend
+                        .conv_import(conv, history)
+                        .ok_or_else(unsupported)?
+                        .map_err(backend)?;
+                }
+                (
+                    LayerState::DeltaNet { conv, state },
+                    LayerSnapshot::DeltaNet {
+                        conv: history,
+                        state: saved,
+                    },
+                ) => {
+                    self.backend
+                        .conv_import(conv, history)
+                        .ok_or_else(unsupported)?
+                        .map_err(backend)?;
+                    if let Mixer::DeltaNet(net) = &self.layers[i].mixer
+                        && let Some((shape, values)) = saved
+                    {
+                        if *shape != net.params().state_shape() {
+                            return Err(mismatch(format!(
+                                "layer {i} has a recurrent state of {shape:?}, expected {:?}",
+                                net.params().state_shape()
+                            )));
+                        }
+                        *state = Some(self.backend.tensor(values, *shape).map_err(backend)?);
+                    }
+                }
+                _ => return Err(mismatch(format!("layer {i} is of another kind"))),
+            }
+        }
+        state.tokens = snapshot.tokens.clone();
+        Ok(state)
     }
 
     /// Clears a state so it can start a new sequence.

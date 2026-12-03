@@ -32,6 +32,7 @@ use webslm_core::SafetensorsHeader;
 
 pub mod image;
 pub mod model;
+mod prefix_store;
 pub mod source;
 pub mod train;
 pub mod weight_cache;

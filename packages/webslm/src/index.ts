@@ -109,6 +109,7 @@ export type {
   LoadedFile,
   LoadModelOptions,
   LoadProgress,
+  PrefixCacheOptions,
   LoraInfo,
   ModelInfo,
   ModelMemory,
@@ -164,12 +165,15 @@ export {
 } from "./hub.js";
 export {
   cacheUsage,
+  clearPrefixCache,
   deleteCachedModel,
   listCachedModels,
+  prefixCacheUsage,
   type CacheOptions,
   type CachedModel,
   type CachedRevision,
   type CacheUsage,
+  type PrefixCacheUsage,
 } from "./cache-management.js";
 export type { Dtype, SafetensorsHeader, TensorInfo } from "./safetensors.js";
 export {

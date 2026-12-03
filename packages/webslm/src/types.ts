@@ -141,6 +141,21 @@ export interface LoadProgress {
   readonly cached?: boolean;
 }
 
+/** Settings of the persistent prefix KV cache (see {@link LoadModelOptions.prefixCache}). */
+export interface PrefixCacheOptions {
+  /**
+   * Size limit of the stored entries, in bytes (default 1 GB with the
+   * WebAssembly engine, 4 GB on the native engine).
+   */
+  readonly maxBytes?: number;
+  /**
+   * Native engine: size limit of the in-memory copy kept in front of the
+   * directory, in bytes (default 256 MB, held in the process's memory; `0`
+   * reads the directory directly).
+   */
+  readonly memoryBytes?: number;
+}
+
 export interface LoadModelOptions {
   /**
    * Defaults to `"auto"`: the GPU for models above ~100M parameters when an
@@ -247,6 +262,20 @@ export interface LoadModelOptions {
    * it off in Node, as for the command-line tool.
    */
   readonly weightCache?: boolean;
+  /**
+   * Keep the state of the model at block boundaries of prompts (a long
+   * system prompt, the history of a conversation) in a persistent prefix KV
+   * cache, so that a later prompt starting with the same tokens, in this or
+   * another session or after a reload, loads that state instead of running
+   * the model over them again ({@link GenerationResult.restoredTokens}).
+   * Entries live in the cache (OPFS in browsers, `<cacheDir>/prefix-kv` in
+   * Node, shared with `webslm run --prefix-cache`), keyed by the model, its
+   * revision, weight format, KV storage and engine; a hit generates the same
+   * tokens as a run without the cache. Off by default; `true` keeps up to
+   * 1 GB of entries (4 GB on the native engine), evicting the least
+   * recently used. Remove them with `clearPrefixCache()`.
+   */
+  readonly prefixCache?: boolean | PrefixCacheOptions;
   /**
    * Run on CPU kernels whose results are bit-identical in every WebAssembly
    * build and natively (the `webslm` CLI and the Rust crates), at some cost
@@ -519,6 +548,11 @@ export interface GenerationResult {
   readonly promptTokens: number;
   /** Prompt tokens served from the session's cache. */
   readonly reusedTokens: number;
+  /**
+   * Of {@link GenerationResult.reusedTokens}, those loaded from the
+   * persistent prefix cache ({@link LoadModelOptions.prefixCache}).
+   */
+  readonly restoredTokens?: number;
   readonly generatedTokens: number;
   /** Tokens dropped from the context by `contextShift`. */
   readonly droppedTokens: number;

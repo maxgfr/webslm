@@ -293,7 +293,24 @@ fn ls() -> CliResult {
 
 /// `webslm rm`.
 fn rm(args: RmArgs) -> CliResult {
-    let reference: RepoRef = args.repo.parse()?;
+    if args.prefix_cache {
+        let dir = args
+            .prefix_cache_dir
+            .or_else(webslm_native::prefix::default_dir)
+            .ok_or("cannot find the cache directory; set WEBSLM_CACHE_DIR")?;
+        let removed = webslm_native::prefix::DiskStore::new(&dir, 0).purge();
+        println!(
+            "removed {} prefix cache entries ({}) from {}",
+            removed.entries,
+            format_bytes(removed.bytes),
+            dir.display()
+        );
+        return Ok(());
+    }
+    let Some(repo) = args.repo else {
+        return Err("name a repository, or --prefix-cache".into());
+    };
+    let reference: RepoRef = repo.parse()?;
     let cache = Cache::from_env()?;
     match cache.remove(&reference.repo)? {
         Some(bytes) => {

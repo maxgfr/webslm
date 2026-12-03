@@ -13,7 +13,7 @@ use webslm_models::{
 };
 use webslm_ops::Backend;
 
-use crate::args::{AdapterArgs, ChatArgs, GenerationArgs, RunArgs};
+use crate::args::{AdapterArgs, ChatArgs, GenerationArgs, PrefixCacheMode, RunArgs};
 use crate::model::{
     AdapterSpec, CheckpointSampling, LoadRequest, Loaded, describe_quantized, load, locate_adapter,
     locate_file, repo_of,
@@ -22,7 +22,13 @@ use crate::{CliResult, with_engine};
 
 /// Loads the model named on the command line (with its adapter) on the
 /// requested device and reports it on stderr.
-fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResult<Loaded> {
+/// A loaded model and the fingerprint parts of its prefix cache.
+struct LoadedFor {
+    loaded: Loaded,
+    fingerprint: Vec<String>,
+}
+
+fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResult<LoadedFor> {
     let located = locate_file(repo, args.file.as_deref())?;
     let adapter = adapter
         .adapter
@@ -30,7 +36,7 @@ fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResu
         .map(|a| locate_adapter(a, adapter.adapter_scale, adapter.adapter_mode))
         .transpose()?;
     let started = Instant::now();
-    let loaded = load(&LoadRequest {
+    let request = LoadRequest {
         dir: located.dir.clone(),
         format: args.quant,
         activations: args.activations,
@@ -42,7 +48,9 @@ fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResu
         quantized_dir: located.quantized_root(),
         deterministic: false,
         vision: true,
-    })?;
+    };
+    let loaded = load(&request)?;
+    let fingerprint = webslm_native::prefix::fingerprint_parts(&request, &loaded);
     let elapsed = started.elapsed().as_secs_f64();
     if let Some(line) = loaded.quantized.as_ref().and_then(describe_quantized) {
         eprintln!("{line}");
@@ -64,7 +72,29 @@ fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResu
             report_adapter(spec, lm);
         }
     });
-    Ok(loaded)
+    Ok(LoadedFor {
+        loaded,
+        fingerprint,
+    })
+}
+
+/// The session of `run` and `chat`, with the prefix cache asked for
+/// (off by default; `--prefix-cache` reads and writes the directory).
+fn new_session<B: Backend>(
+    lm: &Rc<LanguageModel<B>>,
+    args: &GenerationArgs,
+    fingerprint: &[String],
+) -> CliResult<Session<B>> {
+    let mut session = Session::new(Rc::clone(lm))?;
+    if let Some(spec) = args.prefix.store(PrefixCacheMode::Off, false)? {
+        let store = webslm_native::prefix::open_store(&spec);
+        session.set_prefix_cache(Some(webslm_native::prefix::prefix_cache(
+            lm,
+            fingerprint,
+            store,
+        )));
+    }
+    Ok(session)
 }
 
 /// Prints what an adapter applies to, on stderr.
@@ -205,9 +235,16 @@ fn report<B: Backend>(generation: &Generation<'_, B>, timing: &Timing) {
     let end = Instant::now();
     let stats = generation.stats();
     let mut line = format!(
-        "prompt {} tokens ({} cached)",
+        "prompt {} tokens ({} cached",
         stats.prompt_tokens, stats.reused_tokens
     );
+    if stats.restored_tokens > 0 {
+        line.push_str(&format!(
+            ", {} from the prefix cache",
+            stats.restored_tokens
+        ));
+    }
+    line.push(')');
     if let Some(first) = timing.first_token {
         let ttft = (first - timing.start).as_secs_f64();
         let prefilled = stats.prompt_tokens - stats.reused_tokens;
@@ -243,8 +280,11 @@ fn report<B: Backend>(generation: &Generation<'_, B>, timing: &Timing) {
 
 /// `webslm run`.
 pub fn run(args: RunArgs) -> CliResult {
-    let loaded = load_for(&args.repo, &args.generation, &args.adapter)?;
-    with_engine!(loaded.engine, lm => run_with(Rc::new(lm), &args))
+    let LoadedFor {
+        loaded,
+        fingerprint,
+    } = load_for(&args.repo, &args.generation, &args.adapter)?;
+    with_engine!(loaded.engine, lm => run_with(Rc::new(lm), &args, &fingerprint))
 }
 
 /// The images and video of `--image` and `--video`, in that order.
@@ -310,11 +350,15 @@ fn check_media<B: Backend>(lm: &LanguageModel<B>, media: &[Media]) -> CliResult 
     Ok(())
 }
 
-fn run_with<B: Backend>(lm: Rc<LanguageModel<B>>, args: &RunArgs) -> CliResult {
+fn run_with<B: Backend>(
+    lm: Rc<LanguageModel<B>>,
+    args: &RunArgs,
+    fingerprint: &[String],
+) -> CliResult {
     let options = generate_options(&lm, repo_of(&args.repo), &args.generation)?;
     let media = flag_media(&args.generation)?;
     check_media(&lm, &media)?;
-    let mut session = Session::new(Rc::clone(&lm))?;
+    let mut session = new_session(&lm, &args.generation, fingerprint)?;
     let mut generation = if args.raw {
         if !media.is_empty() {
             return Err("--raw takes text only (no --image or --video)".into());
@@ -370,13 +414,20 @@ const CHAT_HELP: &str = "/image FILE and /video FILE attach to the next message,
 /// `webslm chat`: a REPL keeping the conversation; earlier turns stay in
 /// the KV cache, so each turn only prefills the new message.
 pub fn chat(args: ChatArgs) -> CliResult {
-    let loaded = load_for(&args.repo, &args.generation, &args.adapter)?;
-    with_engine!(loaded.engine, lm => chat_with(Rc::new(lm), &args))
+    let LoadedFor {
+        loaded,
+        fingerprint,
+    } = load_for(&args.repo, &args.generation, &args.adapter)?;
+    with_engine!(loaded.engine, lm => chat_with(Rc::new(lm), &args, &fingerprint))
 }
 
-fn chat_with<B: Backend>(lm: Rc<LanguageModel<B>>, args: &ChatArgs) -> CliResult {
+fn chat_with<B: Backend>(
+    lm: Rc<LanguageModel<B>>,
+    args: &ChatArgs,
+    fingerprint: &[String],
+) -> CliResult {
     let options = generate_options(&lm, repo_of(&args.repo), &args.generation)?;
-    let mut session = Session::new(Rc::clone(&lm))?;
+    let mut session = new_session(&lm, &args.generation, fingerprint)?;
     let mut history = Vec::new();
     let system = args.generation.system.as_ref().map(ChatMessage::system);
     history.extend(system.clone());

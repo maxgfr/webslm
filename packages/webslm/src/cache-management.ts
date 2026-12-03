@@ -8,9 +8,11 @@ import {
   listCachedModelsIn,
   type CachedModel,
 } from "./cache/models.js";
+import { PREFIX_CACHE_DIR, type PrefixCacheUsage } from "./cache/prefix.js";
 import { toWebslmError, WebslmError } from "./errors.js";
 
 export type { CachedModel, CachedRevision } from "./cache/models.js";
+export type { PrefixCacheUsage } from "./cache/prefix.js";
 
 export interface CacheOptions {
   /** Cache directory in Node (default `WEBSLM_CACHE_DIR`, else the command-line tool's: `~/Library/Caches/webslm` on macOS, `~/.cache/webslm` on Linux). */
@@ -38,6 +40,40 @@ export async function deleteCachedModel(repo: string, options: CacheOptions = {}
   }
   try {
     for (const store of await openAllStores(options)) await deleteCachedModelIn(store, id);
+  } catch (error) {
+    throw toWebslmError(error, "CACHE");
+  }
+}
+
+/**
+ * Entries of the persistent prefix KV cache (`prefixCache` of `loadModel`):
+ * OPFS and the Cache API in browsers, `<cacheDir>/prefix-kv` in Node (also
+ * where the native engine and `webslm run --prefix-cache` keep theirs).
+ */
+export async function prefixCacheUsage(options: CacheOptions = {}): Promise<PrefixCacheUsage> {
+  let entries = 0;
+  let bytes = 0;
+  try {
+    for (const store of await openAllStores(options)) {
+      for (const entry of await store.list(PREFIX_CACHE_DIR)) {
+        entries += 1;
+        bytes += entry.size;
+      }
+    }
+  } catch (error) {
+    throw toWebslmError(error, "CACHE");
+  }
+  return { entries, bytes };
+}
+
+/**
+ * Removes every entry of the persistent prefix KV cache (see {@link
+ * prefixCacheUsage}); models keep working and store their prefixes again.
+ * The same as `webslm rm --prefix-cache` in Node.
+ */
+export async function clearPrefixCache(options: CacheOptions = {}): Promise<void> {
+  try {
+    for (const store of await openAllStores(options)) await store.remove(PREFIX_CACHE_DIR);
   } catch (error) {
     throw toWebslmError(error, "CACHE");
   }

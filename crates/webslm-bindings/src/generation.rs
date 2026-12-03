@@ -48,6 +48,9 @@ pub struct GenerationSummary {
     pub finish_reason: &'static str,
     pub prompt_tokens: usize,
     pub reused_tokens: usize,
+    /// Prompt tokens loaded from the prefix cache (part of
+    /// `reused_tokens`).
+    pub restored_tokens: usize,
     pub generated_tokens: usize,
     pub dropped_tokens: usize,
     /// Speculative passes run (`speculative` option).
@@ -126,6 +129,7 @@ pub async fn drive<B: Backend, S: GenerationSink>(
         finish_reason: finish,
         prompt_tokens: stats.prompt_tokens,
         reused_tokens: stats.reused_tokens,
+        restored_tokens: stats.restored_tokens,
         generated_tokens: stats.generated_tokens,
         dropped_tokens: stats.dropped_tokens,
         speculative_passes: stats.speculative_passes,
@@ -182,6 +186,7 @@ mod tests {
             finish_reason: "stop",
             prompt_tokens: 3,
             reused_tokens: 0,
+            restored_tokens: 0,
             generated_tokens: 2,
             dropped_tokens: 0,
             speculative_passes: 1,

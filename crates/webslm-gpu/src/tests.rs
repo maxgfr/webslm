@@ -110,6 +110,21 @@ fn passes_the_conformance_suite_with_small_kv_pages() {
     block_on(webslm_ops::conformance::run(&b)).unwrap();
 }
 
+/// Caches exported to the host and imported back attend like the
+/// original, bit for bit, over one page and over several.
+#[test]
+fn exports_and_imports_caches_bit_for_bit() {
+    for max_kv_page_bytes in [None, Some(4096)] {
+        let Some(b) = gpu(&GpuOptions {
+            max_kv_page_bytes,
+            ..GpuOptions::default()
+        }) else {
+            return;
+        };
+        block_on(webslm_ops::conformance::check_kv_export(&b)).unwrap();
+    }
+}
+
 /// A long int8 cache takes about a third of the f32 one, pages included.
 #[test]
 fn int8_kv_caches_take_a_third_of_f32_ones() {

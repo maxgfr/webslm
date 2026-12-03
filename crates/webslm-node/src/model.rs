@@ -101,6 +101,38 @@ pub struct NativeLoadArgs {
     /// CPU threads (default: the available cores, capped by the cgroup CPU
     /// quota). The pool is sized by the first load of the process.
     pub threads: Option<u32>,
+    /// Directory of the persistent prefix KV cache (`<cache>/prefix-kv`,
+    /// shared with the command-line tool); unset: no prefix cache.
+    pub prefix_cache_dir: Option<String>,
+    /// Size limit of that directory, in bytes (default 4 GB).
+    pub prefix_cache_bytes: Option<f64>,
+    /// Size limit of the in-memory copy in front of it, in bytes (default
+    /// 256 MB; 0 reads the directory directly).
+    pub prefix_cache_memory_bytes: Option<f64>,
+}
+
+/// The prefix cache store `args` ask for.
+fn prefix_store(args: &NativeLoadArgs) -> Option<webslm_native::prefix::StoreSpec> {
+    use webslm_native::prefix::{DEFAULT_DISK_BYTES, DEFAULT_MEMORY_BYTES, StoreSpec};
+    let dir = PathBuf::from(args.prefix_cache_dir.as_ref()?);
+    let bytes = |v: Option<f64>, default: u64| {
+        v.filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(default, |v| v as u64)
+    };
+    let disk_bytes = bytes(args.prefix_cache_bytes, DEFAULT_DISK_BYTES);
+    Some(
+        match bytes(args.prefix_cache_memory_bytes, DEFAULT_MEMORY_BYTES) {
+            0 => StoreSpec::Disk {
+                dir,
+                max_bytes: disk_bytes,
+            },
+            memory_bytes => StoreSpec::Tiered {
+                memory_bytes,
+                dir,
+                disk_bytes,
+            },
+        },
+    )
 }
 
 /// The `onDelta(text, tokenId, info)` callback, as JavaScript passes it.
@@ -421,8 +453,10 @@ impl NativeModel {
         args: Option<NativeLoadArgs>,
     ) -> napi::Result<Object<'env>> {
         let (reply, promise) = Responder::new(env)?;
-        match load_request(&dir, &options_json, args.unwrap_or_default()) {
-            Ok((request, threads)) => spawn_model(request, threads, reply),
+        let args = args.unwrap_or_default();
+        let prefix = prefix_store(&args);
+        match load_request(&dir, &options_json, args) {
+            Ok((request, threads)) => spawn_model(request, threads, prefix, reply),
             Err(error) => reply.reject(error),
         }
         Ok(promise)
@@ -983,7 +1017,12 @@ fn weight_cache_outcome(
 
 /// Loads `request` on a new thread and serves its commands there; `reply`
 /// resolves to the [`NativeModel`] once loaded.
-fn spawn_model(request: LoadRequest, threads: Option<usize>, reply: Responder) {
+fn spawn_model(
+    request: LoadRequest,
+    threads: Option<usize>,
+    prefix: Option<webslm_native::prefix::StoreSpec>,
+    reply: Responder,
+) {
     let spawned = std::thread::Builder::new()
         .name("webslm model".to_owned())
         .spawn(move || {
@@ -1020,8 +1059,17 @@ fn spawn_model(request: LoadRequest, threads: Option<usize>, reply: Responder) {
             };
             let info = Arc::new(Mutex::new(Value::Null));
             let local = tokio::task::LocalSet::new();
+            let fingerprint = webslm_native::prefix::fingerprint_parts(&request, &loaded);
             with_engine!(loaded.engine, lm => {
-                let core = Core::new(lm, request.dir.clone(), Arc::clone(&info));
+                let prefix_cache = prefix.as_ref().map(|spec| {
+                    webslm_native::prefix::prefix_cache(
+                        &lm,
+                        &fingerprint,
+                        webslm_native::prefix::open_store(spec),
+                    )
+                });
+                let mut core = Core::new(lm, request.dir.clone(), Arc::clone(&info));
+                core.prefix_cache = prefix_cache;
                 let mut description = core.describe();
                 description.device_note = loaded.note.clone();
                 description.adapter = gpu_adapter;
@@ -1360,6 +1408,8 @@ struct Core<B: Backend> {
     dir: PathBuf,
     sessions: Sessions<B>,
     info: Arc<Mutex<Value>>,
+    /// The persistent prefix KV cache of every session, when on.
+    prefix_cache: Option<webslm_models::PrefixCache>,
 }
 
 /// Puts a session back into its slot when a call ends, even on error, and
@@ -1392,6 +1442,7 @@ impl<B: Backend + 'static> Core<B> {
             dir,
             sessions: RefCell::new(HashMap::new()),
             info,
+            prefix_cache: None,
         }
     }
 
@@ -1439,7 +1490,8 @@ impl<B: Backend + 'static> Core<B> {
     }
 
     fn insert_session(&self, id: u32, length: Arc<AtomicUsize>) {
-        if let Ok(session) = Session::new(Rc::clone(&self.model)) {
+        if let Ok(mut session) = Session::new(Rc::clone(&self.model)) {
+            session.set_prefix_cache(self.prefix_cache.clone());
             self.sessions
                 .borrow_mut()
                 .insert(id, (Rc::new(RefCell::new(Some(session))), length));
@@ -1793,6 +1845,37 @@ mod tests {
     use webslm_models::AdapterMode;
 
     #[test]
+    fn prefix_cache_settings_pick_the_store() {
+        use webslm_native::prefix::{DEFAULT_DISK_BYTES, DEFAULT_MEMORY_BYTES, StoreSpec};
+        assert_eq!(prefix_store(&NativeLoadArgs::default()), None);
+        let args = NativeLoadArgs {
+            prefix_cache_dir: Some("/cache/prefix-kv".to_owned()),
+            ..NativeLoadArgs::default()
+        };
+        assert_eq!(
+            prefix_store(&args),
+            Some(StoreSpec::Tiered {
+                memory_bytes: DEFAULT_MEMORY_BYTES,
+                dir: PathBuf::from("/cache/prefix-kv"),
+                disk_bytes: DEFAULT_DISK_BYTES,
+            })
+        );
+        let args = NativeLoadArgs {
+            prefix_cache_dir: Some("/p".to_owned()),
+            prefix_cache_bytes: Some(1e6),
+            prefix_cache_memory_bytes: Some(0.0),
+            ..NativeLoadArgs::default()
+        };
+        assert_eq!(
+            prefix_store(&args),
+            Some(StoreSpec::Disk {
+                dir: PathBuf::from("/p"),
+                max_bytes: 1_000_000,
+            })
+        );
+    }
+
+    #[test]
     fn load_requests_come_from_the_wasm_options() {
         let (request, threads) = load_request(
             "/models/smol",
@@ -1802,6 +1885,7 @@ mod tests {
                 weight_cache_dir: Some("/models/smol/quantized".to_owned()),
                 weight_cache_key: Some("org/smol@abc".to_owned()),
                 threads: Some(3),
+                ..NativeLoadArgs::default()
             },
         )
         .unwrap();

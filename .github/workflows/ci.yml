@@ -183,6 +183,11 @@ jobs:
           cargo test --release --locked -p webslm-core --test chat_templates -- --nocapture
           cargo test --release --locked -p webslm-models --test chat -- --nocapture smollm2_conversation
 
+      # Prefix KV cache hits generate the same bits as recomputing (f32 and
+      # int8 KV; LFM2.5 runs locally).
+      - name: Prefix cache tests
+        run: cargo test --release --locked -p webslm-models --test prefix_cache -- --nocapture
+
       # Starts `webslm serve` on SmolLM2-135M and calls it over HTTP.
       - name: Server integration tests
         run: cargo test --release --locked -p webslm-cli --test serve
