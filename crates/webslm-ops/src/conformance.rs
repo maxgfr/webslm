@@ -72,6 +72,7 @@ pub async fn run<B: Backend>(backend: &B) -> Result<(), String> {
     check_ring_attention(backend).await?;
     check_kv_layouts(backend).await?;
     check_kv_eviction(backend).await?;
+    check_kv_export(backend).await?;
     check_conv(backend).await?;
     check_slicing(backend).await?;
     check_gating(backend).await?;
@@ -1458,6 +1459,163 @@ pub async fn check_conv<B: Backend>(backend: &B) -> Result<(), String> {
         1e-6,
         1e-5,
     )
+}
+
+/// [`Backend::kv_export`] and [`Backend::kv_import`] (and their
+/// convolution counterparts): a cache exported, imported into a fresh one
+/// and grown further attends exactly like the original, bit for bit, for
+/// every supported layout (f32, int8 across group boundaries, a wrapped
+/// ring); importing into a cache of another shape fails. Backends that
+/// export nothing pass.
+pub async fn check_kv_export<B: Backend>(backend: &B) -> Result<(), String> {
+    let (h, kvh, d) = (4, 2, 16);
+    let w = kvh * d;
+    let total = 110;
+    let q = random(total * h * d, 90, 1.0);
+    let k = random(total * w, 91, 1.0);
+    let v = random(total * w, 92, 1.0);
+    let t = |x: &[f32], start: usize, len: usize, cols: usize| {
+        backend
+            .tensor(&x[start * cols..][..len * cols], [len, cols])
+            .map_err(err("tensor"))
+    };
+    // (layout, ring slots): every cache layout, then a ring of 7 slots
+    // under a window of 4.
+    let mut cases: Vec<(KvCacheOptions, usize)> =
+        kv_layouts(backend).into_iter().map(|o| (o, 0)).collect();
+    cases.push((KvCacheOptions::default(), 7));
+    for (options, slots) in cases {
+        let what = format!("kv_export {} slots={slots}", options.dtype);
+        let make = || {
+            if slots > 0 {
+                backend.kv_cache_ring(kvh, d, slots, 256)
+            } else {
+                backend.kv_cache_with(kvh, d, 256, &options)
+            }
+            .map_err(err("kv_cache"))
+        };
+        let window = (slots > 0).then_some(4);
+        // A ring takes at most `slots - window + 1` positions at a time.
+        let batch = if slots > 0 { 4 } else { 37 };
+        let split = if slots > 0 { 13 } else { 101 };
+        let mut original = make()?;
+        let mut at = 0;
+        while at < split {
+            let len = batch.min(split - at);
+            backend
+                .kv_append(&mut original, &t(&k, at, len, w)?, &t(&v, at, len, w)?)
+                .map_err(err("kv_append"))?;
+            at += len;
+        }
+        let Some(snapshot) = backend.kv_export(&original).await else {
+            continue;
+        };
+        let snapshot = snapshot.map_err(err("kv_export"))?;
+        snapshot.validate().map_err(|e| format!("{what}: {e}"))?;
+        if snapshot.len != split {
+            return Err(format!(
+                "{what}: {} positions, expected {split}",
+                snapshot.len
+            ));
+        }
+        let mut imported = make()?;
+        backend
+            .kv_import(&mut imported, &snapshot)
+            .ok_or_else(|| format!("{what}: exported but cannot import"))?
+            .map_err(err("kv_import"))?;
+        if backend.kv_len(&imported) != split {
+            return Err(format!("{what}: kv_len after import"));
+        }
+        let again = backend
+            .kv_export(&imported)
+            .await
+            .ok_or_else(|| format!("{what}: no export after import"))?
+            .map_err(err("kv_export"))?;
+        if again != snapshot {
+            return Err(format!("{what}: the imported cache exports differently"));
+        }
+        // Both grow the same way and attend identically.
+        let mut at = split;
+        while at < total {
+            let len = (if slots > 0 { 2 } else { 5 }).min(total - at);
+            let params = AttentionParams {
+                num_heads: h,
+                num_kv_heads: kvh,
+                head_dim: d,
+                scale: 1.0 / (d as f32).sqrt(),
+                start_pos: at,
+                sliding_window: window,
+            };
+            let mut outputs = Vec::new();
+            for cache in [&mut original, &mut imported] {
+                backend
+                    .kv_append(cache, &t(&k, at, len, w)?, &t(&v, at, len, w)?)
+                    .map_err(err("kv_append"))?;
+                let y = backend
+                    .attention(&t(&q, at, len, h * d)?, cache, &params)
+                    .map_err(err("attention"))?;
+                outputs.push(read(backend, &y).await?);
+            }
+            let same = outputs[0]
+                .iter()
+                .zip(&outputs[1])
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            if !same {
+                return Err(format!("{what}: attention differs after import at {at}"));
+            }
+            at += len;
+        }
+        // A cache of another shape refuses the snapshot.
+        let mut other = backend
+            .kv_cache_with(kvh, d / 2, 256, &options)
+            .map_err(err("kv_cache"))?;
+        if let Some(Ok(())) = backend.kv_import(&mut other, &snapshot) {
+            return Err(format!(
+                "{what}: imported into a cache of another head size"
+            ));
+        }
+    }
+
+    // Convolution histories.
+    let (c, kernel) = (6, 4);
+    let x = random(9 * c, 93, 1.0);
+    let wt = backend
+        .tensor(&random(c * kernel, 94, 1.0), [c, kernel])
+        .map_err(err("tensor"))?;
+    let mut state = backend.conv_state(c, kernel).map_err(err("conv_state"))?;
+    backend
+        .causal_conv1d(&t(&x, 0, 5, c)?, &wt, None, &mut state)
+        .map_err(err("conv1d"))?;
+    let Some(history) = backend.conv_export(&state).await else {
+        return Ok(());
+    };
+    let history = history.map_err(err("conv_export"))?;
+    if history.len() != (kernel - 1) * c {
+        return Err(format!("conv_export: {} values", history.len()));
+    }
+    let mut imported = backend.conv_state(c, kernel).map_err(err("conv_state"))?;
+    backend
+        .conv_import(&mut imported, &history)
+        .ok_or("conv_export without conv_import")?
+        .map_err(err("conv_import"))?;
+    let mut outputs = Vec::new();
+    for state in [&mut state, &mut imported] {
+        let y = backend
+            .causal_conv1d(&t(&x, 5, 4, c)?, &wt, None, state)
+            .map_err(err("conv1d"))?;
+        outputs.push(read(backend, &y).await?);
+    }
+    if outputs[0]
+        .iter()
+        .zip(&outputs[1])
+        .any(|(a, b)| a.to_bits() != b.to_bits())
+    {
+        return Err("conv_import: outputs differ".to_owned());
+    }
+    if let Some(Ok(())) = backend.conv_import(&mut imported, &history[1..]) {
+        return Err("conv_import took a history of the wrong size".to_owned());
+    }
+    Ok(())
 }
 
 /// Column and row slices.

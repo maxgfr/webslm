@@ -16,6 +16,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 # PNG output of text-to-image models.
 png.workspace = true
+sha2.workspace = true
+crc32fast.workspace = true
 
 [dev-dependencies]
 webslm-cpu.workspace = true

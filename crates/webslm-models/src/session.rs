@@ -65,6 +65,7 @@ use crate::controls::{
     ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget, ThinkingTracker,
 };
 use crate::error::{ModelError, Result, backend};
+use crate::prefix_cache::{self, PrefixCache};
 use crate::speculative::{Controller, CostProfile, Drafter, Speculative, now_ms};
 use crate::text::{
     ForwardOptions, ForwardOutput, LoadOptions, Logits, MediaSpan, State, StateCheckpoint,
@@ -408,6 +409,56 @@ impl<B: Backend> LanguageModel<B> {
             .get_or_init(|| TokenTable::new(self.tokenizer.vocabulary_bytes()))
     }
 
+    /// The fingerprint of this model for a [`PrefixCache`]: `parts` name
+    /// what the caller knows and the model cannot see (the repository and
+    /// revision or the weights' path and modification time, deterministic
+    /// kernels, activations, the device), followed by what the model
+    /// knows: its architecture, backend, weight format, KV storage,
+    /// context length, and the hashes of its configuration, tokenizer and
+    /// template files.
+    pub fn prefix_fingerprint<S: AsRef<str>>(&self, parts: &[S]) -> [u8; 32] {
+        let model = &self.model;
+        let mut all: Vec<String> = parts.iter().map(|p| p.as_ref().to_owned()).collect();
+        all.push(format!(
+            "architecture={:?} backend={} weights={:?} kv={:?} context={} hidden={} vocab={} layers={}",
+            model.architecture(),
+            model.backend().name(),
+            model.weight_format(),
+            model.kv_cache_options(),
+            model.context_length(),
+            model.hidden_size(),
+            model.vocab_size(),
+            model.layers().len(),
+        ));
+        for file in &self.files {
+            if let Some(sha) = &file.sha256 {
+                all.push(format!("{}={sha}", file.file));
+            }
+        }
+        prefix_cache::fingerprint(&all)
+    }
+
+    /// Natural boundaries of a chat prompt for a [`PrefixCache`]: the end
+    /// of the system prompt and of the history before the generation
+    /// prompt (see [`Session::chat`]), when the prompt `ids` starts with
+    /// them.
+    pub fn prefix_marks(
+        &self,
+        messages: &[ChatMessage],
+        kwargs: &Map<String, Value>,
+        ids: &[u32],
+    ) -> Vec<usize> {
+        let system = self.system_prompt_tokens(messages, kwargs, ids);
+        let mut marks: Vec<usize> = self
+            .history_len(messages, kwargs, ids, None)
+            .into_iter()
+            .chain((system > 0).then_some(system))
+            .collect();
+        marks.sort_unstable();
+        marks.dedup();
+        marks
+    }
+
     /// Length of the conversation rendered without the generation prompt,
     /// when it is a strict prefix of `prompt`: the part the next turn of a
     /// chat re-sends unchanged (the generation prompt, and the answer as
@@ -621,6 +672,9 @@ pub struct GenerationStats {
     /// `decode_dispatches / (generated_tokens - 1)` is the number of
     /// dispatches per decoded token.
     pub decode_dispatches: Option<u64>,
+    /// Prompt tokens loaded from the prefix cache ([`Session::set_prefix_cache`]),
+    /// included in [`GenerationStats::reused_tokens`].
+    pub restored_tokens: usize,
 }
 
 /// A copy of a session's state, taken by [`Session::snapshot`].
@@ -639,13 +693,32 @@ impl<B: Backend> Snapshot<B> {
 pub struct Session<B: Backend> {
     model: Rc<LanguageModel<B>>,
     state: State<B>,
+    prefix_cache: Option<PrefixCache>,
 }
 
 impl<B: Backend> Session<B> {
     /// A session with an empty state.
     pub fn new(model: Rc<LanguageModel<B>>) -> Result<Self> {
         let state = model.model.new_state()?;
-        Ok(Self { model, state })
+        Ok(Self {
+            model,
+            state,
+            prefix_cache: None,
+        })
+    }
+
+    /// Loads prompt prefixes from `cache` and stores them there (see
+    /// [`crate::prefix_cache`]); `None` turns that off. A generation looks
+    /// for the longest stored unit that is a prefix of its prompt and
+    /// longer than what the session already holds, and stores units at
+    /// the boundaries of its prompt as it runs it.
+    pub fn set_prefix_cache(&mut self, cache: Option<PrefixCache>) {
+        self.prefix_cache = cache;
+    }
+
+    /// The prefix cache, if one is set.
+    pub fn prefix_cache(&self) -> Option<&PrefixCache> {
+        self.prefix_cache.as_ref()
     }
 
     /// The model.
@@ -696,6 +769,7 @@ impl<B: Backend> Session<B> {
         Ok(Self {
             model: Rc::clone(&self.model),
             state: self.model.model.copy_state(&self.state)?,
+            prefix_cache: self.prefix_cache.clone(),
         })
     }
 
@@ -955,8 +1029,15 @@ impl<B: Backend> Session<B> {
             }
             None => 0,
         };
+        let marks = if self.prefix_cache.is_some() && media_prompt.is_none() {
+            self.model
+                .prefix_marks(messages, &options.template_kwargs, &ids)
+        } else {
+            Vec::new()
+        };
         let mut generation = self.start(ids, options, keep, checkpoints)?;
         generation.media = media_prompt;
+        generation.prefix_marks = marks;
         Ok(generation)
     }
 
@@ -1059,6 +1140,8 @@ impl<B: Backend> Session<B> {
             checkpoints,
             media: None,
             spec,
+            prefix_marks: Vec::new(),
+            prefix_units: Vec::new(),
         })
     }
 
@@ -1173,6 +1256,12 @@ pub struct Generation<'s, B: Backend> {
     media: Option<MediaPrompt>,
     /// Speculative decoding, when on.
     spec: Option<Speculation<B>>,
+    /// Natural boundaries of the prompt (end of the system prompt, of the
+    /// history) for the prefix cache.
+    prefix_marks: Vec<usize>,
+    /// Prompt positions where the state is stored in the prefix cache,
+    /// ascending (planned once the cached prefix is known).
+    prefix_units: Vec<usize>,
 }
 
 /// The speculative decoding of a generation.
@@ -1238,6 +1327,16 @@ impl<B: Backend> Generation<'_, B> {
         Ok(())
     }
 
+    /// Adds natural boundaries of the prompt (the end of a system prompt,
+    /// of a shared preamble) where the session's prefix cache stores the
+    /// state, besides the end of the prompt ([`Session::chat`] finds the
+    /// boundaries of a conversation itself). Only before the first step.
+    pub fn cache_prefix_at(&mut self, positions: &[usize]) {
+        if self.prefilled.is_none() {
+            self.prefix_marks.extend_from_slice(positions);
+        }
+    }
+
     /// Stops the generation ([`FinishReason::Aborted`]) and returns the
     /// text still held back (incomplete characters, a possible start of a
     /// stop string that will now never complete).
@@ -1294,6 +1393,49 @@ impl<B: Backend> Generation<'_, B> {
         Ok(Some(start))
     }
 
+    /// [`Generation::prepare`], then, the first time, loads the longest
+    /// unit of the prefix cache that extends the reused prefix and plans
+    /// where to store the state on the way through the prompt.
+    async fn prepare_cached(&mut self) -> Result<Option<usize>> {
+        let first = self.prefilled.is_none();
+        let has_media = self.media.is_some();
+        let Some(mut done) = self.prepare()? else {
+            return Ok(None);
+        };
+        let Some(cache) = self.session.prefix_cache.clone() else {
+            return Ok(Some(done));
+        };
+        let model = Rc::clone(&self.session.model);
+        if !first || has_media || model.model.export_blocker(&self.session.state).is_some() {
+            return Ok(Some(done));
+        }
+        let Some(prompt) = self.prompt.as_ref() else {
+            return Ok(Some(done));
+        };
+        let capacity = self.session.state.capacity();
+        if let Some(mut state) = cache.lookup(&model.model, prompt, done, capacity).await {
+            let len = state.len();
+            state.set_computed(self.session.state.computed());
+            self.session.state = state;
+            self.stats.reused_tokens = len;
+            self.stats.restored_tokens = len;
+            self.prefilled = Some(len);
+            done = len;
+        }
+        self.prefix_units = cache.units(prompt.len(), &self.prefix_marks, done);
+        Ok(Some(done))
+    }
+
+    /// Prompt positions where the prefill stops: checkpoints and prefix
+    /// cache units, ascending.
+    fn stops(&self) -> Vec<usize> {
+        let mut stops = self.checkpoints.clone();
+        stops.extend_from_slice(&self.prefix_units);
+        stops.sort_unstable();
+        stops.dedup();
+        stops
+    }
+
     /// Runs up to `max_tokens` more prompt tokens through the model, so that
     /// a long prompt can be processed in pieces (to report progress, or to
     /// check for cancellation in between). Returns the prompt positions
@@ -1301,7 +1443,7 @@ impl<B: Backend> Generation<'_, B> {
     /// [`Generation::next`], which needs its logits; calling `next` directly
     /// runs the whole prompt at once.
     pub async fn prefill(&mut self, max_tokens: usize) -> Result<(usize, usize)> {
-        let Some(done) = self.prepare()? else {
+        let Some(done) = self.prepare_cached().await? else {
             let total = self.prompt.as_ref().map_or(0, Vec::len);
             return Ok((total, total));
         };
@@ -1328,12 +1470,19 @@ impl<B: Backend> Generation<'_, B> {
         };
         let model = Rc::clone(&self.session.model);
         let mut at = done;
-        for &stop in self.checkpoints.iter().filter(|&&c| c > done && c <= end) {
+        for stop in self.stops().into_iter().filter(|&c| c > done && c <= end) {
             model
                 .model
                 .forward_with(&mut self.session.state, &prompt[at..stop], at, &options)
                 .await?;
-            model.model.checkpoint_state(&mut self.session.state);
+            if self.checkpoints.contains(&stop) {
+                model.model.checkpoint_state(&mut self.session.state);
+            }
+            if self.prefix_units.contains(&stop)
+                && let Some(cache) = &self.session.prefix_cache
+            {
+                cache.save(&model.model, &self.session.state).await;
+            }
             at = stop;
         }
         if end > at {
@@ -1367,7 +1516,7 @@ impl<B: Backend> Generation<'_, B> {
             return self.emit(&model, picked);
         }
         let picked = if self.prompt.is_some() {
-            let Some(mut done) = self.prepare()? else {
+            let Some(mut done) = self.prepare_cached().await? else {
                 self.finish = Some(FinishReason::ContextFull);
                 return Ok(None);
             };
@@ -1375,7 +1524,7 @@ impl<B: Backend> Generation<'_, B> {
                 .prompt
                 .as_ref()
                 .map_or(0, |p| p.len().saturating_sub(1));
-            if let Some(&stop) = self.checkpoints.iter().rfind(|&&c| c > done && c <= last) {
+            if let Some(&stop) = self.stops().iter().rfind(|&&c| c > done && c <= last) {
                 self.run_prompt(done, stop).await?;
                 done = stop;
             }

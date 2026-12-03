@@ -41,8 +41,8 @@ use webslm_core::{HostWeight, WeightFormat};
 pub use webslm_ops::Activations;
 use webslm_ops::{
     AttentionParams, Backend, Conv2dParams, DeltaNetParams, EncoderAttentionParams, Gelu, KV_GROUP,
-    KvCacheOptions, KvDtype, LinearAttentionParams, Rope, SequenceAttentionParams, Shape, Unary,
-    reference,
+    KvCacheOptions, KvDtype, KvInt8Snapshot, KvSnapshot, LinearAttentionParams, Rope,
+    SequenceAttentionParams, Shape, Unary, reference,
 };
 
 pub mod isa;
@@ -294,6 +294,118 @@ impl CpuKvCache {
                 out.copy_from_slice(&buffer[kv][(pos - self.quantized()) * d..][..d]);
             }
         }
+    }
+
+    /// A host copy in the backend-independent layout (see [`KvSnapshot`]).
+    fn export(&self) -> KvSnapshot {
+        let (d, w, len) = (self.head_dim, self.width, self.len());
+        let first = if self.slots > 0 {
+            len - len.min(self.slots)
+        } else {
+            self.quantized()
+        };
+        let rows = len - first;
+        let mut keys = vec![0f32; rows * w];
+        let mut values = vec![0f32; rows * w];
+        for i in 0..rows {
+            let row = if self.slots > 0 {
+                (first + i) % self.slots
+            } else {
+                i
+            };
+            for kv in 0..self.keys.len() {
+                keys[i * w + kv * d..][..d].copy_from_slice(&self.keys[kv][row * d..][..d]);
+                values[i * w + kv * d..][..d].copy_from_slice(&self.values[kv][row * d..][..d]);
+            }
+        }
+        let (options, int8) = match &self.int8 {
+            Some(q) => (
+                KvCacheOptions {
+                    dtype: KvDtype::Int8,
+                    residual: q.residual,
+                },
+                Some(KvInt8Snapshot {
+                    key_codes: q.key_codes.clone(),
+                    key_scales: q.key_scales.clone(),
+                    value_codes: q.value_codes.clone(),
+                    value_scales: q.value_scales.clone(),
+                }),
+            ),
+            None => (KvCacheOptions::default(), None),
+        };
+        KvSnapshot {
+            num_kv_heads: self.keys.len(),
+            head_dim: d,
+            len,
+            slots: self.slots,
+            options,
+            first,
+            keys,
+            values,
+            int8,
+        }
+    }
+
+    /// Loads a [`KvSnapshot`] into this empty cache.
+    fn import(&mut self, s: &KvSnapshot) -> Result<(), CpuError> {
+        s.validate().map_err(|e| shape_error("kv_import", e))?;
+        let (d, w) = (self.head_dim, self.width);
+        let same_storage = match (&self.int8, &s.int8) {
+            (None, None) => true,
+            (Some(q), Some(_)) => q.residual == s.options.residual_positions(),
+            _ => false,
+        };
+        if s.num_kv_heads != self.keys.len()
+            || s.head_dim != d
+            || s.slots != self.slots
+            || !same_storage
+            || s.len > self.capacity
+            || self.len() != 0
+        {
+            return Err(shape_error(
+                "kv_import",
+                format!(
+                    "a snapshot of {} positions ({} heads of {}, {} slots, {}) into an empty cache of {} ({} heads of {d}, {} slots, {}), holding {}",
+                    s.len,
+                    s.num_kv_heads,
+                    s.head_dim,
+                    s.slots,
+                    s.options.dtype,
+                    self.capacity,
+                    self.keys.len(),
+                    self.slots,
+                    if self.int8.is_some() { "int8" } else { "f32" },
+                    self.len()
+                ),
+            ));
+        }
+        let rows = s.len - s.first;
+        for kv in 0..self.keys.len() {
+            if self.slots == 0 {
+                self.keys[kv] = vec![0f32; rows * d];
+                self.values[kv] = vec![0f32; rows * d];
+            }
+            for i in 0..rows {
+                let row = if self.slots > 0 {
+                    (s.first + i) % self.slots
+                } else {
+                    i
+                };
+                self.keys[kv][row * d..][..d].copy_from_slice(&s.keys[i * w + kv * d..][..d]);
+                self.values[kv][row * d..][..d].copy_from_slice(&s.values[i * w + kv * d..][..d]);
+            }
+        }
+        if self.slots > 0 {
+            self.ring_len = s.len;
+        }
+        if let (Some(q), Some(src)) = (self.int8.as_mut(), &s.int8) {
+            q.len = s.first;
+            q.key_codes.clone_from(&src.key_codes);
+            q.key_scales.clone_from(&src.key_scales);
+            q.value_codes.clone_from(&src.value_codes);
+            q.value_scales.clone_from(&src.value_scales);
+        }
+        Ok(())
     }
 
     /// Quantizes the oldest residual groups of an int8 cache while more
@@ -887,6 +999,47 @@ impl Backend for CpuBackend {
 
     fn conv_copy(&self, state: &CpuConvState) -> Option<Result<CpuConvState, CpuError>> {
         Some(Ok(state.clone()))
+    }
+
+    fn kv_export(
+        &self,
+        cache: &CpuKvCache,
+    ) -> impl Future<Output = Option<Result<KvSnapshot, CpuError>>> {
+        std::future::ready(Some(Ok(cache.export())))
+    }
+
+    fn kv_import(
+        &self,
+        cache: &mut CpuKvCache,
+        snapshot: &KvSnapshot,
+    ) -> Option<Result<(), CpuError>> {
+        Some(cache.import(snapshot))
+    }
+
+    fn conv_export(
+        &self,
+        state: &CpuConvState,
+    ) -> impl Future<Output = Option<Result<Vec<f32>, CpuError>>> {
+        std::future::ready(Some(Ok(state.history.clone())))
+    }
+
+    fn conv_import(
+        &self,
+        state: &mut CpuConvState,
+        history: &[f32],
+    ) -> Option<Result<(), CpuError>> {
+        if history.len() != state.history.len() {
+            return Some(Err(shape_error(
+                "conv_import",
+                format!(
+                    "{} values for a history of {}",
+                    history.len(),
+                    state.history.len()
+                ),
+            )));
+        }
+        state.history.copy_from_slice(history);
+        Some(Ok(()))
     }
 
     fn kv_truncate(&self, cache: &mut CpuKvCache, len: usize) {
@@ -2080,6 +2233,11 @@ mod tests {
     #[test]
     fn passes_the_conformance_suite() {
         pollster::block_on(webslm_ops::conformance::run(&CpuBackend)).unwrap();
+    }
+
+    #[test]
+    fn exports_and_imports_caches_bit_for_bit() {
+        pollster::block_on(webslm_ops::conformance::check_kv_export(&CpuBackend)).unwrap();
     }
 
     #[test]

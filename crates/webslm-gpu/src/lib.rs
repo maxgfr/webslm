@@ -42,7 +42,8 @@ use std::rc::Rc;
 use webslm_core::{HostWeight, WeightFormat};
 use webslm_ops::{
     AttentionParams, Backend, Conv2dParams, DeltaNetParams, EncoderAttentionParams, Gelu,
-    KvCacheOptions, KvDtype, LinearAttentionParams, Rope, SequenceAttentionParams, Shape, Unary,
+    KvCacheOptions, KvDtype, KvSnapshot, LinearAttentionParams, Rope, SequenceAttentionParams,
+    Shape, Unary,
 };
 
 mod kv;
@@ -1803,6 +1804,27 @@ impl Backend for GpuBackend {
         Some(self.kv_bytes_impl(cache))
     }
 
+    fn kv_export(
+        &self,
+        cache: &GpuKvCache,
+    ) -> impl Future<Output = Option<Result<KvSnapshot, GpuError>>> {
+        let pending = self.kv_export_impl(cache);
+        async move {
+            match pending {
+                Some(pending) => Some(pending.await),
+                None => None,
+            }
+        }
+    }
+
+    fn kv_import(
+        &self,
+        cache: &mut GpuKvCache,
+        snapshot: &KvSnapshot,
+    ) -> Option<Result<(), GpuError>> {
+        self.kv_import_impl(cache, snapshot)
+    }
+
     fn kv_key_similarity(&self, cache: &GpuKvCache) -> Option<Result<GpuTensor, GpuError>> {
         Some(self.kv_similarity(cache))
     }
@@ -2028,6 +2050,48 @@ impl Backend for GpuBackend {
             history,
             spare: self.rt.alloc(bytes.max(4)),
         }))
+    }
+
+    fn conv_export(
+        &self,
+        state: &GpuConvState,
+    ) -> impl Future<Output = Option<Result<Vec<f32>, GpuError>>> {
+        let n = (state.kernel - 1) * state.channels;
+        let pending = self
+            .rt
+            .read_bytes(state.history.buffer(), 0, (n.max(1) * 4) as u64);
+        async move {
+            Some(pending.await.map(|bytes| {
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .take(n)
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect()
+            }))
+        }
+    }
+
+    fn conv_import(
+        &self,
+        state: &mut GpuConvState,
+        history: &[f32],
+    ) -> Option<Result<(), GpuError>> {
+        let n = (state.kernel - 1) * state.channels;
+        if history.len() != n {
+            return Some(Err(shape_error(
+                "conv_import",
+                format!("{} values for a history of {n}", history.len()),
+            )));
+        }
+        // A fresh buffer, like `conv_reset`: never touched by pending
+        // commands.
+        Some(
+            self.rt
+                .upload_pooled(&f32_bytes(history))
+                .map(|history| state.history = history),
+        )
     }
 
     fn conv_reset(&self, state: &mut GpuConvState) {

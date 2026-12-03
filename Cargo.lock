@@ -2879,12 +2879,14 @@ dependencies = [
 name = "webslm-models"
 version = "0.13.1"
 dependencies = [
+ "crc32fast",
  "half",
  "png",
  "pollster",
  "rayon",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "webslm-core",
  "webslm-cpu",
