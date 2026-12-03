@@ -574,9 +574,33 @@ impl<B: Backend> Linear<B> {
                 let y = self.forward(b, x)?;
                 b.add(residual, &y).map_err(backend)
             }
-            (_, Some(norm)) => {
-                let y = norm.forward(b, &self.forward(b, x)?)?;
-                b.add(residual, &y).map_err(backend)
+            (_, Some(norm)) => norm.forward_add(b, &self.forward(b, x)?, residual),
+        }
+    }
+
+    /// `residual + self(sigmoid_mul(x, gate))` (or with `post_norm` as in
+    /// [`Linear::forward_residual`]): an attention output gate, fused into
+    /// the projection without bias or unmerged adapter.
+    pub fn forward_gated_residual(
+        &self,
+        b: &B,
+        x: &B::Tensor,
+        gate: &B::Tensor,
+        residual: &B::Tensor,
+        post_norm: Option<&RmsNorm<B>>,
+    ) -> Result<B::Tensor> {
+        if self.bias.is_some() || self.has_lora() {
+            let y = b.sigmoid_mul(x, gate).map_err(backend)?;
+            return self.forward_residual(b, &y, residual, post_norm);
+        }
+        let w = self.weight.borrow();
+        match post_norm {
+            None => b
+                .sigmoid_mul_matmul(x, gate, &w, Some(residual))
+                .map_err(backend),
+            Some(norm) => {
+                let y = b.sigmoid_mul_matmul(x, gate, &w, None).map_err(backend)?;
+                norm.forward_add(b, &y, residual)
             }
         }
     }
@@ -656,6 +680,19 @@ impl<B: Backend> RmsNorm<B> {
     /// `norm(x) · Wᵀ` for a bare weight (a tied output projection).
     pub fn forward_matmul(&self, b: &B, x: &B::Tensor, w: &B::Weight) -> Result<B::Tensor> {
         b.rms_norm_matmul(x, &self.weight, self.eps, self.unit_offset, w)
+            .map_err(backend)
+    }
+
+    /// `residual + norm(x)` (a sandwich norm and its residual connection),
+    /// in one kernel when the backend can.
+    pub fn forward_add(&self, b: &B, x: &B::Tensor, residual: &B::Tensor) -> Result<B::Tensor> {
+        b.rms_norm_add(x, &self.weight, self.eps, self.unit_offset, residual)
+            .map_err(backend)
+    }
+
+    /// `silu(gate) ⊙ norm(x)`, in one kernel when the backend can.
+    pub fn forward_swiglu(&self, b: &B, x: &B::Tensor, gate: &B::Tensor) -> Result<B::Tensor> {
+        b.rms_norm_swiglu(x, &self.weight, self.eps, self.unit_offset, gate)
             .map_err(backend)
     }
 }
@@ -978,11 +1015,12 @@ impl<B: Backend> Attention<B> {
             }
             _ => self.attend(b, (q, k, v), cache, positions, start_pos)?,
         };
-        let y = match parts.get(3) {
-            Some(gate) => b.sigmoid_mul(&y, gate).map_err(backend)?,
-            None => y,
-        };
-        self.o_proj.forward_residual(b, &y, x, post_norm)
+        match parts.get(3) {
+            Some(gate) => self
+                .o_proj
+                .forward_gated_residual(b, &y, gate, x, post_norm),
+            None => self.o_proj.forward_residual(b, &y, x, post_norm),
+        }
     }
 
     /// Norms and RoPE of `q` and `k`, append to the cache, attention.
@@ -1000,27 +1038,9 @@ impl<B: Backend> Attention<B> {
         } else {
             Cow::Borrowed(positions)
         };
-        let q = match (&self.q_norm, &self.k_norm) {
-            (Some(qn), Some(kn)) if qn.eps == kn.eps && !qn.unit_offset && !kn.unit_offset => b
-                .attention_inputs(
-                    q,
-                    k,
-                    v,
-                    Some((&qn.weight, &kn.weight, qn.eps)),
-                    &positions,
-                    &self.rope,
-                    cache,
-                ),
-            (Some(qn), Some(kn)) => {
-                let (q, k) = (qn.forward(b, q)?, kn.forward(b, k)?);
-                b.attention_inputs(&q, &k, v, None, &positions, &self.rope, cache)
-            }
-            _ => b.attention_inputs(q, k, v, None, &positions, &self.rope, cache),
-        }
-        .map_err(backend)?;
-        // The cache row of the first query: its position, unless KV
-        // eviction dropped earlier positions.
-        let first_row = b.kv_len(cache).saturating_sub(b.shape(&q)[0]);
+        // The new positions take the rows after the cache's current ones
+        // (fewer than their positions after KV eviction).
+        let first_row = b.kv_len(cache);
         debug_assert!(first_row <= start_pos);
         let params = AttentionParams {
             num_heads: self.num_heads,
@@ -1030,7 +1050,25 @@ impl<B: Backend> Attention<B> {
             start_pos: first_row,
             sliding_window: self.sliding_window,
         };
-        b.attention(&q, cache, &params).map_err(backend)
+        match (&self.q_norm, &self.k_norm) {
+            (Some(qn), Some(kn)) if qn.eps == kn.eps && !qn.unit_offset && !kn.unit_offset => b
+                .attend(
+                    q,
+                    k,
+                    v,
+                    Some((&qn.weight, &kn.weight, qn.eps)),
+                    &positions,
+                    &self.rope,
+                    cache,
+                    &params,
+                ),
+            (Some(qn), Some(kn)) => {
+                let (q, k) = (qn.forward(b, q)?, kn.forward(b, k)?);
+                b.attend(&q, &k, v, None, &positions, &self.rope, cache, &params)
+            }
+            _ => b.attend(q, k, v, None, &positions, &self.rope, cache, &params),
+        }
+        .map_err(backend)
     }
 }
 
@@ -1463,8 +1501,7 @@ impl<B: Backend> DeltaNet<B> {
             )
             .map_err(backend)?;
         *state = Some(next);
-        let y = self.norm.forward(b, &y)?;
-        let y = b.swiglu(&z, &y).map_err(backend)?;
+        let y = self.norm.forward_swiglu(b, &y, &z)?;
         self.out_proj.forward_residual(b, &y, x, post_norm)
     }
 }
@@ -1529,10 +1566,15 @@ impl<B: Backend> Mlp<B> {
             .map_err(backend)?;
         let [gate, up] = <[_; 2]>::try_from(parts)
             .map_err(|_| ModelError::Weights("split did not yield two parts".to_owned()))?;
-        if self.down.bias.is_none() && post_norm.is_none() && !self.down.has_lora() {
-            return b
-                .swiglu_matmul_add(&gate, &up, &self.down.weight.borrow(), x)
-                .map_err(backend);
+        if self.down.bias.is_none() && !self.down.has_lora() {
+            let w = self.down.weight.borrow();
+            return match post_norm {
+                None => b.swiglu_matmul_add(&gate, &up, &w, x).map_err(backend),
+                Some(norm) => {
+                    let y = b.swiglu_matmul(&gate, &up, &w).map_err(backend)?;
+                    norm.forward_add(b, &y, x)
+                }
+            };
         }
         let h = b.swiglu(&gate, &up).map_err(backend)?;
         self.down.forward_residual(b, &h, x, post_norm)

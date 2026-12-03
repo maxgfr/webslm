@@ -1132,7 +1132,8 @@ impl WasmSession {
     /// given, runs after every piece of the prompt (128 tokens) and may stop
     /// it the same way. Resolves to `{ text, tokens, finishReason,
     /// promptTokens, reusedTokens, generatedTokens, droppedTokens,
-    /// speculativePasses, draftedTokens, acceptedTokens, length }`;
+    /// speculativePasses, draftedTokens, acceptedTokens, length }`, plus
+    /// `decodeDispatches` on WebGPU;
     /// `finishReason` is `"stop"`, `"stop_string"`, `"length"`,
     /// `"context_full"`, `"loop"` or `"aborted"`.
     pub fn chat(

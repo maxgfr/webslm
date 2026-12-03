@@ -1,7 +1,8 @@
 // y = x · Wᵀ for a few activation rows (a speculative verification pass,
 // a short prompt), weights in any format, with the same fusions as
 // `matvec.wgsl` (RMSNorm of each row of x before, SwiGLU input, residual
-// add after).
+// add after, and the attention output gate `x * sigmoid(g)`, `g` from
+// `norm` with one value per `P.group` activations of a row).
 //
 // One workgroup computes COLS consecutive output columns, a group of TPR
 // threads per column. The activations are staged in workgroup memory
@@ -30,7 +31,7 @@ struct Params {
     eps: f32,        // NORM: epsilon
     offset: f32,     // NORM: 1.0 for `x * (1 + w)`, 0.0 otherwise
     y_stride: u32,   // output columns of every chunk
-    _pad: u32,
+    group: u32,      // GATE: activations per gate value
 }
 
 @group(0) @binding(0) var<storage, read> w: array<u32>;
@@ -52,6 +53,7 @@ const NORM: bool = {{NORM}};
 // per row of x); the activations are `silu(gate) * up`.
 const GLU: bool = {{GLU}};
 const RESIDUAL: bool = {{RESIDUAL}};
+const GATE: bool = {{GATE}};
 
 // Staged activations `[row][value]`, then partial sums `[row][thread]`.
 var<workgroup> xs: array<f32, MROWS * TILE>;
@@ -113,6 +115,10 @@ fn main(
                 }
                 if (GLU) {
                     a = a / (1.0 + exp(-a)) * norm[r * P.k + v];
+                }
+                if (GATE) {
+                    let g = norm[r * (P.k / P.group) + v / P.group];
+                    a = a * (1.0 / (1.0 + exp(-g)));
                 }
             }
             xs[r * TILE + tid] = a;

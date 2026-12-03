@@ -2,6 +2,12 @@
 // `y = x / sqrt(mean(x²) + eps) * (w + offset)`, one workgroup per group.
 // The sum of squares is accumulated in f32 per thread and reduced in
 // workgroup memory (after ggml's WebGPU `rms_norm_mul.wgsl`, MIT).
+//
+// Fused variants, each saving the dispatch of an element-wise op on the
+// result: RESIDUAL adds it to `other` (`other + norm(x)`, a sandwich norm
+// before its residual connection, LFM3); GATE multiplies it by the SiLU of
+// `other` (`silu(other) * norm(x)`, the gated norm of Qwen3.5's DeltaNet
+// output), with the expressions of the separate `add` and `swiglu` kernels.
 
 struct Params {
     d: u32,
@@ -13,9 +19,12 @@ struct Params {
 @group(0) @binding(0) var<storage, read> x: array<f32>;
 @group(0) @binding(1) var<storage, read> wt: array<f32>;
 @group(0) @binding(2) var<storage, read_write> y: array<f32>;
-@group(0) @binding(3) var<uniform> P: Params;
+@group(0) @binding(3) var<storage, read> other: array<f32>;
+@group(0) @binding(4) var<uniform> P: Params;
 
 const WG: u32 = {{WG}}u;
+const RESIDUAL: bool = {{RESIDUAL}};
+const GATE: bool = {{GATE}};
 var<workgroup> part: array<f32, WG>;
 
 @compute @workgroup_size({{WG}})
@@ -46,7 +55,15 @@ fn main(
     if (valid) {
         let inv = 1.0 / sqrt(part[0] / f32(P.d) + P.eps);
         for (var i = tid; i < P.d; i += WG) {
-            y[base + i] = (wt[i] + P.offset) * (x[base + i] * inv);
+            var v = (wt[i] + P.offset) * (x[base + i] * inv);
+            if (RESIDUAL) {
+                v = other[base + i] + v;
+            }
+            if (GATE) {
+                let z = other[base + i];
+                v = z / (1.0 + exp(-z)) * v;
+            }
+            y[base + i] = v;
         }
     }
 }

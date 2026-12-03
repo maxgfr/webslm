@@ -52,6 +52,7 @@ mod train;
 pub mod weights;
 
 pub use kv::GpuKvCache;
+pub use runtime::Counters;
 use runtime::{ArenaSlice, Bind, Kind, PooledBuffer, Runtime};
 pub use weights::GpuWeight;
 pub use wgpu;
@@ -170,6 +171,10 @@ pub struct GpuTensor {
     buf: Rc<PooledBuffer>,
     /// Byte offset of the first value.
     offset: u64,
+    /// A buffer the next step of a recurrent state may write (the state
+    /// before this one, see [`Backend::gated_delta_net`]): the two swap
+    /// at every step, so its bind groups are cached.
+    spare: Option<Rc<PooledBuffer>>,
 }
 
 impl GpuTensor {
@@ -201,6 +206,9 @@ pub struct GpuConvState {
     channels: usize,
     kernel: usize,
     history: PooledBuffer,
+    /// Where the next step writes the new history (then the two swap):
+    /// the same two buffers every step, so its bind groups are cached.
+    spare: PooledBuffer,
 }
 
 /// The WebGPU backend. Cloning shares the device.
@@ -276,6 +284,15 @@ fn to_u32(op: &'static str, v: usize) -> Result<u32, GpuError> {
     u32::try_from(v).map_err(|_| shape_error(op, format!("{v} exceeds the 32-bit range")))
 }
 
+/// What follows an RMSNorm in its kernel ([`GpuBackend::norm`]).
+#[derive(Clone, Copy)]
+enum NormThen {
+    /// `other + norm(x)`.
+    Add,
+    /// `silu(other) * norm(x)`.
+    Swiglu,
+}
+
 /// Optional parts of a matrix-vector product.
 #[derive(Default)]
 struct Fused<'a> {
@@ -285,6 +302,9 @@ struct Fused<'a> {
     up: Option<&'a GpuTensor>,
     /// Residual added to the output.
     residual: Option<&'a GpuTensor>,
+    /// Output gate of the input, `x * sigmoid(g)`: the gate values and the
+    /// activations per gate value.
+    gate: Option<(&'a GpuTensor, usize)>,
 }
 
 impl GpuBackend {
@@ -353,10 +373,18 @@ impl GpuBackend {
         self.rt.features.contains(wgpu::Features::SHADER_F16)
     }
 
-    /// Kernel dispatches recorded and bind groups created so far (for
-    /// diagnostics: once warm, a decode step creates no bind group).
-    pub fn counters(&self) -> (usize, usize) {
+    /// Dispatches, pipeline and bind-group switches, passes, submissions
+    /// and bind groups created so far (for diagnostics: once warm, a
+    /// decode step creates no bind group). Subtract two snapshots to
+    /// count a step.
+    pub fn counters(&self) -> Counters {
         self.rt.counters()
+    }
+
+    /// Dispatches recorded so far per kernel name (diagnostics: which
+    /// kernels a step launches).
+    pub fn kernel_dispatches(&self) -> Vec<(String, u64)> {
+        self.rt.kernel_dispatches()
     }
 
     /// Submits pending work without reading anything back.
@@ -369,6 +397,7 @@ impl GpuBackend {
             shape,
             buf: Rc::new(self.rt.alloc((shape[0] * shape[1] * 4) as u64)),
             offset: 0,
+            spare: None,
         }
     }
 
@@ -438,6 +467,7 @@ impl GpuBackend {
             shape,
             buf: Rc::clone(&x.buf),
             offset,
+            spare: None,
         })
     }
 
@@ -617,9 +647,10 @@ impl GpuBackend {
     }
 
     /// [`Backend::attention_inputs`] of a few positions into an f32 cache
-    /// (`attention_inputs_rows.wgsl`): one dispatch for the query heads,
-    /// one for the key heads and values, instead of separate norms, RoPE
-    /// and appends.
+    /// (`attention_inputs_rows.wgsl`): one dispatch for the query and key
+    /// heads and the values, instead of separate norms, RoPE and appends.
+    /// `q`, `k` and `v` are pieces of one buffer, in that order (the split
+    /// projection).
     #[allow(clippy::too_many_arguments)]
     fn attention_inputs_rows(
         &self,
@@ -650,54 +681,150 @@ impl GpuBackend {
         let kernel = self.kernel(
             "attention_inputs_rows",
             include_str!("shaders/attention_inputs_rows.wgsl"),
-            &[Read, Read, ArenaRead, Write, Read, Write, Uniform],
+            &[Read, Read, Read, ArenaRead, Write, Write, Write, Uniform],
             &[],
         );
-        let eps = head_norms.map_or(0.0, |(_, _, eps)| eps);
-        let norm = u32::from(head_norms.is_some());
-        let params = |heads: usize, keys: bool| {
-            self.params(&[
-                heads as u32,
-                d as u32,
-                half as u32,
-                row0 as u32,
-                cache.slots as u32,
-                norm,
-                eps.to_bits(),
-                u32::from(keys),
-            ])
+        let (eps, norms) = match head_norms {
+            Some((qn, kn, eps)) => (eps, (qn.bind(), kn.bind())),
+            None => (0.0, (q.bind(), q.bind())),
         };
         let (heads, kv_heads) = (q.cols() / d, k.cols() / d);
-        let p = params(heads, false);
+        let p = self.params(&[
+            heads as u32,
+            kv_heads as u32,
+            d as u32,
+            half as u32,
+            row0 as u32,
+            cache.slots as u32,
+            u32::from(head_norms.is_some()),
+            eps.to_bits(),
+            ((k.offset - q.offset) / 4) as u32,
+            ((v.offset - q.offset) / 4) as u32,
+            0,
+            0,
+        ]);
+        let total = v.offset + v.len() as u64 * 4 - q.offset;
         self.rt.dispatch(
             &kernel,
             &[
-                q.bind(),
-                head_norms.map_or(q.bind(), |(qn, _, _)| qn.bind()),
+                Bind::Slice(q.buffer(), q.offset, total),
+                norms.0,
+                norms.1,
                 Bind::Arena(table),
                 q_out.bind(),
-                q.bind(),
-                q_out.bind(),
-                Bind::Arena(p),
-            ],
-            [heads as u32, m as u32, 1],
-        );
-        let p = params(kv_heads, true);
-        self.rt.dispatch(
-            &kernel,
-            &[
-                k.bind(),
-                head_norms.map_or(k.bind(), |(_, kn, _)| kn.bind()),
-                Bind::Arena(table),
                 Bind::Buffer(page.keys.buffer()),
-                v.bind(),
                 Bind::Buffer(page.values.buffer()),
                 Bind::Arena(p),
             ],
-            [kv_heads as u32, m as u32, 1],
+            [(heads + kv_heads) as u32, m as u32, 1],
         );
         cache.len += m;
         Ok(q_out)
+    }
+
+    /// [`Backend::attend`] of one decode position in one dispatch
+    /// (`attention_decode_fused.wgsl`), when its `q`, `k` and `v` are
+    /// consecutive ranges of one buffer (the fused projection) and the
+    /// attention runs in one pass over an f32 cache of one page; `None`
+    /// otherwise, before touching anything but the cache's capacity.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_decode(
+        &self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        head_norms: Option<(&GpuTensor, &GpuTensor, f32)>,
+        positions: &[u32],
+        rope: &Rope,
+        cache: &mut GpuKvCache,
+        p: &AttentionParams,
+    ) -> Result<Option<GpuTensor>, GpuError> {
+        let (h, kvh, d) = (p.num_heads, p.num_kv_heads, p.head_dim);
+        let pos = cache.len;
+        let eligible = q.rows() == 1
+            && d == rope.head_dim
+            && d > 0
+            && 256 % d == 0
+            && kvh > 0
+            && h.is_multiple_of(kvh)
+            && q.cols() == h * d
+            && k.shape == [1, kvh * d]
+            && v.shape == k.shape
+            && k.cols() == cache.width
+            && cache.int8.is_none()
+            && p.start_pos == pos
+            && pos < cache.capacity
+            && pos < ONE_PASS_DECODE_KEYS
+            && rope.rotary_dim <= d
+            && rope.inv_freq.len() == rope.rotary_dim / 2
+            && head_norms.is_none_or(|(qn, kn, _)| qn.len() == d && kn.len() == d)
+            && Rc::ptr_eq(&q.buf, &k.buf)
+            && Rc::ptr_eq(&q.buf, &v.buf)
+            && k.offset == q.offset + q.len() as u64 * 4
+            && v.offset == k.offset + k.len() as u64 * 4
+            && rope.check(positions, 1)
+            // With a ring, the window must fit in the slots kept.
+            && (cache.slots == 0
+                || p.sliding_window
+                    .is_some_and(|w| w <= cache.slots && (pos + 1).saturating_sub(w) + cache.slots > pos));
+        if !eligible || !self.kv_fused_ready(cache)? {
+            return Ok(None);
+        }
+        let Some(page) = cache.single_page() else {
+            return Ok(None);
+        };
+        let Some((row, _)) = cache.fused_target() else {
+            return Ok(None);
+        };
+        let (keys, values) = (&page.keys, &page.values);
+        let y = self.output(q.shape);
+        let half = rope.rotary_dim / 2;
+        let table = if half > 0 {
+            self.rope_table(positions, rope)
+        } else {
+            self.rt.stage(&[0; 4])
+        };
+        let kernel = self.kernel(
+            "attention_decode_fused",
+            include_str!("shaders/attention_decode_fused.wgsl"),
+            &[Read, Read, Read, ArenaRead, Write, Write, Write, Uniform],
+            &[],
+        );
+        let (eps, norms) = match head_norms {
+            Some((qn, kn, eps)) => (eps, (qn.bind(), kn.bind())),
+            None => (0.0, (q.bind(), q.bind())),
+        };
+        let params = self.params(&[
+            h as u32,
+            kvh as u32,
+            d as u32,
+            pos as u32,
+            p.sliding_window.unwrap_or(0) as u32,
+            cache.slots as u32,
+            p.scale.to_bits(),
+            row as u32,
+            half as u32,
+            u32::from(head_norms.is_some()),
+            eps.to_bits(),
+            0,
+        ]);
+        let total = (q.len() + 2 * k.len()) as u64 * 4;
+        self.rt.dispatch(
+            &kernel,
+            &[
+                Bind::Slice(q.buffer(), q.offset, total),
+                norms.0,
+                norms.1,
+                Bind::Arena(table),
+                Bind::Buffer(keys.buffer()),
+                Bind::Buffer(values.buffer()),
+                y.bind(),
+                Bind::Arena(params),
+            ],
+            [h as u32, 1, 1],
+        );
+        cache.len += 1;
+        Ok(Some(y))
     }
 
     /// Decode matrix-vector product of up to [`MATVEC_MAX_M`] activation
@@ -718,7 +845,7 @@ impl GpuBackend {
         let mrows = if m == 1 { 1 } else { m.next_power_of_two() };
         let kernel = self.kernel(
             &format!(
-                "matvec{}_{}{}{}{}",
+                "matvec{}_{}{}{}{}{}",
                 if mrows == 1 {
                     String::new()
                 } else {
@@ -731,7 +858,8 @@ impl GpuBackend {
                     "_residual"
                 } else {
                     ""
-                }
+                },
+                if fused.gate.is_some() { "_gate" } else { "" },
             ),
             if mrows == 1 {
                 include_str!("shaders/matvec.wgsl")
@@ -743,6 +871,7 @@ impl GpuBackend {
                 ("NORM", fused.norm.is_some().to_string()),
                 ("GLU", fused.up.is_some().to_string()),
                 ("RESIDUAL", fused.residual.is_some().to_string()),
+                ("GATE", fused.gate.is_some().to_string()),
                 ("FORMAT", format_source(w.format)),
                 ("MROWS", mrows.to_string()),
                 ("TPR", MATVEC_ROWS_TPR.to_string()),
@@ -770,7 +899,7 @@ impl GpuBackend {
                 eps.to_bits(),
                 offset.to_bits(),
                 n as u32,
-                0,
+                fused.gate.map_or(1, |(_, group)| group as u32),
             ]);
             self.rt.dispatch(
                 &kernel,
@@ -778,9 +907,11 @@ impl GpuBackend {
                     Bind::Buffer(&chunk.buffer),
                     x.bind(),
                     y.bind(),
-                    match (fused.norm, fused.up) {
-                        (Some((t, _, _)), _) | (None, Some(t)) => t.bind(),
-                        (None, None) => x.bind(),
+                    match (fused.norm, fused.up, fused.gate) {
+                        (Some((t, _, _)), _, _)
+                        | (None, Some(t), _)
+                        | (None, None, Some((t, _))) => t.bind(),
+                        (None, None, None) => x.bind(),
                     },
                     fused.residual.map_or(x.bind(), GpuTensor::bind),
                     Bind::Arena(p),
@@ -820,17 +951,19 @@ impl GpuBackend {
         let conv = self.kernel(
             "conv1d",
             include_str!("shaders/conv1d.wgsl"),
-            &[Read, Read, Read, Read, Write, Read, Read, Uniform],
+            &[Read, Read, Read, Read, Write, Read, Read, Write, Uniform],
             &[],
         );
         let gated = u32::from(gates.is_some());
+        // One thread per output value and per value of the new history.
+        let rows = m.max(k - 1);
         let p = self.params(&[
             m as u32,
             c as u32,
             k as u32,
             u32::from(bias.is_some()),
             gated,
-            0,
+            rows as u32,
             0,
             0,
         ]);
@@ -845,32 +978,77 @@ impl GpuBackend {
                 y.bind(),
                 gate_b,
                 gate_c,
+                Bind::Buffer(state.spare.buffer()),
                 Bind::Arena(p),
             ],
-            self.rt.grid((m * c).div_ceil(256) as u64),
+            self.rt.grid((rows * c).div_ceil(256) as u64),
         );
         if k > 1 {
-            let shift = self.kernel(
-                "conv_shift",
-                include_str!("shaders/conv_shift.wgsl"),
-                &[Read, Read, Write, Read, Uniform],
-                &[],
-            );
-            let history = self.rt.alloc(((k - 1) * c * 4) as u64);
-            let p = self.params(&[m as u32, c as u32, k as u32, gated]);
-            self.rt.dispatch(
-                &shift,
-                &[
-                    x.bind(),
-                    Bind::Buffer(state.history.buffer()),
-                    Bind::Buffer(history.buffer()),
-                    gates.map_or(x.bind(), |(b, _)| b.bind()),
-                    Bind::Arena(p),
-                ],
-                self.rt.grid(((k - 1) * c).div_ceil(256) as u64),
-            );
-            state.history = history;
+            std::mem::swap(&mut state.history, &mut state.spare);
         }
+        Ok(y)
+    }
+
+    /// RMSNorm over groups of `weight.len()` values (`rms_norm.wgsl`),
+    /// then optionally the residual add or SwiGLU gate of `then`.
+    fn norm(
+        &self,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        eps: f32,
+        unit_offset: bool,
+        then: Option<(&GpuTensor, NormThen)>,
+    ) -> Result<GpuTensor, GpuError> {
+        let d = weight.len();
+        if d == 0 || !x.cols().is_multiple_of(d) {
+            return Err(shape_error(
+                "rms_norm",
+                format!("{} columns in groups of {d}", x.cols()),
+            ));
+        }
+        let y = self.output(x.shape);
+        let groups = x.len() / d;
+        if groups == 0 {
+            return Ok(y);
+        }
+        let wg = if d >= 1024 { 256 } else { 64 };
+        let (residual, gate) = match then {
+            Some((_, NormThen::Add)) => (true, false),
+            Some((_, NormThen::Swiglu)) => (false, true),
+            None => (false, false),
+        };
+        let kernel = self.kernel(
+            &format!(
+                "rms_norm_{wg}{}{}",
+                if residual { "_residual" } else { "" },
+                if gate { "_swiglu" } else { "" }
+            ),
+            include_str!("shaders/rms_norm.wgsl"),
+            &[Read, Read, Write, Read, Uniform],
+            &[
+                ("WG", wg.to_string()),
+                ("RESIDUAL", residual.to_string()),
+                ("GATE", gate.to_string()),
+            ],
+        );
+        let offset = if unit_offset { 1f32 } else { 0f32 };
+        let p = self.params(&[
+            d as u32,
+            to_u32("rms_norm", groups)?,
+            eps.to_bits(),
+            offset.to_bits(),
+        ]);
+        self.rt.dispatch(
+            &kernel,
+            &[
+                x.bind(),
+                weight.bind(),
+                y.bind(),
+                then.map_or(x.bind(), |(t, _)| t.bind()),
+                Bind::Arena(p),
+            ],
+            self.rt.grid(groups as u64),
+        );
         Ok(y)
     }
 
@@ -897,6 +1075,10 @@ impl Backend for GpuBackend {
 
     fn name(&self) -> &'static str {
         "webgpu"
+    }
+
+    fn dispatches(&self) -> Option<u64> {
+        Some(self.rt.counters().dispatches)
     }
 
     fn supports_format(&self, format: WeightFormat) -> bool {
@@ -937,6 +1119,7 @@ impl Backend for GpuBackend {
             shape,
             buf: Rc::new(self.rt.upload_pooled(&f32_bytes(data))?),
             offset: 0,
+            spare: None,
         })
     }
 
@@ -1187,6 +1370,60 @@ impl Backend for GpuBackend {
         self.matmul_add(&h, w, residual)
     }
 
+    fn swiglu_matmul(
+        &self,
+        gate: &GpuTensor,
+        up: &GpuTensor,
+        w: &GpuWeight,
+    ) -> Result<GpuTensor, GpuError> {
+        Self::check_matmul(gate, w)?;
+        if (1..=MATVEC_MAX_M).contains(&gate.rows()) && up.shape == gate.shape && w.rows > 0 {
+            return self.matvec(
+                gate,
+                w,
+                Fused {
+                    up: Some(up),
+                    ..Fused::default()
+                },
+            );
+        }
+        let h = self.swiglu(gate, up)?;
+        self.matmul(&h, w)
+    }
+
+    fn sigmoid_mul_matmul(
+        &self,
+        x: &GpuTensor,
+        gate: &GpuTensor,
+        w: &GpuWeight,
+        residual: Option<&GpuTensor>,
+    ) -> Result<GpuTensor, GpuError> {
+        Self::check_matmul(x, w)?;
+        let groups = gate.cols();
+        if (1..=MATVEC_MAX_M).contains(&x.rows())
+            && gate.rows() == x.rows()
+            && groups > 0
+            && x.cols().is_multiple_of(groups)
+            && residual.is_none_or(|r| r.shape == [x.rows(), w.rows])
+            && w.rows > 0
+        {
+            return self.matvec(
+                x,
+                w,
+                Fused {
+                    gate: Some((gate, x.cols() / groups)),
+                    residual,
+                    ..Fused::default()
+                },
+            );
+        }
+        let y = self.sigmoid_mul(x, gate)?;
+        match residual {
+            Some(residual) => self.matmul_add(&y, w, residual),
+            None => self.matmul(&y, w),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attention_inputs(
         &self,
@@ -1232,6 +1469,10 @@ impl Backend for GpuBackend {
             && head_norms.is_none_or(|(qn, kn, _)| qn.len() == d && kn.len() == d)
             && cache.len + q.rows() <= cache.capacity
             && rope.check(positions, q.rows())
+            && Rc::ptr_eq(&q.buf, &k.buf)
+            && Rc::ptr_eq(&q.buf, &v.buf)
+            && k.offset >= q.offset + q.len() as u64 * 4
+            && v.offset >= k.offset + k.len() as u64 * 4
             && let Some(row0) = self.kv_rows_ready(cache, q.rows())?
         {
             return self.attention_inputs_rows(q, k, v, head_norms, positions, rope, cache, row0);
@@ -1300,6 +1541,25 @@ impl Backend for GpuBackend {
         Ok(q_out)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        &self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        head_norms: Option<(&GpuTensor, &GpuTensor, f32)>,
+        positions: &[u32],
+        rope: &Rope,
+        cache: &mut GpuKvCache,
+        params: &AttentionParams,
+    ) -> Result<GpuTensor, GpuError> {
+        if let Some(y) = self.attend_decode(q, k, v, head_norms, positions, rope, cache, params)? {
+            return Ok(y);
+        }
+        let q = self.attention_inputs(q, k, v, head_norms, positions, rope, cache)?;
+        self.attention(&q, cache, params)
+    }
+
     fn gated_conv1d(
         &self,
         b: &GpuTensor,
@@ -1366,38 +1626,41 @@ impl Backend for GpuBackend {
         eps: f32,
         unit_offset: bool,
     ) -> Result<GpuTensor, GpuError> {
-        let d = weight.len();
-        if d == 0 || !x.cols().is_multiple_of(d) {
+        self.norm(x, weight, eps, unit_offset, None)
+    }
+
+    fn rms_norm_add(
+        &self,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        eps: f32,
+        unit_offset: bool,
+        residual: &GpuTensor,
+    ) -> Result<GpuTensor, GpuError> {
+        if residual.shape != x.shape {
             return Err(shape_error(
-                "rms_norm",
-                format!("{} columns in groups of {d}", x.cols()),
+                "rms_norm_add",
+                format!("residual {:?} for x {:?}", residual.shape, x.shape),
             ));
         }
-        let y = self.output(x.shape);
-        let groups = x.len() / d;
-        if groups == 0 {
-            return Ok(y);
+        self.norm(x, weight, eps, unit_offset, Some((residual, NormThen::Add)))
+    }
+
+    fn rms_norm_swiglu(
+        &self,
+        x: &GpuTensor,
+        weight: &GpuTensor,
+        eps: f32,
+        unit_offset: bool,
+        gate: &GpuTensor,
+    ) -> Result<GpuTensor, GpuError> {
+        if gate.shape != x.shape {
+            return Err(shape_error(
+                "rms_norm_swiglu",
+                format!("gate {:?} for x {:?}", gate.shape, x.shape),
+            ));
         }
-        let wg = if d >= 1024 { 256 } else { 64 };
-        let kernel = self.kernel(
-            &format!("rms_norm_{wg}"),
-            include_str!("shaders/rms_norm.wgsl"),
-            &[Read, Read, Write, Uniform],
-            &[("WG", wg.to_string())],
-        );
-        let offset = if unit_offset { 1f32 } else { 0f32 };
-        let p = self.params(&[
-            d as u32,
-            to_u32("rms_norm", groups)?,
-            eps.to_bits(),
-            offset.to_bits(),
-        ]);
-        self.rt.dispatch(
-            &kernel,
-            &[x.bind(), weight.bind(), y.bind(), Bind::Arena(p)],
-            self.rt.grid(groups as u64),
-        );
-        Ok(y)
+        self.norm(x, weight, eps, unit_offset, Some((gate, NormThen::Swiglu)))
     }
 
     fn swiglu(&self, gate: &GpuTensor, up: &GpuTensor) -> Result<GpuTensor, GpuError> {
@@ -1745,12 +2008,12 @@ impl Backend for GpuBackend {
         if kernel == 0 {
             return Err(shape_error("conv_state", "kernel size 0"));
         }
+        let bytes = (kernel - 1) * channels * 4;
         Ok(GpuConvState {
             channels,
             kernel,
-            history: self
-                .rt
-                .upload_pooled(&vec![0u8; (kernel - 1) * channels * 4])?,
+            history: self.rt.upload_pooled(&vec![0u8; bytes])?,
+            spare: self.rt.alloc(bytes.max(4) as u64),
         })
     }
 
@@ -1763,6 +2026,7 @@ impl Backend for GpuBackend {
             channels: state.channels,
             kernel: state.kernel,
             history,
+            spare: self.rt.alloc(bytes.max(4)),
         }))
     }
 
@@ -1842,6 +2106,7 @@ impl Backend for GpuBackend {
                 shape: [rows, width],
                 buf: Rc::clone(&buf),
                 offset: u64::from(offsets[i]) * 4,
+                spare: None,
             })
             .collect())
     }
@@ -1928,6 +2193,7 @@ impl Backend for GpuBackend {
             shape,
             buf: Rc::clone(&x.buf),
             offset: x.offset,
+            spare: None,
         })
     }
 
@@ -2569,7 +2835,25 @@ impl Backend for GpuBackend {
             )));
         }
         let y = self.output([m, nv * dv]);
-        let new_state = self.output(p.state_shape());
+        // The state before `state` is the output buffer when nothing else
+        // holds it (no snapshot): a layer's state alternates between two
+        // buffers, and warm steps reuse their bind groups.
+        let shape = p.state_shape();
+        let bytes = (shape[0] * shape[1] * 4) as u64;
+        let mut new_state = match &state.spare {
+            Some(spare) if Rc::strong_count(spare) == 1 && spare.buffer().size() >= bytes => {
+                GpuTensor {
+                    shape,
+                    buf: Rc::clone(spare),
+                    offset: 0,
+                    spare: None,
+                }
+            }
+            _ => self.output(shape),
+        };
+        if state.offset == 0 && !Rc::ptr_eq(&state.buf, &new_state.buf) {
+            new_state.spare = Some(Rc::clone(&state.buf));
+        }
         if m == 0 {
             let n = state.len();
             self.copy(state.bind(), new_state.bind(), 1, n, (n, 0), (n, 0))?;

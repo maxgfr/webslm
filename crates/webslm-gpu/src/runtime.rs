@@ -266,7 +266,48 @@ struct Recorder {
     pass: Option<wgpu::ComputePass<'static>>,
     encoder: wgpu::CommandEncoder,
     arena: Arena,
-    dispatches: usize,
+    /// The kernel whose pipeline the open pass has set, if any.
+    pipeline: Option<usize>,
+    counters: Counters,
+    /// Dispatches recorded per kernel id.
+    per_kernel: Vec<u64>,
+}
+
+/// What a [`Runtime`] has recorded so far, for diagnostics (cheap
+/// counters, always on): at batch 1 each dispatch costs validation and
+/// encoding time on the CPU, so dispatches per decoded token is the
+/// number decode speed follows on small models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Kernel dispatches.
+    pub dispatches: u64,
+    /// `set_pipeline` calls: dispatches whose kernel differs from the
+    /// previous dispatch of the same compute pass.
+    pub pipeline_switches: u64,
+    /// `set_bind_group` calls (one per dispatch).
+    pub bind_group_switches: u64,
+    /// Bind groups created (cache misses; none once a decode step is
+    /// warm).
+    pub bind_groups_created: u64,
+    /// Compute passes begun (a buffer copy or a submission ends one).
+    pub passes: u64,
+    /// Command buffers submitted.
+    pub submits: u64,
+}
+
+impl std::ops::Sub for Counters {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            dispatches: self.dispatches - rhs.dispatches,
+            pipeline_switches: self.pipeline_switches - rhs.pipeline_switches,
+            bind_group_switches: self.bind_group_switches - rhs.bind_group_switches,
+            bind_groups_created: self.bind_groups_created - rhs.bind_groups_created,
+            passes: self.passes - rhs.passes,
+            submits: self.submits - rhs.submits,
+        }
+    }
 }
 
 /// How a kernel uses one binding.
@@ -403,7 +444,8 @@ pub struct Runtime {
     recorder: RefCell<Recorder>,
     kernels: RefCell<HashMap<String, Rc<Kernel>>>,
     bind_groups: RefCell<HashMap<(usize, Vec<BindKey>), wgpu::BindGroup>>,
-    bind_group_misses: RefCell<usize>,
+    /// Kernel names by id.
+    kernel_names: RefCell<Vec<String>>,
     /// Activation buffers created (not taken from the pool).
     created_buffers: std::cell::Cell<usize>,
     /// Errors from callbacks and resolved scopes.
@@ -479,11 +521,13 @@ impl Runtime {
                 pass: None,
                 encoder,
                 arena: Arena::default(),
-                dispatches: 0,
+                pipeline: None,
+                counters: Counters::default(),
+                per_kernel: Vec::new(),
             }),
             kernels: RefCell::default(),
             bind_groups: RefCell::default(),
-            bind_group_misses: RefCell::new(0),
+            kernel_names: RefCell::default(),
             created_buffers: std::cell::Cell::new(0),
             faults,
             pending: RefCell::default(),
@@ -726,6 +770,7 @@ impl Runtime {
             id: kernels.len(),
         });
         kernels.insert(name.to_owned(), Rc::clone(&kernel));
+        self.kernel_names.borrow_mut().push(name.to_owned());
         kernel
     }
 
@@ -769,7 +814,7 @@ impl Runtime {
         let key = (kernel.id, keys);
         let mut cache = self.bind_groups.borrow_mut();
         if !cache.contains_key(&key) {
-            *self.bind_group_misses.borrow_mut() += 1;
+            rec.counters.bind_groups_created += 1;
             let entries: Vec<wgpu::BindGroupEntry<'_>> = key
                 .1
                 .iter()
@@ -801,6 +846,10 @@ impl Runtime {
         }
         let group = &cache[&key];
         let rec = &mut *rec;
+        if rec.pass.is_none() {
+            rec.pipeline = None;
+            rec.counters.passes += 1;
+        }
         let pass = rec.pass.get_or_insert_with(|| {
             rec.encoder
                 .begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -809,10 +858,22 @@ impl Runtime {
                 })
                 .forget_lifetime()
         });
-        pass.set_pipeline(&kernel.pipeline);
+        // A pass keeps its pipeline between dispatches: consecutive
+        // dispatches of one kernel (the chunks of a split matrix) set it
+        // once.
+        if rec.pipeline != Some(kernel.id) {
+            pass.set_pipeline(&kernel.pipeline);
+            rec.pipeline = Some(kernel.id);
+            rec.counters.pipeline_switches += 1;
+        }
         pass.set_bind_group(0, group, &offsets);
         pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
-        rec.dispatches += 1;
+        rec.counters.dispatches += 1;
+        rec.counters.bind_group_switches += 1;
+        if rec.per_kernel.len() <= kernel.id {
+            rec.per_kernel.resize(kernel.id + 1, 0);
+        }
+        rec.per_kernel[kernel.id] += 1;
     }
 
     /// Splits `count` workgroups into a grid within the per-dimension limit.
@@ -823,12 +884,22 @@ impl Runtime {
         [x as u32, y as u32, 1]
     }
 
-    /// Number of dispatches recorded and of bind groups created so far.
-    pub fn counters(&self) -> (usize, usize) {
-        (
-            self.recorder.borrow().dispatches,
-            *self.bind_group_misses.borrow(),
-        )
+    /// What has been recorded so far.
+    pub fn counters(&self) -> Counters {
+        self.recorder.borrow().counters
+    }
+
+    /// Dispatches recorded so far per kernel, by kernel name (kernels
+    /// never dispatched are left out).
+    pub fn kernel_dispatches(&self) -> Vec<(String, u64)> {
+        let rec = self.recorder.borrow();
+        let names = self.kernel_names.borrow();
+        names
+            .iter()
+            .zip(&rec.per_kernel)
+            .filter(|(_, n)| **n > 0)
+            .map(|(name, n)| (name.clone(), *n))
+            .collect()
     }
 
     /// Records a copy of the first `bytes` bytes (a multiple of 4) of `src`
@@ -870,6 +941,7 @@ impl Runtime {
     fn submit(&self) {
         let mut rec = self.recorder.borrow_mut();
         rec.pass = None;
+        rec.counters.submits += 1;
         let encoder = std::mem::replace(&mut rec.encoder, new_encoder(&self.device));
         let dropped = rec.arena.upload(&self.queue);
         drop(rec);

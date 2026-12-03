@@ -616,6 +616,11 @@ pub struct GenerationStats {
     /// Drafted tokens the model confirmed: `accepted_tokens /
     /// drafted_tokens` is the acceptance rate.
     pub accepted_tokens: usize,
+    /// Kernel dispatches recorded to produce the tokens after the first,
+    /// on a GPU backend ([`Backend::dispatches`]; `None` elsewhere):
+    /// `decode_dispatches / (generated_tokens - 1)` is the number of
+    /// dispatches per decoded token.
+    pub decode_dispatches: Option<u64>,
 }
 
 /// A copy of a session's state, taken by [`Session::snapshot`].
@@ -1041,6 +1046,7 @@ impl<B: Backend> Session<B> {
             emitted: 0,
             options,
             stats,
+            first_dispatches: 0,
             finish: None,
             generated: Vec::new(),
             forced: VecDeque::new(),
@@ -1142,6 +1148,8 @@ pub struct Generation<'s, B: Backend> {
     emitted: usize,
     options: GenerateOptions,
     stats: GenerationStats,
+    /// [`Backend::dispatches`] when the first token was picked.
+    first_dispatches: u64,
     finish: Option<FinishReason>,
     /// The tokens of this generation.
     generated: Vec<u32>,
@@ -1450,6 +1458,12 @@ impl<B: Backend> Generation<'_, B> {
         self.last = Some(token);
         self.generated.push(token);
         self.stats.generated_tokens += 1;
+        if let Some(now) = model.model.backend().dispatches() {
+            if self.stats.generated_tokens == 1 {
+                self.first_dispatches = now;
+            }
+            self.stats.decode_dispatches = Some(now - self.first_dispatches);
+        }
         for processor in &mut self.processors {
             processor.accept(token)?;
         }
