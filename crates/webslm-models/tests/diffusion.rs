@@ -849,9 +849,11 @@ fn sdxs_matches_diffusers_gpu() {
 }
 
 /// Tensor names and shapes of a test checkpoint.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct Tensors(Vec<(String, Vec<usize>)>);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Tensors {
     fn add(&mut self, name: String, shape: Vec<usize>) {
         self.0.push((name, shape));
@@ -881,6 +883,7 @@ impl Tensors {
 /// The tensors of Stable Diffusion's full VAE decoder (`AutoencoderKL`,
 /// block widths 128, 256, 512, 512, two layers per block): its middle
 /// attention is a single head of 512 channels.
+#[cfg(not(target_arch = "wasm32"))]
 fn sd_vae_decoder_tensors() -> Vec<(String, Vec<usize>)> {
     let mut t = Tensors::default();
     t.conv("post_quant_conv", 4, 4, 1);
