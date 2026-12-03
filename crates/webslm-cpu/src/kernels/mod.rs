@@ -750,6 +750,24 @@ pub fn gelu(x: f32, kind: webslm_ops::Gelu) -> f32 {
     }
 }
 
+/// [`gelu`] of every value of `values` into `out` (its length; one loop
+/// per kind, so it vectorizes).
+pub(crate) fn gelu_to(
+    values: &[f32],
+    out: &mut [std::mem::MaybeUninit<f32>],
+    kind: webslm_ops::Gelu,
+) {
+    let pairs = out.iter_mut().zip(values);
+    match kind {
+        webslm_ops::Gelu::Erf => pairs.for_each(|(o, &v)| {
+            o.write(gelu_erf(v));
+        }),
+        webslm_ops::Gelu::Tanh => pairs.for_each(|(o, &v)| {
+            o.write(gelu_tanh(v));
+        }),
+    }
+}
+
 /// [`gelu`] of every value in place (one loop per kind, so it vectorizes).
 pub fn gelu_in_place(values: &mut [f32], kind: webslm_ops::Gelu) {
     match kind {

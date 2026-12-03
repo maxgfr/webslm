@@ -83,42 +83,49 @@ impl GemmRows {
             "activation rows"
         );
         let panels = m.div_ceil(GEMM_PANEL);
-        let mut data = vec![0f32; panels * k * GEMM_PANEL];
+        let len = panels * k * GEMM_PANEL;
         let row = |i: usize| &x[i * ld..i * ld + k];
         let rest = (m - m % GEMM_PANEL..m).flat_map(row).copied().collect();
         // The rows past `m` of the last panel read zeros.
         let zeros = vec![0f32; if m.is_multiple_of(GEMM_PANEL) { 0 } else { k }];
         let full = k - k % LANES;
         let chunks = full / LANES;
-        for (p, dst) in data.chunks_exact_mut(k * GEMM_PANEL).enumerate() {
+        // Written once, without zeroing first: every value of every panel
+        // is stored below.
+        let mut data: Vec<f32> = Vec::with_capacity(len);
+        let base = data.spare_capacity_mut().as_mut_ptr().cast::<f32>();
+        for p in 0..panels {
             let first = p * GEMM_PANEL;
-            let src: [&[f32]; GEMM_PANEL] = std::array::from_fn(|i| {
+            let src: [*const f32; GEMM_PANEL] = std::array::from_fn(|i| {
                 if first + i < m {
-                    row(first + i)
+                    row(first + i).as_ptr()
                 } else {
-                    &zeros[..]
+                    zeros.as_ptr()
                 }
             });
-            let (head, tail) = dst.split_at_mut(full * GEMM_PANEL);
-            let slots = head.as_chunks_mut::<GEMM_PANEL>().0;
-            // Four values of each of the eight rows at a time (a block read
-            // as vectors and transposed) into the four slots of one pass
-            // and chunk (see `gemm_slot`).
-            for c in 0..chunks {
-                for g in 0..LANES / 4 {
-                    let j = c * LANES + 4 * g;
-                    let block: [&[f32; 4]; GEMM_PANEL] =
-                        std::array::from_fn(|i| src[i][j..j + 4].try_into().expect("4 values"));
-                    let at = (g * chunks + c) * 4;
-                    let to: &mut [[f32; GEMM_PANEL]; 4] =
-                        (&mut slots[at..at + 4]).try_into().expect("4 slots");
-                    transpose_block(block, to);
+            // SAFETY: panel `p` is `k · GEMM_PANEL` floats of the capacity
+            // from `p · k · GEMM_PANEL`; every source holds `k` floats.
+            unsafe {
+                let dst = base.add(p * k * GEMM_PANEL);
+                // Four values of each of the eight rows at a time (a block
+                // read as vectors and transposed) into the four slots of one
+                // pass and chunk (see `gemm_slot`).
+                for c in 0..chunks {
+                    for g in 0..LANES / 4 {
+                        let j = c * LANES + 4 * g;
+                        let at = (g * chunks + c) * 4;
+                        transpose_block(src.map(|r| r.add(j)), dst.add(at * GEMM_PANEL));
+                    }
+                }
+                for j in full..k {
+                    for (i, r) in src.iter().enumerate() {
+                        dst.add(j * GEMM_PANEL + i).write(*r.add(j));
+                    }
                 }
             }
-            for (j, slot) in (full..k).zip(tail.as_chunks_mut::<GEMM_PANEL>().0) {
-                *slot = std::array::from_fn(|i| src[i][j]);
-            }
         }
+        // SAFETY: every panel was written whole above.
+        unsafe { data.set_len(len) };
         Self { data, rest, m, k }
     }
 
@@ -158,17 +165,23 @@ impl GemmRows {
     }
 }
 
-/// `to[q][i] = block[i][q]`: four values of eight rows into four slots of
-/// a panel, on the SIMD shuffles of the target (plain copies elsewhere).
+/// `to[q · GEMM_PANEL + i] = block[i][q]`: four values of eight rows into
+/// four slots of a panel, on the SIMD shuffles of the target (plain copies
+/// elsewhere).
+///
+/// # Safety
+///
+/// Every pointer of `block` must be valid for 4 reads, `to` for
+/// `4 · GEMM_PANEL` writes.
 #[inline(always)]
-fn transpose_block(block: [&[f32; 4]; GEMM_PANEL], to: &mut [[f32; GEMM_PANEL]; 4]) {
+unsafe fn transpose_block(block: [*const f32; GEMM_PANEL], to: *mut f32) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is part of the aarch64 baseline; every pointer is to
     // four readable or writable floats.
     unsafe {
         use core::arch::aarch64::*;
         for half in 0..2 {
-            let [a, b, c, d] = [0, 1, 2, 3].map(|i| vld1q_f32(block[4 * half + i].as_ptr()));
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| vld1q_f32(block[4 * half + i]));
             let pairs = |x: float32x4_t| vreinterpretq_f64_f32(x);
             let (ab_lo, ab_hi) = (pairs(vzip1q_f32(a, b)), pairs(vzip2q_f32(a, b)));
             let (cd_lo, cd_hi) = (pairs(vzip1q_f32(c, d)), pairs(vzip2q_f32(c, d)));
@@ -179,7 +192,7 @@ fn transpose_block(block: [&[f32; 4]; GEMM_PANEL], to: &mut [[f32; GEMM_PANEL]; 
                 vzip2q_f64(ab_hi, cd_hi),
             ];
             for (q, t) in t.into_iter().enumerate() {
-                vst1q_f32(to[q].as_mut_ptr().add(4 * half), vreinterpretq_f32_f64(t));
+                vst1q_f32(to.add(q * GEMM_PANEL + 4 * half), vreinterpretq_f32_f64(t));
             }
         }
     }
@@ -188,7 +201,7 @@ fn transpose_block(block: [&[f32; 4]; GEMM_PANEL], to: &mut [[f32; GEMM_PANEL]; 
     unsafe {
         use core::arch::wasm32::*;
         for half in 0..2 {
-            let [a, b, c, d] = [0, 1, 2, 3].map(|i| v128_load(block[4 * half + i].as_ptr().cast()));
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| v128_load(block[4 * half + i].cast()));
             let ab_lo = i32x4_shuffle::<0, 4, 1, 5>(a, b);
             let ab_hi = i32x4_shuffle::<2, 6, 3, 7>(a, b);
             let cd_lo = i32x4_shuffle::<0, 4, 1, 5>(c, d);
@@ -200,7 +213,7 @@ fn transpose_block(block: [&[f32; 4]; GEMM_PANEL], to: &mut [[f32; GEMM_PANEL]; 
                 i64x2_shuffle::<1, 3>(ab_hi, cd_hi),
             ];
             for (q, t) in t.into_iter().enumerate() {
-                v128_store(to[q].as_mut_ptr().add(4 * half).cast(), t);
+                v128_store(to.add(q * GEMM_PANEL + 4 * half).cast(), t);
             }
         }
     }
@@ -210,7 +223,7 @@ fn transpose_block(block: [&[f32; 4]; GEMM_PANEL], to: &mut [[f32; GEMM_PANEL]; 
     unsafe {
         use core::arch::x86_64::*;
         for half in 0..2 {
-            let [a, b, c, d] = [0, 1, 2, 3].map(|i| _mm_loadu_ps(block[4 * half + i].as_ptr()));
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| _mm_loadu_ps(block[4 * half + i]));
             let ab_lo = _mm_unpacklo_ps(a, b);
             let ab_hi = _mm_unpackhi_ps(a, b);
             let cd_lo = _mm_unpacklo_ps(c, d);
@@ -222,7 +235,7 @@ fn transpose_block(block: [&[f32; 4]; GEMM_PANEL], to: &mut [[f32; GEMM_PANEL]; 
                 _mm_movehl_ps(cd_hi, ab_hi),
             ];
             for (q, t) in t.into_iter().enumerate() {
-                _mm_storeu_ps(to[q].as_mut_ptr().add(4 * half), t);
+                _mm_storeu_ps(to.add(q * GEMM_PANEL + 4 * half), t);
             }
         }
     }
@@ -231,8 +244,11 @@ fn transpose_block(block: [&[f32; 4]; GEMM_PANEL], to: &mut [[f32; GEMM_PANEL]; 
         target_arch = "x86_64",
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
-    for (q, slot) in to.iter_mut().enumerate() {
-        *slot = std::array::from_fn(|i| block[i][q]);
+    for q in 0..4 {
+        for (i, r) in block.iter().enumerate() {
+            // SAFETY: the caller's contract.
+            unsafe { to.add(q * GEMM_PANEL + i).write(*r.add(q)) };
+        }
     }
 }
 
