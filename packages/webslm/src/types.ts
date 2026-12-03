@@ -458,6 +458,16 @@ export interface GenerateOptions {
    * with `"context_full"`.
    */
   readonly contextShift?: boolean | { readonly keep?: number };
+  /**
+   * Draft-free speculative decoding: the same tokens, several per forward
+   * pass when the text repeats its context (code edits, extraction,
+   * summaries). `"off"` (the default), `"auto"` (as many drafted tokens per
+   * pass as pay off on this device, none when nothing does), or the number
+   * of tokens to draft per pass (1 to 15); `true` is `"auto"`. Steps that
+   * need every logit (`logprobs`, `json`, `schema`) run one token at a time.
+   * See `acceptedTokens` and `draftedTokens` in the result.
+   */
+  readonly speculative?: "off" | "auto" | number | boolean;
   /** How the images and videos of the messages are read (vision-language models). */
   readonly media?: MediaOptions;
   /**
@@ -512,6 +522,12 @@ export interface GenerationResult {
   readonly generatedTokens: number;
   /** Tokens dropped from the context by `contextShift`. */
   readonly droppedTokens: number;
+  /** Forward passes that verified drafted tokens (`speculative`). */
+  readonly speculativePasses: number;
+  /** Tokens drafted and verified by those passes. */
+  readonly draftedTokens: number;
+  /** Drafted tokens the model confirmed: `acceptedTokens / draftedTokens` is the acceptance rate. */
+  readonly acceptedTokens: number;
   /** Milliseconds from the call to the first token. */
   readonly timeToFirstTokenMs: number;
   /** Decode speed after the first token. */

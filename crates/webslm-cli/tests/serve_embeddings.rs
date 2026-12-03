@@ -79,6 +79,7 @@ async fn serves_embeddings() {
         cors: false,
         device: Device::Cpu,
         allow_media_urls: false,
+        speculative: webslm_models::Speculative::Off,
     };
     let spec = ModelSpec {
         id: ID.to_owned(),

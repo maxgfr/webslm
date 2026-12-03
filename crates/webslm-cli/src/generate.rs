@@ -169,6 +169,7 @@ pub fn generate_options<B: Backend>(
         thinking_budget: args.thinking_budget.map(ThinkingBudget::new),
         loop_detection: args.loop_detection.then(LoopDetection::default),
         context_shift: args.context_shift.then(ContextShift::default),
+        speculative: args.speculative,
         ..GenerateOptions::default()
     })
 }
@@ -224,6 +225,15 @@ fn report<B: Backend>(generation: &Generation<'_, B>, timing: &Timing) {
                 decoded as f64 / decode_time
             ));
         }
+    }
+    if stats.drafted_tokens > 0 {
+        line.push_str(&format!(
+            ", speculative: {} of {} drafted tokens accepted ({:.0}%) in {} passes",
+            stats.accepted_tokens,
+            stats.drafted_tokens,
+            100.0 * stats.accepted_tokens as f64 / stats.drafted_tokens as f64,
+            stats.speculative_passes
+        ));
     }
     if let Some(finish) = generation.finish_reason() {
         line.push_str(&format!(", finish: {finish:?}"));

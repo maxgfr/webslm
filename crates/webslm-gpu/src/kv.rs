@@ -251,6 +251,32 @@ impl GpuBackend {
         Ok(true)
     }
 
+    /// Makes room for `m` more positions written by
+    /// `attention_inputs_rows.wgsl` and returns the row of the first, when
+    /// they all land in one f32 page or ring (`None`: an int8 cache, or a
+    /// page boundary in between).
+    pub(crate) fn kv_rows_ready(
+        &self,
+        cache: &mut GpuKvCache,
+        m: usize,
+    ) -> Result<Option<usize>, GpuError> {
+        let len = cache.len;
+        if cache.int8.is_some() || m == 0 {
+            return Ok(None);
+        }
+        self.kv_reserve(cache, len + m)?;
+        if cache.slots > 0 {
+            return Ok((m <= cache.slots && !cache.pages.is_empty()).then_some(len % cache.slots));
+        }
+        let page = len / cache.page_rows;
+        let same_page = (len + m - 1) / cache.page_rows == page;
+        Ok(cache
+            .pages
+            .get(page)
+            .filter(|p| same_page && len % cache.page_rows + m <= p.rows)
+            .map(|_| len % cache.page_rows))
+    }
+
     /// Allocates the residual ring of `q`, once.
     fn int8_ring(&self, q: &mut Int8Kv, width: usize) {
         if q.ring.is_none() {

@@ -23,6 +23,9 @@ const RESULT: GenerationResult = {
   reusedTokens: 0,
   generatedTokens: 2,
   droppedTokens: 0,
+  speculativePasses: 0,
+  draftedTokens: 0,
+  acceptedTokens: 0,
   timeToFirstTokenMs: 5,
   tokensPerSecond: 20,
 };

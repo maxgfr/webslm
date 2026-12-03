@@ -50,6 +50,13 @@ pub struct GenerationSummary {
     pub reused_tokens: usize,
     pub generated_tokens: usize,
     pub dropped_tokens: usize,
+    /// Speculative passes run (`speculative` option).
+    pub speculative_passes: usize,
+    /// Tokens drafted and verified by speculative passes.
+    pub drafted_tokens: usize,
+    /// Drafted tokens the model confirmed (`acceptedTokens /
+    /// draftedTokens` is the acceptance rate).
+    pub accepted_tokens: usize,
     /// Positions in the session's cache afterwards.
     pub length: usize,
 }
@@ -116,6 +123,9 @@ pub async fn drive<B: Backend, S: GenerationSink>(
         reused_tokens: stats.reused_tokens,
         generated_tokens: stats.generated_tokens,
         dropped_tokens: stats.dropped_tokens,
+        speculative_passes: stats.speculative_passes,
+        drafted_tokens: stats.drafted_tokens,
+        accepted_tokens: stats.accepted_tokens,
         length: 0,
     })
 }
@@ -168,10 +178,14 @@ mod tests {
             reused_tokens: 0,
             generated_tokens: 2,
             dropped_tokens: 0,
+            speculative_passes: 1,
+            drafted_tokens: 4,
+            accepted_tokens: 3,
             length: 5,
         };
         let json = serde_json::to_value(&summary).unwrap();
         assert_eq!(json["finishReason"], "stop");
+        assert_eq!(json["acceptedTokens"], 3);
         assert_eq!(json["promptTokens"], 3);
         assert_eq!(json["length"], 5);
     }

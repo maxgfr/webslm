@@ -248,6 +248,16 @@ const TANH: &str = "let u = clamp(x, -15.0, 15.0);
 /// Rows per workgroup of the matrix-vector kernel.
 const MATVEC_ROWS: u32 = 16;
 
+/// Most activation rows the matrix-vector kernels take
+/// (`matvec_rows.wgsl` from two): passes over more rows run the
+/// register-tiled matrix product. Speculative verification passes
+/// ([`Speculative::Auto`](https://docs.rs/webslm-models) drafts at most 7
+/// tokens) read each weight once for all their rows.
+const MATVEC_MAX_M: usize = 8;
+
+/// Threads per output column of `matvec_rows.wgsl`.
+const MATVEC_ROWS_TPR: u32 = 8;
+
 /// Longest cache that decode attention walks in one pass (one workgroup per
 /// head); longer ones are split along the keys and merged.
 const ONE_PASS_DECODE_KEYS: usize = 512;
@@ -538,15 +548,19 @@ impl GpuBackend {
         self.rt.stage(&f32_bytes(&table))
     }
 
-    /// Single-row top-k on the GPU: one candidate list per workgroup, then
-    /// one workgroup over all candidates.
-    fn top_k_row(&self, x: &GpuTensor, k: usize) -> Option<runtime::ReadFuture> {
+    /// Top-k of every row on the GPU: one candidate list per workgroup and
+    /// row, then one workgroup per row over its candidates; the rows'
+    /// results come back in one read.
+    fn top_k_rows(&self, x: &GpuTensor, k: usize) -> Option<runtime::ReadFuture> {
         const PER_WG: usize = 256 * 16;
-        let n = x.cols();
-        if k == 0 || k > 64 || n == 0 {
+        // Rows of a speculative verification pass, not a whole batch.
+        const MAX_ROWS: usize = 64;
+        let (rows, n) = (x.rows(), x.cols());
+        if k == 0 || k > 64 || n == 0 || rows == 0 || rows > MAX_ROWS {
             return None;
         }
-        // Pass 2 reads every candidate in one workgroup of 4096 slots.
+        // Pass 2 reads every candidate of a row in one workgroup of 4096
+        // slots.
         let groups = n.div_ceil(PER_WG).max(1);
         if groups * k > PER_WG {
             return None;
@@ -556,16 +570,37 @@ impl GpuBackend {
         let kinds = [Read, Write, Uniform];
         let first = self.kernel("topk_values", source, &kinds, &[("PAIRS", "false".into())]);
         let second = self.kernel("topk_pairs", source, &kinds, &[("PAIRS", "true".into())]);
-        let candidates = self.rt.alloc((groups * k * 8) as u64);
-        let p = self.params(&[n as u32, chunk as u32, k as u32, 0]);
+        // Words per row: candidates (index, value) of every workgroup, and
+        // the k winners.
+        let (candidate_words, out_words) = (2 * groups * k, 2 * k);
+        let candidates = self.rt.alloc((rows * candidate_words * 4) as u64);
+        let p = self.params(&[
+            n as u32,
+            chunk as u32,
+            k as u32,
+            n as u32,
+            candidate_words as u32,
+            0,
+            0,
+            0,
+        ]);
         self.rt.dispatch(
             &first,
             &[x.bind(), Bind::Buffer(candidates.buffer()), Bind::Arena(p)],
-            [groups as u32, 1, 1],
+            [groups as u32, rows as u32, 1],
         );
-        let out = self.rt.alloc((k * 8) as u64);
+        let out = self.rt.alloc((rows * out_words * 4) as u64);
         let total = groups * k;
-        let p = self.params(&[total as u32, total as u32, k as u32, 0]);
+        let p = self.params(&[
+            total as u32,
+            total as u32,
+            k as u32,
+            candidate_words as u32,
+            out_words as u32,
+            0,
+            0,
+            0,
+        ]);
         self.rt.dispatch(
             &second,
             &[
@@ -573,24 +608,122 @@ impl GpuBackend {
                 Bind::Buffer(out.buffer()),
                 Bind::Arena(p),
             ],
-            [1, 1, 1],
+            [1, rows as u32, 1],
         );
-        Some(self.rt.read_bytes(out.buffer(), 0, (k * 8) as u64))
+        Some(
+            self.rt
+                .read_bytes(out.buffer(), 0, (rows * out_words * 4) as u64),
+        )
     }
 
-    /// Decode matrix-vector product, optionally fused with an RMSNorm of
-    /// `x` and a residual add.
+    /// [`Backend::attention_inputs`] of a few positions into an f32 cache
+    /// (`attention_inputs_rows.wgsl`): one dispatch for the query heads,
+    /// one for the key heads and values, instead of separate norms, RoPE
+    /// and appends.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_inputs_rows(
+        &self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        head_norms: Option<(&GpuTensor, &GpuTensor, f32)>,
+        positions: &[u32],
+        rope: &Rope,
+        cache: &mut GpuKvCache,
+        row0: usize,
+    ) -> Result<GpuTensor, GpuError> {
+        let (m, d) = (q.rows(), rope.head_dim);
+        let Some(page) = (if cache.slots > 0 {
+            cache.pages.first()
+        } else {
+            cache.pages.get(cache.len / cache.page_rows)
+        }) else {
+            return Err(GpuError::Unsupported("unallocated KV cache".to_owned()));
+        };
+        let q_out = self.output(q.shape);
+        let half = rope.rotary_dim / 2;
+        let table = if half > 0 {
+            self.rope_table(positions, rope)
+        } else {
+            self.rt.stage(&[0; 4])
+        };
+        let kernel = self.kernel(
+            "attention_inputs_rows",
+            include_str!("shaders/attention_inputs_rows.wgsl"),
+            &[Read, Read, ArenaRead, Write, Read, Write, Uniform],
+            &[],
+        );
+        let eps = head_norms.map_or(0.0, |(_, _, eps)| eps);
+        let norm = u32::from(head_norms.is_some());
+        let params = |heads: usize, keys: bool| {
+            self.params(&[
+                heads as u32,
+                d as u32,
+                half as u32,
+                row0 as u32,
+                cache.slots as u32,
+                norm,
+                eps.to_bits(),
+                u32::from(keys),
+            ])
+        };
+        let (heads, kv_heads) = (q.cols() / d, k.cols() / d);
+        let p = params(heads, false);
+        self.rt.dispatch(
+            &kernel,
+            &[
+                q.bind(),
+                head_norms.map_or(q.bind(), |(qn, _, _)| qn.bind()),
+                Bind::Arena(table),
+                q_out.bind(),
+                q.bind(),
+                q_out.bind(),
+                Bind::Arena(p),
+            ],
+            [heads as u32, m as u32, 1],
+        );
+        let p = params(kv_heads, true);
+        self.rt.dispatch(
+            &kernel,
+            &[
+                k.bind(),
+                head_norms.map_or(k.bind(), |(_, kn, _)| kn.bind()),
+                Bind::Arena(table),
+                Bind::Buffer(page.keys.buffer()),
+                v.bind(),
+                Bind::Buffer(page.values.buffer()),
+                Bind::Arena(p),
+            ],
+            [kv_heads as u32, m as u32, 1],
+        );
+        cache.len += m;
+        Ok(q_out)
+    }
+
+    /// Decode matrix-vector product of up to [`MATVEC_MAX_M`] activation
+    /// rows (`matvec.wgsl` for one, `matvec_rows.wgsl` for more), optionally
+    /// fused with an RMSNorm of `x` and a residual add.
     fn matvec(
         &self,
         x: &GpuTensor,
         w: &GpuWeight,
         fused: Fused<'_>,
     ) -> Result<GpuTensor, GpuError> {
-        let n = w.rows;
-        let y = self.output([1, n]);
+        let (m, n) = (x.rows(), w.rows);
+        let y = self.output([m, n]);
+        if m == 0 {
+            return Ok(y);
+        }
+        // Rows of x the kernel is compiled for (the smallest that fits).
+        let mrows = if m == 1 { 1 } else { m.next_power_of_two() };
         let kernel = self.kernel(
             &format!(
-                "matvec_{}{}{}{}",
+                "matvec{}_{}{}{}{}",
+                if mrows == 1 {
+                    String::new()
+                } else {
+                    format!("_rows{mrows}")
+                },
                 w.format,
                 if fused.norm.is_some() { "_norm" } else { "" },
                 if fused.up.is_some() { "_glu" } else { "" },
@@ -600,15 +733,26 @@ impl GpuBackend {
                     ""
                 }
             ),
-            include_str!("shaders/matvec.wgsl"),
+            if mrows == 1 {
+                include_str!("shaders/matvec.wgsl")
+            } else {
+                include_str!("shaders/matvec_rows.wgsl")
+            },
             &[Read, Read, Write, Read, Read, Uniform],
             &[
                 ("NORM", fused.norm.is_some().to_string()),
                 ("GLU", fused.up.is_some().to_string()),
                 ("RESIDUAL", fused.residual.is_some().to_string()),
                 ("FORMAT", format_source(w.format)),
+                ("MROWS", mrows.to_string()),
+                ("TPR", MATVEC_ROWS_TPR.to_string()),
             ],
         );
+        let columns_per_group = if mrows == 1 {
+            MATVEC_ROWS
+        } else {
+            256 / MATVEC_ROWS_TPR
+        };
         let (eps, offset) = fused.norm.map_or((0.0, 0.0), |(_, eps, unit)| {
             (eps, if unit { 1f32 } else { 0f32 })
         });
@@ -622,10 +766,10 @@ impl GpuBackend {
                 w.blocks,
                 chunk.scale_off,
                 chunk.row0 as u32,
-                0,
+                m as u32,
                 eps.to_bits(),
                 offset.to_bits(),
-                0,
+                n as u32,
                 0,
             ]);
             self.rt.dispatch(
@@ -642,7 +786,7 @@ impl GpuBackend {
                     Bind::Arena(p),
                 ],
                 self.rt
-                    .grid(chunk.rows.div_ceil(MATVEC_ROWS as usize) as u64),
+                    .grid(chunk.rows.div_ceil(columns_per_group as usize) as u64),
             );
         }
         Ok(y)
@@ -825,17 +969,14 @@ impl Backend for GpuBackend {
         x: &GpuTensor,
         k: usize,
     ) -> impl Future<Output = Result<Vec<Vec<(u32, f32)>>, GpuError>> {
-        let gpu = if x.rows() == 1 {
-            self.top_k_row(x, k)
-        } else {
-            None
-        };
-        // Several rows, k > 64 or huge rows: read everything back.
+        let rows = x.rows();
+        let gpu = self.top_k_rows(x, k);
+        // k > 64, huge rows or many rows: read everything back.
         let host = gpu.is_none().then(|| (self.read(x), x.cols()));
         async move {
             if let Some(pending) = gpu {
                 let bytes = pending.await?;
-                let row: Vec<(u32, f32)> = bytes
+                let pairs: Vec<(u32, f32)> = bytes
                     .as_chunks::<8>()
                     .0
                     .iter()
@@ -846,9 +987,17 @@ impl Backend for GpuBackend {
                             f32::from_le_bytes([v0, v1, v2, v3]),
                         )
                     })
-                    .filter(|&(i, _)| i != u32::MAX)
                     .collect();
-                return Ok(vec![row]);
+                return Ok(pairs
+                    .chunks(k)
+                    .take(rows)
+                    .map(|row| {
+                        row.iter()
+                            .copied()
+                            .filter(|&(i, _)| i != u32::MAX)
+                            .collect()
+                    })
+                    .collect());
             }
             match host {
                 Some((values, cols)) => Ok(webslm_ops::reference::top_k(&values.await?, cols, k)),
@@ -910,7 +1059,7 @@ impl Backend for GpuBackend {
     fn matmul(&self, x: &GpuTensor, w: &GpuWeight) -> Result<GpuTensor, GpuError> {
         Self::check_matmul(x, w)?;
         let (m, n, k) = (x.rows(), w.rows, w.cols);
-        if m == 1 && n > 0 {
+        if (1..=MATVEC_MAX_M).contains(&m) && n > 0 {
             return self.matvec(x, w, Fused::default());
         }
         let y = self.output([m, n]);
@@ -973,7 +1122,7 @@ impl Backend for GpuBackend {
         w: &GpuWeight,
     ) -> Result<GpuTensor, GpuError> {
         Self::check_matmul(x, w)?;
-        if x.rows() == 1 && weight.len() == x.cols() && w.rows > 0 {
+        if (1..=MATVEC_MAX_M).contains(&x.rows()) && weight.len() == x.cols() && w.rows > 0 {
             return self.matvec(
                 x,
                 w,
@@ -994,7 +1143,10 @@ impl Backend for GpuBackend {
         residual: &GpuTensor,
     ) -> Result<GpuTensor, GpuError> {
         Self::check_matmul(x, w)?;
-        if x.rows() == 1 && residual.shape == [1, w.rows] && w.rows > 0 {
+        if (1..=MATVEC_MAX_M).contains(&x.rows())
+            && residual.shape == [x.rows(), w.rows]
+            && w.rows > 0
+        {
             return self.matvec(
                 x,
                 w,
@@ -1016,7 +1168,10 @@ impl Backend for GpuBackend {
         residual: &GpuTensor,
     ) -> Result<GpuTensor, GpuError> {
         Self::check_matmul(gate, w)?;
-        if gate.rows() == 1 && up.shape == gate.shape && residual.shape == [1, w.rows] && w.rows > 0
+        if (1..=MATVEC_MAX_M).contains(&gate.rows())
+            && up.shape == gate.shape
+            && residual.shape == [gate.rows(), w.rows]
+            && w.rows > 0
         {
             return self.matvec(
                 gate,
@@ -1063,6 +1218,24 @@ impl Backend for GpuBackend {
             && cache.len < cache.capacity
             && rope.check(positions, 1)
             && self.kv_fused_ready(cache)?;
+        if !fused
+            && (2..=MATVEC_MAX_M).contains(&q.rows())
+            && k.shape == v.shape
+            && k.rows() == q.rows()
+            && k.cols() == cache.width
+            && d > 0
+            && d <= 256
+            && q.cols().is_multiple_of(d)
+            && k.cols().is_multiple_of(d)
+            && rope.rotary_dim <= d
+            && rope.inv_freq.len() == rope.rotary_dim / 2
+            && head_norms.is_none_or(|(qn, kn, _)| qn.len() == d && kn.len() == d)
+            && cache.len + q.rows() <= cache.capacity
+            && rope.check(positions, q.rows())
+            && let Some(row0) = self.kv_rows_ready(cache, q.rows())?
+        {
+            return self.attention_inputs_rows(q, k, v, head_norms, positions, rope, cache, row0);
+        }
         if !fused {
             let (q, k) = match head_norms {
                 Some((qn, kn, eps)) => (
@@ -1613,6 +1786,64 @@ impl Backend for GpuBackend {
         state: &mut GpuConvState,
     ) -> Result<GpuTensor, GpuError> {
         self.conv(x, weight, bias, None, state)
+    }
+
+    fn split_cols(&self, x: &GpuTensor, widths: &[usize]) -> Result<Vec<GpuTensor>, GpuError> {
+        if widths.iter().sum::<usize>() != x.cols() {
+            return Err(shape_error(
+                "split_cols",
+                format!("widths {widths:?} of {:?}", x.shape),
+            ));
+        }
+        // One row: every piece is a view. Several rows: one pass writing
+        // every piece at a bindable offset of one buffer (2 to 4 pieces).
+        if x.rows() == 1 || !(2..=4).contains(&widths.len()) || x.len() == 0 {
+            let mut start = 0;
+            let mut parts = Vec::with_capacity(widths.len());
+            for &width in widths {
+                parts.push(self.slice_cols(x, start, width)?);
+                start += width;
+            }
+            return Ok(parts);
+        }
+        let rows = x.rows();
+        let align = (self.rt.limits.min_storage_buffer_offset_alignment as usize / 4).max(1);
+        let (mut starts, mut offsets) = ([0u32; 4], [0u32; 4]);
+        let mut sizes = [0u32; 4];
+        let (mut col, mut end) = (0, 0);
+        for (i, &width) in widths.iter().enumerate() {
+            starts[i] = col as u32;
+            sizes[i] = width as u32;
+            offsets[i] = end as u32;
+            col += width;
+            end = (end + rows * width).next_multiple_of(align);
+        }
+        let buf = Rc::new(self.rt.alloc((end.max(1) * 4) as u64));
+        let kernel = self.kernel(
+            "split",
+            include_str!("shaders/split.wgsl"),
+            &[Read, Write, Uniform],
+            &[],
+        );
+        let mut words = vec![rows as u32, x.cols() as u32, widths.len() as u32, 0];
+        words.extend_from_slice(&starts);
+        words.extend_from_slice(&sizes);
+        words.extend_from_slice(&offsets);
+        let p = self.params(&words);
+        self.rt.dispatch(
+            &kernel,
+            &[x.bind(), Bind::Buffer(buf.buffer()), Bind::Arena(p)],
+            self.rt.grid(x.len().div_ceil(256) as u64),
+        );
+        Ok(widths
+            .iter()
+            .enumerate()
+            .map(|(i, &width)| GpuTensor {
+                shape: [rows, width],
+                buf: Rc::clone(&buf),
+                offset: u64::from(offsets[i]) * 4,
+            })
+            .collect())
     }
 
     fn slice_cols(&self, x: &GpuTensor, start: usize, len: usize) -> Result<GpuTensor, GpuError> {

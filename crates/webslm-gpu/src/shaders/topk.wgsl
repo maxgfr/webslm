@@ -1,4 +1,9 @@
-// Top-k of a row (k <= 64), in two passes of the same kernel.
+// Top-k of each row (k <= 64), in two passes of the same kernel.
+//
+// Workgroup row `wg.y` handles row `wg.y` of the input: it reads from
+// `src_stride * wg.y` on and writes from `dst_stride * wg.y` on (in u32
+// words), so several rows (a speculative verification pass) are reduced
+// by the same two dispatches.
 //
 // Pass 1 (`PAIRS` = false) reads raw values; workgroup g owns elements
 // `g * chunk .. (g + 1) * chunk`, each thread up to 16 of them, strided by
@@ -9,10 +14,14 @@
 // `torch.argmax`; NaN never wins), and its owner retires it.
 
 struct Params {
-    n: u32,        // input elements (values or pairs)
-    chunk: u32,    // elements per workgroup
+    n: u32,          // input elements (values or pairs) per row
+    chunk: u32,      // elements per workgroup
     k: u32,
-    _pad: u32,
+    src_stride: u32, // u32 words between rows of the input
+    dst_stride: u32, // u32 words between rows of the output
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<storage, read> src: array<u32>;
@@ -41,6 +50,8 @@ fn better(va: f32, ia: u32, vb: f32, ib: u32) -> bool {
 fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
     let start = wg.x * P.chunk;
     let end = min(start + P.chunk, P.n);
+    let src0 = wg.y * P.src_stride;
+    let dst0 = wg.y * P.dst_stride;
     var vals: array<f32, PER>;
     var idxs: array<u32, PER>;
     for (var e = 0u; e < PER; e++) {
@@ -51,11 +62,11 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
             var v: f32;
             var i: u32;
             if (PAIRS) {
-                i = src[2u * pos];
-                v = bitcast<f32>(src[2u * pos + 1u]);
+                i = src[src0 + 2u * pos];
+                v = bitcast<f32>(src[src0 + 2u * pos + 1u]);
             } else {
                 i = pos;
-                v = bitcast<f32>(src[pos]);
+                v = bitcast<f32>(src[src0 + pos]);
             }
             // NaN (v != v) never wins.
             if (v == v && i != NONE) {
@@ -92,7 +103,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
             idxs[be] = NONE;
         }
         if (tid == 0u) {
-            let o = 2u * (wg.x * P.k + r);
+            let o = dst0 + 2u * (wg.x * P.k + r);
             dst[o] = wi;
             dst[o + 1u] = bitcast<u32>(wv);
         }

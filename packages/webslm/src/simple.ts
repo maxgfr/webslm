@@ -94,6 +94,12 @@ export interface PromptOptions {
    * prompt) instead of stopping: long chats keep going.
    */
   readonly contextShift?: boolean;
+  /**
+   * Draft-free speculative decoding: `"off"` (the default), `"auto"` or a
+   * number of drafted tokens per pass. Same answer, faster when it repeats
+   * its context (see `GenerateOptions.speculative`).
+   */
+  readonly speculative?: "off" | "auto" | number | boolean;
   /** Extra chat template variables, passed as is (`think` sets `enable_thinking`). */
   readonly templateKwargs?: Readonly<Record<string, unknown>>;
   /** Aborts the generation: `ask` then rejects with a `WebslmError` whose code is `"ABORTED"`. */
@@ -648,6 +654,7 @@ function passThrough(options: PromptOptions): CompletionOptions {
     "thinkingBudget",
     "loopDetection",
     "contextShift",
+    "speculative",
     "media",
   ] as const;
   const out: Record<string, unknown> = {};

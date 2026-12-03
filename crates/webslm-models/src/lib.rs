@@ -14,6 +14,8 @@
 //!   and streaming generation with KV-cache reuse across turns, forking and
 //!   context shifting;
 //! - [`controls`]: logits processors, thinking budget, loop detection;
+//! - [`speculative`]: draft-free speculative decoding (several tokens per
+//!   forward pass, the same output);
 //! - [`family`]: decoder families registered at run time (custom
 //!   architectures built from the public [`blocks`]);
 //! - [`vision`]: the image and video side of vision-language models
@@ -40,6 +42,7 @@ pub mod family;
 pub mod fit;
 pub mod memory;
 pub mod session;
+pub mod speculative;
 pub mod speech;
 pub mod text;
 pub mod train;
@@ -66,6 +69,7 @@ pub use session::{
     FinishReason, GenerateOptions, Generation, GenerationOutput, GenerationStats, LanguageModel,
     MediaPrompt, Session, Snapshot, Step,
 };
+pub use speculative::{Drafter, Speculative};
 pub use speech::{
     Segment, SpeechModel, Task, TranscribeOptions, Transcription, WhisperEncoder, is_speech_type,
     supported_speech_types,

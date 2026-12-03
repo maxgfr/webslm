@@ -60,8 +60,8 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use webslm_core::{ChatMessage, GenerationConfig, JsonGrammar, Media, SamplingParams, Tokenizer};
 use webslm_models::{
     EmbedOptions, Embeddings, EncoderModel, FinishReason, GenerateOptions, LanguageModel,
-    LoopDetection, MediaOptions, Session, SpeechModel, Task, ThinkingBudget, TranscribeOptions,
-    Transcription,
+    LoopDetection, MediaOptions, Session, Speculative, SpeechModel, Task, ThinkingBudget,
+    TranscribeOptions, Transcription,
 };
 use webslm_ops::Backend;
 
@@ -100,6 +100,8 @@ pub struct ServerOptions {
     /// Fetch the `http(s):` URLs of `image_url` / `video_url` parts (from
     /// public addresses only); without it only `data:` URLs are taken.
     pub allow_media_urls: bool,
+    /// Speculative decoding of requests that do not set `speculative`.
+    pub speculative: Speculative,
 }
 
 /// A model to serve.
@@ -197,8 +199,7 @@ enum Event {
     },
     Done {
         finish: FinishReason,
-        prompt_tokens: usize,
-        completion_tokens: usize,
+        usage: Usage,
     },
     Error(ApiError),
 }
@@ -839,8 +840,12 @@ async fn generate<B: Backend>(
         finish: generation
             .finish_reason()
             .unwrap_or(FinishReason::MaxTokens),
-        prompt_tokens: stats.prompt_tokens,
-        completion_tokens: stats.generated_tokens,
+        usage: Usage {
+            prompt_tokens: stats.prompt_tokens,
+            completion_tokens: stats.generated_tokens,
+            drafted_tokens: stats.drafted_tokens,
+            accepted_tokens: stats.accepted_tokens,
+        },
     });
     Ok(())
 }
@@ -1044,6 +1049,11 @@ struct Common {
     /// Extension: stop when the answer starts repeating itself.
     #[serde(default)]
     loop_detection: Option<bool>,
+    /// Extension: draft-free speculative decoding, `"off"`, `"auto"`, a
+    /// number of drafted tokens per pass or a boolean (default: the
+    /// server's `--speculative`).
+    #[serde(default)]
+    speculative: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1368,6 +1378,11 @@ impl Common {
                 .unwrap_or(false)
                 .then(LoopDetection::default),
             context_shift: None,
+            speculative: match &self.speculative {
+                None => Speculative::Off,
+                Some(value) => Speculative::from_json(value)
+                    .map_err(|e| ApiError::bad_request(e, Some("speculative")))?,
+            },
         })
     }
 
@@ -1392,6 +1407,8 @@ struct AppState {
     images: Vec<images::ImageHandle>,
     api_key: Option<String>,
     allow_media_urls: bool,
+    /// Speculative decoding of requests that do not choose.
+    speculative: Speculative,
 }
 
 impl AppState {
@@ -1519,12 +1536,34 @@ fn completion_logprobs(entries: &[Logprobs], texts: &[String], mut offset: usize
     })
 }
 
-fn usage(prompt_tokens: usize, completion_tokens: usize) -> Value {
-    json!({
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
-    })
+/// Token counts of a generation.
+#[derive(Debug, Clone, Copy)]
+struct Usage {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    /// Tokens drafted by speculative decoding, and those confirmed.
+    drafted_tokens: usize,
+    accepted_tokens: usize,
+}
+
+impl Usage {
+    /// OpenAI's `usage`; speculative decoding reports its drafted tokens
+    /// as `completion_tokens_details` (`accepted_prediction_tokens` and
+    /// `rejected_prediction_tokens`, as for predicted outputs).
+    fn to_json(self) -> Value {
+        let mut usage = json!({
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.prompt_tokens + self.completion_tokens,
+        });
+        if self.drafted_tokens > 0 {
+            usage["completion_tokens_details"] = json!({
+                "accepted_prediction_tokens": self.accepted_tokens,
+                "rejected_prediction_tokens": self.drafted_tokens - self.accepted_tokens,
+            });
+        }
+        usage
+    }
 }
 
 async fn health() -> Json<Value> {
@@ -1645,7 +1684,10 @@ async fn respond(
         common.temperature,
         common.chat_template_kwargs.as_ref().unwrap_or(&Map::new()),
     );
-    let options = common.options(kind, &defaults)?;
+    let mut options = common.options(kind, &defaults)?;
+    if common.speculative.is_none() {
+        options.speculative = state.speculative;
+    }
     let want_logprobs = options.logprobs.is_some();
     let Worker::Language(jobs) = &model.worker else {
         return Err(ApiError::bad_request(
@@ -1695,17 +1737,9 @@ async fn respond(
                     }
                     text.push_str(&delta);
                 }
-                Event::Done {
-                    finish,
-                    prompt_tokens,
-                    completion_tokens,
-                } => {
-                    let mut body = kind.response(
-                        &meta,
-                        &text,
-                        finish_reason(finish),
-                        usage(prompt_tokens, completion_tokens),
-                    );
+                Event::Done { finish, usage } => {
+                    let mut body =
+                        kind.response(&meta, &text, finish_reason(finish), usage.to_json());
                     if want_logprobs {
                         body["choices"][0]["logprobs"] = match kind {
                             Kind::Chat => chat_logprobs(&entries),
@@ -1807,16 +1841,12 @@ fn sse_stream(
                     s.offset += text.len();
                     s.queue.push_back(chunk.to_string());
                 }
-                Event::Done {
-                    finish,
-                    prompt_tokens,
-                    completion_tokens,
-                } => {
+                Event::Done { finish, usage } => {
                     let text = (first && s.kind == Kind::Chat).then_some("");
                     let mut chunk = s
                         .kind
                         .chunk(&s.meta, text, Some(finish_reason(finish)), first);
-                    let usage = usage(prompt_tokens, completion_tokens);
+                    let usage = usage.to_json();
                     if s.include_usage {
                         s.queue.push_back(chunk.to_string());
                         let mut last = s.kind.chunk(&s.meta, None, None, false);
@@ -2410,6 +2440,7 @@ pub async fn start(
         images: image_models,
         api_key: options.api_key.clone().filter(|k| !k.is_empty()),
         allow_media_urls: options.allow_media_urls,
+        speculative: options.speculative,
     });
     let listener = tokio::net::TcpListener::bind(options.addr).await?;
     let addr = listener.local_addr()?;
@@ -2493,6 +2524,7 @@ pub fn run_cli(args: ServeArgs) -> CliResult {
         cors: args.cors,
         device: args.device,
         allow_media_urls: args.allow_media_urls,
+        speculative: args.speculative,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

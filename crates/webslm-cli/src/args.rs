@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value};
 use webslm_core::WeightFormat;
 use webslm_models::eviction::MIN_KV_BUDGET;
-use webslm_models::{Activations, AdapterMode, KvCacheOptions, KvDtype, KvEviction};
+use webslm_models::{Activations, AdapterMode, KvCacheOptions, KvDtype, KvEviction, Speculative};
 
 /// Run small language models from Hugging Face checkpoints, on the CPU or
 /// the GPU.
@@ -328,6 +328,11 @@ pub struct GenerationArgs {
     /// prompt) instead of stopping.
     #[arg(long)]
     pub context_shift: bool,
+    /// Draft-free speculative decoding: off, auto (as many drafted tokens
+    /// per pass as pay off on this device, none when nothing does) or the
+    /// number of tokens to draft per pass (1-15). The output is the same.
+    #[arg(long, value_name = "off|auto|N", default_value = "off", value_parser = parse_speculative)]
+    pub speculative: Speculative,
     /// Weight format: auto (q8, or q4 when q8 does not fit in memory), q8,
     /// q4, f32, f16 or bf16.
     #[arg(long, alias = "format", default_value = "auto", value_parser = parse_quant)]
@@ -512,6 +517,11 @@ pub struct ServeArgs {
     /// Allow cross-origin requests from any origin (browser clients).
     #[arg(long)]
     pub cors: bool,
+    /// Draft-free speculative decoding of requests that do not set
+    /// `speculative`: off, auto or a number of drafted tokens per pass
+    /// (see `run --help`).
+    #[arg(long, value_name = "off|auto|N", default_value = "off", env = "WEBSLM_SPECULATIVE", value_parser = parse_speculative)]
+    pub speculative: Speculative,
     /// Fetch the http(s) URLs of image_url and video_url parts (public
     /// addresses only). Without it, only data: URLs are taken.
     #[arg(long, env = "WEBSLM_ALLOW_MEDIA_URLS", value_parser = clap::builder::FalseyValueParser::new())]
@@ -699,6 +709,10 @@ fn parse_task(s: &str) -> Result<webslm_models::Task, String> {
 
 fn parse_format(s: &str) -> Result<WeightFormat, String> {
     s.parse().map_err(|e| format!("{e}"))
+}
+
+fn parse_speculative(s: &str) -> Result<Speculative, String> {
+    s.parse()
 }
 
 fn parse_activations(s: &str) -> Result<Activations, String> {

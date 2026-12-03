@@ -107,6 +107,7 @@ export interface WireGenerateOptions {
   readonly thinkingBudget?: number;
   readonly loopDetection?: boolean;
   readonly contextShift?: boolean | { readonly keep?: number };
+  readonly speculative?: "off" | "auto" | number | boolean;
   readonly media?: {
     readonly maxFrames?: number;
     readonly fps?: number;
@@ -373,6 +374,9 @@ export interface WireGenerationResult {
   readonly reusedTokens: number;
   readonly generatedTokens: number;
   readonly droppedTokens: number;
+  readonly speculativePasses: number;
+  readonly draftedTokens: number;
+  readonly acceptedTokens: number;
   readonly length: number;
   readonly timeToFirstTokenMs: number;
   readonly tokensPerSecond: number;
