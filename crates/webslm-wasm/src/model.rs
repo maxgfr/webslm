@@ -39,8 +39,8 @@ use webslm_core::checkpoint::Checkpoint;
 use webslm_cpu::CpuBackend;
 use webslm_gpu::GpuBackend;
 use webslm_models::{
-    AdapterOptions, EncoderModel, ForwardOutput, LanguageModel, LoadOptions, Logits, Session,
-    SpeechModel, Step,
+    AdapterOptions, EncoderModel, ForwardOutput, LanguageModel, LoadOptions, Logits, PrefixCache,
+    Session, SpeechModel, Step,
 };
 use webslm_ops::{Activations, Backend};
 
@@ -108,12 +108,16 @@ macro_rules! with_speech {
     };
 }
 
+/// The prefix KV cache of a model, shared by its sessions (`None`: off).
+type SharedPrefixCache = Rc<RefCell<Option<PrefixCache>>>;
+
 /// What a [`WasmModel`] holds: a language model and its default session,
 /// an encoder or a speech model.
 enum Kind {
     Language {
         model: Engine,
         default_session: WasmSession,
+        prefix_cache: SharedPrefixCache,
     },
     Encoder(EncoderEngine),
     Speech(SpeechEngine),
@@ -443,11 +447,13 @@ impl WasmModel {
             Some(cache) => cache.finish(options.weight_format).await,
             None => WeightCacheOutcome::default(),
         };
-        let default_session = WasmSession::new(model.clone())?;
+        let prefix_cache: SharedPrefixCache = Rc::new(RefCell::new(None));
+        let default_session = WasmSession::new(model.clone(), Rc::clone(&prefix_cache))?;
         Ok(WasmModel {
             kind: Kind::Language {
                 model,
                 default_session,
+                prefix_cache,
             },
             device_note,
             adapter,
@@ -576,6 +582,7 @@ impl WasmModel {
             Kind::Language {
                 model,
                 default_session,
+                ..
             } => Ok((model, default_session)),
             Kind::Encoder(_) => Err(wrong_task(call, true)),
             Kind::Speech(_) => Err(unsupported_call(call, ModelKind::Speech)),
@@ -706,7 +713,48 @@ impl WasmModel {
     #[wasm_bindgen(js_name = createSession)]
     pub fn create_session(&self) -> Result<WasmSession, JsValue> {
         let (model, _) = self.language("createSession")?;
-        Ok(WasmSession::new(model.clone())?)
+        let prefix_cache = match &self.kind {
+            Kind::Language { prefix_cache, .. } => Rc::clone(prefix_cache),
+            _ => Rc::new(RefCell::new(None)),
+        };
+        Ok(WasmSession::new(model.clone(), prefix_cache)?)
+    }
+
+    /// Turns the persistent prefix KV cache on for every session of the
+    /// model (`store`: an object with `contains`, `get`, `put`, `remove` and
+    /// `clear`, see the package's prefix cache), or off (`undefined`).
+    /// `fingerprint_json` is a JSON array of strings naming what changes
+    /// the values and the model cannot see itself (the repository and
+    /// revision, the wasm build, deterministic kernels); the model adds
+    /// its backend, weight format, KV storage and file hashes. A no-op on
+    /// models that are not language models.
+    #[wasm_bindgen(js_name = setPrefixCache)]
+    pub fn set_prefix_cache(
+        &self,
+        store: Option<Object>,
+        fingerprint_json: String,
+    ) -> Result<(), JsValue> {
+        let Kind::Language {
+            model,
+            prefix_cache,
+            ..
+        } = &self.kind
+        else {
+            return Ok(());
+        };
+        let Some(store) = store else {
+            *prefix_cache.borrow_mut() = None;
+            return Ok(());
+        };
+        let parts: Vec<String> = serde_json::from_str(&fingerprint_json).map_err(|e| {
+            BindingError::invalid_argument(format!("invalid prefix cache fingerprint: {e}"))
+        })?;
+        let store = crate::prefix_store::JsPrefixStore::new(store)
+            .map_err(BindingError::invalid_argument)?;
+        let store: Rc<dyn webslm_models::PrefixStore> = Rc::new(store);
+        let fingerprint = with_lm!(model, lm => lm.prefix_fingerprint(&parts));
+        *prefix_cache.borrow_mut() = Some(PrefixCache::new(store, fingerprint));
+        Ok(())
     }
 
     /// Answers a conversation in the default session; see
@@ -850,6 +898,8 @@ macro_rules! with_core {
 /// A session and its model on one backend.
 struct Core<B: Backend> {
     model: Rc<LanguageModel<B>>,
+    /// The model's prefix cache, set on the session before each generation.
+    prefix_cache: SharedPrefixCache,
     /// `None` while a call runs: the session is moved into the future.
     slot: Rc<RefCell<Option<Session<B>>>>,
 }
@@ -890,10 +940,10 @@ impl<B: Backend> Drop for Lease<B> {
 }
 
 impl WasmSession {
-    fn new(model: Engine) -> Result<Self, BindingError> {
+    fn new(model: Engine, prefix_cache: SharedPrefixCache) -> Result<Self, BindingError> {
         let inner = match model {
-            Engine::Cpu(model) => SessionInner::Cpu(Core::new(model)?),
-            Engine::Gpu(model) => SessionInner::Gpu(Core::new(model)?),
+            Engine::Cpu(model) => SessionInner::Cpu(Core::new(model, prefix_cache)?),
+            Engine::Gpu(model) => SessionInner::Gpu(Core::new(model, prefix_cache)?),
         };
         Ok(Self {
             inner,
@@ -903,10 +953,14 @@ impl WasmSession {
 }
 
 impl<B: Backend + 'static> Core<B> {
-    fn new(model: Rc<LanguageModel<B>>) -> Result<Self, BindingError> {
+    fn new(
+        model: Rc<LanguageModel<B>>,
+        prefix_cache: SharedPrefixCache,
+    ) -> Result<Self, BindingError> {
         let session = Session::new(Rc::clone(&model))?;
         Ok(Self {
             model,
+            prefix_cache,
             slot: Rc::new(RefCell::new(Some(session))),
         })
     }
@@ -925,8 +979,10 @@ impl<B: Backend + 'static> Core<B> {
     ) -> Promise {
         let lease = self.lease(length);
         let model = Rc::clone(&self.model);
+        let prefix_cache = self.prefix_cache.borrow().clone();
         future_to_promise(async move {
             let mut lease = lease?;
+            lease.get()?.set_prefix_cache(prefix_cache);
             let options = GenerateOptionsJs::parse(&options_json)?;
             let mut generate = options.to_generate_options(&model.generation_config)?;
             if generate.sampling.seed.is_none() && !generate.sampling.is_greedy() {
@@ -966,6 +1022,7 @@ impl<B: Backend + 'static> Core<B> {
         let session = lease.get()?.fork()?;
         Ok(Self {
             model: Rc::clone(&self.model),
+            prefix_cache: Rc::clone(&self.prefix_cache),
             slot: Rc::new(RefCell::new(Some(session))),
         })
     }

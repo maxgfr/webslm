@@ -19,6 +19,7 @@
 import type { WasmImageModel, WasmModel, WasmSession, WasmTrainer } from "../wasm/simd/webslm_wasm.js";
 import { openStore, type CacheStore, type CacheWriter } from "./cache/index.js";
 import { weightCachePath } from "./cache/models.js";
+import { DEFAULT_PREFIX_CACHE_BYTES, PREFIX_CACHE_DIR, PrefixKvStore } from "./cache/prefix.js";
 import { prepareHubCheckpoint } from "./download.js";
 import { WebslmError, abortError, deserializeError, serializeError } from "./errors.js";
 import { SAFETENSORS_INDEX, isGgufFile, pickGgufFile } from "./hub.js";
@@ -961,6 +962,28 @@ export class Engine {
       weightCache: weightCacheInfo,
       loadTimeMs: now() - started,
     };
+    if (options.prefixCache !== undefined) {
+      // What changes the values and the model cannot see itself: it adds
+      // its architecture, backend, weight format, KV storage and file hashes.
+      const fingerprint = [
+        "engine=wasm",
+        `flavour=${engine.flavour}`,
+        `kernels=${kernels}`,
+        `activations=${rest.activations}`,
+        `deterministic=${deterministic}`,
+        `device=${gpu ? `webgpu ${gpuAdapter ?? ""}` : "cpu"}`,
+        ...(repo === undefined || revision === undefined ? [] : [`source=${repo}@${revision}`]),
+        ...(gguf === undefined ? [] : [`gguf=${gguf}`]),
+        ...files.map((f) => `file=${f.file}:${f.sizeBytes ?? "?"}:${f.sha256 ?? "?"}`),
+        ...(lora === undefined ? [] : [`lora=${JSON.stringify(lora)}`]),
+      ];
+      const store =
+        opened.store ?? (await openStore(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }));
+      wasm.setPrefixCache(
+        new PrefixKvStore(store, options.prefixCache.maxBytes ?? DEFAULT_PREFIX_CACHE_BYTES),
+        JSON.stringify(fingerprint),
+      );
+    }
     const id = this.#nextModel++;
     this.#models.set(id, {
       handle: { runtime: "wasm", model: wasm },
@@ -1043,6 +1066,7 @@ export class Engine {
           ...cache,
           ...(adapterDir === undefined ? {} : { adapterDir: adapterDir.path }),
           ...(options.threads === undefined ? {} : { threads: options.threads }),
+          ...(await nativePrefixCache(opened, options)),
         },
       );
     } finally {
@@ -1468,6 +1492,24 @@ export async function chooseNative(
 
 interface PathModule {
   join(...parts: string[]): string;
+}
+
+/**
+ * The native engine's prefix cache settings: entries in `prefix-kv/` of the
+ * cache directory the checkpoint is in (the command-line tool's).
+ */
+async function nativePrefixCache(
+  opened: OpenedSource,
+  options: WireLoadOptions,
+): Promise<{ prefixCacheDir?: string; prefixCacheBytes?: number; prefixCacheMemoryBytes?: number }> {
+  const root = (opened.store as { root?: unknown } | undefined)?.root;
+  if (options.prefixCache === undefined || typeof root !== "string") return {};
+  const { maxBytes, memoryBytes } = options.prefixCache;
+  return {
+    prefixCacheDir: await joinFsPath(root, PREFIX_CACHE_DIR),
+    ...(maxBytes === undefined ? {} : { prefixCacheBytes: maxBytes }),
+    ...(memoryBytes === undefined ? {} : { prefixCacheMemoryBytes: memoryBytes }),
+  };
 }
 
 async function joinFsPath(...parts: string[]): Promise<string> {

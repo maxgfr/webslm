@@ -250,6 +250,37 @@ describe.skipIf(!ready)("SmolLM2-135M on the native engine (Node)", () => {
     300_000,
   );
 
+  it("loads prompt prefixes from the persistent prefix cache, with the same tokens", async () => {
+    const system = { role: "system", content: "You answer questions about the solar system in one sentence. ".repeat(24) };
+    const messages = [system, { role: "user", content: "Which planet is the largest?" }];
+    const answer = async (options: Parameters<typeof api.loadModel>[1]) => {
+      const model = await load({ backend: "native", device: "cpu", quant: "q8", deterministic: true, ...options });
+      try {
+        const stream = model.chat(messages, { maxTokens: 12, temperature: 0, ignoreStopTokens: true });
+        return await stream.result;
+      } finally {
+        await model.unload();
+      }
+    };
+    const plain = await answer({});
+    const cold = await answer({ prefixCache: { memoryBytes: 0 } });
+    const warm = await answer({ prefixCache: { memoryBytes: 0 } });
+    expect(cold.tokens).toEqual(plain.tokens);
+    expect(warm.tokens).toEqual(plain.tokens);
+    expect(cold.restoredTokens).toBe(0);
+    expect(warm.restoredTokens).toBe(Math.floor((plain.promptTokens - 1) / 64) * 64);
+    const usage = await api.prefixCacheUsage({ cacheDir });
+    expect(usage.entries).toBeGreaterThan(0);
+    console.log(
+      `SmolLM2-135M q8 on the native engine, ${plain.promptTokens}-token prompt: first token in ` +
+        `${Math.round(plain.timeToFirstTokenMs)} ms without the prefix cache, ` +
+        `${Math.round(cold.timeToFirstTokenMs)} ms cold (storing), ` +
+        `${Math.round(warm.timeToFirstTokenMs)} ms warm (${warm.restoredTokens} tokens loaded from disk)`,
+    );
+    await api.clearPrefixCache({ cacheDir });
+    expect(await api.prefixCacheUsage({ cacheDir })).toEqual({ entries: 0, bytes: 0 });
+  }, 300_000);
+
   it("trains LoRA factors on the native engine and applies them back", async () => {
     const model = await load({ backend: "native", device: "cpu", quant: "f32" });
     try {

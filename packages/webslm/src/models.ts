@@ -287,6 +287,30 @@ function checkKvOptions(options: LoadModelOptions): void {
   }
 }
 
+/** The wire form of `prefixCache` (absent: off). */
+function prefixCacheOption(
+  option: LoadModelOptions["prefixCache"],
+): { prefixCache?: { maxBytes?: number; memoryBytes?: number } } {
+  if (option === undefined || option === false) return {};
+  if (option === true) return { prefixCache: {} };
+  if (typeof option !== "object" || option === null) {
+    throw new WebslmError("INVALID_ARGUMENT", "prefixCache must be a boolean or an object");
+  }
+  const bytes = (name: string, value: number | undefined) => {
+    if (value !== undefined && !(Number.isFinite(value) && value >= 0)) {
+      throw new WebslmError("INVALID_ARGUMENT", `prefixCache.${name} must be a non-negative number of bytes`);
+    }
+  };
+  bytes("maxBytes", option.maxBytes);
+  bytes("memoryBytes", option.memoryBytes);
+  return {
+    prefixCache: {
+      ...(option.maxBytes === undefined ? {} : { maxBytes: option.maxBytes }),
+      ...(option.memoryBytes === undefined ? {} : { memoryBytes: option.memoryBytes }),
+    },
+  };
+}
+
 let persistRequested = false;
 
 /** Asks the browser to keep the cache under storage pressure (once per page). */
@@ -331,6 +355,7 @@ export async function loadModel(
     throw new WebslmError("INVALID_ARGUMENT", `adapterMode must be one of ${ADAPTER_MODES.join(", ")}`);
   }
   checkKvOptions(options);
+  const prefixCache = prefixCacheOption(options.prefixCache);
   if (isAborted(options.signal)) throw abortError(options.signal);
   if (normalized.kind === "hub" && !isNode()) requestPersistentStorage();
   // `auto` on a GGUF file: the engine keeps the file's own format.
@@ -367,6 +392,7 @@ export async function loadModel(
           ...(options.kvBudget === undefined ? {} : { kvBudget: options.kvBudget }),
           ...(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }),
           ...(options.weightCache === false ? { weightCache: false } : {}),
+          ...prefixCache,
           ...(options.deterministic === true ? { deterministic: true } : {}),
           ...(options.vision === false ? { vision: false } : {}),
           ...(options.activations === undefined ? {} : { activations: options.activations }),

@@ -547,6 +547,23 @@ Loading a hub model in `"q8"` or a 4-bit format converts its BF16 checkpoint as 
 
 The first load writes the file as it converts (0.1 to 1.8 s more, once). Each weight carries a CRC-32 and the file a versioned header and the repository, commit and format it was converted from: a file that does not match, or that fails a check, is converted again and rewritten. `info().weightCache` says what a load did (`{ status: "hit" | "written" | "failed" | "off", bytes }`); `weightCache: false` in the load options, or `WEBSLM_QUANT_CACHE=0` in Node, turns it off. Float formats (`"f32"`), sources other than the hub and the Cache API (which keeps a file in memory until it is complete) are not cached. `deleteCachedModel` removes the converted weights with the model, and `listCachedModels` counts them in its sizes.
 
+### Prefix KV cache
+
+```ts
+import { loadModel, clearPrefixCache, prefixCacheUsage } from "webslm";
+
+const model = await loadModel("HuggingFaceTB/SmolLM2-360M-Instruct", { prefixCache: true });
+const manual = { role: "system", content: longManual };
+const answer = await model.chat([manual, { role: "user", content: "How do I reset it?" }]).result;
+// After a reload, in another session or another tab, the same system prompt is not computed again:
+answer.restoredTokens; // prompt tokens loaded from the prefix cache (0 on the first run)
+
+await prefixCacheUsage(); // { entries, bytes }
+await clearPrefixCache();
+```
+
+`prefixCache: true` (or `{ maxBytes }`) stores the state of the model at block boundaries of prompts (multiples of 64 tokens, from 128 on: the end of the system prompt, of the history before the last message, and of the prompt) and loads the longest stored prefix of a later prompt instead of computing it again: KV caches, sliding-window rings, and the convolution and Gated DeltaNet states of LFM2 and Qwen3.5. Entries live in `prefix-kv/` of the cache: OPFS in browsers, `<cacheDir>/prefix-kv` in Node, the directory the native engine and `webslm run --prefix-cache` use. They are keyed by a SHA-256 of the tokens and of what changes the values (the repository and commit, the weight format, the KV cache settings, the engine, its WebAssembly build and kernels, deterministic mode); each carries a versioned header and a CRC-32, and one that does not match is computed again. With an f32 KV cache a hit generates the same tokens as a run without the cache, bit for bit. Off by default; the WebAssembly engine keeps at most `maxBytes` (default 1 GB) and removes the entries least recently used by the page past it; the native engine defaults to 4 GB on disk with a 1 GB copy in memory (`memoryBytes`). SmolLM2-135M in Node (WebAssembly, Q8_0, 315-token prompt): the first token of a new load comes 4 times sooner from the 256 tokens it stored. Prompts with images, video or audio, models with an adapter or with `kvBudget` are not stored; `result.reusedTokens` counts the prompt tokens reused from the session and from the prefix cache.
+
 ## Node, Bun and Deno
 
 The same API works in Node 20+ and Bun, as a plain ESM script with no bundler, on the [native engine](#native-engine-in-node) when it is available, else on WebAssembly. The cache is the [command-line tool's](https://github.com/maxgfr/webslm#cache-and-hugging-face-tokens): `WEBSLM_CACHE_DIR`, else `~/Library/Caches/webslm` on macOS, `%LOCALAPPDATA%\webslm\cache` on Windows, `$XDG_CACHE_HOME/webslm` or `~/.cache/webslm` on Linux (`cacheDir` in the options overrides it). It has the same layout, so a model pulled with `webslm pull` loads in Node without a download, and a model downloaded in Node runs with `webslm run`. `WEBSLM_OFFLINE=1` (or `HF_HUB_OFFLINE=1`) forbids network access: models already in the cache load, anything else rejects with `NETWORK`. `HF_ENDPOINT` replaces `https://huggingface.co` (a mirror, or a local stand-in in tests) unless a source gives its own `hubUrl`. The engine runs in a `worker_threads` worker, which does not keep the process alive between calls; pass `worker: false` to run it on the calling thread. Deno 2 runs Hub models as is; for a `files` source of a few hundred megabytes, pass `worker: false` (Deno's `worker_threads` cannot copy buffers that large).

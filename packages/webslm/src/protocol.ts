@@ -55,6 +55,8 @@ export interface WireLoadOptions {
   readonly cacheDir?: string;
   /** `false` turns the converted-weight cache off. */
   readonly weightCache?: boolean;
+  /** The persistent prefix KV cache: on with these limits when set. */
+  readonly prefixCache?: { readonly maxBytes?: number; readonly memoryBytes?: number };
   readonly deterministic?: boolean;
   readonly vision?: boolean;
   readonly activations?: Activations;
@@ -372,6 +374,7 @@ export interface WireGenerationResult {
   readonly finishReason: "stop" | "stop_string" | "length" | "context_full" | "loop" | "aborted";
   readonly promptTokens: number;
   readonly reusedTokens: number;
+  readonly restoredTokens?: number;
   readonly generatedTokens: number;
   readonly droppedTokens: number;
   readonly speculativePasses: number;
