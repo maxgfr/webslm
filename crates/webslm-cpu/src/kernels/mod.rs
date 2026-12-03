@@ -29,7 +29,11 @@
 //!   window) run on the register tiles of [`gemm`], in that same order: an
 //!   output has the same bits whatever the number of activation rows (a
 //!   prefill and the same positions decoded one at a time agree), the
-//!   tiles or the thread count.
+//!   tiles or the thread count. Their weight rows are in the lane layout
+//!   ([`interleave_lanes`], how f32 weights are stored at upload:
+//!   [`LaneWeight`]); the decode tiles read that layout too, against
+//!   activations rearranged the same way, and combine the lanes in the same
+//!   tree.
 //! - **`y += a·x`** (attention values) updates each element independently.
 //! - **Quantized weights**: activations are quantized once per matmul, in
 //!   blocks of 32 with an f32 scale and rounding to nearest even, like
@@ -98,7 +102,10 @@ mod x86;
 mod tests;
 
 pub use act::{BlockQ8x, BlockQ8x16, BlockQ14x};
-pub use gemm::{F32Gemm, GEMM_MIN_ROWS, GEMM_PANEL, GemmRows, gemm_slot};
+pub use gemm::{
+    F32Gemm, GEMM_MIN_ROWS, GEMM_PANEL, GemmRows, LaneWeight, copy_interleaved, gemm_slot,
+    interleave_lanes, lane_slot,
+};
 pub use packed::{
     BlockQ4_0_16x4, BlockQ4_0_16x8, BlockQ4_0x4, BlockQ4_0x8, BlockQ8_0x4, BlockQ8_0x8, BlockQ8h,
     BlockQ14s, PackedData, PackedOut, PackedPanel, PackedWeight, Packing, Pair8, Pair14,
@@ -142,8 +149,12 @@ pub struct Kernels {
     /// Matmul against f32 weight rows (decode: fewer than
     /// [`GEMM_MIN_ROWS`] activation rows; attention scores).
     pub f32_panel: F32Panel,
-    /// Matmul against f32 weight rows, [`GEMM_MIN_ROWS`] activation rows or
-    /// more (see [`gemm`]).
+    /// [`Kernels::f32_panel`] with the weight rows and the activation rows
+    /// in the lane layout ([`interleave_lanes`]): the same results, bit for
+    /// bit, as the plain rows give.
+    pub f32_lanes: F32Panel,
+    /// Matmul against f32 weight rows in the lane layout, [`GEMM_MIN_ROWS`]
+    /// activation rows or more (see [`gemm`]).
     pub f32_gemm: F32Gemm,
     /// Matmul against Q8_0 weight rows (14-bit activations).
     pub q8_0: QuantPanel<BlockQ8_0, BlockQ14x>,
@@ -240,11 +251,10 @@ pub fn matmul_with(
         return y;
     }
     match &w.data {
+        // The GEMM reads the lane layout: rows rearranged a few at a time.
         WeightData::F32(values) if m >= GEMM_MIN_ROWS => {
-            let xp = GemmRows::pack(x, m, k);
-            run_gemm(n, m * k, &mut y, |first, rows, out| {
-                (kernels.f32_gemm)(&values[first * k..(first + rows) * k], k, &xp, out);
-            });
+            let row = |r: usize, dst: &mut [f32]| dst.copy_from_slice(&values[r * k..(r + 1) * k]);
+            dequantized(kernels, k, &row, x, m, &mut y);
         }
         WeightData::F32(values) => {
             rows_by_chunk(&mut y, m, n, m * k, |first, rows, out| {
@@ -290,6 +300,36 @@ pub fn matmul_with(
                 .collect();
             quantized(kernels.q4_0_16, blocks, &xq, 2, 1, m, k, &mut y);
         }
+    }
+    y
+}
+
+/// `y = x · Wᵀ` against an f32 weight in the lane layout ([`LaneWeight`]):
+/// the same results as [`matmul_with`] on the weight before it was
+/// rearranged, bit for bit, with the same table.
+pub fn matmul_lanes(kernels: &Kernels, x: &[f32], m: usize, w: &LaneWeight) -> Vec<f32> {
+    let (n, k) = (w.rows, w.cols);
+    debug_assert_eq!(x.len(), m * k);
+    let mut y = vec![0f32; m * n];
+    if m == 0 || n == 0 {
+        return y;
+    }
+    let values = w.data();
+    if m >= GEMM_MIN_ROWS {
+        let xp = GemmRows::pack(x, m, k);
+        run_gemm(n, m * k, &mut y, |first, rows, out| {
+            (kernels.f32_gemm)(&values[first * k..(first + rows) * k], k, &xp, out);
+        });
+    } else {
+        let mut xl = vec![0f32; m * k];
+        if k > 0 {
+            for (src, dst) in x.chunks_exact(k).zip(xl.chunks_exact_mut(k)) {
+                copy_interleaved(src, dst);
+            }
+        }
+        rows_by_chunk(&mut y, m, n, m * k, |first, rows, out| {
+            (kernels.f32_lanes)(&values[first * k..(first + rows) * k], &xl, k, out);
+        });
     }
     y
 }
@@ -433,7 +473,7 @@ const IN_REGISTERS_MAX_ROWS: usize = 2;
 /// The f32 panel over weight rows converted to f32 (exactly, by `row`:
 /// [`HostWeight::dequantize_row`] or [`PackedWeight::dequantize_row`]) a
 /// bounded number at a time, into a scratch buffer, per thread chunk of
-/// rows.
+/// rows (rearranged into the lane layout for the GEMM).
 fn dequantized(
     kernels: &Kernels,
     k: usize,
@@ -452,6 +492,7 @@ fn dequantized(
                 let count = (rows - row0).min(ROWS);
                 for (r, dst) in scratch.chunks_exact_mut(k).take(count).enumerate() {
                     row(first + row0 + r, dst);
+                    interleave_lanes(dst);
                 }
                 (kernels.f32_gemm)(&scratch[..count * k], k, &xp, out.offset(row0, count));
             }
@@ -476,6 +517,11 @@ fn dequantized(
 /// an f16 scale times an 8-bit integer fits in an f32 significand, so the
 /// values are those of [`HostWeight::dequantize`]).
 pub(crate) trait TileRow<'a>: Copy {
+    /// Whether the row (and the activation rows it meets) are in the lane
+    /// layout ([`interleave_lanes`]): the tiles then sum each 16-value
+    /// chunk's values in the lanes of that layout, and combine them as the
+    /// lanes they hold ([`scalar::reduce16_lanes`]).
+    const LANES: bool = false;
     /// Number of values.
     fn values(self) -> usize;
     /// The values from `from` on, as f32 (only f32 rows have any: the
@@ -492,6 +538,24 @@ impl<'a> TileRow<'a> for &'a [f32] {
     #[inline(always)]
     fn tail(self, from: usize) -> &'a [f32] {
         &self[from..]
+    }
+}
+
+/// An f32 weight row in the lane layout ([`interleave_lanes`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LaneRow<'a>(pub &'a [f32]);
+
+impl<'a> TileRow<'a> for LaneRow<'a> {
+    const LANES: bool = true;
+
+    #[inline(always)]
+    fn values(self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    fn tail(self, from: usize) -> &'a [f32] {
+        &self.0[from..]
     }
 }
 
@@ -535,6 +599,23 @@ pub(crate) unsafe fn f32_panel_tiled<T: for<'a> F32Tile<&'a [f32]>>(
 ) {
     // SAFETY: rows of `k` values; the caller guarantees the instruction set.
     unsafe { panel_tiled::<_, T>(w.len() / k, |r| &w[r * k..(r + 1) * k], x, k, out) }
+}
+
+/// An f32 panel in tiles on weight and activation rows in the lane layout
+/// (see [`panel_tiled`]).
+///
+/// # Safety
+///
+/// The CPU must support the instruction set of `T`.
+#[inline(always)]
+pub(crate) unsafe fn f32_lanes_tiled<T: for<'a> F32Tile<LaneRow<'a>>>(
+    w: &[f32],
+    x: &[f32],
+    k: usize,
+    out: &mut [f32],
+) {
+    // SAFETY: rows of `k` values; the caller guarantees the instruction set.
+    unsafe { panel_tiled::<_, T>(w.len() / k, |r| LaneRow(&w[r * k..(r + 1) * k]), x, k, out) }
 }
 
 /// A `Q8_0` panel against f32 activations, in tiles that dequantize the

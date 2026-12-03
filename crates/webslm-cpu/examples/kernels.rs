@@ -81,19 +81,22 @@ fn main() {
                 {
                     continue;
                 }
-                // Packed panels where the table packs this format.
+                // Packed panels where the table packs this format; f32
+                // weights in the lane layout, as an upload stores them.
                 let packed = table
                     .packing
                     .filter(|_| activations == Activations::Quantized)
                     .and_then(|p| kernels::PackedWeight::pack(&host, p));
+                let lanes = kernels::LaneWeight::from_host(host.clone()).ok();
                 let mut rates = Vec::new();
                 for m in [1, rows] {
                     let x = random(m * k, 2);
                     let runs = if m == 1 { 200 } else { 100 };
                     let mut run = || {
-                        std::hint::black_box(match &packed {
-                            Some(w) => kernels::matmul_packed(table, activations, &x, m, w),
-                            None => kernels::matmul_with(table, activations, &x, m, &host),
+                        std::hint::black_box(match (&packed, &lanes) {
+                            (Some(w), _) => kernels::matmul_packed(table, activations, &x, m, w),
+                            (_, Some(w)) => kernels::matmul_lanes(table, &x, m, w),
+                            _ => kernels::matmul_with(table, activations, &x, m, &host),
                         });
                     };
                     #[cfg(not(target_arch = "wasm32"))]

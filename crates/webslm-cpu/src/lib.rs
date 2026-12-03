@@ -2,9 +2,11 @@
 //!
 //! f32 activations; weights stay in their load format (F32, F16, BF16, Q8_0
 //! or one of the 4-bit formats Q4_0, Q4_1, Q4_K and Q4_0_16), except that
-//! Q8_0 and Q4_0 weights are repacked at upload into panels of interleaved
-//! rows when the kernel set has kernels for them ([`CpuWeight`],
-//! [`kernels::packed`]; same results, faster matmuls). Hot ops run
+//! Q8_0, Q4_0 and Q4_0_16 weights are repacked at upload into panels of
+//! interleaved rows when the kernel set has kernels for them, and F32
+//! weights into the lane layout of the f32 GEMM ([`CpuWeight`],
+//! [`kernels::packed`], [`kernels::gemm`]; same results, faster matmuls),
+//! both in place: a weight is never held twice. Hot ops run
 //! through a kernel table chosen once per instruction
 //! set ([`Isa`]): portable scalar code, NEON (with `dotprod` and `i8mm`),
 //! AVX2 (with AVX-VNNI or AVX-512 VNNI), or WebAssembly SIMD128 and relaxed
@@ -459,8 +461,10 @@ pub struct CpuOptions {
 pub enum CpuWeight {
     /// The load layout.
     Plain(HostWeight),
-    /// Panels of interleaved rows (`Q4_0` and `Q8_0`).
+    /// Panels of interleaved rows (`Q4_0`, `Q4_0_16` and `Q8_0`).
     Packed(kernels::PackedWeight),
+    /// F32 rows in the lane layout of the f32 GEMM.
+    Lanes(kernels::LaneWeight),
 }
 
 impl CpuWeight {
@@ -469,6 +473,7 @@ impl CpuWeight {
         match self {
             Self::Plain(w) => w.rows,
             Self::Packed(w) => w.rows,
+            Self::Lanes(w) => w.rows,
         }
     }
 
@@ -477,6 +482,7 @@ impl CpuWeight {
         match self {
             Self::Plain(w) => w.cols,
             Self::Packed(w) => w.cols,
+            Self::Lanes(w) => w.cols,
         }
     }
 
@@ -485,6 +491,7 @@ impl CpuWeight {
         match self {
             Self::Plain(w) => w.format(),
             Self::Packed(w) => w.format(),
+            Self::Lanes(_) => WeightFormat::F32,
         }
     }
 
@@ -497,6 +504,7 @@ impl CpuWeight {
         match self {
             Self::Plain(w) => w.dequantize_row(row, out),
             Self::Packed(w) => w.dequantize_row(row, out),
+            Self::Lanes(w) => w.dequantize_row(row, out),
         }
     }
 
@@ -505,6 +513,7 @@ impl CpuWeight {
         match self {
             Self::Plain(w) => w.clone(),
             Self::Packed(w) => w.unpack(),
+            Self::Lanes(w) => w.unpack(),
         }
     }
 }
@@ -584,6 +593,7 @@ impl CpuBackend {
         match w {
             CpuWeight::Plain(w) => kernels::matmul_with(kernels, activations, x, m, w),
             CpuWeight::Packed(w) => kernels::matmul_packed(kernels, activations, x, m, w),
+            CpuWeight::Lanes(w) => kernels::matmul_lanes(kernels, x, m, w),
         }
     }
 }
@@ -683,12 +693,16 @@ impl Backend for CpuBackend {
     }
 
     fn upload_weight(&self, weight: HostWeight) -> Result<CpuWeight, CpuError> {
-        let packed = self
-            .kernels()
-            .packing
-            .and_then(|packing| kernels::PackedWeight::pack(&weight, packing));
-        Ok(match packed {
-            Some(packed) => CpuWeight::Packed(packed),
+        // Both rearrangements reuse the weight's own buffer.
+        let weight = match kernels::LaneWeight::from_host(weight) {
+            Ok(lanes) => return Ok(CpuWeight::Lanes(lanes)),
+            Err(weight) => weight,
+        };
+        Ok(match self.kernels().packing {
+            Some(packing) => match kernels::PackedWeight::pack_owned(weight, packing) {
+                Ok(packed) => CpuWeight::Packed(packed),
+                Err(weight) => CpuWeight::Plain(weight),
+            },
             None => CpuWeight::Plain(weight),
         })
     }
@@ -742,13 +756,7 @@ impl Backend for CpuBackend {
                 ),
             ));
         }
-        let (kernels, activations) = (self.kernels(), self.options.activations);
-        let y = match w {
-            CpuWeight::Plain(w) => kernels::matmul_with(kernels, activations, &x.data, x.rows(), w),
-            CpuWeight::Packed(w) => {
-                kernels::matmul_packed(kernels, activations, &x.data, x.rows(), w)
-            }
-        };
+        let y = self.matmul_rows(&x.data, x.rows(), w);
         Ok(CpuTensor::new(y, [x.rows(), w.rows()]))
     }
 
@@ -2025,6 +2033,38 @@ fn rope_table(rope: &Rope, positions: &[u32], rows: usize) -> Arc<Vec<f32>> {
     table
 }
 
+/// Each of `heads` heads' rows of `d` values of `x` (rows of `width`
+/// values, head `h` at `h · d`), as weight rows of the GEMM: `[rows, d]` in
+/// the lane layout.
+fn lane_rows(x: &[f32], width: usize, heads: usize, d: usize) -> Vec<Vec<f32>> {
+    (0..heads)
+        .map(|head| {
+            let mut t = vec![0f32; x.len() / width * d];
+            for (src, dst) in x.chunks_exact(width).zip(t.chunks_exact_mut(d)) {
+                kernels::copy_interleaved(&src[head * d..][..d], dst);
+            }
+            t
+        })
+        .collect()
+}
+
+/// Each of `heads` heads' columns of `x` (as [`lane_rows`]) transposed, as
+/// weight rows of the GEMM: `[d, rows]` in the lane layout.
+fn transposed_lane_rows(x: &[f32], width: usize, heads: usize, d: usize) -> Vec<Vec<f32>> {
+    let n = x.len() / width;
+    (0..heads)
+        .map(|head| {
+            let mut t = vec![0f32; d * n];
+            for (j, row) in x.chunks_exact(width).enumerate() {
+                for (o, &v) in row[head * d..][..d].iter().enumerate() {
+                    t[o * n + kernels::lane_slot(j, n)] = v;
+                }
+            }
+            t
+        })
+        .collect()
+}
+
 /// Query rows per task of [`full_attention`]: the scores of a task (`rows ·
 /// keys`) stay small for long sequences.
 const ATTENTION_ROWS: usize = 128;
@@ -2044,19 +2084,10 @@ fn full_attention(
     let (h, d) = (p.num_heads, p.head_dim);
     let width = h * d;
     let (m, n) = (q.rows(), k.rows());
-    // Each head's values transposed, `[d, n]`: the weight rows of the
-    // second product.
-    let values: Vec<Vec<f32>> = (0..h)
-        .map(|head| {
-            let mut t = vec![0f32; d * n];
-            for (j, row) in v.data.chunks_exact(width).enumerate() {
-                for (o, &x) in row[head * d..][..d].iter().enumerate() {
-                    t[o * n + j] = x;
-                }
-            }
-            t
-        })
-        .collect();
+    // The weight rows of both products, in the lane layout of the GEMM:
+    // each head's keys `[n, d]` and values transposed `[d, n]`.
+    let keys = lane_rows(&k.data, width, h, d);
+    let values = transposed_lane_rows(&v.data, width, h, d);
     let blocks = m.div_ceil(ATTENTION_ROWS);
     let ptr = parallel::SendPtr::new(out.as_mut_ptr());
     parallel::for_each_range(h * blocks, 2 * ATTENTION_ROWS * n * d, |tasks| {
@@ -2069,7 +2100,7 @@ fn full_attention(
             let mut scores = vec![0f32; rows * n];
             // SAFETY: `scores` holds `rows · n` values, used only here.
             let to_scores = unsafe { kernels::PackedOut::new(scores.as_mut_ptr(), n, rows, 0, n) };
-            (kern.f32_gemm)(&k.data[head * d..], width, &queries, to_scores);
+            (kern.f32_gemm)(&keys[head], d, &queries, to_scores);
             for row in scores.chunks_exact_mut(n) {
                 for s in row.iter_mut() {
                     *s *= p.scale;
@@ -2103,17 +2134,8 @@ fn sequence_attention(
     let (width, kv_width) = (h * d, kvh * d);
     let (m, n) = (q.rows(), k.rows());
     let group = h / kvh;
-    let values: Vec<Vec<f32>> = (0..kvh)
-        .map(|head| {
-            let mut t = vec![0f32; d * n];
-            for (j, row) in v.data.chunks_exact(kv_width).enumerate() {
-                for (o, &x) in row[head * d..][..d].iter().enumerate() {
-                    t[o * n + j] = x;
-                }
-            }
-            t
-        })
-        .collect();
+    let keys = lane_rows(&k.data, kv_width, kvh, d);
+    let values = transposed_lane_rows(&v.data, kv_width, kvh, d);
     let blocks = m.div_ceil(ATTENTION_ROWS);
     let ptr = parallel::SendPtr::new(out.as_mut_ptr());
     parallel::for_each_range(h * blocks, 2 * ATTENTION_ROWS * n * d, |tasks| {
@@ -2127,7 +2149,7 @@ fn sequence_attention(
             let mut scores = vec![0f32; rows * n];
             // SAFETY: `scores` holds `rows · n` values, used only here.
             let to_scores = unsafe { kernels::PackedOut::new(scores.as_mut_ptr(), n, rows, 0, n) };
-            (kern.f32_gemm)(&k.data[kv * d..], kv_width, &queries, to_scores);
+            (kern.f32_gemm)(&keys[kv], d, &queries, to_scores);
             for (r, row) in scores.chunks_exact_mut(n).enumerate() {
                 let end = p.key_end(i0 + r, m, n);
                 for s in row[..end].iter_mut() {
