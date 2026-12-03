@@ -26,6 +26,7 @@ pub mod info;
 pub mod media;
 pub mod options;
 pub mod speech;
+pub mod train;
 
 pub use error::BindingError;
 pub use generation::{GenerationSink, GenerationSummary, PREFILL_CHUNK, drive};

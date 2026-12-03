@@ -13,6 +13,9 @@
 //!   `step` returning logits and hidden states as `Float32Array`s;
 //! - [`WasmImageModel`]: a text-to-image pipeline (`load`, `info`,
 //!   `generate` returning RGBA pixels);
+//! - [`WasmTrainer`]: on-device training of a llama-like model (`load`,
+//!   `addGroup`, `addExample`, `commit`, `step`, `files` returning a PEFT
+//!   adapter);
 //! - [`Sha256Hasher`]: incremental SHA-256, used to hash downloaded files;
 //! - [`version`], [`supported_model_types`], [`supported_encoder_types`],
 //!   [`supported_speech_types`], [`parse_safetensors_header`].
@@ -30,6 +33,7 @@ use webslm_core::SafetensorsHeader;
 pub mod image;
 pub mod model;
 pub mod source;
+pub mod train;
 pub mod weight_cache;
 
 /// Option parsing and error codes, shared with the Node-API addon.
@@ -38,6 +42,7 @@ pub use webslm_bindings::{error, options};
 pub use image::WasmImageModel;
 pub use model::{WasmModel, WasmSession};
 pub use source::JsSource;
+pub use train::WasmTrainer;
 pub use weight_cache::JsWeightCache;
 
 /// `model_type` values of the architectures this build runs: text models
