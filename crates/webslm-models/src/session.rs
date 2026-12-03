@@ -275,6 +275,13 @@ impl<B: Backend> LanguageModel<B> {
                 self.config.model_type
             ))
         })?;
+        if given.contains(&MediaKind::Video) && !vision.supports_video() {
+            return Err(webslm_core::Error::Media(format!(
+                "{} takes images, not videos",
+                self.config.model_type
+            ))
+            .into());
+        }
         let prepared = media
             .iter()
             .map(|m| vision.prepare(m, options))

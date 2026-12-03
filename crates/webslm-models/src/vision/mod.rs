@@ -144,6 +144,7 @@ pub struct VisionModel<B: Backend> {
     video_token: Option<u32>,
     image_placeholder: &'static str,
     video_placeholder: &'static str,
+    videos: bool,
 }
 
 fn token_id(config: &ModelConfig, key: &str) -> Option<u32> {
@@ -175,6 +176,7 @@ impl<B: Backend> VisionModel<B> {
                     video_token: None,
                     image_placeholder: "<image>",
                     video_placeholder: "<video>",
+                    videos: takes_videos(config),
                 }))
             }
             "lfm2_vl" => {
@@ -186,6 +188,7 @@ impl<B: Backend> VisionModel<B> {
                     video_token: None,
                     image_placeholder: "<image>",
                     video_placeholder: "<video>",
+                    videos: takes_videos(config),
                 }))
             }
             "qwen3_5" if loader.has("model.visual.patch_embed.proj.weight") => {
@@ -199,6 +202,7 @@ impl<B: Backend> VisionModel<B> {
                     // Like `transformers`, the template's own `<|vision_start|>` and
                     // `<|vision_end|>` stay around the frames' blocks.
                     video_placeholder: "<|video_pad|>",
+                    videos: takes_videos(config),
                 }))
             }
             _ => Ok(None),
@@ -233,9 +237,9 @@ impl<B: Backend> VisionModel<B> {
         }
     }
 
-    /// Whether the model takes videos.
+    /// Whether the model takes videos (see [`takes_videos`]).
     pub fn supports_video(&self) -> bool {
-        !matches!(self.family, Family::Lfm2Vl(_))
+        self.videos
     }
 
     /// Token ids that stand for image or video content in the prompt.
@@ -378,6 +382,14 @@ pub fn has_vision(config: &ModelConfig) -> bool {
     }
 }
 
+/// Whether the processor of `config`'s vision-language checkpoint takes
+/// videos, as in `transformers`: SmolVLM2 (`smolvlm`, `SmolVLMProcessor`)
+/// and Qwen3.5 do; SmolVLM (`idefics3`, whose `Idefics3Processor` reads
+/// images only) and LFM2-VL do not.
+pub fn takes_videos(config: &ModelConfig) -> bool {
+    matches!(config.model_type.as_str(), "smolvlm" | "qwen3_5") && has_vision(config)
+}
+
 /// FNV-1a of `bytes`.
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
@@ -414,5 +426,23 @@ mod tests {
         assert_eq!(media_runs(&ids, &[9]), [(1, 2), (4, 1), (8, 1)]);
         assert_eq!(media_runs(&ids, &[8, 9]), [(1, 2), (4, 1), (6, 3)]);
         assert!(media_runs(&ids, &[7]).is_empty());
+    }
+
+    fn config(model_type: &str, extra: &str) -> ModelConfig {
+        ModelConfig::from_json(&format!(r#"{{"model_type": "{model_type}"{extra}}}"#)).unwrap()
+    }
+
+    #[test]
+    fn only_smolvlm2_and_qwen35_take_videos() {
+        // SmolVLM2: `SmolVLMProcessor` samples videos.
+        assert!(takes_videos(&config("smolvlm", "")));
+        assert!(takes_videos(&config("qwen3_5", r#", "vision_config": {}"#)));
+        // SmolVLM: `Idefics3Processor` reads images only.
+        assert!(has_vision(&config("idefics3", "")));
+        assert!(!takes_videos(&config("idefics3", "")));
+        assert!(!takes_videos(&config("lfm2_vl", "")));
+        // Text-only checkpoints.
+        assert!(!takes_videos(&config("qwen3_5", "")));
+        assert!(!takes_videos(&config("llama", "")));
     }
 }
