@@ -392,7 +392,6 @@ struct Sana {
     text_embeddings: Values,
     step: SanaStep,
     decode: SanaDecode,
-    latents: LatentStats,
     image_128: String,
 }
 
@@ -462,8 +461,8 @@ fn read_config(dir: &std::path::Path, component: &str) -> Value {
 /// Sana-Sprint against diffusers (`diffusion_sana.json`, f32), each
 /// component alone so that one at a time is in memory: Gemma 2's rows in
 /// `text_format`, one transformer call and a DC-AE decode in `format`,
-/// then the whole 512x512 two-step image (Gemma in Q4 to fit beside the
-/// rest) by PSNR. Errors are relative to the largest reference value.
+/// then the whole 512x512 two-step image by PSNR (Gemma in `text_format`
+/// too). Errors are relative to the largest reference value.
 fn check_sana<B: Backend + Clone>(
     backend: &B,
     format: WeightFormat,
@@ -615,7 +614,7 @@ fn check_sana<B: Backend + Clone>(
         backend.clone(),
         &DiffusionLoadOptions {
             weight_format: format,
-            text_encoder_format: Some(WeightFormat::Q4),
+            text_encoder_format: Some(text_format),
         },
     ))
     .unwrap();
@@ -634,8 +633,8 @@ fn check_sana<B: Backend + Clone>(
     let ours = downsample(&image.rgba, image.width, image.height, 4);
     let db = psnr(&ours, &base64_decode(&golden.image_128));
     eprintln!(
-        "{label}: {}x{} in {} steps in {elapsed:.2} s (loaded in {loaded:.1} s, Gemma in Q4), PSNR {db:.2} dB against diffusers (128x128), latents mean ref {:.4}",
-        golden.width, golden.height, golden.steps, golden.latents.mean
+        "{label}: {}x{} in {} steps in {elapsed:.2} s (loaded in {loaded:.1} s), PSNR {db:.2} dB against diffusers (128x128)",
+        golden.width, golden.height, golden.steps
     );
     assert!(db >= min_psnr, "{label}: PSNR {db:.2} dB < {min_psnr}");
 }
@@ -649,11 +648,11 @@ fn sana_matches_diffusers() {
     }
     check_sana(
         &CpuBackend,
-        WeightFormat::F32,
+        WeightFormat::F16,
         WeightFormat::Q8_0,
         "sana cpu",
-        [5e-2, 1e-3, 1e-3],
-        25.0,
+        [2e-2, 1e-3, 2e-3],
+        30.0,
     );
 }
 
@@ -666,8 +665,8 @@ fn sana_matches_diffusers_gpu() {
             WeightFormat::F16,
             WeightFormat::Q8_0,
             "sana webgpu",
-            [5e-2, 2e-2, 2e-2],
-            25.0,
+            [2e-2, 1e-3, 2e-3],
+            30.0,
         ),
         Err(e) => eprintln!("SKIPPED: no GPU ({e})"),
     }

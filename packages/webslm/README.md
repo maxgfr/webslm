@@ -160,7 +160,13 @@ await fox.toPng(); // Uint8Array, also toBlob()
 await model.unload();
 ```
 
-`loadImageModel(source, options)` takes a Hub id or a `files` / `fetch` [source](#sources), `device`, `backend`, `quant`, `decoder` (a standalone autoencoder replacing the pipeline's own, e.g. `"madebyollin/taesd"`), `revision`, `token`, `cacheDir`, `worker`, `engine`, `signal` and `onProgress`. `generate(prompt, options)` takes `width` / `height` / `size`, `steps` (default 1), `guidance` (classifier-free guidance, default 0; above 1 the model also runs on `negativePrompt`), `seed`, `onProgress` and `signal`; a model runs its generations one after the other. `info()` reports the pipeline and scheduler classes, the decoder (`"tiny"` or `"kl"`), `sizeMultiple`, the device and backend, and the weight format. `generateImage(prompt, { model, ...options })` loads `model` (a repository id, default `DEFAULT_IMAGE_MODEL`, or a loaded `ImageModel`) on first use and keeps it; `unloadAll()` (or `unloadImageModels()`) frees it. `encodePng(width, height, rgba)` encodes pixels as PNG.
+`loadImageModel(source, options)` takes a Hub id or a `files` / `fetch` [source](#sources), `device`, `backend`, `quant`, `textQuant` (the text encoder's format when it differs: `"q8"` or `"q4"` for Sana-Sprint's 2.6B-parameter Gemma 2 encoder), `decoder` (a standalone autoencoder replacing the pipeline's own, e.g. `"madebyollin/taesd"`), `revision`, `token`, `cacheDir`, `worker`, `engine`, `signal` and `onProgress`. `generate(prompt, options)` takes `width` / `height` / `size`, `steps`, `guidance`, `seed`, `onProgress` and `signal`; size, steps and guidance default to the model's (`info().defaultSize`, `defaultSteps`, `defaultGuidance`: 512, 1 and 0 for SDXS, 1024, 2 and 4.5 for Sana-Sprint). For Stable Diffusion UNets `guidance` is classifier-free guidance (above 1 the model also runs on `negativePrompt`); Sana-Sprint reads it as an input of its transformer. A model runs its generations one after the other. `info()` reports the pipeline and scheduler classes, the decoder (`"tiny"`, `"kl"` or `"dc"`), `sizeMultiple`, the defaults, the device and backend, and the weight formats (`quant`, `textQuant`).
+
+```ts
+// Sana-Sprint (Apache-2.0): 2 steps at 1024 x 1024 by default; Gemma 2 in 4 bits fits a browser tab.
+const sana = await loadImageModel("Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers", { textQuant: "q4" });
+const image = await sana.generate("a red fox in a snowy forest", { size: 512, seed: 42 });
+``` `generateImage(prompt, { model, ...options })` loads `model` (a repository id, default `DEFAULT_IMAGE_MODEL`, or a loaded `ImageModel`) on first use and keeps it; `unloadAll()` (or `unloadImageModels()`) frees it. `encodePng(width, height, rgba)` encodes pixels as PNG.
 
 The AI SDK provider has `webslm.imageModel(id)` for `generateImage` from `ai` (see [AI SDK](#ai-sdk)).
 
