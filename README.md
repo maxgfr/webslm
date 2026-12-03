@@ -530,7 +530,7 @@ Guides, each with a project in [`examples/`](examples) whose end-to-end test run
 | [Node servers](docs/node-servers.md) | [`examples/express`](examples/express), [`examples/hono`](examples/hono), [`examples/openai-client`](examples/openai-client) | server-sent events from Express and Hono; the `openai` client against `webslm serve` |
 | [Bun](docs/bun.md) | [`examples/bun`](examples/bun) | a plain script |
 | [Deno](docs/deno.md) | [`examples/deno`](examples/deno) | `npm:webslm`, no install step |
-| [CDN](docs/cdn.md) | [`examples/cdn`](examples/cdn) | a static page importing webslm from jsDelivr |
+| [CDN](docs/cdn.md) | [`examples/cdn`](examples/cdn) | a static page importing webslm from jsDelivr (or esm.sh) |
 
 In short: bundlers need no plugin (the worker and the `.wasm` files are found through `new URL(..., import.meta.url)`); Vite needs `optimizeDeps.exclude: ["webslm"]` and `worker.format: "es"`; server bundles must keep webslm external (Next.js: `serverExternalPackages: ["webslm"]`); and pages that send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` get the multithreaded CPU build, the others a single-threaded one.
 

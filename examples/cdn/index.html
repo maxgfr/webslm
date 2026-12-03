@@ -8,7 +8,9 @@
       No bundler, no install: webslm is imported from jsDelivr, which serves
       the npm package's files as published (the worker and the WebAssembly
       builds next to the module). The import map lets the code below write
-      `from "webslm"`; importing the URL directly works too.
+      `from "webslm"`; importing the URL directly works too. esm.sh works
+      as well (`https://esm.sh/webslm@<version>`, without `?bundle`; see
+      docs/cdn.md).
     -->
     <script type="importmap">
       { "imports": { "webslm": "https://cdn.jsdelivr.net/npm/webslm@0.15/dist/index.js" } }
