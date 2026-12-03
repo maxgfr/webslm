@@ -125,6 +125,10 @@ pub fn rope_transpose(rope: &Rope) -> Rope {
     t
 }
 
+/// Three tensors returned together (gradients of `q`, `k`, `v`; a
+/// parameter and its moments).
+pub type Three<T> = (T, T, T);
+
 /// A [`Backend`] that can run a backward pass.
 pub trait TrainBackend: Backend {
     /// `op(a) · op(b)`, where `op(x)` is `x` or, with the flag set, `xᵀ`:
@@ -192,7 +196,7 @@ pub trait TrainBackend: Backend {
         lse: &Self::Tensor,
         d_o: &Self::Tensor,
         params: &CausalAttention,
-    ) -> Result<(Self::Tensor, Self::Tensor, Self::Tensor), Self::Error>;
+    ) -> Result<Three<Self::Tensor>, Self::Error>;
 
     /// Per-token losses of `logits` (`[rows, vocab]`) and their gradient.
     ///
@@ -220,7 +224,7 @@ pub trait TrainBackend: Backend {
         m: &Self::Tensor,
         v: &Self::Tensor,
         step: &AdamWStep,
-    ) -> Result<(Self::Tensor, Self::Tensor, Self::Tensor), Self::Error>;
+    ) -> Result<Three<Self::Tensor>, Self::Error>;
 
     /// `Σ x²` over every value, as a `[1, 1]` tensor.
     fn sum_squares(&self, x: &Self::Tensor) -> Result<Self::Tensor, Self::Error>;
