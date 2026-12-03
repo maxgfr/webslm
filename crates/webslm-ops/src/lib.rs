@@ -236,6 +236,58 @@ impl EncoderAttentionParams {
     }
 }
 
+/// Parameters of [`Backend::sequence_attention`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SequenceAttentionParams {
+    /// Number of query heads.
+    pub num_heads: usize,
+    /// Number of key/value heads; query head `h` reads key/value head
+    /// `h / (num_heads / num_kv_heads)`.
+    pub num_kv_heads: usize,
+    /// Size of one head.
+    pub head_dim: usize,
+    /// Multiplier of the dot products, usually `1 / sqrt(head_dim)`.
+    pub scale: f32,
+    /// When set, query row `i` sits at position `keys - queries + i` and
+    /// only sees the keys at or before it (a causal text encoder over a
+    /// whole prompt). Otherwise every query sees every key.
+    pub causal: bool,
+    /// When set, the scaled scores become `cap · tanh(score / cap)` before
+    /// the softmax (Gemma 2's `attn_logit_softcapping`).
+    pub softcap: Option<f32>,
+}
+
+impl SequenceAttentionParams {
+    /// The key rows `0..end` query row `row` sees among `keys` keys for
+    /// `queries` queries.
+    pub fn key_end(&self, row: usize, queries: usize, keys: usize) -> usize {
+        if self.causal {
+            (keys + row + 1).saturating_sub(queries).min(keys)
+        } else {
+            keys
+        }
+    }
+
+    /// `cap · tanh(score / cap)` with the soft cap, else `score`.
+    pub fn cap(&self, score: f32) -> f32 {
+        match self.softcap {
+            Some(cap) if cap > 0.0 => cap * (score / cap).tanh(),
+            _ => score,
+        }
+    }
+}
+
+/// Parameters of [`Backend::linear_attention`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinearAttentionParams {
+    /// Number of heads (queries, keys and values alike).
+    pub num_heads: usize,
+    /// Size of one head.
+    pub head_dim: usize,
+    /// Added to each row's normalizer (Sana and DC-AE use `1e-15`).
+    pub eps: f32,
+}
+
 /// Geometry of [`Backend::conv2d`]: a square kernel over an image stored
 /// channels last, `[height * width, in_channels]` with pixel `(y, x)` in
 /// row `y * width + x`.
@@ -866,6 +918,34 @@ pub trait Backend {
         params: &EncoderAttentionParams,
     ) -> Result<Self::Tensor, Self::Error>;
 
+    /// Multi-head attention of `q` (`[queries, num_heads * head_dim]`) over
+    /// `k` and `v` (`[keys, num_kv_heads * head_dim]`, heads as contiguous
+    /// column blocks): `softmax(cap(q kᵀ · scale)) v` per head, causal or
+    /// bidirectional, with optional score soft-capping (see
+    /// [`SequenceAttentionParams`]). Text encoders run it over a whole
+    /// prompt, without a KV cache.
+    fn sequence_attention(
+        &self,
+        q: &Self::Tensor,
+        k: &Self::Tensor,
+        v: &Self::Tensor,
+        params: &SequenceAttentionParams,
+    ) -> Result<Self::Tensor, Self::Error>;
+
+    /// Linear attention (Sana's and EfficientViT's ReLU attention, the
+    /// feature map applied by the caller): for each head, `out_i = (Σ_j
+    /// (q_i · k_j) v_j) / (Σ_j q_i · k_j + eps)`, computed as `q_i · S /
+    /// (q_i · z + eps)` with the head's state `S = Σ_j k_j ⊗ v_j` and `z =
+    /// Σ_j k_j`. `q` is `[queries, num_heads * head_dim]`, `k` and `v`
+    /// `[keys, num_heads * head_dim]`.
+    fn linear_attention(
+        &self,
+        q: &Self::Tensor,
+        k: &Self::Tensor,
+        v: &Self::Tensor,
+        params: &LinearAttentionParams,
+    ) -> Result<Self::Tensor, Self::Error>;
+
     // ---- Image generation -------------------------------------------------
     //
     // Images are stored channels last: `[height * width, channels]`, pixel
@@ -880,6 +960,21 @@ pub trait Backend {
         &self,
         x: &Self::Tensor,
         weight: &Self::Weight,
+        bias: Option<&Self::Tensor>,
+        params: &Conv2dParams,
+    ) -> Result<Self::Tensor, Self::Error>;
+
+    /// Depthwise 2-D convolution of an image (`x`: `[height * width,
+    /// channels]`, see [`Conv2dParams`], whose `in_channels` is the channel
+    /// count): each channel convolved with its own `kernel x kernel` filter,
+    /// `weight` `[channels, kernel * kernel]` (tap `(ky, kx)` at column `ky *
+    /// kernel + kx`, PyTorch's `[channels, 1, k, k]` flattened), plus
+    /// `bias` (`[1, channels]`). Returns `[out_height * out_width,
+    /// channels]`; pixels outside the image read as zero.
+    fn depthwise_conv2d(
+        &self,
+        x: &Self::Tensor,
+        weight: &Self::Tensor,
         bias: Option<&Self::Tensor>,
         params: &Conv2dParams,
     ) -> Result<Self::Tensor, Self::Error>;

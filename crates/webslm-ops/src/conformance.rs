@@ -9,7 +9,8 @@
 use crate::reference;
 use crate::{
     Activations, AttentionParams, Backend, Conv2dParams, DeltaNetParams, EncoderAttentionParams,
-    Gelu, HostWeight, KV_GROUP, KvCacheOptions, KvDtype, Rope, Unary, WeightFormat,
+    Gelu, HostWeight, KV_GROUP, KvCacheOptions, KvDtype, LinearAttentionParams, Rope,
+    SequenceAttentionParams, Unary, WeightFormat,
 };
 
 /// Deterministic pseudo-random values in `[-scale, scale]`.
@@ -77,10 +78,167 @@ pub async fn run<B: Backend>(backend: &B) -> Result<(), String> {
     check_delta_net(backend).await?;
     check_vision(backend).await?;
     check_image(backend).await?;
+    check_sequence_attention(backend).await?;
+    check_linear_attention(backend).await?;
+    check_depthwise_conv(backend).await?;
     check_top_k(backend).await?;
     check_fusions(backend).await?;
     check_block_fusions(backend).await?;
     check_synchronize(backend).await?;
+    Ok(())
+}
+
+/// Attention over a whole sequence: causal and bidirectional, grouped
+/// queries, soft-capped scores (caps small enough to change them), more
+/// keys than queries, and heads of 8 to 300 values (above 256, the GPU's
+/// wide-head kernel). Tolerance `1e-5` absolute and relative.
+pub async fn check_sequence_attention<B: Backend>(backend: &B) -> Result<(), String> {
+    for (m, n, h, kvh, d, causal, softcap, seed) in [
+        (37, 37, 4, 2, 16, true, Some(2.0), 300),
+        (5, 9, 2, 1, 64, true, None, 301),
+        (10, 24, 3, 3, 8, false, None, 302),
+        (70, 70, 2, 2, 256, true, Some(50.0), 303),
+        (20, 33, 2, 1, 300, true, Some(1.5), 304),
+        (12, 7, 2, 2, 300, false, None, 305),
+        (1, 1, 1, 1, 4, true, None, 306),
+    ] {
+        let q = random(m * h * d, seed, 1.0);
+        let k = random(n * kvh * d, seed + 10, 1.0);
+        let v = random(n * kvh * d, seed + 20, 1.0);
+        let p = SequenceAttentionParams {
+            num_heads: h,
+            num_kv_heads: kvh,
+            head_dim: d,
+            // Scores of a few units, so that the small caps bite.
+            scale: 4.0 / (d as f32).sqrt(),
+            causal,
+            softcap,
+        };
+        let qt = backend.tensor(&q, [m, h * d]).map_err(err("tensor"))?;
+        let kt = backend.tensor(&k, [n, kvh * d]).map_err(err("tensor"))?;
+        let vt = backend.tensor(&v, [n, kvh * d]).map_err(err("tensor"))?;
+        let y = backend
+            .sequence_attention(&qt, &kt, &vt, &p)
+            .map_err(err("sequence_attention"))?;
+        if backend.shape(&y) != [m, h * d] {
+            return Err(format!("sequence_attention shape {:?}", backend.shape(&y)));
+        }
+        assert_close(
+            &format!(
+                "sequence_attention {m}x{n} heads={h}/{kvh} d={d} causal={causal} cap={softcap:?}"
+            ),
+            &read(backend, &y).await?,
+            &reference::sequence_attention(&q, &k, &v, &p),
+            1e-5,
+            1e-5,
+        )?;
+        let bad = SequenceAttentionParams {
+            num_kv_heads: kvh + 1,
+            ..p
+        };
+        if backend.sequence_attention(&qt, &kt, &vt, &bad).is_ok() {
+            return Err("sequence_attention accepted mismatched heads".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Linear attention over non-negative queries and keys (what a ReLU
+/// feature map yields): heads of 4 to 32 values, more keys than queries.
+/// Tolerance `1e-5` absolute, `1e-4` relative (f32 sums over the keys).
+pub async fn check_linear_attention<B: Backend>(backend: &B) -> Result<(), String> {
+    for (m, n, h, d, seed) in [
+        (50, 50, 3, 8, 310),
+        (70, 130, 2, 32, 311),
+        (1, 1, 1, 4, 312),
+        (64, 64, 36, 32, 313),
+    ] {
+        let relu = |x: Vec<f32>| x.into_iter().map(|v| v.max(0.0)).collect::<Vec<_>>();
+        let q = relu(random(m * h * d, seed, 1.0));
+        let k = relu(random(n * h * d, seed + 10, 1.0));
+        let v = random(n * h * d, seed + 20, 1.0);
+        let p = LinearAttentionParams {
+            num_heads: h,
+            head_dim: d,
+            eps: 1e-15,
+        };
+        let qt = backend.tensor(&q, [m, h * d]).map_err(err("tensor"))?;
+        let kt = backend.tensor(&k, [n, h * d]).map_err(err("tensor"))?;
+        let vt = backend.tensor(&v, [n, h * d]).map_err(err("tensor"))?;
+        let y = backend
+            .linear_attention(&qt, &kt, &vt, &p)
+            .map_err(err("linear_attention"))?;
+        if backend.shape(&y) != [m, h * d] {
+            return Err(format!("linear_attention shape {:?}", backend.shape(&y)));
+        }
+        assert_close(
+            &format!("linear_attention {m}x{n} heads={h} d={d}"),
+            &read(backend, &y).await?,
+            &reference::linear_attention(&q, &k, &v, &p),
+            1e-5,
+            1e-4,
+        )?;
+        let bad = LinearAttentionParams {
+            num_heads: h + 1,
+            ..p
+        };
+        if backend.linear_attention(&qt, &kt, &vt, &bad).is_ok() {
+            return Err("linear_attention accepted mismatched heads".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Depthwise convolutions: 3x3 and 5x5 kernels with "same" padding, a
+/// stride of 2, with and without bias. Tolerance `1e-5`.
+pub async fn check_depthwise_conv<B: Backend>(backend: &B) -> Result<(), String> {
+    for (h, w, c, k, stride, padding, seed) in [
+        (5, 7, 6, 3, 1, 1, 320),
+        (9, 4, 13, 5, 1, 2, 321),
+        (6, 6, 4, 3, 2, 1, 322),
+        (1, 1, 3, 3, 1, 1, 323),
+    ] {
+        let p = Conv2dParams {
+            height: h,
+            width: w,
+            in_channels: c,
+            kernel: k,
+            stride,
+            padding,
+        };
+        let x = random(h * w * c, seed, 1.0);
+        let wt = random(c * k * k, seed + 1, 0.5);
+        let b = random(c, seed + 2, 0.5);
+        let xt = backend.tensor(&x, [h * w, c]).map_err(err("tensor"))?;
+        let wgt = backend.tensor(&wt, [c, k * k]).map_err(err("tensor"))?;
+        let bt = backend.tensor(&b, [1, c]).map_err(err("tensor"))?;
+        for bias in [Some(&bt), None] {
+            let y = backend
+                .depthwise_conv2d(&xt, &wgt, bias, &p)
+                .map_err(err("depthwise_conv2d"))?;
+            let shape = [p.out_height() * p.out_width(), c];
+            if backend.shape(&y) != shape {
+                return Err(format!("depthwise_conv2d shape {:?}", backend.shape(&y)));
+            }
+            let expected = reference::depthwise_conv2d(&x, &wt, bias.map(|_| b.as_slice()), &p);
+            assert_close(
+                &format!(
+                    "depthwise_conv2d {h}x{w}x{c} k={k} stride={stride} bias={}",
+                    bias.is_some()
+                ),
+                &read(backend, &y).await?,
+                &expected,
+                1e-5,
+                1e-5,
+            )?;
+        }
+        let short = backend
+            .tensor(&wt[..(c - 1) * k * k], [c - 1, k * k])
+            .map_err(err("tensor"))?;
+        if c > 1 && backend.depthwise_conv2d(&xt, &short, None, &p).is_ok() {
+            return Err("depthwise_conv2d accepted a weight of the wrong size".to_owned());
+        }
+    }
     Ok(())
 }
 

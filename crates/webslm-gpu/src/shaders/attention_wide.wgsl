@@ -1,24 +1,28 @@
-// Bidirectional attention for heads wider than `attention.wgsl` holds (its
-// queries live in a 256-value workgroup array): the full VAE's middle
-// attention has a single head of 512 channels. Workgroup (chunk, head,
-// query) walks the keys in blocks of 64 with an online softmax, like
-// `attention.wgsl`, and writes output values `chunk * 256 ..< chunk * 256
-// + 256` of its head. Each block's scores are dot products over the whole
-// head, accumulated 256 values of the query at a time (the query chunk
-// goes through workgroup memory), so every head size works; workgroups of
-// the other chunks of the same head recompute the same scores.
-// With `window > 0`, query row i only sees key rows within `window` of it
-// (`|i - j| <= window`).
+// Attention for heads wider than `attention.wgsl` holds (its queries live
+// in a 256-value workgroup array): the full VAE's middle attention has a
+// single head of 512 channels. Workgroup (chunk, head, query) walks the
+// keys in blocks of 64 with an online softmax, like `attention.wgsl`, and
+// writes output values `chunk * 256 ..< chunk * 256 + 256` of its head.
+// Each block's scores are dot products over the whole head, accumulated 256
+// values of the query at a time (the query chunk goes through workgroup
+// memory), so every head size works; workgroups of the other chunks of the
+// same head recompute the same scores.
+// Queries are `[queries, heads * d]`, keys and values `[keys, kv_heads *
+// d]` (query head h reads key/value head h / (heads / kv_heads)). With
+// `window > 0`, query row i only sees key rows within `window` of it
+// (`|i - j| <= window`); with `causal > 0` only the keys up to `i + causal -
+// 1`; with `softcap > 0` the scaled scores become `softcap * tanh(score /
+// softcap)`.
 
 struct Params {
     heads: u32,
+    kv_heads: u32,
     head_dim: u32,
     keys: u32,
     window: u32,      // 0: every key
     scale: f32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    causal: u32,      // 0: bidirectional, else 1 + the first query's position
+    softcap: f32,     // 0: no cap
 }
 
 @group(0) @binding(0) var<storage, read> q: array<f32>;
@@ -70,6 +74,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
     let i = wg.z;
     let d = P.head_dim;
     let width = P.heads * d;
+    let kv_width = P.kv_heads * d;
     var lo = 0u;
     var hi = P.keys;
     if (P.window > 0u) {
@@ -79,8 +84,11 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
         // The host caps the window, so `i + window + 1` does not overflow.
         hi = min(hi, i + P.window + 1u);
     }
+    if (P.causal > 0u) {
+        hi = min(hi, i + P.causal);
+    }
     let qbase = i * width + head * d;
-    let col = head * d;
+    let col = (head / (P.heads / P.kv_heads)) * d;
     let first = chunk * CHUNK;
 
     var m = NEG;
@@ -96,7 +104,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
             }
             workgroupBarrier();
             if (j < hi) {
-                let kb = j * width + col + c0;
+                let kb = j * kv_width + col + c0;
                 for (var t = 0u; t < len; t++) {
                     s += qs[t] * k[kb + t];
                 }
@@ -106,6 +114,9 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
         var score = NEG;
         if (j < hi) {
             score = s * P.scale;
+            if (P.softcap > 0.0) {
+                score = P.softcap * tanh(clamp(score / P.softcap, -15.0, 15.0));
+            }
         }
         let new_m = max(m, reduce_max(tid, score));
         var e = 0.0;
@@ -119,7 +130,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
         let n = min(WG, hi - base);
         var add = vec4<f32>(0.0);
         for (var jj = 0u; jj < n; jj++) {
-            let vb = (base + jj) * width + col + first;
+            let vb = (base + jj) * kv_width + col + first;
             let pj = p[jj];
             for (var c = 0u; c < 4u; c++) {
                 let t = tid + c * WG;

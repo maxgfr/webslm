@@ -11,7 +11,8 @@
 // j % slots. With `all_keys > 0` the attention is bidirectional (vision
 // and text encoders): every query sees keys `0..all_keys`, read from a
 // `[all_keys, width]` tensor instead of a cache, or with `window > 0` the
-// keys within `window - 1` positions of it on either side.
+// keys within `window - 1` positions of it on either side. With `softcap >
+// 0` the scaled scores are soft-capped (Gemma 2) before the softmax.
 // After ggml's WebGPU `flash_attn_vec_split.wgsl` / `_reduce.wgsl`, MIT.
 
 struct Params {
@@ -26,7 +27,7 @@ struct Params {
     direct: u32,      // 1: a single split, write the normalized output
     slots: u32,       // ring buffer size, 0: position j in row j
     all_keys: u32,    // > 0: bidirectional over this many keys
-    _pad2: u32,
+    softcap: f32,     // > 0: scores become softcap * tanh(score / softcap)
 }
 
 @group(0) @binding(0) var<storage, read> q: array<f32>;
@@ -123,6 +124,9 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
                 s += qs[t] * keys[kb + t];
             }
             score = s * P.scale;
+            if (P.softcap > 0.0) {
+                score = P.softcap * tanh(clamp(score / P.softcap, -15.0, 15.0));
+            }
         }
         let new_m = max(m, reduce_max(tid, score));
         var e = 0.0;
