@@ -453,6 +453,37 @@ With `s = (lora_alpha / r) · scale` (`lora_alpha / sqrt(r)` with `use_rslora`),
 
 `target_modules` (names, a regular expression or `"all-linear"`), `exclude_modules`, `layers_to_transform`, `layers_pattern`, `rank_pattern` and `alpha_pattern` are honoured. `applyAdapter` replaces the previous adapter; `removeAdapter` restores the base model exactly (bit-identical logits). An adapter that does not fit the model rejects with `INVALID_ADAPTER` and leaves the model unchanged; DoRA, LoRA biases and `modules_to_save` are refused. Every session starts over at its next call after a change.
 
+## Training
+
+`model.train` trains LoRA factors (or dense deltas) of chosen layers of a llama-like model (Llama, SmolLM2) on token sequences, everything else frozen, and resolves to the trained delta as PEFT adapter files, which `applyAdapter` loads at any scale:
+
+```ts
+const model = await loadModel("HuggingFaceTB/SmolLM2-135M-Instruct");
+const controller = new AbortController();
+const result = await model.train({
+  steps: 100,
+  params: { method: "lora", rank: 8, alpha: 16, targets: ["q_proj", "v_proj"], layers: [26, 27, 28, 29] },
+  optimizer: { lr: 1e-3, warmupSteps: 10, schedule: "cosine", weightDecay: 0, maxNormRatio: 0.05 },
+  dataset: notes.map((text) => ({ text })), // or { ids, weights?, teacher? }
+  batchSize: 8,
+  loss: { ce: 1 },
+  device: "auto", // WebGPU when there is one
+  onStep: ({ step, loss, lr, timeMs }) => console.log(step, loss, lr, timeMs),
+  signal: controller.signal,
+});
+result.files; // { "adapter_config.json": Uint8Array, "adapter_model.safetensors": Uint8Array }
+result.trainableParameters; // 61440
+await model.applyAdapter({ files: result.files }, { scale: 0.5 }); // base + 0.5 · delta
+```
+
+- `params`: `method` `"lora"` (default; `rank` 8, `alpha` twice the rank) or `"full"` (a dense delta of each whole matrix, exported as exact full-rank factors), `targets` (`"q_proj"`, `"k_proj"`, `"v_proj"`, `"o_proj"`, `"gate_proj"`, `"up_proj"`, `"down_proj"`, `"attention"`, `"mlp"`, `"all"`: the default) and `layers` (default: all).
+- Data: `dataset` (one group, with `batchSize`, 8 by default, and `loss`) or `groups` (several, each with `examples`, `batchSize`, `weight`, `loss` and `sampling`: `"random"`, `"sequential"` or one weight per example). An example has `ids` (or `text`, tokenized with special tokens), optional per-prediction `weights` (`ids.length - 1` values) and an optional `teacher` for the KL term: `"base"` (the model without the delta), `{ k, ids, probs }` (the teacher's top `k` tokens of each prediction; the remaining mass forms a tail bucket) or `{ logits }`.
+- `loss`: `ce · cross-entropy + kl · KL(teacher ‖ model)` (defaults `ce: 1`, `kl: 0`), averaged over tokens, or with `reduction: "sequence"` summed per sequence and averaged over sequences.
+- `optimizer`: AdamW (`lr` 5e-4, `beta1` 0.9, `beta2` 0.999, `eps` 1e-8, `weightDecay` 0, as `torch.optim.AdamW` computes it), `warmupSteps` then `schedule` (`"cosine"`, `"linear"`, `"constant"`), and `maxNormRatio`, which scales back after each step every matrix whose delta exceeds that fraction of the base matrix's norm.
+- `microBatch` (tokens per micro-batch; a step sums their gradients), `checkpointing` (default `true`), `seed`, `format` (`"peft"`, the default, or `"dense"`: `delta.safetensors`) and `baseModel` (the adapter's `base_model_name_or_path`, default the model's repository).
+
+Training loads its own f32 copy of the weights from the model's source (the Hub cache, `files` or `fetch`), so it needs a safetensors checkpoint and memory for the weights in f32, the trained parameters four times, and the activations of one micro-batch (see the [repository README](../../README.md#on-device-training) for the memory strategy, the accuracy against PyTorch and step times). The model itself is unchanged until the files are applied. `signal` stops training before the next step (`ABORTED`); other architectures reject with `UNSUPPORTED_MODEL`. In Node, training runs on the native engine (Metal, Vulkan, DX12 or the native CPU kernels).
+
 ## Low-level sessions
 
 ```ts
