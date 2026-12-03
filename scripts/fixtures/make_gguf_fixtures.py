@@ -31,12 +31,18 @@ into `fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct/`. It:
    and `gguf-py/`) at the pinned commit below into
    `fixtures/cache/llama.cpp/` (a sparse, blob-filtered checkout);
 2. converts the checkpoint to `fixtures/cache/gguf/SmolLM2-135M-Instruct-f16.gguf`
-   and `...-q8_0.gguf` (`--outtype f16` and `--outtype q8_0`).
+   and `...-q8_0.gguf` (`--outtype f16` and `--outtype q8_0`);
+3. converts the tiny Llama 3-style checkpoint of `make_llama3_fixtures.py`
+   (rebuilt from its seeds, with SmolLM2's tokenizer) to
+   `fixtures/cache/gguf/tiny-llama3-f32.gguf` (`--outtype f32`), where its
+   `rope_type: llama3` scaling becomes the `rope_freqs.weight` factors.
 
 `crates/webslm-models/tests/gguf.rs` loads both and compares them with the
 safetensors checkpoint: the F16 file must give the logits of the
 checkpoint loaded in F16, and the Q8_0 file those of the checkpoint
 quantized to Q8_0 by webslm (the same blocks), bit for bit.
+`crates/webslm-models/tests/llama3_rope.rs` checks the tiny Llama 3 file
+against `transformers` (`fixtures/golden/llama3_rope.json`).
 """
 
 from __future__ import annotations
@@ -44,6 +50,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # llama.cpp at the 2026-11-26 release (MIT).
@@ -101,6 +108,30 @@ def main() -> None:
         )
         partial.rename(target)
         print(f"wrote {target} ({target.stat().st_size} bytes)")
+    convert_tiny_llama3(repo, env)
+
+
+def convert_tiny_llama3(repo: Path, env: dict[str, str]) -> None:
+    """The tiny Llama 3-style checkpoint of `make_llama3_fixtures.py`, in F32."""
+    target = OUT / "tiny-llama3-f32.gguf"
+    if target.is_file():
+        print(f"{target} exists, skipped")
+        return
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from make_llama3_fixtures import write_checkpoint
+
+    with tempfile.TemporaryDirectory() as tmp:
+        checkpoint = Path(tmp) / "tiny-llama3"
+        write_checkpoint(checkpoint)
+        partial = target.with_suffix(".gguf.part")
+        run(
+            [sys.executable, str(repo / "convert_hf_to_gguf.py"), str(checkpoint),
+             "--outtype", "f32", "--outfile", str(partial)],
+            env=env,
+        )
+        partial.rename(target)
+    print(f"wrote {target} ({target.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":
