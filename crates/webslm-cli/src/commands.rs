@@ -70,6 +70,10 @@ pub fn dispatch(cli: Cli) -> CliResult {
             configure_threads(cli.threads)?;
             crate::transcribe::run(args)
         }
+        Command::Train(args) => {
+            configure_threads(cli.threads)?;
+            crate::train::run(args)
+        }
     }
 }
 
