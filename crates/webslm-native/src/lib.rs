@@ -14,13 +14,16 @@
 //!   `auto` choices made from them;
 //! - [`image`]: loading a text-to-image pipeline on the device asked for;
 //! - [`threads`]: the CPU thread count, capped by the cgroup CPU quota in
-//!   a container.
+//!   a container;
+//! - [`prefix`]: the prefix KV cache on disk, and the fingerprint of a
+//!   loaded model.
 //!
 //! Not built for wasm32.
 
 pub mod fit;
 pub mod image;
 pub mod load;
+pub mod prefix;
 pub mod source;
 pub mod threads;
 
