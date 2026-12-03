@@ -19,11 +19,18 @@
 //! work, so results are bit-identical for any number of threads.
 //!
 //! - **f32 dot products** (f32 weights, F16/BF16 weights converted to f32,
-//!   attention scores) accumulate 16 lanes: lane `l` sums the products of
-//!   indices `≡ l (mod 16)` in index order, the lanes are combined as
-//!   `v8[i] = l[i] + l[i+8]`, `v4[i] = v8[i] + v8[i+4]`,
-//!   `(v4[0] + v4[2]) + (v4[1] + v4[3])`, and the `len % 16` trailing
-//!   products are summed in order and added last.
+//!   attention scores) of one or two activation rows accumulate 16 lanes:
+//!   lane `l` sums the products of indices `≡ l (mod 16)` in index order,
+//!   the lanes are combined as `v8[i] = l[i] + l[i+8]`, `v4[i] = v8[i] +
+//!   v8[i+4]`, `(v4[0] + v4[2]) + (v4[1] + v4[3])`, and the `len % 16`
+//!   trailing products are summed in order and added last.
+//! - **f32 matmuls of [`GEMM_MIN_ROWS`] activation rows or more** (prefill,
+//!   encoders, and the scores and outputs of encoder attention without a
+//!   window) run on the register tiles of [`gemm`]: each output is summed
+//!   in index order from `0.0`, one multiply-add per product. The order
+//!   depends on the row count's side of [`GEMM_MIN_ROWS`] (so one row of a
+//!   batch can differ in its last bits from the same row alone), never on
+//!   the tiles or the thread count.
 //! - **`y += a·x`** (attention values) updates each element independently.
 //! - **Quantized weights**: activations are quantized once per matmul, in
 //!   blocks of 32 with an f32 scale and rounding to nearest even, like
@@ -53,7 +60,8 @@
 //!   For decode, `Q8_0` blocks are dequantized in registers inside the f32
 //!   tiles (`f32(q) · d`, exact); otherwise weight rows are dequantized
 //!   to f32 a few at a time (pure element-wise Rust, no contraction: the
-//!   same values on every target) and go through the f32 panel.
+//!   same values on every target) and go through the f32 panel, or the
+//!   f32 GEMM from [`GEMM_MIN_ROWS`] rows.
 //!
 //! In **deterministic** tables the f32 multiply-adds are an explicit
 //! multiply then add (two roundings) on every instruction set, so every
@@ -66,7 +74,7 @@
 //! Elementwise ops, norms, RoPE and softmax are scalar code without
 //! contraction (Rust never fuses `a * b + c`), with `sin`, `cos` and the
 //! remaining `exp` calls from the pure-Rust `libm` crate, and SiLU,
-//! softmax and both GELUs on [`exp`] and [`erf`] (plain IEEE arithmetic
+//! softmax and both GELUs on [`exp`]'s polynomial (plain IEEE arithmetic
 //! without branches, which vectorizes), so they match across targets too.
 
 use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0, QK, QK_K};
@@ -653,26 +661,9 @@ fn quantized<B: Sync, A: Sync>(
 /// (where `e^x` leaves the normal range), `+∞` above `88.37`.
 #[inline(always)]
 pub fn exp(x: f32) -> f32 {
-    const LOG2E: f32 = std::f32::consts::LOG2_E;
-    const ROUND: f32 = 12_582_912.0;
-    const LN2_HI: f32 = 0.693_359_4;
-    const LN2_LO: f32 = -2.121_944_4e-4;
     const LO: f32 = -87.336_55;
     const HI: f32 = 88.376_26;
-    let xc = x.clamp(LO, HI);
-    let n = (xc * LOG2E + ROUND) - ROUND;
-    let r = (xc - n * LN2_HI) - n * LN2_LO;
-    let z = r * r;
-    let mut p = 1.987_569_1e-4_f32;
-    p = p * r + 1.398_199_9e-3;
-    p = p * r + 8.333_452e-3;
-    p = p * r + 4.166_579_6e-2;
-    p = p * r + 1.666_666_5e-1;
-    p = p * r + 0.5;
-    let y = (p * z + r) + 1.0;
-    // `n` is an integer in [-126, 127]: 2^n is exact.
-    let scale = f32::from_bits(((n as i32 + 127) as u32) << 23);
-    let e = y * scale;
+    let e = exp_in_range(x.clamp(LO, HI));
     if (LO..=HI).contains(&x) {
         e
     } else if x < LO {
@@ -684,45 +675,59 @@ pub fn exp(x: f32) -> f32 {
     }
 }
 
-/// `erf(x)` in plain f32 arithmetic: `±1` from `|x| = 3.925` on (where
-/// `erf` rounds to `±1` in f32), `x · P(x²) / Q(x²)` below, with `P` and `Q` of
-/// degree 5 in `x²` fitted (minimax) to `erf` on `[0, 4]`: within 2.2e-8
-/// of `erf` in exact arithmetic, and within 3.5e-7 (6 ulp of 1) in f32,
-/// against 1 ulp for `libm`'s `erff` (`erf_and_gelu_stay_within_their_bounds`). Like [`exp`], every
-/// operation is a correctly rounded IEEE one and there is no branch, so
-/// every target gives the same bits and loops over it vectorize.
-// A fitted coefficient, not 2/√π (its last digit differs).
-#[allow(clippy::approx_constant)]
+/// [`exp`] without its handling of the ends of the range: `x` must be a
+/// number within `[-87.33, 88.37]`.
 #[inline(always)]
-pub fn erf(x: f32) -> f32 {
-    // Comparisons rather than `f32::clamp`: NaN passes through, and the
-    // selects vectorize on every target.
-    const SATURATED: f32 = 3.925;
-    let xc = if x > SATURATED { SATURATED } else { x };
-    let xc = if xc < -SATURATED { -SATURATED } else { xc };
-    let t = xc * xc;
-    let mut p = 1.974_935_2e-6_f32;
-    p = p * t + 2.879_924_4e-4;
-    p = p * t + 4.002_031e-3;
-    p = p * t + 5.346_243e-2;
-    p = p * t + 1.962_129_5e-1;
-    p = p * t + 1.128_379;
-    let mut q = 3.747_94e-5_f32;
-    q = q * t + 1.215_945_2e-3;
-    q = q * t + 1.544_119_2e-2;
-    q = q * t + 1.164_612_7e-1;
-    q = q * t + 5.072_204e-1;
-    q = q * t + 1.0;
-    let r = xc * p / q;
-    let r = if x >= SATURATED { 1.0 } else { r };
-    if x <= -SATURATED { -1.0 } else { r }
+fn exp_in_range(x: f32) -> f32 {
+    const LOG2E: f32 = std::f32::consts::LOG2_E;
+    const ROUND: f32 = 12_582_912.0;
+    const LN2_HI: f32 = 0.693_359_4;
+    const LN2_LO: f32 = -2.121_944_4e-4;
+    let n = (x * LOG2E + ROUND) - ROUND;
+    let r = (x - n * LN2_HI) - n * LN2_LO;
+    let z = r * r;
+    let mut p = 1.987_569_1e-4_f32;
+    p = p * r + 1.398_199_9e-3;
+    p = p * r + 8.333_452e-3;
+    p = p * r + 4.166_579_6e-2;
+    p = p * r + 1.666_666_5e-1;
+    p = p * r + 0.5;
+    let y = (p * z + r) + 1.0;
+    // `n` is an integer in [-126, 127]: 2^n is exact.
+    let scale = f32::from_bits(((n as i32 + 127) as u32) << 23);
+    y * scale
 }
 
-/// The exact GELU, `0.5 x (1 + erf(x / √2))`, on [`erf`]: within 1.8e-7 ·
-/// (1 + |x|) of the exact value; the same bits on every target.
+/// The exact GELU, `x Φ(x)` (`Φ` the normal distribution function, `0.5
+/// (1 + erf(x / √2))`), in plain f32 arithmetic. With `z = |x| / √2`, the
+/// tail `Φ(-|x|) = erfc(z) / 2` is `e^(-z²) P(z) / Q(z) / 2` (on [`exp`]'s
+/// polynomial; `P` and `Q` of degree 3 fitted, minimax, to `erfc(z)
+/// e^(z²)` on `[0, 3.925]`: within 2e-8 of `erfc` in exact arithmetic),
+/// `0` from `z = 3.925` on, and `Φ(x)` is the tail for negative `x`, `1 −`
+/// the tail otherwise: no cancellation on either side. Within 1e-7 · (1 +
+/// |x|) of the exact value (`gelu_stays_within_its_bounds`), the same bits
+/// on every target: every operation is a correctly rounded IEEE one and
+/// both sides are computed then selected, without a branch, so loops over
+/// it vectorize.
 #[inline(always)]
 pub fn gelu_erf(x: f32) -> f32 {
-    0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2))
+    const LIMIT: f32 = 3.925;
+    let z = x * std::f32::consts::FRAC_1_SQRT_2;
+    // Comparisons rather than `abs`/`min`: NaN passes through every select,
+    // and the selects vectorize on every target.
+    let az = if z < 0.0 { -z } else { z };
+    let zc = if az > LIMIT { LIMIT } else { az };
+    let mut p = -8.321_454e-4_f32;
+    p = p * zc + 1.389_912_8e-1;
+    p = p * zc + 5.219_419e-1;
+    p = p * zc + 1.0;
+    let mut q = 2.310_557_4e-1_f32;
+    q = q * zc + 1.001_139_6;
+    q = q * zc + 1.650_323_4;
+    q = q * zc + 1.0;
+    let tail = 0.5 * (exp_in_range(-(zc * zc)) * (p / q));
+    let tail = if az >= LIMIT { 0.0 } else { tail };
+    x * if z < 0.0 { tail } else { 1.0 - tail }
 }
 
 /// The tanh GELU, `0.5 x (1 + tanh(u))` with `u = √(2/π) (x + 0.044715

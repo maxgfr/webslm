@@ -899,23 +899,23 @@ fn exp_is_within_two_ulp_of_libm() {
     assert!(exp(f32::NAN).is_nan());
 }
 
-/// The portable `erf` and both GELUs against f64 references over the range
-/// models use, with the bounds their documentation states, and their
-/// special values.
+/// Both portable GELUs against f64 references over the range models use,
+/// with the bounds their documentation states, and their special values.
 #[test]
-fn erf_and_gelu_stay_within_their_bounds() {
-    let gelu_erf64 = |x: f64| 0.5 * x * (1.0 + libm::erf(x / std::f64::consts::SQRT_2));
+fn gelu_stays_within_its_bounds() {
+    // `0.5 x erfc(-x / √2)`, the same function as `0.5 x (1 + erf(x / √2))`
+    // without its cancellation for negative `x`.
+    let gelu_erf64 = |x: f64| 0.5 * x * libm::erfc(-x / std::f64::consts::SQRT_2);
     // `x σ(2u)`, the same function as `0.5 x (1 + tanh(u))` without its
     // cancellation for negative `x`.
     let gelu_tanh64 = |x: f64| {
         let u = (2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x);
         x / (1.0 + (-2.0 * u).exp())
     };
-    let (mut erf_max, mut gelu_max, mut tanh_max, mut tanh_abs) = (0f64, 0f64, 0f64, 0f64);
+    let (mut gelu_max, mut tanh_max, mut tanh_abs) = (0f64, 0f64, 0f64);
     let mut x = -12.0f32;
     while x < 12.0 {
         let x64 = f64::from(x);
-        erf_max = erf_max.max((f64::from(erf(x)) - libm::erf(x64)).abs());
         let g = gelu_erf64(x64);
         gelu_max = gelu_max.max((f64::from(gelu_erf(x)) - g).abs() / (1.0 + x64.abs()));
         // Relative where the result is not vanishingly small, absolute
@@ -928,18 +928,10 @@ fn erf_and_gelu_stay_within_their_bounds() {
         }
         x += 0.000_37;
     }
-    eprintln!(
-        "erf {erf_max:e}, gelu erf {gelu_max:e}, gelu tanh {tanh_abs:e} (relative from -3: {tanh_max:e})"
-    );
-    assert!(erf_max <= 3.5e-7, "erf: {erf_max:e}");
-    assert!(gelu_max <= 1.8e-7, "gelu erf: {gelu_max:e}");
+    eprintln!("gelu erf {gelu_max:e}, gelu tanh {tanh_abs:e} (relative from -3: {tanh_max:e})");
+    assert!(gelu_max <= 1e-7, "gelu erf: {gelu_max:e}");
     assert!(tanh_abs <= 1e-7, "gelu tanh: {tanh_abs:e}");
     assert!(tanh_max <= 1e-6, "gelu tanh, relative: {tanh_max:e}");
-    assert_eq!(erf(0.0), 0.0);
-    assert_eq!(erf(10.0), 1.0);
-    assert_eq!(erf(-10.0), -1.0);
-    assert_eq!(erf(f32::INFINITY), 1.0);
-    assert!(erf(f32::NAN).is_nan());
     for f in [gelu_erf, gelu_tanh] {
         assert_eq!(f(0.0), 0.0);
         assert_eq!(f(f32::INFINITY), f32::INFINITY);
