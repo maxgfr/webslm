@@ -529,16 +529,16 @@ fn binary(
             format!("{:?} and {:?} do not broadcast", a.shape, b.shape),
         ));
     }
-    let mut data = a.data.to_vec();
-    par_rows(&mut data, cols, 1, |first, rows| {
-        for (r, row) in rows.chunks_exact_mut(cols).enumerate() {
+    let data = map_rows(&a.data, cols, 1, |first, rows, out| {
+        let rows = rows.chunks_exact(cols).zip(out.chunks_exact_mut(cols));
+        for (r, (row, out)) in rows.enumerate() {
             let other = if same {
                 &b.data[(first + r) * cols..][..cols]
             } else {
                 &b.data[..cols]
             };
-            for (x, &y) in row.iter_mut().zip(other) {
-                *x = f(*x, y);
+            for ((o, &x), &y) in out.iter_mut().zip(row).zip(other) {
+                o.write(f(x, y));
             }
         }
     });
@@ -775,21 +775,28 @@ impl Backend for CpuBackend {
                 ),
             ));
         }
-        let mut out = x.data.to_vec();
         let (rows, cols) = (x.rows(), x.cols());
         if half == 0 {
-            return Ok(CpuTensor::new(out, x.shape));
+            return Ok(CpuTensor::new(x.data.to_vec(), x.shape));
         }
         let table = rope_table(rope, positions, rows);
-        par_rows(&mut out, cols, 4, |first, chunk| {
-            for (r, row) in (first..).zip(chunk.chunks_exact_mut(cols)) {
+        let out = map_rows(&x.data, cols, 4, |first, rows, out| {
+            let rows = rows.chunks_exact(cols).zip(out.chunks_exact_mut(cols));
+            for (r, (row, out)) in (first..).zip(rows) {
                 let (cos, sin) = table[r * 2 * half..(r + 1) * 2 * half].split_at(half);
-                for head in row.chunks_exact_mut(rope.head_dim) {
-                    let (first, second) = head[..rope.rotary_dim].split_at_mut(half);
+                let heads = row.chunks_exact(rope.head_dim);
+                for (head, out) in heads.zip(out.chunks_exact_mut(rope.head_dim)) {
+                    let (rotated, rest) = head.split_at(rope.rotary_dim);
+                    let (first, second) = rotated.split_at(half);
+                    let (out_first, out) = out.split_at_mut(half);
+                    let (out_second, out_rest) = out.split_at_mut(half);
                     for i in 0..half {
                         let (a, b) = (first[i], second[i]);
-                        first[i] = a * cos[i] - b * sin[i];
-                        second[i] = b * cos[i] + a * sin[i];
+                        out_first[i].write(a * cos[i] - b * sin[i]);
+                        out_second[i].write(b * cos[i] + a * sin[i]);
+                    }
+                    for (o, &v) in out_rest.iter_mut().zip(rest) {
+                        o.write(v);
                     }
                 }
             }
