@@ -344,6 +344,8 @@ unsafe fn gemm_pass<const FMA: bool, const R: usize, const V: usize, const G: us
 impl<const FMA: bool> GemmTile for AvxGemm<FMA> {
     const WIDTH: usize = 8;
     const VECS: usize = 2;
+    const REST: usize = 3;
+    type Rows = AvxTile<FMA>;
 
     fn rows(v: usize) -> usize {
         // The 4 · R · V accumulators of a pass, the activation vectors and

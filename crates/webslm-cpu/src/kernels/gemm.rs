@@ -30,6 +30,7 @@
 //! tile shapes, thread chunks or padding, and deterministic tables reproduce
 //! the scalar reference bit for bit.
 
+use super::F32Tile;
 use super::packed::PackedOut;
 use super::scalar::{LANES, reduce16};
 
@@ -56,10 +57,14 @@ pub const fn gemm_slot(j: usize, k: usize) -> usize {
 
 /// Activation rows packed for [`F32Gemm`]: panels of [`GEMM_PANEL`] rows,
 /// value-major (value `j` of row `8p + i` at `(p · k + gemm_slot(j, k)) ·
-/// 8 + i`), the rows past `m` of the last panel zero.
+/// 8 + i`), the rows past `m` of the last panel zero. The rows of the last
+/// panel, when it is not whole, are also kept as they are: tiles may give
+/// them to the one-row kernels (see [`GemmTile::REST`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GemmRows {
     data: Vec<f32>,
+    /// The last `m % GEMM_PANEL` rows, row-major.
+    rest: Vec<f32>,
     m: usize,
     k: usize,
 }
@@ -80,42 +85,41 @@ impl GemmRows {
         let panels = m.div_ceil(GEMM_PANEL);
         let mut data = vec![0f32; panels * k * GEMM_PANEL];
         let row = |i: usize| &x[i * ld..i * ld + k];
+        let rest = (m - m % GEMM_PANEL..m).flat_map(row).copied().collect();
+        // The rows past `m` of the last panel read zeros.
+        let zeros = vec![0f32; if m.is_multiple_of(GEMM_PANEL) { 0 } else { k }];
+        let full = k - k % LANES;
+        let chunks = full / LANES;
         for (p, dst) in data.chunks_exact_mut(k * GEMM_PANEL).enumerate() {
             let first = p * GEMM_PANEL;
-            if first + GEMM_PANEL <= m {
-                // Whole panel: one output step per value, eight rows read
-                // in parallel.
-                let src: [&[f32]; GEMM_PANEL] = std::array::from_fn(|i| row(first + i));
-                let chunks: [&[[f32; LANES]]; GEMM_PANEL] =
-                    std::array::from_fn(|i| src[i].as_chunks::<LANES>().0);
-                let full = k - k % LANES;
-                let (head, tail) = dst.split_at_mut(full * GEMM_PANEL);
-                // The slots of `gemm_slot` in order: pass by pass, chunk by
-                // chunk, four values each.
-                let mut slots = head.as_chunks_mut::<GEMM_PANEL>().0.iter_mut();
+            let src: [&[f32]; GEMM_PANEL] = std::array::from_fn(|i| {
+                if first + i < m {
+                    row(first + i)
+                } else {
+                    &zeros[..]
+                }
+            });
+            let (head, tail) = dst.split_at_mut(full * GEMM_PANEL);
+            let slots = head.as_chunks_mut::<GEMM_PANEL>().0;
+            // Four values of each of the eight rows at a time (a block read
+            // as vectors and transposed) into the four slots of one pass
+            // and chunk (see `gemm_slot`).
+            for c in 0..chunks {
                 for g in 0..LANES / 4 {
-                    // Chunk `c` of eight rows at once, not of one slice.
-                    #[allow(clippy::needless_range_loop)]
-                    for c in 0..full / LANES {
-                        let values: [&[f32; LANES]; GEMM_PANEL] =
-                            std::array::from_fn(|i| &chunks[i][c]);
-                        for (q, slot) in (&mut slots).take(4).enumerate() {
-                            *slot = std::array::from_fn(|i| values[i][4 * g + q]);
-                        }
-                    }
-                }
-                for (j, slot) in (full..k).zip(tail.as_chunks_mut::<GEMM_PANEL>().0) {
-                    *slot = std::array::from_fn(|i| src[i][j]);
-                }
-            } else {
-                for i in 0..m - first {
-                    for (j, &v) in row(first + i).iter().enumerate() {
-                        dst[gemm_slot(j, k) * GEMM_PANEL + i] = v;
-                    }
+                    let j = c * LANES + 4 * g;
+                    let block: [&[f32; 4]; GEMM_PANEL] =
+                        std::array::from_fn(|i| src[i][j..j + 4].try_into().expect("4 values"));
+                    let at = (g * chunks + c) * 4;
+                    let to: &mut [[f32; GEMM_PANEL]; 4] =
+                        (&mut slots[at..at + 4]).try_into().expect("4 slots");
+                    transpose_block(block, to);
                 }
             }
+            for (j, slot) in (full..k).zip(tail.as_chunks_mut::<GEMM_PANEL>().0) {
+                *slot = std::array::from_fn(|i| src[i][j]);
+            }
         }
-        Self { data, m, k }
+        Self { data, rest, m, k }
     }
 
     /// Activation rows.
@@ -133,6 +137,13 @@ impl GemmRows {
         &self.data
     }
 
+    /// Activation row `i`, one of the last `m % GEMM_PANEL`.
+    #[inline(always)]
+    pub(crate) fn rest_row(&self, i: usize) -> &[f32] {
+        let at = (i - (self.m - self.m % GEMM_PANEL)) * self.k;
+        &self.rest[at..at + self.k]
+    }
+
     /// Pointer to the first packed value of the `width` activation rows
     /// from row `i` (a multiple of `width`, which divides [`GEMM_PANEL`]);
     /// value `j` of the same rows is `gemm_slot(j, k) · GEMM_PANEL` floats
@@ -147,6 +158,84 @@ impl GemmRows {
     }
 }
 
+/// `to[q][i] = block[i][q]`: four values of eight rows into four slots of
+/// a panel, on the SIMD shuffles of the target (plain copies elsewhere).
+#[inline(always)]
+fn transpose_block(block: [&[f32; 4]; GEMM_PANEL], to: &mut [[f32; GEMM_PANEL]; 4]) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is part of the aarch64 baseline; every pointer is to
+    // four readable or writable floats.
+    unsafe {
+        use core::arch::aarch64::*;
+        for half in 0..2 {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| vld1q_f32(block[4 * half + i].as_ptr()));
+            let pairs = |x: float32x4_t| vreinterpretq_f64_f32(x);
+            let (ab_lo, ab_hi) = (pairs(vzip1q_f32(a, b)), pairs(vzip2q_f32(a, b)));
+            let (cd_lo, cd_hi) = (pairs(vzip1q_f32(c, d)), pairs(vzip2q_f32(c, d)));
+            let t = [
+                vzip1q_f64(ab_lo, cd_lo),
+                vzip2q_f64(ab_lo, cd_lo),
+                vzip1q_f64(ab_hi, cd_hi),
+                vzip2q_f64(ab_hi, cd_hi),
+            ];
+            for (q, t) in t.into_iter().enumerate() {
+                vst1q_f32(to[q].as_mut_ptr().add(4 * half), vreinterpretq_f32_f64(t));
+            }
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    // SAFETY: every pointer is to four readable or writable floats.
+    unsafe {
+        use core::arch::wasm32::*;
+        for half in 0..2 {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| v128_load(block[4 * half + i].as_ptr().cast()));
+            let ab_lo = i32x4_shuffle::<0, 4, 1, 5>(a, b);
+            let ab_hi = i32x4_shuffle::<2, 6, 3, 7>(a, b);
+            let cd_lo = i32x4_shuffle::<0, 4, 1, 5>(c, d);
+            let cd_hi = i32x4_shuffle::<2, 6, 3, 7>(c, d);
+            let t = [
+                i64x2_shuffle::<0, 2>(ab_lo, cd_lo),
+                i64x2_shuffle::<1, 3>(ab_lo, cd_lo),
+                i64x2_shuffle::<0, 2>(ab_hi, cd_hi),
+                i64x2_shuffle::<1, 3>(ab_hi, cd_hi),
+            ];
+            for (q, t) in t.into_iter().enumerate() {
+                v128_store(to[q].as_mut_ptr().add(4 * half).cast(), t);
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE is part of the x86_64 baseline; every pointer is to four
+    // readable or writable floats.
+    unsafe {
+        use core::arch::x86_64::*;
+        for half in 0..2 {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| _mm_loadu_ps(block[4 * half + i].as_ptr()));
+            let ab_lo = _mm_unpacklo_ps(a, b);
+            let ab_hi = _mm_unpackhi_ps(a, b);
+            let cd_lo = _mm_unpacklo_ps(c, d);
+            let cd_hi = _mm_unpackhi_ps(c, d);
+            let t = [
+                _mm_movelh_ps(ab_lo, cd_lo),
+                _mm_movehl_ps(cd_lo, ab_lo),
+                _mm_movelh_ps(ab_hi, cd_hi),
+                _mm_movehl_ps(cd_hi, ab_hi),
+            ];
+            for (q, t) in t.into_iter().enumerate() {
+                _mm_storeu_ps(to[q].as_mut_ptr().add(4 * half), t);
+            }
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    for (q, slot) in to.iter_mut().enumerate() {
+        *slot = std::array::from_fn(|i| block[i][q]);
+    }
+}
+
 /// `out(i, r) = x_i · w_r` for every weight row `r` of `out` (counted from
 /// its first), row `r` being `w[r · ldw..r · ldw + k]`, and every activation
 /// row `i` of `x`, in the 16-lane order of the module documentation.
@@ -158,6 +247,14 @@ pub(crate) trait GemmTile {
     const WIDTH: usize;
     /// Most vectors of activation rows per tile (at most 3).
     const VECS: usize;
+    /// Most activation rows past the last whole vector (`m % WIDTH`, at
+    /// most 7) given to the one-row tiles [`GemmTile::Rows`] rather than
+    /// computed in a vector padded with zero rows.
+    const REST: usize;
+
+    /// The one-row (decode) tiles of the same table: the same bits as the
+    /// GEMM tiles, by the order of the module documentation.
+    type Rows: for<'a> F32Tile<&'a [f32]>;
 
     /// Weight rows per tile against `v` vectors of activation rows (at
     /// most 5): the `4 · R · V` accumulators of a pass, the weight values
@@ -203,6 +300,8 @@ fn part(n: usize, parts: usize, index: usize) -> usize {
 /// Activation rows are cut into groups that fit L1, each group into tiles
 /// of balanced vector counts (13 vectors: 3, 3, 3, 2, 2, never 3, 3, 3, 3,
 /// 1), and each tile walks every weight row in tiles of [`GemmTile::rows`].
+/// The last `m % WIDTH` rows go to the one-row tiles when there are at most
+/// [`GemmTile::REST`] of them.
 ///
 /// # Safety
 ///
@@ -221,35 +320,103 @@ pub(crate) unsafe fn gemm<T: GemmTile>(
         return;
     }
     assert!(ldw >= k && w.len() >= (rows - 1) * ldw + k, "weight rows");
-    let vecs = m.div_ceil(T::WIDTH);
-    let group_vecs = (GROUP_BYTES / (4 * k * T::WIDTH)).max(T::VECS);
-    let groups = vecs.div_ceil(group_vecs);
-    // A multiple of every tile's row count.
-    let block = (BLOCK_BYTES / (4 * k)).div_ceil(60).max(1) * 60;
-    let mut g0 = 0;
-    for g in 0..groups {
-        let gv = part(vecs, groups, g);
-        let tiles = gv.div_ceil(T::VECS);
-        for b0 in (0..rows).step_by(block) {
-            let b1 = (b0 + block).min(rows);
-            let mut v0 = g0;
-            for t in 0..tiles {
-                let nv = part(gv, tiles, t);
-                let tile_rows = T::rows(nv);
-                let mut r0 = b0;
-                while r0 < b1 {
-                    let nr = (b1 - r0).min(tile_rows);
-                    // SAFETY: rows `r0..r0 + nr` hold `k` values from
-                    // `(r0 + r) · ldw` (asserted above); the packed panels
-                    // hold every vector up to `m` rounded up to a panel; the
-                    // caller guarantees the instruction set.
-                    unsafe { dispatch::<T>(w, ldw, x, nr, nv, &mut out, r0, v0 * T::WIDTH) };
-                    r0 += nr;
+    // The rows past the last whole vector: in a padded vector, or on the
+    // one-row tiles when they are few (a padded vector would compute
+    // `WIDTH` rows for them).
+    let (vecs, rest) = match m % T::WIDTH {
+        rest if rest <= T::REST => (m / T::WIDTH, rest),
+        _ => (m.div_ceil(T::WIDTH), 0),
+    };
+    if vecs > 0 {
+        let group_vecs = (GROUP_BYTES / (4 * k * T::WIDTH)).max(T::VECS);
+        let groups = vecs.div_ceil(group_vecs);
+        // A multiple of every tile's row count.
+        let block = (BLOCK_BYTES / (4 * k)).div_ceil(60).max(1) * 60;
+        let mut g0 = 0;
+        for g in 0..groups {
+            let gv = part(vecs, groups, g);
+            let tiles = gv.div_ceil(T::VECS);
+            for b0 in (0..rows).step_by(block) {
+                let b1 = (b0 + block).min(rows);
+                let mut v0 = g0;
+                for t in 0..tiles {
+                    let nv = part(gv, tiles, t);
+                    let tile_rows = T::rows(nv);
+                    let mut r0 = b0;
+                    while r0 < b1 {
+                        let nr = (b1 - r0).min(tile_rows);
+                        // SAFETY: rows `r0..r0 + nr` hold `k` values from
+                        // `(r0 + r) · ldw` (asserted above); the packed
+                        // panels hold every vector up to `m` rounded up to
+                        // a panel; the caller guarantees the instruction
+                        // set.
+                        unsafe { dispatch::<T>(w, ldw, x, nr, nv, &mut out, r0, v0 * T::WIDTH) };
+                        r0 += nr;
+                    }
+                    v0 += nv;
                 }
-                v0 += nv;
+            }
+            g0 += gv;
+        }
+    }
+    if rest > 0 {
+        // SAFETY: as above; the caller guarantees the instruction set.
+        unsafe { rest_rows::<T::Rows>(w, ldw, x, m - rest, &mut out) };
+    }
+}
+
+/// Activation rows `i0..m` (among the last `m % GEMM_PANEL`) against every
+/// weight row of `out`, on the one-row tiles `U`: 2×2 tiles, then 2×1, 1×2
+/// and 1×1 for odd counts.
+///
+/// # Safety
+///
+/// The CPU must support the instruction set of `U`; `w` must hold `(rows -
+/// 1) · ldw + k` values for the `rows` weight rows of `out`.
+#[inline(always)]
+pub(crate) unsafe fn rest_rows<U: for<'a> F32Tile<&'a [f32]>>(
+    w: &[f32],
+    ldw: usize,
+    x: &GemmRows,
+    i0: usize,
+    out: &mut PackedOut<'_>,
+) {
+    let (m, k, rows) = (x.m(), x.k(), out.rows());
+    let wr = |r: usize| &w[r * ldw..r * ldw + k];
+    let xr = |i: usize| x.rest_row(i);
+    // SAFETY: every row holds `k` values; the caller guarantees the
+    // instruction set.
+    unsafe {
+        let mut r = 0;
+        while r + 2 <= rows {
+            let mut i = i0;
+            while i + 2 <= m {
+                let y = U::tile([wr(r), wr(r + 1)], [xr(i), xr(i + 1)]);
+                out.set(r, i, y[0][0]);
+                out.set(r, i + 1, y[0][1]);
+                out.set(r + 1, i, y[1][0]);
+                out.set(r + 1, i + 1, y[1][1]);
+                i += 2;
+            }
+            if i < m {
+                let y = U::tile([wr(r), wr(r + 1)], [xr(i)]);
+                out.set(r, i, y[0][0]);
+                out.set(r + 1, i, y[1][0]);
+            }
+            r += 2;
+        }
+        if r < rows {
+            let mut i = i0;
+            while i + 2 <= m {
+                let y = U::tile([wr(r)], [xr(i), xr(i + 1)]);
+                out.set(r, i, y[0][0]);
+                out.set(r, i + 1, y[0][1]);
+                i += 2;
+            }
+            if i < m {
+                out.set(r, i, U::tile([wr(r)], [xr(i)])[0][0]);
             }
         }
-        g0 += gv;
     }
 }
 

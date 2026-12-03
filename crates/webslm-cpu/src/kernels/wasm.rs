@@ -360,6 +360,8 @@ impl<const RELAXED: bool> GemmTile for WasmGemm<RELAXED> {
     // shuffle is an instruction of its own there, see `WasmGemm`); two
     // measured faster for separate multiplies and adds.
     const VECS: usize = if RELAXED { 3 } else { 2 };
+    const REST: usize = 3;
+    type Rows = WasmTile<RELAXED>;
 
     fn rows(v: usize) -> usize {
         // The 4 · R · V accumulators of a pass, the weight values and the
