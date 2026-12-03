@@ -543,6 +543,9 @@ fn load_auxiliary<T>(
 }
 
 /// A loaded speech recognition model, on the backend it runs on.
+// One per loaded model, built once and never copied around: the size
+// difference between the variants costs nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum SpeechEngine {
     Cpu(SpeechModel<CpuBackend>),
     Gpu(SpeechModel<GpuBackend>),
