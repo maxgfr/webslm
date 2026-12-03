@@ -44,7 +44,7 @@
 //! [`Session::snapshot`] and [`Session::score_continuations`] reuse one
 //! computed prefix for several continuations.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -65,8 +65,10 @@ use crate::controls::{
     ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget, ThinkingTracker,
 };
 use crate::error::{ModelError, Result, backend};
+use crate::speculative::{Controller, CostProfile, Drafter, Speculative, now_ms};
 use crate::text::{
-    ForwardOptions, ForwardOutput, LoadOptions, Logits, MediaSpan, State, TextModel,
+    ForwardOptions, ForwardOutput, LoadOptions, Logits, MediaSpan, State, StateCheckpoint,
+    TextModel,
 };
 use crate::vision::{MediaKind, MediaOptions, PreparedMedia, VisionModel};
 
@@ -97,6 +99,9 @@ pub struct LanguageModel<B: Backend> {
     video_template: Option<ChatTemplate>,
     /// The bytes of every token, built on first use by constrained decoding.
     token_table: OnceCell<TokenTable>,
+    /// Measured cost of forward passes by width, for speculative decoding
+    /// ([`Speculative::Auto`]).
+    costs: RefCell<CostProfile>,
 }
 
 fn json_file(bytes: &[u8], file: &str) -> Result<Value> {
@@ -223,6 +228,7 @@ impl<B: Backend> LanguageModel<B> {
             vision,
             video_template,
             token_table: OnceCell::new(),
+            costs: RefCell::new(CostProfile::default()),
         })
     }
 
@@ -523,6 +529,11 @@ pub struct GenerateOptions {
     pub loop_detection: Option<LoopDetection>,
     /// Drop the oldest tokens when the context is full instead of stopping.
     pub context_shift: Option<ContextShift>,
+    /// Draft-free speculative decoding (see [`crate::speculative`]): the
+    /// same tokens, several per forward pass when the drafted ones are
+    /// confirmed. Steps that need every logit (log-probabilities, logits
+    /// processors, a JSON constraint) and forced tokens run one at a time.
+    pub speculative: Speculative,
 }
 
 impl Default for GenerateOptions {
@@ -539,6 +550,7 @@ impl Default for GenerateOptions {
             thinking_budget: None,
             loop_detection: None,
             context_shift: None,
+            speculative: Speculative::Off,
         }
     }
 }
@@ -596,6 +608,14 @@ pub struct GenerationStats {
     pub generated_tokens: usize,
     /// Tokens dropped by context shifting ([`GenerateOptions::context_shift`]).
     pub dropped_tokens: usize,
+    /// Speculative passes (each verifying drafted tokens) run
+    /// ([`GenerateOptions::speculative`]).
+    pub speculative_passes: usize,
+    /// Tokens drafted and verified by speculative passes.
+    pub drafted_tokens: usize,
+    /// Drafted tokens the model confirmed: `accepted_tokens /
+    /// drafted_tokens` is the acceptance rate.
+    pub accepted_tokens: usize,
 }
 
 /// A copy of a session's state, taken by [`Session::snapshot`].
@@ -1002,6 +1022,14 @@ impl<B: Backend> Session<B> {
             .json
             .as_ref()
             .map(|grammar| JsonMatcher::new(Arc::clone(grammar)));
+        let spec = (!options.speculative.is_off()).then(|| Speculation {
+            controller: Controller::new(options.speculative),
+            drafter: None,
+            queue: VecDeque::new(),
+            rewind_sampler: None,
+            checkpoint: None,
+            stale: false,
+        });
         Ok(Generation {
             session: self,
             prompt: Some(ids),
@@ -1024,6 +1052,7 @@ impl<B: Backend> Session<B> {
             shift_keep,
             checkpoints,
             media: None,
+            spec,
         })
     }
 
@@ -1088,6 +1117,7 @@ pub struct GenerationOutput {
 }
 
 /// The token picked at one step.
+#[derive(Debug, Clone)]
 struct Picked {
     token: u32,
     logprob: Option<f32>,
@@ -1133,6 +1163,33 @@ pub struct Generation<'s, B: Backend> {
     /// The images and videos of the prompt, until their embeddings are
     /// registered with the state.
     media: Option<MediaPrompt>,
+    /// Speculative decoding, when on.
+    spec: Option<Speculation<B>>,
+}
+
+/// The speculative decoding of a generation.
+struct Speculation<B: Backend> {
+    controller: Controller,
+    /// Built at the first decode step, from the state's tokens.
+    drafter: Option<Drafter>,
+    /// Tokens a pass confirmed, not yet returned, each with the sampler
+    /// as it was after picking it. The state holds the positions of all
+    /// of them but the last, so it runs `queue.len()` positions ahead of
+    /// a plain generation.
+    queue: VecDeque<(Picked, Sampler)>,
+    /// The sampler after the last token returned from a pass.
+    ///
+    /// A generation that ends, is aborted or gets forced tokens drops the
+    /// queue and rewinds the state; one dropped while tokens are queued
+    /// leaves their positions in the session's cache, which the next
+    /// prompt rewinds like any other cached tokens it does not share.
+    rewind_sampler: Option<Sampler>,
+    /// The layers that cannot rewind, before the pass the queue comes
+    /// from.
+    checkpoint: Option<StateCheckpoint<B>>,
+    /// The queue no longer applies (tokens forced, processors added): it
+    /// is dropped at the next step.
+    stale: bool,
 }
 
 impl<B: Backend> Generation<'_, B> {
@@ -1154,12 +1211,16 @@ impl<B: Backend> Generation<'_, B> {
     /// Adds a processor run on the logits of every sampled token.
     pub fn add_logits_processor(&mut self, processor: impl LogitsProcessor + 'static) {
         self.processors.push(Box::new(processor));
+        self.invalidate_queue();
     }
 
     /// Makes the next steps emit `ids`, in order, instead of sampling (they
     /// count towards [`GenerateOptions::max_new_tokens`]).
     pub fn force_tokens(&mut self, ids: &[u32]) {
         self.forced.extend(ids);
+        if !ids.is_empty() {
+            self.invalidate_queue();
+        }
     }
 
     /// [`Generation::force_tokens`] of the tokens of `text`.
@@ -1177,6 +1238,7 @@ impl<B: Backend> Generation<'_, B> {
             return String::new();
         }
         self.finish = Some(FinishReason::Aborted);
+        let _ = self.drop_queue();
         self.flush().unwrap_or_default()
     }
 
@@ -1283,7 +1345,20 @@ impl<B: Backend> Generation<'_, B> {
             return Ok(None);
         }
         let model = Rc::clone(&self.session.model);
-        let logits = if self.prompt.is_some() {
+        if self.spec.as_ref().is_some_and(|s| s.stale) {
+            self.drop_queue()?;
+        }
+        // Tokens confirmed by the last speculative pass come first.
+        if let Some(spec) = &mut self.spec
+            && let Some((picked, sampler)) = spec.queue.pop_front()
+        {
+            spec.rewind_sampler = Some(sampler);
+            if spec.queue.is_empty() {
+                spec.checkpoint = None;
+            }
+            return self.emit(&model, picked);
+        }
+        let picked = if self.prompt.is_some() {
             let Some(mut done) = self.prepare()? else {
                 self.finish = Some(FinishReason::ContextFull);
                 return Ok(None);
@@ -1320,7 +1395,7 @@ impl<B: Backend> Generation<'_, B> {
                     .model
                     .forward_tensor(&mut self.session.state, &prompt[done..], done)?;
             model.model.checkpoint_state(&mut self.session.state);
-            logits
+            self.pick(&model, &logits).await?
         } else {
             let token = self
                 .last
@@ -1341,14 +1416,37 @@ impl<B: Backend> Generation<'_, B> {
                 self.stats.dropped_tokens += drop;
             }
             model.model.make_room(&mut self.session.state, 1).await?;
-            let start = self.session.state.len();
-            model
-                .model
-                .forward_tensor(&mut self.session.state, &[token], start)?
+            let drafts = self.plan_window(&model);
+            let speculated = if drafts.is_empty() {
+                None
+            } else {
+                self.speculate(&model, token, drafts).await?
+            };
+            match speculated {
+                Some(picked) => picked,
+                None => self.plain_step(&model, token).await?,
+            }
         };
+        self.emit(&model, picked)
+    }
 
-        let picked = self.pick(&model, &logits).await?;
+    /// Hands out a picked token: updates the generation (text, stop
+    /// conditions, constraints) and returns its step.
+    fn emit(&mut self, model: &LanguageModel<B>, picked: Picked) -> Result<Option<Step>> {
+        let step = self.finish_step(model, picked);
+        // Tokens confirmed ahead no longer apply once the generation ends
+        // or tokens are forced.
+        if self.finish.is_some() || !self.forced.is_empty() {
+            self.drop_queue()?;
+        }
+        step
+    }
+
+    fn finish_step(&mut self, model: &LanguageModel<B>, picked: Picked) -> Result<Option<Step>> {
         let token = picked.token;
+        if let Some(drafter) = self.spec.as_mut().and_then(|s| s.drafter.as_mut()) {
+            drafter.push(token);
+        }
         self.last = Some(token);
         self.generated.push(token);
         self.stats.generated_tokens += 1;
@@ -1412,6 +1510,226 @@ impl<B: Backend> Generation<'_, B> {
         }
         step.finish = self.finish;
         Ok(Some(step))
+    }
+
+    /// Runs the pending `token` alone and picks the next one.
+    async fn plain_step(&mut self, model: &LanguageModel<B>, token: u32) -> Result<Picked> {
+        let started = self.timing().then(now_ms).flatten();
+        let start = self.session.state.len();
+        let logits = model
+            .model
+            .forward_tensor(&mut self.session.state, &[token], start)?;
+        let picked = self.pick(model, &logits).await?;
+        if let (Some(started), Some(now)) = (started, now_ms()) {
+            model.costs.borrow_mut().record(1, now - started);
+        }
+        Ok(picked)
+    }
+
+    /// Whether passes are timed, to choose speculation widths
+    /// ([`Speculative::Auto`]).
+    fn timing(&self) -> bool {
+        self.spec
+            .as_ref()
+            .is_some_and(|s| s.controller.mode() == Speculative::Auto)
+    }
+
+    /// The drafted tokens to verify with the pending one in the next pass;
+    /// none for a plain step.
+    fn plan_window(&mut self, model: &LanguageModel<B>) -> Vec<u32> {
+        // Steps that need every logit, or whose token is forced, run alone.
+        if self.spec.is_none()
+            || !self.forced.is_empty()
+            || self.options.logprobs.is_some()
+            || !self.processors.is_empty()
+            || self.json_active()
+        {
+            return Vec::new();
+        }
+        let state = &self.session.state;
+        let len = state.len();
+        // Every confirmed token must fit in the tokens left to generate and
+        // in the context. Windows stop short of the next KV eviction and of
+        // the next int8 quantization of a KV group, so that both happen at
+        // the same positions as without speculation.
+        let mut room = self
+            .options
+            .max_new_tokens
+            .saturating_sub(self.stats.generated_tokens + 1)
+            .min(state.capacity().saturating_sub(len + 1));
+        if let Some(policy) = model.model.evicting() {
+            room = room.min(policy.budget.saturating_sub(state.kv_rows() + 1));
+        }
+        let kv = model.model.kv_cache_options();
+        if kv.dtype == webslm_ops::KvDtype::Int8 {
+            let rows = state.kv_rows() + 1;
+            let quantized = kv.quantized_len(rows);
+            let same = (0..room)
+                .take_while(|&n| kv.quantized_len(rows + n + 1) == quantized)
+                .count();
+            room = room.min(same);
+        }
+        let Some(spec) = self.spec.as_mut() else {
+            return Vec::new();
+        };
+        let room = room.min(spec.controller.mode().max_draft());
+        if room == 0 {
+            return Vec::new();
+        }
+        let last = self.last;
+        let drafter = spec.drafter.get_or_insert_with(|| {
+            let mut drafter = Drafter::new(state.tokens());
+            drafter.extend(last);
+            drafter
+        });
+        let mut drafts = drafter.draft(room);
+        let width = spec.controller.width(drafts.len(), &model.costs.borrow());
+        drafts.truncate(width);
+        drafts
+    }
+
+    /// Runs the pending `token` and `drafts` in one forward pass and picks
+    /// the token of each position until one differs from the draft (see
+    /// [`crate::speculative`]). Returns the first token and queues the
+    /// others; `None` (nothing run) when the state cannot be checkpointed,
+    /// which turns speculation off.
+    async fn speculate(
+        &mut self,
+        model: &LanguageModel<B>,
+        token: u32,
+        drafts: Vec<u32>,
+    ) -> Result<Option<Picked>> {
+        let started = now_ms();
+        let state = &mut self.session.state;
+        let base = state.len();
+        let Ok(checkpoint) = model.model.window_checkpoint(state) else {
+            self.spec = None;
+            return Ok(None);
+        };
+        let k = drafts.len();
+        let mut inputs = Vec::with_capacity(k + 1);
+        inputs.push(token);
+        inputs.extend_from_slice(&drafts);
+        let options = ForwardOptions {
+            logits: Logits::All,
+            hidden_states: Vec::new(),
+        };
+        let logits = model
+            .model
+            .forward_tensors(state, &inputs, base, &options)?
+            .logits
+            .ok_or_else(|| ModelError::State("no logits computed".to_owned()))?;
+        let b = model.model.backend();
+        let stops = |t: u32| {
+            (!self.options.ignore_stop_tokens && model.is_stop_token(t))
+                || self.options.stop_tokens.contains(&t)
+        };
+        // Each position is sampled exactly as a plain step would sample it.
+        let mut picks: Vec<(u32, Sampler)> = Vec::with_capacity(k + 1);
+        if let Some(candidates) = self.sampler.candidates_needed() {
+            let rows = b.top_k(&logits, candidates).await.map_err(backend)?;
+            for (i, row) in rows.iter().enumerate().take(k + 1) {
+                let t = self.sampler.sample_candidates(row);
+                picks.push((t, self.sampler.clone()));
+                if i == k || drafts[i] != t || stops(t) {
+                    break;
+                }
+            }
+        } else {
+            let values = b.read(&logits).await.map_err(backend)?;
+            let vocab = values.len() / (k + 1);
+            let mut generated = self.generated.clone();
+            for (i, row) in values.chunks_exact(vocab.max(1)).enumerate().take(k + 1) {
+                let mut row = row.to_vec();
+                let context = &self.session.state.tokens()[..base + i + 1];
+                let t = self
+                    .sampler
+                    .sample_with_history(&mut row, context, &generated);
+                picks.push((t, self.sampler.clone()));
+                if i == k || drafts[i] != t || stops(t) {
+                    break;
+                }
+                generated.push(t);
+            }
+        }
+        if picks.is_empty() {
+            return Err(ModelError::State(
+                "no logits for a speculative pass".to_owned(),
+            ));
+        }
+        let accepted = picks.len() - 1;
+        model.model.rewind_window(
+            &mut self.session.state,
+            checkpoint.as_ref(),
+            base + accepted + 1,
+        )?;
+        self.stats.speculative_passes += 1;
+        self.stats.drafted_tokens += k;
+        self.stats.accepted_tokens += accepted;
+        let timing = self.timing();
+        let Some(spec) = self.spec.as_mut() else {
+            return Ok(None);
+        };
+        spec.controller.record(k, accepted);
+        if timing && let (Some(started), Some(now)) = (started, now_ms()) {
+            model.costs.borrow_mut().record(k + 1, now - started);
+        }
+        let mut picks = picks.into_iter().map(|(token, sampler)| {
+            (
+                Picked {
+                    token,
+                    logprob: None,
+                    top_logprobs: Vec::new(),
+                    forced: false,
+                },
+                sampler,
+            )
+        });
+        let Some((first, sampler)) = picks.next() else {
+            return Ok(None);
+        };
+        spec.rewind_sampler = Some(sampler);
+        spec.queue = picks.collect();
+        spec.checkpoint = if spec.queue.is_empty() {
+            None
+        } else {
+            checkpoint
+        };
+        Ok(Some(first))
+    }
+
+    /// Drops the tokens a speculative pass confirmed but that were not
+    /// returned, and rewinds the state and the sampler to where a plain
+    /// generation would be.
+    fn drop_queue(&mut self) -> Result<()> {
+        let Some(spec) = self.spec.as_mut() else {
+            return Ok(());
+        };
+        spec.stale = false;
+        let ahead = spec.queue.len();
+        spec.queue.clear();
+        let checkpoint = spec.checkpoint.take();
+        let sampler = spec.rewind_sampler.take();
+        if ahead == 0 {
+            return Ok(());
+        }
+        if let Some(sampler) = sampler {
+            self.sampler = sampler;
+        }
+        let len = self.session.state.len().saturating_sub(ahead);
+        self.session
+            .model
+            .model
+            .rewind_window(&mut self.session.state, checkpoint.as_ref(), len)
+    }
+
+    /// Marks the tokens confirmed ahead for dropping at the next step.
+    fn invalidate_queue(&mut self) {
+        if let Some(spec) = &mut self.spec
+            && !spec.queue.is_empty()
+        {
+            spec.stale = true;
+        }
     }
 
     /// Whether the JSON constraint applies to the next token (not inside a

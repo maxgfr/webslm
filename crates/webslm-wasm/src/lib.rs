@@ -61,6 +61,28 @@ pub const SUPPORTED_MODEL_TYPES: &[&str] = &[
     "lfm2_vl",
 ];
 
+/// Gives speculative decoding a clock (`performance.now()`, else
+/// `Date.now()`) to measure its passes with: `std::time::Instant` does not
+/// exist on this target.
+pub(crate) fn install_clock() {
+    fn now() -> f64 {
+        let global = js_sys::global();
+        js_sys::Reflect::get(&global, &JsValue::from_str("performance"))
+            .ok()
+            .filter(|p| p.is_object())
+            .and_then(|performance| {
+                let now: js_sys::Function =
+                    js_sys::Reflect::get(&performance, &JsValue::from_str("now"))
+                        .ok()?
+                        .dyn_into()
+                        .ok()?;
+                now.call0(&performance).ok()?.as_f64()
+            })
+            .unwrap_or_else(js_sys::Date::now)
+    }
+    webslm_models::speculative::set_clock(now);
+}
+
 /// Version of the Rust engine, as declared in `Cargo.toml`.
 #[wasm_bindgen]
 pub fn version() -> String {

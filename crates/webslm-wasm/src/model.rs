@@ -299,6 +299,7 @@ impl WasmModel {
         lora: Option<JsSource>,
         weight_cache: Option<JsWeightCache>,
     ) -> Result<WasmModel, JsValue> {
+        crate::install_clock();
         let parsed = LoadOptionsJs::parse(&options_json)?;
         let source = ModelSource::open(source, parsed.gguf_file.as_deref())
             .await
@@ -1121,7 +1122,8 @@ impl WasmSession {
     ///
     /// Generation controls: `presencePenalty`, `frequencyPenalty`,
     /// `stopTokenIds`, `logprobs` (number of alternatives), `json`, `schema`,
-    /// `thinkingBudget`, `loopDetection`, `contextShift`.
+    /// `thinkingBudget`, `loopDetection`, `contextShift`, `speculative`
+    /// (`"off"`, `"auto"` or a number of drafted tokens per pass).
     ///
     /// `on_delta(text, tokenId, info)` runs after every token; `info` is
     /// `undefined` or `{ logprob, topLogprobs: [id, logprob][], forced }`.
@@ -1129,7 +1131,8 @@ impl WasmSession {
     /// generation before the next token. `on_prefill(done, total)`, when
     /// given, runs after every piece of the prompt (128 tokens) and may stop
     /// it the same way. Resolves to `{ text, tokens, finishReason,
-    /// promptTokens, reusedTokens, generatedTokens, droppedTokens, length }`;
+    /// promptTokens, reusedTokens, generatedTokens, droppedTokens,
+    /// speculativePasses, draftedTokens, acceptedTokens, length }`;
     /// `finishReason` is `"stop"`, `"stop_string"`, `"length"`,
     /// `"context_full"`, `"loop"` or `"aborted"`.
     pub fn chat(

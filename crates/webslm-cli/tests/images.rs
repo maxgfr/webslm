@@ -187,6 +187,7 @@ async fn serves_image_generations() {
         cors: false,
         device: Device::Cpu,
         allow_media_urls: false,
+        speculative: webslm_models::Speculative::Off,
     };
     let spec = ModelSpec {
         id: "test/tiny-sd".to_owned(),

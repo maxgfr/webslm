@@ -538,15 +538,19 @@ impl GpuBackend {
         self.rt.stage(&f32_bytes(&table))
     }
 
-    /// Single-row top-k on the GPU: one candidate list per workgroup, then
-    /// one workgroup over all candidates.
-    fn top_k_row(&self, x: &GpuTensor, k: usize) -> Option<runtime::ReadFuture> {
+    /// Top-k of every row on the GPU: one candidate list per workgroup and
+    /// row, then one workgroup per row over its candidates; the rows'
+    /// results come back in one read.
+    fn top_k_rows(&self, x: &GpuTensor, k: usize) -> Option<runtime::ReadFuture> {
         const PER_WG: usize = 256 * 16;
-        let n = x.cols();
-        if k == 0 || k > 64 || n == 0 {
+        // Rows of a speculative verification pass, not a whole batch.
+        const MAX_ROWS: usize = 64;
+        let (rows, n) = (x.rows(), x.cols());
+        if k == 0 || k > 64 || n == 0 || rows == 0 || rows > MAX_ROWS {
             return None;
         }
-        // Pass 2 reads every candidate in one workgroup of 4096 slots.
+        // Pass 2 reads every candidate of a row in one workgroup of 4096
+        // slots.
         let groups = n.div_ceil(PER_WG).max(1);
         if groups * k > PER_WG {
             return None;
@@ -556,16 +560,37 @@ impl GpuBackend {
         let kinds = [Read, Write, Uniform];
         let first = self.kernel("topk_values", source, &kinds, &[("PAIRS", "false".into())]);
         let second = self.kernel("topk_pairs", source, &kinds, &[("PAIRS", "true".into())]);
-        let candidates = self.rt.alloc((groups * k * 8) as u64);
-        let p = self.params(&[n as u32, chunk as u32, k as u32, 0]);
+        // Words per row: candidates (index, value) of every workgroup, and
+        // the k winners.
+        let (candidate_words, out_words) = (2 * groups * k, 2 * k);
+        let candidates = self.rt.alloc((rows * candidate_words * 4) as u64);
+        let p = self.params(&[
+            n as u32,
+            chunk as u32,
+            k as u32,
+            n as u32,
+            candidate_words as u32,
+            0,
+            0,
+            0,
+        ]);
         self.rt.dispatch(
             &first,
             &[x.bind(), Bind::Buffer(candidates.buffer()), Bind::Arena(p)],
-            [groups as u32, 1, 1],
+            [groups as u32, rows as u32, 1],
         );
-        let out = self.rt.alloc((k * 8) as u64);
+        let out = self.rt.alloc((rows * out_words * 4) as u64);
         let total = groups * k;
-        let p = self.params(&[total as u32, total as u32, k as u32, 0]);
+        let p = self.params(&[
+            total as u32,
+            total as u32,
+            k as u32,
+            candidate_words as u32,
+            out_words as u32,
+            0,
+            0,
+            0,
+        ]);
         self.rt.dispatch(
             &second,
             &[
@@ -573,9 +598,12 @@ impl GpuBackend {
                 Bind::Buffer(out.buffer()),
                 Bind::Arena(p),
             ],
-            [1, 1, 1],
+            [1, rows as u32, 1],
         );
-        Some(self.rt.read_bytes(out.buffer(), 0, (k * 8) as u64))
+        Some(
+            self.rt
+                .read_bytes(out.buffer(), 0, (rows * out_words * 4) as u64),
+        )
     }
 
     /// Decode matrix-vector product, optionally fused with an RMSNorm of
@@ -825,17 +853,14 @@ impl Backend for GpuBackend {
         x: &GpuTensor,
         k: usize,
     ) -> impl Future<Output = Result<Vec<Vec<(u32, f32)>>, GpuError>> {
-        let gpu = if x.rows() == 1 {
-            self.top_k_row(x, k)
-        } else {
-            None
-        };
-        // Several rows, k > 64 or huge rows: read everything back.
+        let rows = x.rows();
+        let gpu = self.top_k_rows(x, k);
+        // k > 64, huge rows or many rows: read everything back.
         let host = gpu.is_none().then(|| (self.read(x), x.cols()));
         async move {
             if let Some(pending) = gpu {
                 let bytes = pending.await?;
-                let row: Vec<(u32, f32)> = bytes
+                let pairs: Vec<(u32, f32)> = bytes
                     .as_chunks::<8>()
                     .0
                     .iter()
@@ -846,9 +871,17 @@ impl Backend for GpuBackend {
                             f32::from_le_bytes([v0, v1, v2, v3]),
                         )
                     })
-                    .filter(|&(i, _)| i != u32::MAX)
                     .collect();
-                return Ok(vec![row]);
+                return Ok(pairs
+                    .chunks(k)
+                    .take(rows)
+                    .map(|row| {
+                        row.iter()
+                            .copied()
+                            .filter(|&(i, _)| i != u32::MAX)
+                            .collect()
+                    })
+                    .collect());
             }
             match host {
                 Some((values, cols)) => Ok(webslm_ops::reference::top_k(&values.await?, cols, k)),

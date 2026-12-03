@@ -10,7 +10,7 @@ use std::sync::Arc;
 use webslm_core::{ChatMessage, GenerationConfig, JsonGrammar, SamplingParams, WeightFormat};
 use webslm_models::{
     Activations, AdapterMode, ContextShift, EmbedOptions, ForwardOptions, GenerateOptions,
-    KvCacheOptions, KvDtype, KvEviction, LoadOptions, Logits, LoopDetection, Pooling,
+    KvCacheOptions, KvDtype, KvEviction, LoadOptions, Logits, LoopDetection, Pooling, Speculative,
     ThinkingBudget,
 };
 
@@ -259,6 +259,10 @@ pub struct GenerateOptionsJs {
     /// How the images and videos of a `chat` call are preprocessed.
     #[serde(default)]
     pub media: crate::media::MediaOptionsJs,
+    /// Draft-free speculative decoding: `"off"` (the default), `"auto"`,
+    /// a number of drafted tokens per pass, or a boolean (`true` is
+    /// `"auto"`).
+    pub speculative: Option<Value>,
 }
 
 /// Most alternatives per token `logprobs` may ask for.
@@ -386,8 +390,16 @@ impl GenerateOptionsJs {
             thinking_budget: self.thinking_budget.map(ThinkingBudget::new),
             loop_detection: self.loop_detection.then(LoopDetection::default),
             context_shift,
+            speculative: speculative(self.speculative.as_ref())?,
         })
     }
+}
+
+/// The `speculative` option: a mode name, a draft length or a boolean.
+pub fn speculative(value: Option<&Value>) -> Result<Speculative, BindingError> {
+    value.map_or(Ok(Speculative::Off), |v| {
+        Speculative::from_json(v).map_err(BindingError::invalid_argument)
+    })
 }
 
 /// Options of `score` and `step`.
@@ -634,6 +646,38 @@ mod tests {
         assert!(g.sampling.is_greedy());
         assert_eq!(g.sampling.seed, Some(7));
         assert_eq!(g.max_new_tokens, 3);
+    }
+
+    #[test]
+    fn speculative_option() {
+        let defaults = GenerationConfig::default();
+        let mode = |json: &str| {
+            GenerateOptionsJs::parse(json)
+                .and_then(|o| o.to_generate_options(&defaults))
+                .map(|o| o.speculative)
+        };
+        assert_eq!(mode("{}").unwrap(), Speculative::Off);
+        assert_eq!(
+            mode(r#"{"speculative":"auto"}"#).unwrap(),
+            Speculative::Auto
+        );
+        assert_eq!(mode(r#"{"speculative":true}"#).unwrap(), Speculative::Auto);
+        assert_eq!(mode(r#"{"speculative":false}"#).unwrap(), Speculative::Off);
+        assert_eq!(mode(r#"{"speculative":"off"}"#).unwrap(), Speculative::Off);
+        assert_eq!(mode(r#"{"speculative":0}"#).unwrap(), Speculative::Off);
+        assert_eq!(mode(r#"{"speculative":4}"#).unwrap(), Speculative::Draft(4));
+        assert_eq!(
+            mode(r#"{"speculative":"6"}"#).unwrap(),
+            Speculative::Draft(6)
+        );
+        for bad in [
+            r#"{"speculative":99}"#,
+            r#"{"speculative":-1}"#,
+            r#"{"speculative":"fast"}"#,
+            r#"{"speculative":[1]}"#,
+        ] {
+            assert!(mode(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

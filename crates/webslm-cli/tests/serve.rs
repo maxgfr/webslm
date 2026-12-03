@@ -147,6 +147,7 @@ async fn start_server(
         cors: false,
         device: Device::Cpu,
         allow_media_urls: false,
+        speculative: webslm_models::Speculative::Off,
     };
     let spec = ModelSpec {
         id: "HuggingFaceTB/SmolLM2-135M-Instruct".to_owned(),

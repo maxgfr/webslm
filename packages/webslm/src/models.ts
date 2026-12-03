@@ -477,6 +477,7 @@ function wireOptions(options: GenerateOptions & { addSpecialTokens?: boolean }):
   if (options.thinkingBudget !== undefined) out.thinkingBudget = options.thinkingBudget;
   if (options.loopDetection !== undefined) out.loopDetection = options.loopDetection;
   if (options.contextShift !== undefined) out.contextShift = options.contextShift;
+  if (options.speculative !== undefined) out.speculative = options.speculative;
   if (options.media !== undefined) {
     const { maxFrames, fps, longestEdge, processor } = options.media;
     out.media = {

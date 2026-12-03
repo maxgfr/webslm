@@ -291,7 +291,7 @@ struct EvictionMark {
 /// Gated DeltaNet states, sliding-window ring buffers), copied at one
 /// position, so that the state can go back there without recomputing the
 /// sequence from its start.
-struct StateCheckpoint<B: Backend> {
+pub(crate) struct StateCheckpoint<B: Backend> {
     /// Positions in the state when the copy was taken.
     len: usize,
     /// One entry per layer, `None` for layers that rewind on their own
@@ -919,6 +919,78 @@ impl<B: Backend> TextModel<B> {
         }
         state.tokens.truncate(checkpoint.len);
         true
+    }
+
+    /// A copy of the layers of `state` that cannot rewind, taken before a
+    /// speculative verification pass so that rejected positions can be
+    /// dropped ([`TextModel::rewind_window`]). `None` for models whose
+    /// layers all rewind on their own (full attention).
+    pub(crate) fn window_checkpoint(&self, state: &State<B>) -> Result<Option<StateCheckpoint<B>>> {
+        if !self.has_recurrent_state() {
+            return Ok(None);
+        }
+        let layers = self
+            .layers
+            .iter()
+            .zip(&state.layers)
+            .map(|(layer, layer_state)| {
+                if layer.mixer.is_recurrent() {
+                    self.copy_layer(layer_state).map(Some)
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect::<Result<_>>()?;
+        Ok(Some(StateCheckpoint {
+            len: state.len(),
+            layers,
+        }))
+    }
+
+    /// Rewinds `state` to its first `len` positions after a speculative
+    /// pass: attention caches forget the later positions; with a
+    /// [`TextModel::window_checkpoint`], the layers that cannot rewind are
+    /// restored from it and run again over the positions from the
+    /// checkpoint to `len`, so the state is exactly the one those tokens
+    /// would have left.
+    pub(crate) fn rewind_window(
+        &self,
+        state: &mut State<B>,
+        checkpoint: Option<&StateCheckpoint<B>>,
+        len: usize,
+    ) -> Result<()> {
+        if len >= state.len() {
+            return Ok(());
+        }
+        let Some(checkpoint) = checkpoint.filter(|c| c.len <= len && !state.is_stale()) else {
+            return if self.truncate_state(state, len) {
+                Ok(())
+            } else {
+                Err(ModelError::State(format!(
+                    "could not rewind the state to {len} positions"
+                )))
+            };
+        };
+        let tokens = state.tokens[checkpoint.len..len].to_vec();
+        if !self.restore_checkpoint(state, checkpoint) {
+            // No copy: recompute from an earlier checkpoint or the start.
+            return if self.truncate_state(state, len) {
+                Ok(())
+            } else {
+                Err(ModelError::State(format!(
+                    "could not rewind the state to {len} positions"
+                )))
+            };
+        }
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let options = ForwardOptions {
+            logits: Logits::None,
+            hidden_states: Vec::new(),
+        };
+        self.forward_tensors(state, &tokens, checkpoint.len, &options)
+            .map(|_| ())
     }
 
     /// Clears a state so it can start a new sequence.
