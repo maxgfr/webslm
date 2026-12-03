@@ -91,27 +91,35 @@ fn f32_panels_match_the_reference() {
                     let mut expected = vec![f32::NAN; rows * m];
                     (t.f32_panel)(&w, &x, k, &mut got);
                     scalar::f32_panel(&w, &x, k, &mut expected);
-                    check_f32(
-                        t,
-                        &format!("f32 panel k={k} rows={rows} m={m}"),
-                        &got,
-                        &expected,
-                    );
+                    let what = format!("f32 panel k={k} rows={rows} m={m}");
+                    check_f32(t, &what, &got, &expected);
+                    // The same rows in the lane layout: the same bits.
+                    let (wl, xl) = (lanes(&w, k), lanes(&x, k));
+                    let mut on_lanes = vec![f32::NAN; rows * m];
+                    (t.f32_lanes)(&wl, &xl, k, &mut on_lanes);
+                    assert_eq!(bits(&on_lanes), bits(&got), "{} lanes {what}", t.isa);
                 }
             }
         }
     }
 }
 
+/// Rows of `k` values in the lane layout.
+fn lanes(rows: &[f32], k: usize) -> Vec<f32> {
+    let mut out = rows.to_vec();
+    out.chunks_exact_mut(k).for_each(interleave_lanes);
+    out
+}
+
 /// `y = x · Wᵀ` (`[m, n]`) through a table's GEMM, every weight row of `w`
-/// in one call.
+/// (plain rows, rearranged here) in one call.
 fn gemm_with(t: &Kernels, w: &[f32], x: &[f32], m: usize, k: usize) -> Vec<f32> {
     let n = w.len() / k;
     let mut y = vec![f32::NAN; m * n];
     let xp = GemmRows::pack(x, m, k);
     // SAFETY: `y` holds `m · n` values and nothing else accesses it.
     let out = unsafe { PackedOut::new(y.as_mut_ptr(), n, m, 0, n) };
-    (t.f32_gemm)(w, k, &xp, out);
+    (t.f32_gemm)(&lanes(w, k), k, &xp, out);
     y
 }
 
@@ -164,7 +172,7 @@ fn f32_gemm_matches_its_definition() {
                     let ldw = k + 3;
                     let mut strided = vec![f32::NAN; (n - 1) * ldw + k];
                     for (r, row) in w.chunks_exact(k).enumerate() {
-                        strided[r * ldw..r * ldw + k].copy_from_slice(row);
+                        copy_interleaved(row, &mut strided[r * ldw..r * ldw + k]);
                     }
                     let mut y = vec![f32::NAN; m * n];
                     let xp = GemmRows::pack(&x, m, k);
@@ -199,8 +207,9 @@ fn f32_gemm_matches_its_definition() {
 
 /// From [`GEMM_MIN_ROWS`] activation rows on, f32 matmuls run on the GEMM
 /// (the same bits as calling it), and every row gives the bits of the same
-/// row alone (on the dot-product tiles), whatever the weight format: a
-/// prefill gives the bits of decoding its positions one at a time.
+/// row alone (on the dot-product tiles), whatever the weight format or
+/// layout (f32 rows plain or in the lane layout of an upload): a prefill
+/// gives the bits of decoding its positions one at a time.
 #[test]
 fn f32_matmul_rows_do_not_depend_on_the_row_count() {
     let n = 11;
@@ -220,9 +229,98 @@ fn f32_matmul_rows_do_not_depend_on_the_row_count() {
                     let alone = matmul_with(t, Activations::F32, &x[i * k..(i + 1) * k], 1, &host);
                     assert_eq!(bits(row), bits(&alone), "{what} row {i}");
                 }
+                if let Ok(lanes) = LaneWeight::from_host(host.clone()) {
+                    assert_eq!(
+                        bits(&matmul_lanes(t, &x, m, &lanes)),
+                        bits(&got),
+                        "{what} lanes"
+                    );
+                }
             }
         }
     }
+}
+
+/// The lane layout transposes each whole 16-value chunk as a 4 × 4 matrix
+/// and leaves the tail: [`lane_slot`] says where each value goes, the
+/// rearrangement is its own inverse, and a [`LaneWeight`] gives its rows
+/// back in the plain order.
+#[test]
+fn lane_layout_transposes_each_chunk() {
+    for k in [1, 15, 16, 17, 35, 48] {
+        let row: Vec<f32> = (0..k).map(|v| v as f32).collect();
+        let mut l = row.clone();
+        interleave_lanes(&mut l);
+        for (j, &v) in row.iter().enumerate() {
+            assert_eq!(l[lane_slot(j, k)], v, "k={k} j={j}");
+        }
+        let mut copied = vec![f32::NAN; k];
+        copy_interleaved(&row, &mut copied);
+        assert_eq!(copied, l);
+        interleave_lanes(&mut l);
+        assert_eq!(l, row);
+    }
+    let host = HostWeight::from_f32(3, 35, &random(3 * 35, 1, 1.0), WeightFormat::F32).unwrap();
+    let lanes = LaneWeight::from_host(host.clone()).unwrap();
+    assert_eq!(lanes.unpack(), host);
+    let mut row = vec![0f32; 35];
+    lanes.dequantize_row(2, &mut row);
+    let WeightData::F32(values) = &host.data else {
+        unreachable!()
+    };
+    assert_eq!(row, values[2 * 35..]);
+    let q8 = HostWeight::from_f32(1, 32, &[0.5; 32], WeightFormat::Q8_0).unwrap();
+    assert_eq!(LaneWeight::from_host(q8.clone()), Err(q8));
+}
+
+/// An upload rearranges f32 weights in the lane layout in their own
+/// buffer, and repacks block-quantized ones in theirs when every panel is
+/// whole (a copy otherwise): the same weight as packing a copy.
+#[test]
+fn weights_are_rearranged_in_their_own_buffer() {
+    let host = HostWeight::from_f32(8, 64, &random(8 * 64, 2, 1.0), WeightFormat::F32).unwrap();
+    let WeightData::F32(values) = &host.data else {
+        unreachable!()
+    };
+    let ptr = values.as_ptr();
+    let lanes = LaneWeight::from_host(host).unwrap();
+    assert_eq!(lanes.data().as_ptr(), ptr);
+    for format in [
+        WeightFormat::Q4_0,
+        WeightFormat::Q8_0,
+        WeightFormat::Q4_0_16,
+    ] {
+        for rows in [8, 16, 5, 13] {
+            for packing in [Packing::Rows4, Packing::Rows8] {
+                let w = random(rows * 96, rows as u64, 1.0);
+                let host = HostWeight::from_f32(rows, 96, &w, format).unwrap();
+                let expected = PackedWeight::pack(&host, packing).unwrap();
+                let ptr = match &host.data {
+                    WeightData::Q4_0(b) => b.as_ptr().cast::<u8>(),
+                    WeightData::Q8_0(b) => b.as_ptr().cast(),
+                    WeightData::Q4_0_16(b) => b.as_ptr().cast(),
+                    _ => unreachable!(),
+                };
+                let packed = PackedWeight::pack_owned(host, packing).unwrap();
+                assert_eq!(packed, expected, "{format} {packing:?} rows={rows}");
+                let at = match &packed.data {
+                    PackedData::Q4_0x4(b) => b.as_ptr().cast::<u8>(),
+                    PackedData::Q8_0x4(b) => b.as_ptr().cast(),
+                    PackedData::Q4_0x8(b) => b.as_ptr().cast(),
+                    PackedData::Q8_0x8(b) => b.as_ptr().cast(),
+                    PackedData::Q4_0_16x4(b) => b.as_ptr().cast(),
+                    PackedData::Q4_0_16x8(b) => b.as_ptr().cast(),
+                };
+                let whole = rows.is_multiple_of(packing.rows());
+                assert_eq!(at == ptr, whole, "{format} {packing:?} rows={rows}");
+            }
+        }
+    }
+    let f32_weight = HostWeight::from_f32(2, 32, &[0.5; 64], WeightFormat::F32).unwrap();
+    assert_eq!(
+        PackedWeight::pack_owned(f32_weight.clone(), Packing::Rows8),
+        Err(f32_weight)
+    );
 }
 
 #[test]
@@ -234,9 +332,12 @@ fn gemm_rows_pack_values_by_panel() {
         let panels = m.div_ceil(GEMM_PANEL);
         assert_eq!(xp.data().len(), panels * k * GEMM_PANEL);
         let mut slots: Vec<usize> = (0..k).map(|j| gemm_slot(j, k)).collect();
-        // Pass 1 of the first chunk follows pass 0 of every chunk.
+        // Pass 0 holds lanes 0, 4, 8, 12 of every chunk, then pass 1.
         if k >= 32 {
-            assert_eq!(slots[4], (k - k % 16) / 4);
+            assert_eq!(
+                &slots[..5],
+                &[0, (k - k % 16) / 4, k / 16 * 8, k / 16 * 12, 1]
+            );
         }
         slots.sort_unstable();
         assert!(slots.iter().copied().eq(0..k), "a permutation");

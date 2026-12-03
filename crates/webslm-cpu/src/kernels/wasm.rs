@@ -24,8 +24,13 @@ use webslm_core::quant::{BlockQ4_0, BlockQ4_0x16, BlockQ4_1, BlockQ4K, BlockQ8_0
 
 use super::act::{BlockQ8x, BlockQ8x16, BlockQ14x, F16_RESCALE, Q14_MAX, Q14_OFFSET, f16_to_f32};
 use super::gemm::{self, GEMM_PANEL, GemmRows, GemmTile};
-use super::packed::PackedOut;
-use super::{F32Tile, Kernels, TileRow, f32_panel_tiled, q8_0_f32_panel_tiled, scalar};
+use super::packed::{
+    BlockQ4_0_16x8, BlockQ4_0x8, BlockQ8_0x8, BlockQ8h, BlockQ14s, PackedOut, Packing,
+};
+use super::{
+    F32Tile, Kernels, LaneRow, TileRow, f32_lanes_tiled, f32_panel_tiled, q8_0_f32_panel_tiled,
+    scalar,
+};
 use crate::isa::Isa;
 
 pub(super) fn table(isa: Isa, deterministic: bool) -> &'static Kernels {
@@ -47,6 +52,7 @@ static SIMD128: Kernels = Kernels {
     quantize8,
     quantize14,
     f32_panel: f32_panel::<false>,
+    f32_lanes: f32_lanes::<false>,
     f32_gemm: f32_gemm::<false>,
     q8_0_f32: q8_0_f32_panel::<false>,
     q8_0,
@@ -54,13 +60,13 @@ static SIMD128: Kernels = Kernels {
     q4_1: q4_1_simd128,
     q4_k: q4_k_simd128,
     q4_0_16: q4_0_16_simd128,
-    packing: None,
+    packing: Some(Packing::Rows8),
     q4_0x4: super::packed::q4_0x4_panel,
     q8_0x4: super::packed::q8_0x4_panel,
-    q4_0x8: super::packed::q4_0x8_panel,
-    q8_0x8: super::packed::q8_0x8_panel,
+    q4_0x8: q4_0x8_simd128,
+    q8_0x8: q8_0x8_simd128,
     q4_0_16x4: super::packed::q4_0_16x4_panel,
-    q4_0_16x8: super::packed::q4_0_16x8_panel,
+    q4_0_16x8: q4_0_16x8_simd128,
 };
 
 // ---- f32 -------------------------------------------------------------
@@ -158,6 +164,14 @@ impl<'a> WasmRow<'a> for &'a [f32] {
     }
 }
 
+impl<'a> WasmRow<'a> for LaneRow<'a> {
+    #[inline(always)]
+    unsafe fn load16(self, i: usize) -> [v128; 4] {
+        // SAFETY: the caller guarantees 16 values from `i`.
+        unsafe { load16(self.0.as_ptr().add(i)) }
+    }
+}
+
 impl<'a> WasmRow<'a> for &'a [BlockQ8_0] {
     /// Dequantized in registers: `f32(q) · d` (exact).
     #[inline(always)]
@@ -208,7 +222,14 @@ impl<'a, W: WasmRow<'a>, const RELAXED: bool> F32Tile<W> for WasmTile<RELAXED> {
         }
         core::array::from_fn(|r| {
             core::array::from_fn(|c| {
-                reduce16(acc[r][c]) + scalar::tail_dot(&x[c][full..n], w[r].tail(full))
+                // In the lane layout, vector `q` holds lanes `q + 4t`:
+                // transposed, the vectors hold the lanes in order.
+                let head = if W::LANES {
+                    reduce16(transpose4(acc[r][c]))
+                } else {
+                    reduce16(acc[r][c])
+                };
+                head + scalar::tail_dot(&x[c][full..n], w[r].tail(full))
             })
         })
     }
@@ -217,6 +238,11 @@ impl<'a, W: WasmRow<'a>, const RELAXED: bool> F32Tile<W> for WasmTile<RELAXED> {
 fn f32_panel<const RELAXED: bool>(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
     // SAFETY: SIMD128 is enabled for the whole build.
     unsafe { f32_panel_tiled::<WasmTile<RELAXED>>(w, x, k, out) }
+}
+
+fn f32_lanes<const RELAXED: bool>(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
+    // SAFETY: SIMD128 is enabled for the whole build.
+    unsafe { f32_lanes_tiled::<WasmTile<RELAXED>>(w, x, k, out) }
 }
 
 fn q8_0_f32_panel<const RELAXED: bool>(w: &[BlockQ8_0], x: &[f32], k: usize, out: &mut [f32]) {
@@ -309,8 +335,10 @@ fn lanes4(v: v128) -> [f32; 4] {
 }
 
 /// Pass `G` of a SIMD128 GEMM tile over the first `full` values (a
-/// multiple of 16): `acc[q][r][v]` holds lane `4G + q`'s sums of weight row
-/// `r` for the four activation rows of vector `v`.
+/// multiple of 16), weight rows in the lane layout: `acc[t][r][v]` holds
+/// lane `G + 4t`'s sums of weight row `r` for the four activation rows of
+/// vector `v`, and the pass returns `v4[G] = (acc[0] + acc[2]) + (acc[1] +
+/// acc[3])` (see `super::gemm`).
 ///
 /// # Safety
 ///
@@ -320,10 +348,10 @@ unsafe fn gemm_pass<const RELAXED: bool, const R: usize, const V: usize, const G
     w: [*const f32; R],
     x: [*const f32; V],
     full: usize,
-) -> [[[v128; V]; R]; 4] {
+) -> [[v128; V]; R] {
     let mut acc = [[[f32x4_splat(0.0); V]; R]; 4];
-    // Value `j` of the weight rows, slot `s` of the packed activations
-    // (`gemm_slot(j, k)`, the pass's values in order).
+    // Position `j` of the weight rows (lanes `G + 4t` of a chunk), slot `s`
+    // of the packed activations (`gemm_slot`, the pass's values in order).
     let (mut j, mut s) = (4 * G, G * full / 4);
     while s < (G + 1) * full / 4 {
         // Four values of each weight row for the lane shuffles (see
@@ -351,7 +379,14 @@ unsafe fn gemm_pass<const RELAXED: bool, const R: usize, const V: usize, const G
         j += 16;
         s += 4;
     }
-    acc
+    core::array::from_fn(|r| {
+        core::array::from_fn(|v| {
+            f32x4_add(
+                f32x4_add(acc[0][r][v], acc[2][r][v]),
+                f32x4_add(acc[1][r][v], acc[3][r][v]),
+            )
+        })
+    })
 }
 
 impl<const RELAXED: bool> GemmTile for WasmGemm<RELAXED> {
@@ -379,47 +414,35 @@ impl<const RELAXED: bool> GemmTile for WasmGemm<RELAXED> {
         i0: usize,
     ) {
         let full = k - k % 16;
-        // `v8[i] = lane i + lane i + 8` of `scalar::reduce16` adds pass
-        // `g + 2` to pass `g`: passes 0 and 2, then 1 and 3.
-        let sum = |a: [[[v128; V]; R]; 4], b: [[[v128; V]; R]; 4]| {
-            core::array::from_fn::<_, 4, _>(|q| {
-                core::array::from_fn::<_, R, _>(|r| {
-                    core::array::from_fn::<_, V, _>(|v| f32x4_add(a[q][r][v], b[q][r][v]))
+        // SAFETY: the caller's contract.
+        let y: [[v128; V]; R] = unsafe {
+            // `(v4[0] + v4[2]) + (v4[1] + v4[3])`: passes 0 and 2, then 1
+            // and 3. The sums kept across a pass go through memory
+            // (`black_box`): kept in registers, they would push the pass's
+            // accumulators out of them.
+            let keep = core::hint::black_box::<[[v128; V]; R]>;
+            let v0 = keep(gemm_pass::<RELAXED, R, V, 0>(w, x, full));
+            let v2 = gemm_pass::<RELAXED, R, V, 2>(w, x, full);
+            let even: [[v128; V]; R] = keep(core::array::from_fn(|r| {
+                core::array::from_fn(|v| f32x4_add(v0[r][v], v2[r][v]))
+            }));
+            let v1 = keep(gemm_pass::<RELAXED, R, V, 1>(w, x, full));
+            let v3 = gemm_pass::<RELAXED, R, V, 3>(w, x, full);
+            core::array::from_fn(|r| {
+                core::array::from_fn(|v| {
+                    let head = f32x4_add(even[r][v], f32x4_add(v1[r][v], v3[r][v]));
+                    // The trailing products, in order, one activation row
+                    // per lane.
+                    let mut tail = f32x4_splat(0.0);
+                    for j in full..k {
+                        let xv = v128_load(x[v].add(j * GEMM_PANEL).cast());
+                        let wv = v128_load32_splat(w[r].add(j).cast());
+                        tail = f32x4_add(tail, f32x4_mul(xv, wv));
+                    }
+                    f32x4_add(head, tail)
                 })
             })
         };
-        // The sums kept across a pass go through memory (`black_box`):
-        // engines would otherwise keep them in registers and spill the
-        // pass's accumulators instead.
-        let keep = core::hint::black_box::<[[[v128; V]; R]; 4]>;
-        // SAFETY: the caller's contract.
-        let (lo, hi) = unsafe {
-            let p0 = keep(gemm_pass::<RELAXED, R, V, 0>(w, x, full));
-            let lo = keep(sum(p0, gemm_pass::<RELAXED, R, V, 2>(w, x, full)));
-            let p1 = keep(gemm_pass::<RELAXED, R, V, 1>(w, x, full));
-            (lo, sum(p1, gemm_pass::<RELAXED, R, V, 3>(w, x, full)))
-        };
-        let y: [[v128; V]; R] = core::array::from_fn(|r| {
-            core::array::from_fn(|v| {
-                // The rest of `scalar::reduce16`, one activation row per
-                // lane.
-                let v4: [v128; 4] = core::array::from_fn(|i| f32x4_add(lo[i][r][v], hi[i][r][v]));
-                let head = f32x4_add(f32x4_add(v4[0], v4[2]), f32x4_add(v4[1], v4[3]));
-                let mut tail = f32x4_splat(0.0);
-                for j in full..k {
-                    // SAFETY: the caller guarantees `k` values per weight row
-                    // and the packed activation values.
-                    let (xv, wv) = unsafe {
-                        (
-                            v128_load(x[v].add(j * GEMM_PANEL).cast()),
-                            v128_load32_splat(w[r].add(j).cast()),
-                        )
-                    };
-                    tail = f32x4_add(tail, f32x4_mul(xv, wv));
-                }
-                f32x4_add(head, tail)
-            })
-        });
         store_tile(out, &y, r0, i0);
     }
 }
@@ -877,7 +900,6 @@ fn f16_high_lanes(h: v128) -> v128 {
 
 /// `[a0 + a1, a2 + a3, b0 + b1, b2 + b3]` (exact): two rows' `[2b, 2b,
 /// 2b+1, 2b+1]` partial sums to `[a 2b, a 2b+1, b 2b, b 2b+1]`.
-#[cfg(target_feature = "relaxed-simd")]
 #[inline(always)]
 fn row_pairs(a: v128, b: v128) -> v128 {
     i32x4_add(
@@ -1141,6 +1163,322 @@ fn q4_k_simd128(w: &[BlockQ4K], x: &[BlockQ8x], nb: usize, out: &mut [f32]) {
     panel_tiled::<Q4KTile<NibblesSimd>>(w, nb / scalar::Q4K_SUBS, x, nb, out);
 }
 
+// ---- Packed panels (eight interleaved rows) --------------------------
+//
+// `Packing::Rows8` panels: a weight block holds eight rows interleaved in
+// 4-byte groups, so the 16 bytes of a vector are four bytes of each of
+// four rows and every 32-bit lane of a sum belongs to one row: rows `0..4`
+// and `4..8` of a panel end in the lanes of two vectors, without the
+// horizontal sums of the plain panels.
+
+/// Bytes `4g..4g + 4` of `qs` in every 32-bit lane.
+#[inline(always)]
+fn splat4<T>(qs: &[T; QK], g: usize) -> v128 {
+    debug_assert!(size_of::<T>() == 1 && g < 8);
+    // SAFETY: `g < 8`, so the four bytes are in `qs`.
+    unsafe { v128_load32_splat(qs.as_ptr().add(4 * g).cast()) }
+}
+
+/// The f16 scales of eight rows as f32 (exact): rows `0..4`, rows `4..8`.
+#[inline(always)]
+fn scales8(d: &[u16]) -> [v128; 2] {
+    debug_assert!(d.len() >= 8);
+    // SAFETY: 16 readable bytes (checked above in debug builds; every
+    // caller passes eight scales).
+    let h = unsafe { v128_load(d.as_ptr().cast()) };
+    [
+        f16_lanes(u32x4_extend_low_u16x8(h)),
+        f16_lanes(u32x4_extend_high_u16x8(h)),
+    ]
+}
+
+/// A `Rows8` packed format: the exact integer sums of a block of eight rows
+/// against `C` activation blocks (rows `0..4` and `4..8` in the lanes of two
+/// vectors), per part (`H = 2`: values `0..16` and `16..32`, each with its
+/// scale).
+trait Packed8<const H: usize> {
+    type W;
+    type A;
+    fn scales(w: &Self::W) -> [[v128; 2]; H];
+    fn d(a: &Self::A) -> f32;
+    fn isum<const C: usize>(w: &Self::W, x: [&Self::A; C]) -> [[[v128; 2]; H]; C];
+}
+
+/// One panel (`nb` blocks of eight rows) against activation rows `x`:
+/// lane `r` of output `j` is the reference sum of row `r`'s terms in block
+/// order (`(d_w · d_x) · isum`, or for two parts `(d_0 · d_x) · isum_0 +
+/// (d_1 · d_x) · isum_1`).
+#[inline(always)]
+fn tile8<F: Packed8<H>, const H: usize, const C: usize>(
+    panel: &[F::W],
+    x: [&[F::A]; C],
+) -> [[v128; 2]; C] {
+    let nb = panel.len();
+    assert!(x.iter().all(|r| r.len() == nb));
+    let mut acc = [[f32x4_splat(0.0); 2]; C];
+    for b in 0..nb {
+        // SAFETY: the panel and every activation row hold `nb` blocks.
+        let (wb, xs) = unsafe { (panel.get_unchecked(b), x.map(|r| r.get_unchecked(b))) };
+        let sums = F::isum::<C>(wb, xs);
+        let dw = F::scales(wb);
+        for j in 0..C {
+            let dx = f32x4_splat(F::d(xs[j]));
+            for h in 0..2 {
+                let t = |k: usize| {
+                    f32x4_mul(f32x4_mul(dw[k][h], dx), f32x4_convert_i32x4(sums[j][k][h]))
+                };
+                let term = if H == 1 {
+                    t(0)
+                } else {
+                    f32x4_add(t(0), t(H - 1))
+                };
+                acc[j][h] = f32x4_add(acc[j][h], term);
+            }
+        }
+    }
+    acc
+}
+
+/// Every panel of `w` against tiles of `C` activation rows, then the
+/// remaining rows one by one.
+#[inline(always)]
+fn panel8<F: Packed8<H>, const H: usize, const C: usize>(
+    w: &[F::W],
+    x: &[F::A],
+    nb: usize,
+    mut out: PackedOut<'_>,
+) {
+    let m = out.m();
+    let row = |i: usize| &x[i * nb..(i + 1) * nb];
+    let mut store = |p: usize, i: usize, y: &[v128; 2]| {
+        let mut v = [0f32; 8];
+        // SAFETY: `v` holds eight floats.
+        unsafe {
+            v128_store(v.as_mut_ptr().cast(), y[0]);
+            v128_store(v.as_mut_ptr().add(4).cast(), y[1]);
+        }
+        out.set_rows::<8>(8 * p, i, &v);
+    };
+    for (p, panel) in w.chunks_exact(nb).enumerate() {
+        let mut i = 0;
+        while i + C <= m {
+            let ys = tile8::<F, H, C>(panel, core::array::from_fn(|j| row(i + j)));
+            for (j, y) in ys.iter().enumerate() {
+                store(p, i + j, y);
+            }
+            i += C;
+        }
+        while i < m {
+            let [y] = tile8::<F, H, 1>(panel, [row(i)]);
+            store(p, i, &y);
+            i += 1;
+        }
+    }
+}
+
+/// How a kernel set gets the integer sums of 128 bytes of packed nibbles
+/// (`Q4_0x8`, `Q4_0_16x8`) against `C` activation blocks, each given with
+/// `8 · Σ x` per part: lane `r` is `Σ (n_r - 8) · x` over the block (`H =
+/// 1`) or over values `0..16` and `16..32` (`H = 2`).
+trait Nib8 {
+    fn isum<const C: usize, const H: usize>(
+        qs: &[u8; 128],
+        x: [(&[i8; QK], [i32; H]); C],
+    ) -> [[[v128; 2]; H]; C];
+}
+
+/// The low and high nibbles of chunk `c` (32 bytes: rows `0..4`, rows
+/// `4..8`), in `0..=15`.
+#[inline(always)]
+fn nibbles8(qs: &[u8; 128], c: usize) -> ([v128; 2], [v128; 2]) {
+    let v = [load16_bytes(qs, 32 * c), load16_bytes(qs, 32 * c + 16)];
+    let mask = u8x16_splat(0x0f);
+    (v.map(|v| v128_and(v, mask)), v.map(|v| u8x16_shr(v, 4)))
+}
+
+/// SIMD128 nibble sums: widening multiplies of the signed values `n - 8`
+/// (on the unsigned nibbles, LLVM proves them non-negative and replaces
+/// the widening multiplies with far slower extensions and 16-bit
+/// multiplies, see [`Q4x16Simd`]), summed over the whole block in 16 bits
+/// (at most 4 · 2 · 8 · 128 per lane), widened once per block, then the
+/// two lane pairs of each row added. The offsets `8 · Σ x` go unused.
+struct Nib8Simd;
+
+impl Nib8 for Nib8Simd {
+    #[inline(always)]
+    fn isum<const C: usize, const H: usize>(
+        qs: &[u8; 128],
+        x: [(&[i8; QK], [i32; H]); C],
+    ) -> [[[v128; 2]; H]; C] {
+        // `acc[j][k][q]`: part `k`, rows `2q` and `2q + 1`, four 16-bit
+        // lanes each.
+        let mut acc = [[[i16x8_splat(0); 4]; H]; C];
+        let eight = i8x16_splat(8);
+        for c in 0..4 {
+            let (nl, nh) = nibbles8(qs, c);
+            let (nl, nh) = (
+                nl.map(|n| i8x16_sub(n, eight)),
+                nh.map(|n| i8x16_sub(n, eight)),
+            );
+            for j in 0..C {
+                let (xl, xh) = (splat4(x[j].0, c), splat4(x[j].0, c + 4));
+                for h in 0..2 {
+                    let l = [
+                        i16x8_extmul_low_i8x16(nl[h], xl),
+                        i16x8_extmul_high_i8x16(nl[h], xl),
+                    ];
+                    let u = [
+                        i16x8_extmul_low_i8x16(nh[h], xh),
+                        i16x8_extmul_high_i8x16(nh[h], xh),
+                    ];
+                    for e in 0..2 {
+                        let q = 2 * h + e;
+                        if H == 1 {
+                            acc[j][0][q] = i16x8_add(acc[j][0][q], i16x8_add(l[e], u[e]));
+                        } else {
+                            acc[j][0][q] = i16x8_add(acc[j][0][q], l[e]);
+                            acc[j][H - 1][q] = i16x8_add(acc[j][H - 1][q], u[e]);
+                        }
+                    }
+                }
+            }
+        }
+        core::array::from_fn(|j| {
+            core::array::from_fn(|k| {
+                let w = acc[j][k].map(|v| i32x4_extadd_pairwise_i16x8(v));
+                [row_pairs(w[0], w[1]), row_pairs(w[2], w[3])]
+            })
+        })
+    }
+}
+
+/// `Q4_0x8` against 8-bit activations.
+struct Q4x8<N>(core::marker::PhantomData<N>);
+
+impl<N: Nib8> Packed8<1> for Q4x8<N> {
+    type W = BlockQ4_0x8;
+    type A = BlockQ8x;
+
+    #[inline(always)]
+    fn scales(w: &BlockQ4_0x8) -> [[v128; 2]; 1] {
+        [scales8(&w.d)]
+    }
+
+    #[inline(always)]
+    fn d(a: &BlockQ8x) -> f32 {
+        a.d
+    }
+
+    #[inline(always)]
+    fn isum<const C: usize>(w: &BlockQ4_0x8, x: [&BlockQ8x; C]) -> [[[v128; 2]; 1]; C] {
+        N::isum::<C, 1>(&w.qs, x.map(|a| (&a.qs, [8 * a.sum])))
+    }
+}
+
+/// `Q4_0_16x8` against 8-bit activations with the sums of both halves.
+struct Q4_16x8<N>(core::marker::PhantomData<N>);
+
+impl<N: Nib8> Packed8<2> for Q4_16x8<N> {
+    type W = BlockQ4_0_16x8;
+    type A = BlockQ8h;
+
+    #[inline(always)]
+    fn scales(w: &BlockQ4_0_16x8) -> [[v128; 2]; 2] {
+        [scales8(&w.d[..8]), scales8(&w.d[8..])]
+    }
+
+    #[inline(always)]
+    fn d(a: &BlockQ8h) -> f32 {
+        a.d
+    }
+
+    #[inline(always)]
+    fn isum<const C: usize>(w: &BlockQ4_0_16x8, x: [&BlockQ8h; C]) -> [[[v128; 2]; 2]; C] {
+        N::isum::<C, 2>(&w.qs, x.map(|a| (&a.qs, [8 * a.sum[0], 8 * a.sum[1]])))
+    }
+}
+
+/// 14-bit activation values back from their signed digits, for SIMD128
+/// `Q8_0x8` panels.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Q14v {
+    v: [i16; QK],
+    d: f32,
+}
+
+/// `v = 128 · hi + lo` of every activation block.
+fn q14v(x: &[BlockQ14s]) -> Vec<Q14v> {
+    x.iter()
+        .map(|a| Q14v {
+            v: core::array::from_fn(|i| 128 * i16::from(a.hi[i]) + i16::from(a.lo[i])),
+            d: a.d,
+        })
+        .collect()
+}
+
+/// SIMD128 `Q8_0x8`: the weights (stored plus 128) back to signed bytes,
+/// widened to 16 bits, against the 14-bit values (`i32x4.dot_i16x8_s`: pair
+/// sums below 2 · 128 · 8192), then the two lane pairs of each row added.
+struct Q8x8Simd;
+
+impl Packed8<1> for Q8x8Simd {
+    type W = BlockQ8_0x8;
+    type A = Q14v;
+
+    #[inline(always)]
+    fn scales(w: &BlockQ8_0x8) -> [[v128; 2]; 1] {
+        [scales8(&w.d)]
+    }
+
+    #[inline(always)]
+    fn d(a: &Q14v) -> f32 {
+        a.d
+    }
+
+    #[inline(always)]
+    fn isum<const C: usize>(w: &BlockQ8_0x8, x: [&Q14v; C]) -> [[[v128; 2]; 1]; C] {
+        let flip = u8x16_splat(0x80);
+        // `acc[j][q]`: rows `2q` and `2q + 1`, two 32-bit lanes each.
+        let mut acc = [[i32x4_splat(0); 4]; C];
+        for g in 0..8 {
+            let a = v128_xor(load16_bytes(&w.qs, 32 * g), flip);
+            let b = v128_xor(load16_bytes(&w.qs, 32 * g + 16), flip);
+            let wq = [
+                i16x8_extend_low_i8x16(a),
+                i16x8_extend_high_i8x16(a),
+                i16x8_extend_low_i8x16(b),
+                i16x8_extend_high_i8x16(b),
+            ];
+            for j in 0..C {
+                // SAFETY: `g < 8`, so the four values are in the block.
+                let xv = unsafe { v128_load64_splat(x[j].v.as_ptr().add(4 * g).cast()) };
+                for q in 0..4 {
+                    acc[j][q] = i32x4_add(acc[j][q], i32x4_dot_i16x8(wq[q], xv));
+                }
+            }
+        }
+        core::array::from_fn(|j| {
+            [[
+                row_pairs(acc[j][0], acc[j][1]),
+                row_pairs(acc[j][2], acc[j][3]),
+            ]]
+        })
+    }
+}
+
+fn q4_0x8_simd128(w: &[BlockQ4_0x8], x: &[BlockQ8x], nb: usize, out: PackedOut<'_>) {
+    panel8::<Q4x8<Nib8Simd>, 1, 2>(w, x, nb, out);
+}
+
+fn q4_0_16x8_simd128(w: &[BlockQ4_0_16x8], x: &[BlockQ8h], nb: usize, out: PackedOut<'_>) {
+    panel8::<Q4_16x8<Nib8Simd>, 2, 2>(w, x, nb, out);
+}
+
+fn q8_0x8_simd128(w: &[BlockQ8_0x8], x: &[BlockQ14s], nb: usize, out: PackedOut<'_>) {
+    panel8::<Q8x8Simd, 1, 2>(w, &q14v(x), nb, out);
+}
+
 #[cfg(target_feature = "relaxed-simd")]
 mod relaxed {
     use super::*;
@@ -1153,6 +1491,7 @@ mod relaxed {
         quantize8,
         quantize14,
         f32_panel: f32_panel::<true>,
+        f32_lanes: f32_lanes::<true>,
         f32_gemm: f32_gemm::<true>,
         q8_0_f32: q8_0_f32_panel::<true>,
         q8_0: q8_0_relaxed,
@@ -1160,13 +1499,13 @@ mod relaxed {
         q4_1,
         q4_k,
         q4_0_16,
-        packing: None,
+        packing: Some(Packing::Rows8),
         q4_0x4: crate::kernels::packed::q4_0x4_panel,
         q8_0x4: crate::kernels::packed::q8_0x4_panel,
-        q4_0x8: crate::kernels::packed::q4_0x8_panel,
-        q8_0x8: crate::kernels::packed::q8_0x8_panel,
+        q4_0x8: q4_0x8_relaxed,
+        q8_0x8: q8_0x8_relaxed,
         q4_0_16x4: crate::kernels::packed::q4_0_16x4_panel,
-        q4_0_16x8: crate::kernels::packed::q4_0_16x8_panel,
+        q4_0_16x8: q4_0_16x8_relaxed,
     };
 
     /// Relaxed integer dot products are exact here, so only the f32
@@ -1179,6 +1518,7 @@ mod relaxed {
         quantize8,
         quantize14,
         f32_panel: f32_panel::<false>,
+        f32_lanes: f32_lanes::<false>,
         f32_gemm: f32_gemm::<false>,
         q8_0_f32: q8_0_f32_panel::<false>,
         q8_0: q8_0_relaxed,
@@ -1186,13 +1526,13 @@ mod relaxed {
         q4_1,
         q4_k,
         q4_0_16,
-        packing: None,
+        packing: Some(Packing::Rows8),
         q4_0x4: crate::kernels::packed::q4_0x4_panel,
         q8_0x4: crate::kernels::packed::q8_0x4_panel,
-        q4_0x8: crate::kernels::packed::q4_0x8_panel,
-        q8_0x8: crate::kernels::packed::q8_0x8_panel,
+        q4_0x8: q4_0x8_relaxed,
+        q8_0x8: q8_0x8_relaxed,
         q4_0_16x4: crate::kernels::packed::q4_0_16x4_panel,
-        q4_0_16x8: crate::kernels::packed::q4_0_16x8_panel,
+        q4_0_16x8: q4_0_16x8_relaxed,
     };
 
     /// Q4_0 with `relaxed_dot`: `Σ (n - 8) · q = Σ n · q - 8 · Σ q`, the
@@ -1350,5 +1690,119 @@ mod relaxed {
 
     fn q8_0_relaxed(w: &[BlockQ8_0], x: &[BlockQ14x], nb: usize, out: &mut [f32]) {
         panel::<Q8Relaxed>(w, x, nb, out);
+    }
+
+    /// Nibble sums with `relaxed_dot`, the nibbles being the `0..=127`
+    /// operand: each 32-bit lane is one row's four products, the sums start
+    /// at `-8 · Σ x`.
+    struct Nib8Relaxed;
+
+    impl Nib8 for Nib8Relaxed {
+        #[inline(always)]
+        fn isum<const C: usize, const H: usize>(
+            qs: &[u8; 128],
+            x: [(&[i8; QK], [i32; H]); C],
+        ) -> [[[v128; 2]; H]; C] {
+            let mut acc: [[[v128; 2]; H]; C] =
+                core::array::from_fn(|j| core::array::from_fn(|k| [i32x4_splat(-x[j].1[k]); 2]));
+            for c in 0..4 {
+                let (nl, nh) = nibbles8(qs, c);
+                for j in 0..C {
+                    let (xl, xh) = (splat4(x[j].0, c), splat4(x[j].0, c + 4));
+                    for h in 0..2 {
+                        acc[j][0][h] = i32x4_relaxed_dot_i8x16_i7x16_add(xl, nl[h], acc[j][0][h]);
+                        acc[j][H - 1][h] =
+                            i32x4_relaxed_dot_i8x16_i7x16_add(xh, nh[h], acc[j][H - 1][h]);
+                    }
+                }
+            }
+            acc
+        }
+    }
+
+    /// The unsigned digits of 14-bit activations, for relaxed `Q8_0x8`
+    /// panels: `v + 8192 = 128 · uhi + ulo`, both in `0..=127`.
+    #[derive(Clone, Copy)]
+    #[repr(C, align(16))]
+    struct Q14u {
+        uhi: [i8; QK],
+        ulo: [i8; QK],
+        d: f32,
+    }
+
+    /// The unsigned digits of every activation block, from the signed ones
+    /// (`v = 128 · hi + lo`, `lo` in `-64..=63`): `ulo = lo mod 128`, `uhi =
+    /// hi + 64`, less one when `lo` is negative (`hi` reaches 64 only with
+    /// a negative `lo`, so no step overflows).
+    fn q14u(x: &[BlockQ14s]) -> Vec<Q14u> {
+        x.iter()
+            .map(|a| Q14u {
+                uhi: core::array::from_fn(|i| (a.hi[i] + (a.lo[i] >> 7)) + 64),
+                ulo: core::array::from_fn(|i| a.lo[i] & 0x7f),
+                d: a.d,
+            })
+            .collect()
+    }
+
+    /// `Q8_0x8` with `relaxed_dot`: the weights (stored plus 128) back to
+    /// signed bytes against the unsigned digits, `Σ w · v = 128 · Σ w · uhi +
+    /// Σ w · ulo - 8192 · Σ w`, `Σ w` taken once per block against ones.
+    struct Q8x8Relaxed;
+
+    impl Packed8<1> for Q8x8Relaxed {
+        type W = BlockQ8_0x8;
+        type A = Q14u;
+
+        #[inline(always)]
+        fn scales(w: &BlockQ8_0x8) -> [[v128; 2]; 1] {
+            [scales8(&w.d)]
+        }
+
+        #[inline(always)]
+        fn d(a: &Q14u) -> f32 {
+            a.d
+        }
+
+        #[inline(always)]
+        fn isum<const C: usize>(w: &BlockQ8_0x8, x: [&Q14u; C]) -> [[[v128; 2]; 1]; C] {
+            let (flip, ones, zero) = (u8x16_splat(0x80), i8x16_splat(1), i32x4_splat(0));
+            let mut wsum = [zero; 2];
+            let mut hi = [[zero; 2]; C];
+            let mut lo = [[zero; 2]; C];
+            for g in 0..8 {
+                let wv = [
+                    v128_xor(load16_bytes(&w.qs, 32 * g), flip),
+                    v128_xor(load16_bytes(&w.qs, 32 * g + 16), flip),
+                ];
+                for h in 0..2 {
+                    wsum[h] = i32x4_relaxed_dot_i8x16_i7x16_add(wv[h], ones, wsum[h]);
+                }
+                for j in 0..C {
+                    let (uh, ul) = (splat4(&x[j].uhi, g), splat4(&x[j].ulo, g));
+                    for h in 0..2 {
+                        hi[j][h] = i32x4_relaxed_dot_i8x16_i7x16_add(wv[h], uh, hi[j][h]);
+                        lo[j][h] = i32x4_relaxed_dot_i8x16_i7x16_add(wv[h], ul, lo[j][h]);
+                    }
+                }
+            }
+            let off = wsum.map(|s| i32x4_shl(s, 13));
+            core::array::from_fn(|j| {
+                [core::array::from_fn(|h| {
+                    i32x4_sub(i32x4_add(i32x4_shl(hi[j][h], 7), lo[j][h]), off[h])
+                })]
+            })
+        }
+    }
+
+    fn q4_0x8_relaxed(w: &[BlockQ4_0x8], x: &[BlockQ8x], nb: usize, out: PackedOut<'_>) {
+        panel8::<Q4x8<Nib8Relaxed>, 1, 4>(w, x, nb, out);
+    }
+
+    fn q4_0_16x8_relaxed(w: &[BlockQ4_0_16x8], x: &[BlockQ8h], nb: usize, out: PackedOut<'_>) {
+        panel8::<Q4_16x8<Nib8Relaxed>, 2, 2>(w, x, nb, out);
+    }
+
+    fn q8_0x8_relaxed(w: &[BlockQ8_0x8], x: &[BlockQ14s], nb: usize, out: PackedOut<'_>) {
+        panel8::<Q8x8Relaxed, 1, 2>(w, &q14u(x), nb, out);
     }
 }

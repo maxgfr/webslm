@@ -20,7 +20,10 @@ use super::gemm::{self, GEMM_PANEL, GemmRows, GemmTile};
 use super::packed::{
     self, BlockQ4_0_16x8, BlockQ4_0x8, BlockQ8_0x8, BlockQ8h, BlockQ14s, PackedOut, Packing,
 };
-use super::{F32Tile, Kernels, TileRow, f32_panel_tiled, q8_0_f32_panel_tiled, scalar};
+use super::{
+    F32Tile, Kernels, LaneRow, TileRow, f32_lanes_tiled, f32_panel_tiled, q8_0_f32_panel_tiled,
+    scalar,
+};
 use crate::isa::Isa;
 
 pub(super) fn table(isa: Isa, deterministic: bool) -> &'static Kernels {
@@ -47,6 +50,7 @@ macro_rules! tables {
             quantize8,
             quantize14,
             f32_panel: f32_panel_fma,
+            f32_lanes: f32_lanes_fma,
             f32_gemm: f32_gemm_fma,
             q8_0_f32: q8_0_f32_panel_fma,
             q8_0: q8_0_avx2,
@@ -70,6 +74,7 @@ macro_rules! tables {
             quantize8,
             quantize14,
             f32_panel: f32_panel_det,
+            f32_lanes: f32_lanes_det,
             f32_gemm: f32_gemm_det,
             q8_0_f32: q8_0_f32_panel_det,
             q8_0: q8_0_avx2,
@@ -158,6 +163,26 @@ unsafe fn reduce16(a: [__m256; 2]) -> f32 {
     }
 }
 
+/// [`reduce16`] of sums taken in the lane layout: `a[0]` holds lanes `q +
+/// 4t` at `4q + t` for `q` 0 and 1, `a[1]` for `q` 2 and 3, so each 128-bit
+/// half `h` of lane group `q` gives `v4[q] = (h[0] + h[2]) + (h[1] +
+/// h[3])`.
+#[inline(always)]
+unsafe fn reduce16_lanes(a: [__m256; 2]) -> f32 {
+    // SAFETY: callers are compiled with `avx2,fma`.
+    unsafe {
+        let v4 = a.map(|v| {
+            // [h0 + h2, h1 + h3, ..] then [(h0 + h2) + (h1 + h3), ..] per half.
+            let u = _mm256_add_ps(v, _mm256_permute_ps::<0b01_00_11_10>(v));
+            _mm256_add_ps(u, _mm256_permute_ps::<0b10_11_00_01>(u))
+        });
+        // Lane 0 of each half: `v4[0] + v4[2]`, then `v4[1] + v4[3]`.
+        let s = _mm256_add_ps(v4[0], v4[1]);
+        let v1 = _mm_add_ss(_mm256_castps256_ps128(s), _mm256_extractf128_ps::<1>(s));
+        _mm_cvtss_f32(v1)
+    }
+}
+
 #[inline(always)]
 unsafe fn load16(p: *const f32) -> [__m256; 2] {
     // SAFETY: the caller guarantees 16 readable floats and AVX.
@@ -223,6 +248,14 @@ impl<'a> AvxRow<'a> for &'a [f32] {
     }
 }
 
+impl<'a> AvxRow<'a> for LaneRow<'a> {
+    #[inline(always)]
+    unsafe fn load16(self, i: usize) -> [__m256; 2] {
+        // SAFETY: the caller guarantees 16 values from `i` and AVX.
+        unsafe { load16(self.0.as_ptr().add(i)) }
+    }
+}
+
 impl<'a> AvxRow<'a> for &'a [BlockQ8_0] {
     /// Dequantized in registers: `f32(q) · d` (exact).
     #[inline(always)]
@@ -265,7 +298,11 @@ impl<'a, W: AvxRow<'a>, const FMA: bool> F32Tile<W> for AvxTile<FMA> {
             let mut heads = [[0f32; C]; R];
             for r in 0..R {
                 for c in 0..C {
-                    heads[r][c] = reduce16(acc[r][c]);
+                    heads[r][c] = if W::LANES {
+                        reduce16_lanes(acc[r][c])
+                    } else {
+                        reduce16(acc[r][c])
+                    };
                 }
             }
             heads
@@ -282,6 +319,12 @@ impl<'a, W: AvxRow<'a>, const FMA: bool> F32Tile<W> for AvxTile<FMA> {
 unsafe fn f32_panel_avx<const FMA: bool>(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
     // SAFETY: AVX2 and FMA are enabled in this function.
     unsafe { f32_panel_tiled::<AvxTile<FMA>>(w, x, k, out) }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn f32_lanes_avx<const FMA: bool>(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
+    // SAFETY: AVX2 and FMA are enabled in this function.
+    unsafe { f32_lanes_tiled::<AvxTile<FMA>>(w, x, k, out) }
 }
 
 #[target_feature(enable = "avx2,fma")]
@@ -303,8 +346,10 @@ unsafe fn q8_0_f32_panel_avx<const FMA: bool>(
 struct AvxGemm<const FMA: bool>;
 
 /// Pass `G` of an AVX2 GEMM tile over the first `full` values (a multiple
-/// of 16): `acc[q][r][v]` holds lane `4G + q`'s sums of weight row `r` for
-/// the eight activation rows of vector `v`.
+/// of 16), weight rows in the lane layout: `acc[t][r][v]` holds lane `G +
+/// 4t`'s sums of weight row `r` for the eight activation rows of vector
+/// `v`, and the pass returns `v4[G] = (acc[0] + acc[2]) + (acc[1] +
+/// acc[3])` (see `super::gemm`).
 ///
 /// # Safety
 ///
@@ -315,13 +360,14 @@ unsafe fn gemm_pass<const FMA: bool, const R: usize, const V: usize, const G: us
     w: [*const f32; R],
     x: [*const f32; V],
     full: usize,
-) -> [[[__m256; V]; R]; 4] {
+) -> [[__m256; V]; R] {
     // SAFETY: the caller guarantees `full <= k` values per weight row, the
     // packed activation values, AVX2 and FMA.
     unsafe {
         let mut acc = [[[_mm256_setzero_ps(); V]; R]; 4];
-        // Value `j` of the weight rows, slot `s` of the packed activations
-        // (`gemm_slot(j, k)`, the pass's values in order).
+        // Position `j` of the weight rows (lanes `G + 4t` of a chunk), slot
+        // `s` of the packed activations (`gemm_slot`, the pass's values in
+        // order).
         let (mut j, mut s) = (4 * G, G * full / 4);
         while s < (G + 1) * full / 4 {
             for (q, acc) in acc.iter_mut().enumerate() {
@@ -337,7 +383,14 @@ unsafe fn gemm_pass<const FMA: bool, const R: usize, const V: usize, const G: us
             j += 16;
             s += 4;
         }
-        acc
+        core::array::from_fn(|r| {
+            core::array::from_fn(|v| {
+                _mm256_add_ps(
+                    _mm256_add_ps(acc[0][r][v], acc[2][r][v]),
+                    _mm256_add_ps(acc[1][r][v], acc[3][r][v]),
+                )
+            })
+        })
     }
 }
 
@@ -363,29 +416,25 @@ impl<const FMA: bool> GemmTile for AvxGemm<FMA> {
         i0: usize,
     ) {
         let full = k - k % 16;
-        // `v8[i] = lane i + lane i + 8` of `scalar::reduce16` adds pass
-        // `g + 2` to pass `g`: passes 0 and 2, then 1 and 3.
-        let sum = |a: [[[__m256; V]; R]; 4], b: [[[__m256; V]; R]; 4]| {
-            core::array::from_fn::<_, 4, _>(|q| {
-                core::array::from_fn::<_, R, _>(|r| {
-                    // SAFETY: AVX (the caller's contract).
-                    core::array::from_fn::<_, V, _>(|v| unsafe {
-                        _mm256_add_ps(a[q][r][v], b[q][r][v])
-                    })
+        // SAFETY: the caller's contract (AVX2 and FMA included).
+        let head: [[__m256; V]; R] = unsafe {
+            // `(v4[0] + v4[2]) + (v4[1] + v4[3])`: passes 0 and 2, then 1
+            // and 3. The sums kept across a pass go through memory
+            // (`black_box`): kept in registers, they would push the pass's
+            // accumulators out of them.
+            let keep = core::hint::black_box::<[[__m256; V]; R]>;
+            let v0 = keep(gemm_pass::<FMA, R, V, 0>(w, x, full));
+            let v2 = gemm_pass::<FMA, R, V, 2>(w, x, full);
+            let even: [[__m256; V]; R] = keep(core::array::from_fn(|r| {
+                core::array::from_fn(|v| _mm256_add_ps(v0[r][v], v2[r][v]))
+            }));
+            let v1 = keep(gemm_pass::<FMA, R, V, 1>(w, x, full));
+            let v3 = gemm_pass::<FMA, R, V, 3>(w, x, full);
+            core::array::from_fn(|r| {
+                core::array::from_fn(|v| {
+                    _mm256_add_ps(even[r][v], _mm256_add_ps(v1[r][v], v3[r][v]))
                 })
             })
-        };
-        // SAFETY: the caller's contract (AVX2 and FMA included).
-        let (lo, hi) = unsafe {
-            let lo = sum(
-                gemm_pass::<FMA, R, V, 0>(w, x, full),
-                gemm_pass::<FMA, R, V, 2>(w, x, full),
-            );
-            let hi = sum(
-                gemm_pass::<FMA, R, V, 1>(w, x, full),
-                gemm_pass::<FMA, R, V, 3>(w, x, full),
-            );
-            (lo, hi)
         };
         // Plain floats taken by value (a reference to the vectors would keep
         // them in memory).
@@ -395,19 +444,15 @@ impl<const FMA: bool> GemmTile for AvxGemm<FMA> {
                 // the packed activation values and AVX2; eight floats into
                 // an eight-float array.
                 unsafe {
-                    // The rest of `scalar::reduce16`, one activation row per
-                    // lane.
-                    let v4: [__m256; 4] =
-                        core::array::from_fn(|i| _mm256_add_ps(lo[i][r][v], hi[i][r][v]));
-                    let head =
-                        _mm256_add_ps(_mm256_add_ps(v4[0], v4[2]), _mm256_add_ps(v4[1], v4[3]));
+                    // The trailing products, in order, one activation row
+                    // per lane.
                     let mut tail = _mm256_setzero_ps();
                     for j in full..k {
                         let xv = _mm256_loadu_ps(x[v].add(j * GEMM_PANEL));
                         tail = _mm256_add_ps(tail, _mm256_mul_ps(xv, _mm256_set1_ps(*w[r].add(j))));
                     }
                     let mut y = [0f32; 8];
-                    _mm256_storeu_ps(y.as_mut_ptr(), _mm256_add_ps(head, tail));
+                    _mm256_storeu_ps(y.as_mut_ptr(), _mm256_add_ps(head[r][v], tail));
                     y
                 }
             })
@@ -1157,6 +1202,16 @@ fn f32_gemm_fma(w: &[f32], ldw: usize, x: &GemmRows, out: PackedOut<'_>) {
 fn f32_gemm_det(w: &[f32], ldw: usize, x: &GemmRows, out: PackedOut<'_>) {
     // SAFETY: see above.
     unsafe { f32_gemm_avx::<false>(w, ldw, x, out) }
+}
+
+fn f32_lanes_fma(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
+    // SAFETY: see the table above.
+    unsafe { f32_lanes_avx::<true>(w, x, k, out) }
+}
+
+fn f32_lanes_det(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
+    // SAFETY: see the table above.
+    unsafe { f32_lanes_avx::<false>(w, x, k, out) }
 }
 
 fn q8_0_f32_panel_fma(w: &[BlockQ8_0], x: &[f32], k: usize, out: &mut [f32]) {

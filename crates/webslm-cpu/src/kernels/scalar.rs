@@ -22,6 +22,7 @@ pub(crate) static KERNELS: Kernels = Kernels {
     quantize8,
     quantize14,
     f32_panel,
+    f32_lanes: f32_lanes_panel,
     f32_gemm: super::gemm::f32_gemm,
     q8_0: q8_0_panel,
     q8_0_f32: q8_0_f32_panel,
@@ -50,6 +51,13 @@ pub fn reduce16(l: &[f32; LANES]) -> f32 {
     }
     let v4 = [v8[0] + v8[4], v8[1] + v8[5], v8[2] + v8[6], v8[3] + v8[7]];
     (v4[0] + v4[2]) + (v4[1] + v4[3])
+}
+
+/// [`reduce16`] of the 16 sums of a dot product taken in the lane layout
+/// (see `super::interleave_lanes`): `p[4q + t]` holds lane `4t + q`.
+#[inline(always)]
+pub fn reduce16_lanes(p: &[f32; LANES]) -> f32 {
+    reduce16(&std::array::from_fn(|l| p[l % 4 * 4 + l / 4]))
 }
 
 /// The `len % 16` trailing products, summed in order.
@@ -89,6 +97,25 @@ pub fn f32_panel(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
     for (wrow, o) in w.chunks_exact(k).zip(out.chunks_exact_mut(m)) {
         for (xrow, y) in x.chunks_exact(k).zip(o) {
             *y = dot(xrow, wrow);
+        }
+    }
+}
+
+/// [`f32_panel`] on weight and activation rows in the lane layout (see
+/// `super::interleave_lanes`): the same results, bit for bit.
+pub fn f32_lanes_panel(w: &[f32], x: &[f32], k: usize, out: &mut [f32]) {
+    let m = x.len() / k;
+    for (wrow, o) in w.chunks_exact(k).zip(out.chunks_exact_mut(m)) {
+        for (xrow, y) in x.chunks_exact(k).zip(o) {
+            let mut acc = [0f32; LANES];
+            let (wc, wr) = wrow.as_chunks::<LANES>();
+            let (xc, xr) = xrow.as_chunks::<LANES>();
+            for (a, b) in xc.iter().zip(wc) {
+                for i in 0..LANES {
+                    acc[i] += a[i] * b[i];
+                }
+            }
+            *y = reduce16_lanes(&acc) + tail_dot(xr, wr);
         }
     }
 }

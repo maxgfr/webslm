@@ -645,9 +645,9 @@ Where webslm is behind: `q8` prefill where the matrices are large (LFM2.5-1.2B o
 
 ### What makes the CPU fast
 
-- **Packed weights.** `Q8_0`, `Q4_0` and `Q4_0_16` matrices are repacked once, when they are uploaded, into panels of interleaved rows (the layouts of ggml's `block_q4_0x4` / `block_q4_0x8`): four rows in 8-byte groups on aarch64, eight rows in 4-byte groups on x86_64. An integer dot product instruction then leaves each row's block sum in its own lane (`sdot`, `vpdpbusd`), with no horizontal sum per block, and `smmla` multiplies two rows by two activation rows at once.
+- **Packed weights.** `Q8_0`, `Q4_0` and `Q4_0_16` matrices are repacked once, when they are uploaded, into panels of interleaved rows (the layouts of ggml's `block_q4_0x4` / `block_q4_0x8`): four rows in 8-byte groups on aarch64, eight rows in 4-byte groups on x86_64 and wasm32. An integer dot product instruction then leaves each row's block sum in its own lane (`sdot`, `vpdpbusd`, `relaxed_dot`; SIMD128 widening multiplies), with no horizontal sum per block, and `smmla` multiplies two rows by two activation rows at once. A panel takes exactly the bytes of the rows it holds, so a matrix is repacked in its own buffer, one panel at a time: loading never holds a second copy of it.
 - **Matrix products for prefill.** Tiles of 4 weight rows by 8 activation rows (`smmla`) or 8 by 4 (AVX2, AVX-512 VNNI) unpack each weight block once for the whole tile; each thread walks its panels in groups that stay in L2 against every tile, and long rows in chunks whose activations stay in L1.
-- **f32 matrix products of several rows.** From three activation rows on (prefill with f32 or dequantized weights, encoders, the scores and outputs of encoder attention), f32 matmuls pack the activation rows into panels of eight and run outer-product register tiles in four passes over the values (NEON, AVX2, SIMD128 and relaxed SIMD), each output summed in the same 16-lane order as one row at a time, so a prefill gives the same bits as decoding its positions one by one: SmolLM2-135M's f32 prefill went from 324 to 482 tokens/s on one Apple M5 core.
+- **f32 matrix products of several rows.** From three activation rows on (prefill with f32 or dequantized weights, encoders, the scores and outputs of encoder attention), f32 matmuls pack the activation rows into panels of eight and run outer-product register tiles in four passes over the values (NEON, AVX2, SIMD128 and relaxed SIMD), each output summed in the same 16-lane order as one row at a time, so a prefill gives the same bits as decoding its positions one by one: SmolLM2-135M's f32 prefill went from 324 to 482 tokens/s on one Apple M5 core. f32 weights are stored at upload in a lane layout (each 16-value chunk transposed 4 x 4, in place), so that a pass reads together the four lanes it combines and can end with their sum: no lane sum is then kept from one pass to the next, which V8 spills to memory (the skycmd-turn encoder runs 4 to 6% faster with relaxed SIMD). NEON tiles keep the sums until the last pass, which measured faster there; the decode kernels read the same layout.
 - **A thread pool built for decode.** Persistent threads spin for half a millisecond after each job before parking, so the matrix products and the attention of each decoder layer start within about a microsecond instead of waking sleeping threads (4-thread decode was barely faster than 1 thread before); the calling thread works too and chunks are claimed from an atomic counter. Activation quantization, row-wise ops and attention (one task per query row and head) are split as well.
 - **Exact results.** Every output is still the reference sum of per-block terms in block order, so the results do not depend on the kernel set, the packing or the thread count (`cargo xtask parity` checks native and wasm32 logits bit for bit), and SiLU, softmax and both GELUs use a portable `exp` polynomial that vectorizes and gives the same bits everywhere.
 
@@ -736,7 +736,17 @@ The `webslm` package in Node 24, `loadModel(repo, { backend, device, quant: "q8"
 | `q4` (`q4_0_16`) | 79 / 63 | 152 / 95 |
 | `q4_0` | 87 / 69 | 168 / 106 |
 
-Tokens per second under Node 24 on the same M5 (`cargo xtask bench`: the `wasm32-wasip1` builds of the `simd` and `relaxed` flavours). Relaxed SIMD's `relaxed_dot` makes the 4-bit formats about 1.9 times and Q8 1.5 times faster than SIMD128; `q4_0` is about 10% faster than `q4` (`q4_0_16`: two scales per 32 values). The WebAssembly builds do not repack weights yet. The `threads` build (Web Workers) and WebGPU in Chrome were not measured in this pass (no headless browser run).
+Tokens per second under Node 24 on the same M5 (`cargo xtask bench`: the `wasm32-wasip1` builds of the `simd` and `relaxed` flavours). Relaxed SIMD's `relaxed_dot` makes the 4-bit formats about 1.9 times and Q8 1.5 times faster than SIMD128; `q4_0` is about 10% faster than `q4` (`q4_0_16`: two scales per 32 values). The `threads` build (Web Workers) and WebGPU in Chrome were not measured in this pass (no headless browser run).
+
+The WebAssembly builds repack `Q8_0`, `Q4_0` and `Q4_0_16` weights into panels of eight rows at upload, like x86_64 (the table above predates it):
+
+| SmolLM2-135M, 1 thread, Node | SIMD128 prefill / decode | relaxed SIMD prefill / decode |
+| --- | ---: | ---: |
+| `q8` | 200 → 207 / 126 → 134 | 274 → 349 / 178 → 203 |
+| `q4` (`q4_0_16`) | 227 → 346 / 164 → 187 | 370 → 465 / 214 → 244 |
+| `f32` | 297 → 298 / 128 → 126 | 335 → 338 / 129 → 129 |
+
+Tokens per second before and after, 64-token prompt and 32 decoded tokens (`cargo run -p webslm-models --example bench -- speed`, best of 3 runs), median of three runs of each build, alternating. The peak resident memory of a load is unchanged (`q8` 335 MB, `q4` 292 MB, `f32` 764 MB, both flavours): weights are repacked in place.
 
 ## Architecture
 

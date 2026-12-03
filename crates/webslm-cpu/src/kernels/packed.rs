@@ -388,6 +388,68 @@ fn pack_rows<P: Interleaved>(blocks: &[P::Host], rows: usize, nb: usize) -> Vec<
     out
 }
 
+/// `v` as a vector of `H` over the same buffer, or `v` back when its
+/// length and capacity are not whole numbers of `H` or the alignments
+/// differ.
+fn cast_vec<E, H>(v: Vec<E>) -> Result<Vec<H>, Vec<E>> {
+    let (se, sh) = (size_of::<E>(), size_of::<H>());
+    if se == 0
+        || sh == 0
+        || align_of::<E>() != align_of::<H>()
+        || !(v.len() * se).is_multiple_of(sh)
+        || !(v.capacity() * se).is_multiple_of(sh)
+    {
+        return Err(v);
+    }
+    let mut v = std::mem::ManuallyDrop::new(v);
+    let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
+    // SAFETY: the allocation of `cap · se` bytes, aligned for `E`, is the
+    // same allocation (same size and alignment) for `cap · se / sh` values
+    // of `H`; its first `len · se` bytes are initialized, and every caller
+    // only casts between plain blocks of bytes and integers (`Copy`, any
+    // bit pattern valid).
+    Ok(unsafe { Vec::from_raw_parts(ptr.cast::<H>(), len * se / sh, cap * se / sh) })
+}
+
+/// Packs `rows` rows of `nb` blocks in their own buffer: a panel of `ROWS`
+/// rows takes exactly the bytes of the plain blocks it holds, so each
+/// panel's blocks are copied out (one panel at a time) and written back
+/// packed. Gives the blocks back unchanged when the last panel would need
+/// padding or the buffer does not hold whole packed blocks.
+fn pack_in_place<P: Interleaved>(
+    blocks: Vec<P::Host>,
+    rows: usize,
+    nb: usize,
+) -> Result<Vec<P>, Vec<P::Host>> {
+    if size_of::<P>() != P::ROWS * size_of::<P::Host>()
+        || !rows.is_multiple_of(P::ROWS)
+        || blocks.len() != rows * nb
+    {
+        return Err(blocks);
+    }
+    let mut packed: Vec<P> = cast_vec(blocks)?;
+    let base = packed.as_mut_ptr();
+    let mut panel: Vec<P::Host> = Vec::with_capacity(P::ROWS * nb);
+    for p in 0..rows / P::ROWS {
+        // SAFETY: panel `p`'s `nb` packed blocks are the bytes of the
+        // `ROWS · nb` plain blocks of its rows (the sizes match, checked
+        // above), all initialized; they are copied out before any is
+        // overwritten, and nothing else refers to the buffer meanwhile.
+        unsafe {
+            let dst = base.add(p * nb);
+            let src = std::slice::from_raw_parts(dst.cast::<P::Host>(), P::ROWS * nb);
+            panel.clear();
+            panel.extend_from_slice(src);
+            for b in 0..nb {
+                let group: Vec<Option<&P::Host>> =
+                    (0..P::ROWS).map(|r| Some(&panel[r * nb + b])).collect();
+                dst.add(b).write(P::pack(&group));
+            }
+        }
+    }
+    Ok(packed)
+}
+
 /// The blocks of a packed weight.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PackedData {
@@ -442,6 +504,55 @@ impl PackedWeight {
             cols: w.cols,
             data,
         })
+    }
+
+    /// [`PackedWeight::pack`] that consumes the weight: in its own buffer
+    /// when every panel is whole (each panel takes the bytes of the plain
+    /// rows it holds, so the weight is never held twice), otherwise into a
+    /// new buffer, the plain one freed right after. Gives the weight back
+    /// when its format has no packed layout.
+    pub fn pack_owned(w: HostWeight, packing: Packing) -> Result<Self, HostWeight> {
+        let nb = w.cols / QK;
+        let (rows, cols) = (w.rows, w.cols);
+        if nb == 0 || rows == 0 {
+            return Err(w);
+        }
+        let done = |data| Ok(Self { rows, cols, data });
+        let host = |data| HostWeight { rows, cols, data };
+        let data = match (w.data, packing) {
+            (WeightData::Q4_0(b), Packing::Rows4) => match pack_in_place(b, rows, nb) {
+                Ok(p) => return done(PackedData::Q4_0x4(p)),
+                Err(b) => WeightData::Q4_0(b),
+            },
+            (WeightData::Q8_0(b), Packing::Rows4) => match pack_in_place(b, rows, nb) {
+                Ok(p) => return done(PackedData::Q8_0x4(p)),
+                Err(b) => WeightData::Q8_0(b),
+            },
+            (WeightData::Q4_0(b), Packing::Rows8) => match pack_in_place(b, rows, nb) {
+                Ok(p) => return done(PackedData::Q4_0x8(p)),
+                Err(b) => WeightData::Q4_0(b),
+            },
+            (WeightData::Q8_0(b), Packing::Rows8) => match pack_in_place(b, rows, nb) {
+                Ok(p) => return done(PackedData::Q8_0x8(p)),
+                Err(b) => WeightData::Q8_0(b),
+            },
+            (WeightData::Q4_0_16(b), packing) => match cast_vec::<_, [BlockQ4_0x16; 2]>(b) {
+                Ok(pairs) => match packing {
+                    Packing::Rows4 => match pack_in_place(pairs, rows, nb) {
+                        Ok(p) => return done(PackedData::Q4_0_16x4(p)),
+                        Err(pairs) => WeightData::Q4_0_16(unpair(pairs)),
+                    },
+                    Packing::Rows8 => match pack_in_place(pairs, rows, nb) {
+                        Ok(p) => return done(PackedData::Q4_0_16x8(p)),
+                        Err(pairs) => WeightData::Q4_0_16(unpair(pairs)),
+                    },
+                },
+                Err(b) => WeightData::Q4_0_16(b),
+            },
+            (data, _) => return Err(host(data)),
+        };
+        let w = host(data);
+        Self::pack(&w, packing).ok_or(w)
     }
 
     /// The storage format.
@@ -537,6 +648,15 @@ impl PackedWeight {
             cols: self.cols,
             data,
         }
+    }
+}
+
+/// Pairs of `Q4_0_16` blocks back as single blocks (the same buffer).
+fn unpair(pairs: Vec<[BlockQ4_0x16; 2]>) -> Vec<BlockQ4_0x16> {
+    match cast_vec(pairs) {
+        Ok(blocks) => blocks,
+        // A pair is two blocks: the cast always succeeds.
+        Err(pairs) => pairs.into_iter().flatten().collect(),
     }
 }
 
