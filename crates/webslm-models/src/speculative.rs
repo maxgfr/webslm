@@ -39,11 +39,16 @@
 //! Positions of rejected drafts are dropped from the state. Attention
 //! caches forget them ([`TextModel::truncate_state`](crate::TextModel::truncate_state)).
 //! Layers that cannot rewind (convolution histories, Gated DeltaNet
-//! states, sliding-window rings) are copied before the window and, after a
-//! rejection, restored and run again over the accepted tokens, which is
-//! exact. Windows never cross a point where an int8 KV cache quantizes a
-//! group or where KV eviction makes room, so those happen at the same
-//! positions as in plain decoding.
+//! states, sliding-window rings) are copied before the window. After a
+//! rejection, convolution histories and Gated DeltaNet states are restored
+//! and their updates run again over the accepted rows from the inputs the
+//! verification pass kept (the convolution inputs and the gates: no
+//! projection, attention or MLP runs again), which leaves them exactly as
+//! the pass had them at that row. Sliding-window rings (LFM3) are restored
+//! and the network runs again over the accepted tokens. Windows never
+//! cross a point where an int8 or int4 KV cache quantizes a group or where
+//! KV eviction makes room, so those happen at the same positions as in
+//! plain decoding.
 //!
 //! # Width
 //!

@@ -822,6 +822,18 @@ impl<B: Backend> TextModel<B> {
         self.layers.iter().any(|l| l.mixer.is_recurrent())
     }
 
+    /// Whether a rewind after a speculative pass brings the layers that
+    /// cannot rewind back from inputs the pass kept, with no new pass over
+    /// the network ([`TextModel::forward_window`]): models whose only such
+    /// layers are convolutions and Gated DeltaNet layers, not
+    /// sliding-window rings.
+    pub(crate) fn replays_windows(&self) -> bool {
+        !self
+            .layers
+            .iter()
+            .any(|l| matches!(&l.mixer, Mixer::Attention(attn) if attn.sliding_window().is_some()))
+    }
+
     /// A fresh state holding up to [`TextModel::context_length`] positions.
     pub fn new_state(&self) -> Result<State<B>> {
         self.new_state_with_capacity(self.context_length)
@@ -1454,11 +1466,9 @@ impl<B: Backend> TextModel<B> {
         options: &ForwardOptions,
         checkpoint: Option<&mut StateCheckpoint<B>>,
     ) -> Result<ForwardTensors<B>> {
-        let ring = self
-            .layers
-            .iter()
-            .any(|l| matches!(&l.mixer, Mixer::Attention(attn) if attn.sliding_window().is_some()));
-        let Some(checkpoint) = checkpoint.filter(|c| !ring && c.len == state.len()) else {
+        let Some(checkpoint) =
+            checkpoint.filter(|c| self.replays_windows() && c.len == state.len())
+        else {
             return self.forward_tensors(state, tokens, start_pos, options);
         };
         let mut kept = Vec::with_capacity(self.layers.len());

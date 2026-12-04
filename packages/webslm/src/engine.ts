@@ -801,8 +801,9 @@ export class Engine {
             return { status: "failed", bytes: 0 };
           }
         }
-        // A stale file (weights it lacks were converted again) or a
-        // partial one is removed, to be written again by the next load.
+        // A damaged file (weights it holds could not be read) or a partial
+        // one is removed, to be written again by the next load. Weights it
+        // does not hold (an MTP head after a plain load) leave it in use.
         if (writer !== undefined || (outcome.status === "hit" && outcome.misses > 0)) await discard();
         if (outcome.status === "hit") return { status: "hit", bytes: outcome.bytes };
         return { status: outcome.status === "failed" ? "failed" : "off", bytes: 0 };

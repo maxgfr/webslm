@@ -30,15 +30,16 @@
 //! (`kv_similarity.wgsl`).
 
 use std::future::Future;
+use std::pin::Pin;
 
 use webslm_ops::{
-    AttentionParams, KV_GROUP, KvCacheOptions, KvDtype, KvSnapshot, kv_int4_channel_group,
-    kv_rotation_block, reference,
+    AttentionParams, KV_GROUP, KvCacheOptions, KvDtype, KvInt4Snapshot, KvInt8Snapshot, KvSnapshot,
+    kv_int4_channel_group, kv_rotation_block, reference,
 };
 
 use crate::runtime::Kind::{ArenaRead, Read, Uniform, Write};
 use crate::runtime::{Bind, PooledBuffer, ReadFuture, size_class};
-use crate::{GpuBackend, GpuError, GpuTensor, shape_error, to_u32, u32s};
+use crate::{GpuBackend, GpuError, GpuTensor, f32_bytes, shape_error, to_u32, u32s};
 
 /// Positions of the first quantized page, which grows by doubling up to
 /// the largest page the device binds.
@@ -159,6 +160,17 @@ impl GpuKvCache {
                 .pages
                 .get(self.len / self.page_rows)
                 .map(|p| (self.len % self.page_rows, p)),
+        }
+    }
+
+    /// Where `attention_inputs_rows.wgsl` writes positions `len..`: the
+    /// page holding `len` (the one page of a ring), or the residual ring
+    /// of a quantized cache ([`GpuBackend::kv_rows_ready`] made room).
+    pub(crate) fn rows_target(&self) -> Option<&KvPage> {
+        match &self.quant {
+            Some(q) => q.ring.as_ref(),
+            None if self.slots > 0 => self.pages.first(),
+            None => self.pages.get(self.len / self.page_rows),
         }
     }
 
@@ -313,21 +325,32 @@ impl GpuBackend {
     }
 
     /// Makes room for `m` more positions written by
-    /// `attention_inputs_rows.wgsl` and returns the row of the first, when
-    /// they all land in one f32 page or ring (`None`: a quantized cache, or a
-    /// page boundary in between).
+    /// `attention_inputs_rows.wgsl` and returns the row of the first and
+    /// the ring size (0 for a page), when they all land in one f32 page or
+    /// ring, or in the residual ring of an int8 or int4 cache without
+    /// completing a group to quantize (`None`: a page boundary in between,
+    /// or a group to quantize: the append goes through `kv_append`).
     pub(crate) fn kv_rows_ready(
         &self,
         cache: &mut GpuKvCache,
         m: usize,
-    ) -> Result<Option<usize>, GpuError> {
+    ) -> Result<Option<(usize, usize)>, GpuError> {
         let len = cache.len;
-        if cache.quant.is_some() || m == 0 {
+        if m == 0 {
             return Ok(None);
+        }
+        if let Some(q) = cache.quant.as_mut() {
+            // As a decode step (`kv_fused_ready`), for every new row.
+            if len + m >= q.quantized + q.residual + KV_GROUP || len + m > cache.capacity {
+                return Ok(None);
+            }
+            self.quant_ring(q, cache.width);
+            return Ok(Some((len % q.slots(), q.slots())));
         }
         self.kv_reserve(cache, len + m)?;
         if cache.slots > 0 {
-            return Ok((m <= cache.slots && !cache.pages.is_empty()).then_some(len % cache.slots));
+            return Ok((m <= cache.slots && !cache.pages.is_empty())
+                .then_some((len % cache.slots, cache.slots)));
         }
         let page = len / cache.page_rows;
         let same_page = (len + m - 1) / cache.page_rows == page;
@@ -335,7 +358,7 @@ impl GpuBackend {
             .pages
             .get(page)
             .filter(|p| same_page && len % cache.page_rows + m <= p.rows)
-            .map(|_| len % cache.page_rows))
+            .map(|_| (len % cache.page_rows, 0)))
     }
 
     /// Allocates the residual ring of `q`, once.
@@ -463,10 +486,153 @@ impl GpuBackend {
     pub(crate) fn kv_export_impl(
         &self,
         cache: &GpuKvCache,
-    ) -> Option<impl Future<Output = Result<KvSnapshot, GpuError>> + use<>> {
-        if !cache.is_f32() {
-            return None;
+    ) -> Pin<Box<dyn Future<Output = Result<KvSnapshot, GpuError>>>> {
+        if cache.quant.is_some() {
+            return Box::pin(self.kv_export_quantized(cache));
         }
+        Box::pin(self.kv_export_f32(cache))
+    }
+
+    /// [`GpuBackend::kv_export_impl`] of an int8 or int4 cache: the codes
+    /// and scales of its quantized positions, in the per-head layout of
+    /// [`KvInt8Snapshot`] and [`KvInt4Snapshot`], and the f32 positions of
+    /// its residual ring.
+    fn kv_export_quantized(
+        &self,
+        cache: &GpuKvCache,
+    ) -> impl Future<Output = Result<KvSnapshot, GpuError>> + use<> {
+        let (w, kv_heads, d, len) = (cache.width, cache.kv_heads(), cache.head_dim, cache.len);
+        let shape = (w, kv_heads, d);
+        let (dtype, residual, quantized, slots) = match &cache.quant {
+            Some(q) => (q.dtype, q.residual, q.quantized.min(len), q.slots()),
+            None => (KvDtype::F32, 0, 0, 0),
+        };
+        let mut pages: Vec<(usize, usize, ReadFuture)> = Vec::new();
+        let mut ring = None;
+        if let Some(q) = &cache.quant {
+            for page in q.pages.iter().filter(|p| p.start < quantized) {
+                let held = (quantized - page.start).min(page.rows);
+                let bytes = page_bytes(dtype, page.rows, shape);
+                pages.push((
+                    page.rows,
+                    held,
+                    self.rt.read_bytes(page.buffer.buffer(), 0, bytes),
+                ));
+            }
+            if let Some(page) = q.ring.as_ref().filter(|_| len > quantized) {
+                let bytes = (slots * w * 4) as u64;
+                ring = Some((
+                    self.rt.read_bytes(page.keys.buffer(), 0, bytes),
+                    self.rt.read_bytes(page.values.buffer(), 0, bytes),
+                ));
+            }
+        }
+        async move {
+            let word = |bytes: &[u8], at: usize| -> u32 {
+                bytes
+                    .get(at..at + 4)
+                    .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            };
+            let mut int8 = (dtype == KvDtype::Int8).then(|| KvInt8Snapshot {
+                key_codes: vec![Vec::new(); kv_heads],
+                key_scales: vec![Vec::new(); kv_heads],
+                value_codes: vec![Vec::new(); kv_heads],
+                value_scales: vec![Vec::new(); kv_heads],
+            });
+            let mut int4 = (dtype == KvDtype::Int4).then(|| {
+                Box::new(KvInt4Snapshot {
+                    key_codes: vec![Vec::new(); kv_heads],
+                    key_scales: vec![Vec::new(); kv_heads],
+                    value_codes: vec![Vec::new(); kv_heads],
+                    value_scales: vec![Vec::new(); kv_heads],
+                })
+            });
+            for (rows, held, read) in pages {
+                let bytes = read.await?;
+                let sections = page_sections(dtype, rows, rows, shape);
+                let [
+                    (key_codes, _),
+                    (value_codes, _),
+                    (key_scales, _),
+                    (value_scales, _),
+                ] = sections[..]
+                else {
+                    return Err(GpuError::Internal("quantized page sections".to_owned()));
+                };
+                let missing = || GpuError::Readback("a short quantized KV page".to_owned());
+                let slice = |at: usize, n: usize| bytes.get(at..at + n).ok_or_else(missing);
+                for h in 0..kv_heads {
+                    if let Some(q) = int8.as_mut() {
+                        for p in 0..held {
+                            q.key_codes[h].extend_from_slice(slice(key_codes + p * w + h * d, d)?);
+                            q.value_codes[h]
+                                .extend_from_slice(slice(value_codes + p * w + h * d, d)?);
+                            let s = value_scales + (p * kv_heads + h) * 8;
+                            q.value_scales[h].push(f32::from_bits(word(&bytes, s)));
+                            q.value_scales[h].push(f32::from_bits(word(&bytes, s + 4)));
+                        }
+                        for g in 0..held / KV_GROUP {
+                            for t in 0..d {
+                                let s = key_scales + (g * w + h * d + t) * 8;
+                                q.key_scales[h].push(f32::from_bits(word(&bytes, s)));
+                                q.key_scales[h].push(f32::from_bits(word(&bytes, s + 4)));
+                            }
+                        }
+                    }
+                    if let Some(q) = int4.as_mut() {
+                        let groups = d / kv_int4_channel_group(d);
+                        let pair = |x: u32| [x as u16, (x >> 16) as u16];
+                        for p in 0..held {
+                            let at = (p * w + h * d) / 2;
+                            q.key_codes[h].extend_from_slice(slice(key_codes + at, d / 2)?);
+                            q.value_codes[h].extend_from_slice(slice(value_codes + at, d / 2)?);
+                            for j in 0..groups {
+                                let s = value_scales + ((p * kv_heads + h) * groups + j) * 4;
+                                q.value_scales[h].extend(pair(word(&bytes, s)));
+                            }
+                        }
+                        for g in 0..held / KV_GROUP {
+                            for t in 0..d {
+                                let s = key_scales + (g * w + h * d + t) * 4;
+                                q.key_scales[h].extend(pair(word(&bytes, s)));
+                            }
+                        }
+                    }
+                }
+            }
+            let (mut keys, mut values) = (Vec::new(), Vec::new());
+            if let Some((k, v)) = ring {
+                let (k, v) = (k.await?, v.await?);
+                let floats = |bytes: &[u8], p: usize| -> Vec<f32> {
+                    (0..w)
+                        .map(|c| f32::from_bits(word(bytes, ((p % slots) * w + c) * 4)))
+                        .collect()
+                };
+                for p in quantized..len {
+                    keys.extend(floats(&k, p));
+                    values.extend(floats(&v, p));
+                }
+            }
+            Ok(KvSnapshot {
+                num_kv_heads: kv_heads,
+                head_dim: d,
+                len,
+                slots: 0,
+                options: KvCacheOptions { dtype, residual },
+                first: quantized,
+                keys,
+                values,
+                int8,
+                int4,
+            })
+        }
+    }
+
+    /// [`GpuBackend::kv_export_impl`] of an f32 cache or ring.
+    fn kv_export_f32(
+        &self,
+        cache: &GpuKvCache,
+    ) -> impl Future<Output = Result<KvSnapshot, GpuError>> + use<> {
         let (w, len, slots) = (cache.width, cache.len, cache.slots);
         // Rows to read from each page, and the reads.
         let mut reads: Vec<(usize, ReadFuture, ReadFuture)> = Vec::new();
@@ -497,7 +663,7 @@ impl GpuBackend {
             }
         }
         let (kv_heads, head_dim) = (cache.kv_heads(), cache.head_dim);
-        Some(async move {
+        async move {
             let floats = |bytes: Vec<u8>, rows: usize| -> Vec<f32> {
                 bytes
                     .as_chunks::<4>()
@@ -538,18 +704,162 @@ impl GpuBackend {
                 int8: None,
                 int4: None,
             })
-        })
+        }
     }
 
-    /// Loads a [`KvSnapshot`] into an empty f32 cache or ring; `None` for
-    /// an int8 cache.
+    /// Loads a [`KvSnapshot`] into an empty int8 or int4 cache: pages
+    /// laid out as appending would have grown them, holding the snapshot's
+    /// quantized positions, and the residual ring holding its f32 ones.
+    fn kv_import_quantized(&self, cache: &mut GpuKvCache, s: &KvSnapshot) -> Result<(), GpuError> {
+        s.validate().map_err(|e| shape_error("kv_import", e))?;
+        let (w, kv_heads, d, capacity) = (
+            cache.width,
+            cache.kv_heads(),
+            cache.head_dim,
+            cache.capacity,
+        );
+        let shape = (w, kv_heads, d);
+        let Some(q) = cache.quant.as_mut() else {
+            return Err(GpuError::Unsupported("not a quantized KV cache".to_owned()));
+        };
+        let (n, first, len) = (s.len - s.first, s.first, s.len);
+        if s.num_kv_heads != kv_heads
+            || s.head_dim != d
+            || s.slots != 0
+            || s.options.dtype != q.dtype
+            || s.options.residual_positions() != q.residual
+            || len > capacity
+            || n >= q.slots()
+            || cache.len != 0
+        {
+            return Err(shape_error(
+                "kv_import",
+                format!(
+                    "a {} snapshot of {len} positions ({first} quantized, {} heads of {}, residual {}) into an empty {} cache of {capacity} ({kv_heads} heads of {d}, residual {}), holding {}",
+                    s.options.dtype,
+                    s.num_kv_heads,
+                    s.head_dim,
+                    s.options.residual,
+                    q.dtype,
+                    q.residual,
+                    cache.len
+                ),
+            ));
+        }
+        let put = |bytes: &mut [u8], at: usize, x: u32| {
+            bytes[at..at + 4].copy_from_slice(&x.to_le_bytes());
+        };
+        let mut pages = Vec::new();
+        let mut start = 0;
+        while start < first {
+            let rows = (first - start)
+                .max(FIRST_QUANT_PAGE)
+                .next_multiple_of(KV_GROUP)
+                .min(q.max_rows)
+                .min((capacity - start).next_multiple_of(KV_GROUP));
+            let held = (first - start).min(rows);
+            let mut bytes = vec![0u8; page_bytes(q.dtype, rows, shape) as usize];
+            let sections = page_sections(q.dtype, rows, rows, shape);
+            let [
+                (key_codes, _),
+                (value_codes, _),
+                (key_scales, _),
+                (value_scales, _),
+            ] = sections[..]
+            else {
+                return Err(GpuError::Internal("quantized page sections".to_owned()));
+            };
+            let g0 = start / KV_GROUP;
+            for h in 0..kv_heads {
+                if let Some(src) = &s.int8 {
+                    for p in 0..held {
+                        let (at, from) = (p * w + h * d, (start + p) * d);
+                        bytes[key_codes + at..][..d]
+                            .copy_from_slice(&src.key_codes[h][from..][..d]);
+                        bytes[value_codes + at..][..d]
+                            .copy_from_slice(&src.value_codes[h][from..][..d]);
+                        let at = value_scales + (p * kv_heads + h) * 8;
+                        put(
+                            &mut bytes,
+                            at,
+                            src.value_scales[h][(start + p) * 2].to_bits(),
+                        );
+                        put(
+                            &mut bytes,
+                            at + 4,
+                            src.value_scales[h][(start + p) * 2 + 1].to_bits(),
+                        );
+                    }
+                    for g in 0..held / KV_GROUP {
+                        for t in 0..d {
+                            let at = key_scales + (g * w + h * d + t) * 8;
+                            let from = ((g0 + g) * d + t) * 2;
+                            put(&mut bytes, at, src.key_scales[h][from].to_bits());
+                            put(&mut bytes, at + 4, src.key_scales[h][from + 1].to_bits());
+                        }
+                    }
+                }
+                if let Some(src) = &s.int4 {
+                    let groups = d / kv_int4_channel_group(d);
+                    let pair = |v: &[u16], i: usize| u32::from(v[i]) | (u32::from(v[i + 1]) << 16);
+                    for p in 0..held {
+                        let (at, from) = ((p * w + h * d) / 2, (start + p) * d / 2);
+                        bytes[key_codes + at..][..d / 2]
+                            .copy_from_slice(&src.key_codes[h][from..][..d / 2]);
+                        bytes[value_codes + at..][..d / 2]
+                            .copy_from_slice(&src.value_codes[h][from..][..d / 2]);
+                        for j in 0..groups {
+                            let at = value_scales + ((p * kv_heads + h) * groups + j) * 4;
+                            let from = ((start + p) * groups + j) * 2;
+                            put(&mut bytes, at, pair(&src.value_scales[h], from));
+                        }
+                    }
+                    for g in 0..held / KV_GROUP {
+                        for t in 0..d {
+                            let at = key_scales + (g * w + h * d + t) * 4;
+                            put(
+                                &mut bytes,
+                                at,
+                                pair(&src.key_scales[h], ((g0 + g) * d + t) * 2),
+                            );
+                        }
+                    }
+                }
+            }
+            pages.push(QuantPage {
+                start,
+                rows,
+                buffer: self.rt.upload_pooled(&bytes)?,
+            });
+            start += held;
+        }
+        // The f32 positions, position `p` in ring row `p % slots`.
+        let slots = q.slots();
+        let (mut keys, mut values) = (vec![0f32; slots * w], vec![0f32; slots * w]);
+        for p in first..len {
+            let (row, from) = ((p % slots) * w, (p - first) * w);
+            keys[row..row + w].copy_from_slice(&s.keys[from..from + w]);
+            values[row..row + w].copy_from_slice(&s.values[from..from + w]);
+        }
+        q.ring = Some(KvPage {
+            rows: slots,
+            keys: self.rt.upload_pooled(&f32_bytes(&keys))?,
+            values: self.rt.upload_pooled(&f32_bytes(&values))?,
+        });
+        q.pages = pages;
+        q.quantized = first;
+        cache.len = len;
+        Ok(())
+    }
+
+    /// Loads a [`KvSnapshot`] into an empty cache or ring.
     pub(crate) fn kv_import_impl(
         &self,
         cache: &mut GpuKvCache,
         s: &KvSnapshot,
     ) -> Option<Result<(), GpuError>> {
         if !cache.is_f32() {
-            return None;
+            return Some(self.kv_import_quantized(cache, s));
         }
         Some((|| {
             s.validate().map_err(|e| shape_error("kv_import", e))?;

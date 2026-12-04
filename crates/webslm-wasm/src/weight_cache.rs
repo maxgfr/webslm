@@ -211,6 +211,7 @@ impl WeightCache for Handle {
                 State::Reading { entries, .. } => entries.get(name, format).cloned(),
                 _ => return None,
             };
+            let held = entry.is_some();
             let weight = match entry {
                 Some(entry) => {
                     let range = entry.range();
@@ -229,12 +230,17 @@ impl WeightCache for Handle {
                 ..
             } = &mut *self.inner.state.borrow_mut()
             {
+                // A weight the file does not hold (the multi-token
+                // prediction head after a plain load) is converted without
+                // making the file stale; one it holds but cannot read is
+                // a miss.
                 match &weight {
                     Some((_, len)) => {
                         *hits += 1;
                         *bytes += len;
                     }
-                    None => *misses += 1,
+                    None if held => *misses += 1,
+                    None => {}
                 }
             }
             weight.map(|(w, _)| w)

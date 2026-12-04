@@ -1867,7 +1867,9 @@ impl<B: Backend> Generation<'_, B> {
                 .await?;
             let probs: Vec<f32> = drafted.iter().map(|&(_, p)| p).collect();
             let width = if adaptive {
-                let recurrent = model.model.has_recurrent_state();
+                // A rejection runs the network again over the accepted
+                // tokens, unless the pass kept what the rewind needs.
+                let recurrent = model.model.has_recurrent_state() && !model.model.replays_windows();
                 model
                     .costs
                     .borrow()

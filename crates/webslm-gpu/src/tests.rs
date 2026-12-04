@@ -526,6 +526,89 @@ fn fusions_record_one_dispatch_each() {
     );
 }
 
+/// The attention inputs of a few positions (a speculative verification
+/// pass) take one dispatch on int8 and int4 caches too when they land in
+/// the f32 residual ring, and attend like the inputs appended op by op.
+#[test]
+fn quantized_caches_take_multi_row_attention_inputs() {
+    let Some(g) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    let (h, kvh, d) = (4, 2, 32);
+    let rope = Rope::new(d, (0..d / 2).map(|i| 1.0 / (i as f32 + 1.0)).collect());
+    let width = (h + 2 * kvh) * d;
+    let qn = g.tensor(&random(d, 30, 1.0), [1, d]).unwrap();
+    let kn = g.tensor(&random(d, 31, 1.0), [1, d]).unwrap();
+    for dtype in [KvDtype::Int8, KvDtype::Int4] {
+        let options = KvCacheOptions {
+            dtype,
+            residual: 32,
+        };
+        let mut fused = g.kv_cache_with(kvh, d, 256, &options).unwrap();
+        let mut apart = g.kv_cache_with(kvh, d, 256, &options).unwrap();
+        let (mut start, mut quantized) = (0, 0);
+        // 70 positions quantize a group, then rows of 3 to 5 land in the
+        // ring until 12 complete the next group (through the append).
+        for (step, len) in [70, 3, 5, 1, 3, 4, 12, 3].into_iter().enumerate() {
+            let data = random(len * width, 40 + step as u64, 1.0);
+            let proj = g.tensor(&data, [len, width]).unwrap();
+            let parts = g.split_cols(&proj, &[h * d, kvh * d, kvh * d]).unwrap();
+            // The same values in separate buffers: the op-by-op path.
+            let pieces: Vec<GpuTensor> = [(0, h * d), (h * d, kvh * d), (h * d + kvh * d, kvh * d)]
+                .iter()
+                .map(|&(at, cols)| {
+                    let v: Vec<f32> = data
+                        .chunks_exact(width)
+                        .flat_map(|row| row[at..at + cols].to_vec())
+                        .collect();
+                    g.tensor(&v, [len, cols]).unwrap()
+                })
+                .collect();
+            let positions: Vec<u32> = (start..start + len).map(|p| p as u32).collect();
+            let norms = Some((&qn, &kn, 1e-6));
+            let before = g.counters().dispatches;
+            let q1 = g
+                .attention_inputs(
+                    &parts[0], &parts[1], &parts[2], norms, &positions, &rope, &mut fused,
+                )
+                .unwrap();
+            let n = g.counters().dispatches - before;
+            let in_ring = (2..=MATVEC_MAX_M).contains(&len) && start + len < quantized + 64;
+            if in_ring {
+                assert_eq!(n, 1, "{dtype:?}: {len} rows at {start}");
+            }
+            while start + len >= quantized + 64 {
+                quantized += 32;
+            }
+            let q2 = g
+                .attention_inputs(
+                    &pieces[0], &pieces[1], &pieces[2], norms, &positions, &rope, &mut apart,
+                )
+                .unwrap();
+            assert_eq!(g.kv_len(&fused), g.kv_len(&apart));
+            let params = AttentionParams {
+                num_heads: h,
+                num_kv_heads: kvh,
+                head_dim: d,
+                scale: 0.2,
+                start_pos: start,
+                sliding_window: None,
+            };
+            let y1 = g.attention(&q1, &fused, &params).unwrap();
+            let y2 = g.attention(&q2, &apart, &params).unwrap();
+            assert_close(
+                &format!("{dtype:?} {len} rows at {start}"),
+                &block_on(g.read(&y1)).unwrap(),
+                &block_on(g.read(&y2)).unwrap(),
+                1e-5,
+                1e-4,
+            )
+            .unwrap();
+            start += len;
+        }
+    }
+}
+
 /// A Gated DeltaNet decode step from Qwen3.5-0.8B's stacked projection
 /// takes two dispatches (convolution, recurrence) after the split, with
 /// browser WebGPU's 256-byte storage offset alignment too: the gate `a`
