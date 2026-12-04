@@ -1178,6 +1178,51 @@ impl<B: Backend> ShortConv<B> {
             .map_err(backend)?;
         self.out_proj.forward_residual(b, &y, x, post_norm)
     }
+
+    /// Like [`ShortConv::forward`], also returning the input projection,
+    /// which [`ShortConv::replay`] runs through the convolution again over
+    /// a prefix of the rows.
+    pub(crate) fn forward_keeping(
+        &self,
+        b: &B,
+        x: &B::Tensor,
+        norm: &RmsNorm<B>,
+        state: &mut B::ConvState,
+        post_norm: Option<&RmsNorm<B>>,
+    ) -> Result<(B::Tensor, B::Tensor)> {
+        let bcx = self.in_proj.forward_normed(b, x, norm)?;
+        let y = self.gated_conv(b, &bcx, state)?;
+        let out = self.out_proj.forward_residual(b, &y, x, post_norm)?;
+        Ok((out, bcx))
+    }
+
+    /// Updates the history over the first `rows` rows of a projection kept
+    /// by [`ShortConv::forward_keeping`], as that pass did.
+    pub(crate) fn replay(
+        &self,
+        b: &B,
+        bcx: &B::Tensor,
+        rows: usize,
+        state: &mut B::ConvState,
+    ) -> Result<()> {
+        let bcx = b.slice_rows(bcx, 0, rows).map_err(backend)?;
+        self.gated_conv(b, &bcx, state).map(|_| ())
+    }
+
+    /// `C ⊙ conv(B ⊙ x)` over the input projection `bcx`.
+    fn gated_conv(&self, b: &B, bcx: &B::Tensor, state: &mut B::ConvState) -> Result<B::Tensor> {
+        let c = self.channels;
+        let [gate_b, gate_c, input] = split3(b, bcx, &[c, c, c])?;
+        b.gated_conv1d(
+            &gate_b,
+            &gate_c,
+            &input,
+            &self.conv_weight,
+            self.conv_bias.as_ref(),
+            state,
+        )
+        .map_err(backend)
+    }
 }
 
 /// A 1-D convolution over time (`nn.Conv1d`, no dilation, one group):
@@ -1476,12 +1521,45 @@ impl<B: Backend> DeltaNet<B> {
         state: &mut Option<B::Tensor>,
         post_norm: Option<&RmsNorm<B>>,
     ) -> Result<B::Tensor> {
+        self.forward_keeping(b, x, norm, conv, state, post_norm)
+            .map(|(y, _)| y)
+    }
+
+    /// Like [`DeltaNet::forward`], also returning the inputs of the state
+    /// update (the convolution input and the packed gates), which
+    /// [`DeltaNet::replay`] runs again over a prefix of the rows.
+    pub(crate) fn forward_keeping(
+        &self,
+        b: &B,
+        x: &B::Tensor,
+        norm: &RmsNorm<B>,
+        conv: &mut B::ConvState,
+        state: &mut Option<B::Tensor>,
+        post_norm: Option<&RmsNorm<B>>,
+    ) -> Result<(B::Tensor, [B::Tensor; 2])> {
         let proj = self.in_proj.forward_normed(b, x, norm)?;
-        let parts = b.split_cols(&proj, &self.widths).map_err(backend)?;
-        let [qkv, z, gate_b, gate_a] = <[_; 4]>::try_from(parts)
-            .map_err(|_| ModelError::Weights("split did not yield four parts".to_owned()))?;
+        let [qkv_width, z_width, b_width, a_width] = self.widths;
+        // `b` and `a` stay one tensor: the backend reads both from it
+        // (a slice of the few columns of `a` alone may cost a copy).
+        let [qkv, z, gates] = split3(b, &proj, &[qkv_width, z_width, b_width + a_width])?;
+        let y = self.recur(b, &qkv, &gates, conv, state)?;
+        let y = self.norm.forward_swiglu(b, &y, &z)?;
+        let out = self.out_proj.forward_residual(b, &y, x, post_norm)?;
+        Ok((out, [qkv, gates]))
+    }
+
+    /// The convolution and the recurrence over `qkv` (before the
+    /// convolution) and `gates`, updating the layer's state.
+    fn recur(
+        &self,
+        b: &B,
+        qkv: &B::Tensor,
+        gates: &B::Tensor,
+        conv: &mut B::ConvState,
+        state: &mut Option<B::Tensor>,
+    ) -> Result<B::Tensor> {
         let qkv = b
-            .causal_conv1d(&qkv, &self.conv_weight, None, conv)
+            .causal_conv1d(qkv, &self.conv_weight, None, conv)
             .map_err(backend)?;
         // Taken out of the layer state so the backend may update it in
         // place when nothing else holds it.
@@ -1490,10 +1568,9 @@ impl<B: Backend> DeltaNet<B> {
             None => self.zero_state(b)?,
         };
         let (y, next) = b
-            .gated_delta_net(
+            .gated_delta_net_packed(
                 &qkv,
-                &gate_a,
-                &gate_b,
+                gates,
                 &self.a_log,
                 &self.dt_bias,
                 current,
@@ -1501,8 +1578,23 @@ impl<B: Backend> DeltaNet<B> {
             )
             .map_err(backend)?;
         *state = Some(next);
-        let y = self.norm.forward_swiglu(b, &y, &z)?;
-        self.out_proj.forward_residual(b, &y, x, post_norm)
+        Ok(y)
+    }
+
+    /// Updates the state over the first `rows` rows of inputs kept by
+    /// [`DeltaNet::forward_keeping`], as that pass did: the same history
+    /// and state as the pass had after those rows.
+    pub(crate) fn replay(
+        &self,
+        b: &B,
+        [qkv, gates]: &[B::Tensor; 2],
+        rows: usize,
+        conv: &mut B::ConvState,
+        state: &mut Option<B::Tensor>,
+    ) -> Result<()> {
+        let qkv = b.slice_rows(qkv, 0, rows).map_err(backend)?;
+        let gates = b.slice_rows(gates, 0, rows).map_err(backend)?;
+        self.recur(b, &qkv, &gates, conv, state).map(|_| ())
     }
 }
 
@@ -1598,6 +1690,17 @@ impl<B: Backend> Mixer<B> {
             Self::ShortConv(_) | Self::DeltaNet(_) => true,
         }
     }
+}
+
+/// Inputs of a recurrent layer's state update kept from a pass
+/// ([`DecoderLayer::forward_keeping`]), so that its state can be brought
+/// to the end of any prefix of the pass's rows again without running the
+/// layer's projections ([`DecoderLayer::replay`]).
+pub(crate) enum Replay<B: Backend> {
+    /// The short convolution's input projection.
+    Conv(B::Tensor),
+    /// The Gated DeltaNet convolution input and packed gates.
+    DeltaNet([B::Tensor; 2]),
 }
 
 /// Per-layer inference state matching a [`Mixer`].
@@ -1739,5 +1842,60 @@ impl<B: Backend> DecoderLayer<B> {
         };
         self.mlp
             .forward(b, &h, &self.mlp_norm, self.post_mlp_norm.as_ref())
+    }
+
+    /// Like [`DecoderLayer::forward`], also returning what
+    /// [`DecoderLayer::replay`] needs to bring a convolution or Gated
+    /// DeltaNet state to any prefix of these rows again (`None` for
+    /// attention layers).
+    pub(crate) fn forward_keeping(
+        &self,
+        b: &B,
+        x: &B::Tensor,
+        state: &mut LayerState<B>,
+        positions: &[u32],
+        start_pos: usize,
+    ) -> Result<(B::Tensor, Option<Replay<B>>)> {
+        let post = self.post_mixer_norm.as_ref();
+        let (h, kept) = match (&self.mixer, state) {
+            (Mixer::ShortConv(conv), LayerState::Conv(conv_state)) => {
+                let (h, bcx) = conv.forward_keeping(b, x, &self.mixer_norm, conv_state, post)?;
+                (h, Some(Replay::Conv(bcx)))
+            }
+            (Mixer::DeltaNet(net), LayerState::DeltaNet { conv, state }) => {
+                let (h, kept) = net.forward_keeping(b, x, &self.mixer_norm, conv, state, post)?;
+                (h, Some(Replay::DeltaNet(kept)))
+            }
+            (_, state) => return Ok((self.forward(b, x, state, positions, start_pos)?, None)),
+        };
+        let out = self
+            .mlp
+            .forward(b, &h, &self.mlp_norm, self.post_mlp_norm.as_ref())?;
+        Ok((out, kept))
+    }
+
+    /// Brings the state of a convolution or Gated DeltaNet layer, as it
+    /// was before the pass that kept `kept`, to the end of that pass's
+    /// first `rows` rows.
+    pub(crate) fn replay(
+        &self,
+        b: &B,
+        state: &mut LayerState<B>,
+        kept: &Replay<B>,
+        rows: usize,
+    ) -> Result<()> {
+        match (&self.mixer, state, kept) {
+            (Mixer::ShortConv(conv), LayerState::Conv(conv_state), Replay::Conv(bcx)) => {
+                conv.replay(b, bcx, rows, conv_state)
+            }
+            (
+                Mixer::DeltaNet(net),
+                LayerState::DeltaNet { conv, state },
+                Replay::DeltaNet(kept),
+            ) => net.replay(b, kept, rows, conv, state),
+            _ => Err(ModelError::State(
+                "kept layer inputs do not match the layer kind".to_owned(),
+            )),
+        }
     }
 }

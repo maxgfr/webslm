@@ -526,6 +526,71 @@ fn fusions_record_one_dispatch_each() {
     );
 }
 
+/// A Gated DeltaNet decode step from Qwen3.5-0.8B's stacked projection
+/// takes two dispatches (convolution, recurrence) after the split, with
+/// browser WebGPU's 256-byte storage offset alignment too: the gate `a`
+/// starts 16 values after `b`, an offset no binding can take, so both
+/// gates are read from one packed binding instead of copying `a` out.
+#[test]
+fn delta_net_decode_needs_no_gate_copy() {
+    let Some(mut g) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    // Browser WebGPU's default (and the most adapters give there).
+    Rc::get_mut(&mut g.rt)
+        .expect("no tensor holds the runtime yet")
+        .limits
+        .min_storage_buffer_offset_alignment = 256;
+    let p = DeltaNetParams {
+        num_k_heads: 16,
+        num_v_heads: 16,
+        k_head_dim: 128,
+        v_head_dim: 128,
+    };
+    let (nv, qkv_width, z_width) = (p.num_v_heads, p.qkv_width(), p.num_v_heads * p.v_head_dim);
+    let cols = qkv_width + z_width + 2 * nv;
+    let proj = g.tensor(&random(cols, 20, 1.0), [1, cols]).unwrap();
+    let weight = g
+        .tensor(&random(qkv_width * 4, 21, 0.5), [qkv_width, 4])
+        .unwrap();
+    let a_log = g.tensor(&random(nv, 22, 1.0), [1, nv]).unwrap();
+    let dt_bias = g.tensor(&random(nv, 23, 1.0), [1, nv]).unwrap();
+    let shape = p.state_shape();
+    let mut conv = g.conv_state(qkv_width, 4).unwrap();
+    let state = g.tensor(&vec![0.0; shape[0] * shape[1]], shape).unwrap();
+    let before = g.counters().dispatches;
+    let parts = g.split_cols(&proj, &[qkv_width, z_width, 2 * nv]).unwrap();
+    let qkv = g
+        .causal_conv1d(&parts[0], &weight, None, &mut conv)
+        .unwrap();
+    let packed = g
+        .gated_delta_net_packed(&qkv, &parts[2], &a_log, &dt_bias, state.clone(), &p)
+        .unwrap();
+    assert_eq!(
+        g.counters().dispatches - before,
+        2,
+        "split, convolution and recurrence"
+    );
+
+    // The same step on the gates split apart (`a` is copied out here).
+    let gates = g.split_cols(&parts[2], &[nv, nv]).unwrap();
+    let mut conv = g.conv_state(qkv_width, 4).unwrap();
+    let qkv = g
+        .causal_conv1d(&parts[0], &weight, None, &mut conv)
+        .unwrap();
+    let apart = g
+        .gated_delta_net(&qkv, &gates[1], &gates[0], &a_log, &dt_bias, state, &p)
+        .unwrap();
+    assert_eq!(
+        block_on(g.read(&packed.0)).unwrap(),
+        block_on(g.read(&apart.0)).unwrap()
+    );
+    assert_eq!(
+        block_on(g.read(&packed.1)).unwrap(),
+        block_on(g.read(&apart.1)).unwrap()
+    );
+}
+
 /// Throughput of the main kernels (`cargo test --release -p webslm-gpu
 /// kernel_throughput -- --ignored --nocapture`).
 #[test]

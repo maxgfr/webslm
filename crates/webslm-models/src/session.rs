@@ -1904,7 +1904,7 @@ impl<B: Backend> Generation<'_, B> {
         let started = now_ms();
         let state = &mut self.session.state;
         let base = state.len();
-        let Ok(checkpoint) = model.model.window_checkpoint(state) else {
+        let Ok(mut checkpoint) = model.model.window_checkpoint(state) else {
             self.spec = None;
             return Ok(None);
         };
@@ -1921,9 +1921,10 @@ impl<B: Backend> Generation<'_, B> {
                 Vec::new()
             },
         };
-        let out = model
-            .model
-            .forward_tensors(state, &inputs, base, &options)?;
+        let out =
+            model
+                .model
+                .forward_window(state, &inputs, base, &options, checkpoint.as_mut())?;
         let hidden = out.hidden_states.into_iter().next().map(|(_, h)| h);
         let logits = out
             .logits

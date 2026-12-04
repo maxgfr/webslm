@@ -20,6 +20,12 @@ struct Params {
     dk: u32,
     dv: u32,
     width: u32,   // columns of qkv: 2 * k_heads * dk + v_heads * dv
+    // Gate `a` of position t, head h at `a[t * a_stride + a_col + h]`, and
+    // `b` likewise: two tensors, or one packed `[b, a]` bound twice.
+    a_stride: u32,
+    a_col: u32,
+    b_stride: u32,
+    b_col: u32,
     _pad0: u32,
     _pad1: u32,
 }
@@ -115,8 +121,8 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
         }
         workgroupBarrier();
 
-        let beta = 1.0 / (1.0 + exp(-b[t * P.v_heads + h]));
-        let x = a[t * P.v_heads + h] + dt_bias[h];
+        let beta = 1.0 / (1.0 + exp(-b[t * P.b_stride + P.b_col + h]));
+        let x = a[t * P.a_stride + P.a_col + h] + dt_bias[h];
         var softplus = x;
         if (x <= 20.0) {
             softplus = log(1.0 + exp(x));

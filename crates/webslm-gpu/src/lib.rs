@@ -2876,12 +2876,66 @@ impl Backend for GpuBackend {
         state: GpuTensor,
         p: &DeltaNetParams,
     ) -> Result<(GpuTensor, GpuTensor), GpuError> {
+        let (m, nv) = (qkv.rows(), p.num_v_heads);
+        if a.shape != [m, nv] || b.shape != [m, nv] {
+            return Err(shape_error(
+                "gated_delta_net",
+                format!(
+                    "qkv {:?}, a {:?}, b {:?} for {p:?}",
+                    qkv.shape, a.shape, b.shape
+                ),
+            ));
+        }
+        self.delta_net(qkv, (a, nv, 0), (b, nv, 0), a_log, dt_bias, state, p)
+    }
+
+    fn gated_delta_net_packed(
+        &self,
+        qkv: &GpuTensor,
+        gates: &GpuTensor,
+        a_log: &GpuTensor,
+        dt_bias: &GpuTensor,
+        state: GpuTensor,
+        p: &DeltaNetParams,
+    ) -> Result<(GpuTensor, GpuTensor), GpuError> {
+        let (m, nv) = (qkv.rows(), p.num_v_heads);
+        if gates.shape != [m, 2 * nv] {
+            return Err(shape_error(
+                "gated_delta_net_packed",
+                format!("qkv {:?}, gates {:?} for {p:?}", qkv.shape, gates.shape),
+            ));
+        }
+        // `b` then `a` in each row of one binding.
+        self.delta_net(
+            qkv,
+            (gates, 2 * nv, nv),
+            (gates, 2 * nv, 0),
+            a_log,
+            dt_bias,
+            state,
+            p,
+        )
+    }
+}
+
+impl GpuBackend {
+    /// The Gated DeltaNet recurrence (`delta_net.wgsl`), the gates `a` and
+    /// `b` each read as `(tensor, row stride, first column)`.
+    #[allow(clippy::too_many_arguments)]
+    fn delta_net(
+        &self,
+        qkv: &GpuTensor,
+        (a, a_stride, a_col): (&GpuTensor, usize, usize),
+        (b, b_stride, b_col): (&GpuTensor, usize, usize),
+        a_log: &GpuTensor,
+        dt_bias: &GpuTensor,
+        state: GpuTensor,
+        p: &DeltaNetParams,
+    ) -> Result<(GpuTensor, GpuTensor), GpuError> {
         let (nv, dk, dv) = (p.num_v_heads, p.k_head_dim, p.v_head_dim);
         let m = qkv.rows();
         if !p.is_valid()
             || qkv.cols() != p.qkv_width()
-            || a.shape != [m, nv]
-            || b.shape != [m, nv]
             || a_log.shape != [1, nv]
             || dt_bias.shape != [1, nv]
             || state.shape != p.state_shape()
@@ -2930,13 +2984,18 @@ impl Backend for GpuBackend {
             &[Read, Read, Read, Read, Read, Read, Write, Write, Uniform],
             &[],
         );
+        let u = |v: usize| to_u32("gated_delta_net", v);
         let params = self.params(&[
-            to_u32("gated_delta_net", m)?,
-            to_u32("gated_delta_net", p.num_k_heads)?,
-            to_u32("gated_delta_net", nv)?,
-            to_u32("gated_delta_net", dk)?,
-            to_u32("gated_delta_net", dv)?,
-            to_u32("gated_delta_net", qkv.cols())?,
+            u(m)?,
+            u(p.num_k_heads)?,
+            u(nv)?,
+            u(dk)?,
+            u(dv)?,
+            u(qkv.cols())?,
+            u(a_stride)?,
+            u(a_col)?,
+            u(b_stride)?,
+            u(b_col)?,
             0,
             0,
         ]);

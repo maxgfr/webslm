@@ -51,7 +51,7 @@ use crate::Architecture;
 use crate::adapter::{AdapterMode, AdapterOptions, AdapterReport, ChainTransform};
 use crate::blocks::{
     Attention, AttentionConfig, DecoderLayer, DeltaNet, LayerState, Linear, Loader, Mixer, Mlp,
-    RmsNorm, ShortConv,
+    Replay, RmsNorm, ShortConv,
 };
 use crate::error::{ModelError, Result, backend};
 use crate::eviction::{KvEviction, KvScorer};
@@ -312,6 +312,19 @@ pub(crate) struct StateCheckpoint<B: Backend> {
     /// One entry per layer, `None` for layers that rewind on their own
     /// (full attention).
     layers: Vec<Option<LayerState<B>>>,
+    /// The inputs of the recurrent layers' state updates over the pass run
+    /// from this checkpoint ([`TextModel::forward_window`]): the number of
+    /// rows and one entry per layer.
+    kept: Option<(usize, Vec<Option<Replay<B>>>)>,
+}
+
+impl<B: Backend> StateCheckpoint<B> {
+    /// Whether a pass from here kept the inputs of its recurrent layers
+    /// ([`TextModel::forward_window`]).
+    #[cfg(test)]
+    pub(crate) fn keeps_inputs(&self) -> bool {
+        self.kept.is_some()
+    }
 }
 
 /// A host copy of a [`State`] ([`TextModel::export_state`]), which
@@ -978,7 +991,11 @@ impl<B: Backend> TextModel<B> {
             return false;
         };
         state.checkpoints.retain(|c| c.len < len);
-        state.checkpoints.push(StateCheckpoint { len, layers });
+        state.checkpoints.push(StateCheckpoint {
+            len,
+            layers,
+            kept: None,
+        });
         if state.checkpoints.len() > MAX_CHECKPOINTS {
             state.checkpoints.remove(0);
         }
@@ -1035,15 +1052,19 @@ impl<B: Backend> TextModel<B> {
         Ok(Some(StateCheckpoint {
             len: state.len(),
             layers,
+            kept: None,
         }))
     }
 
     /// Rewinds `state` to its first `len` positions after a speculative
     /// pass: attention caches forget the later positions; with a
     /// [`TextModel::window_checkpoint`], the layers that cannot rewind are
-    /// restored from it and run again over the positions from the
-    /// checkpoint to `len`, so the state is exactly the one those tokens
-    /// would have left.
+    /// restored from it and brought to position `len` again, so the state
+    /// is exactly the one those tokens would have left: from the inputs
+    /// the pass kept ([`TextModel::forward_window`]) when it has them
+    /// (convolution histories and Gated DeltaNet states run again alone,
+    /// with no projection), else by running the network again over the
+    /// positions from the checkpoint to `len`.
     pub(crate) fn rewind_window(
         &self,
         state: &mut State<B>,
@@ -1062,6 +1083,12 @@ impl<B: Backend> TextModel<B> {
                 )))
             };
         };
+        if let Some((rows, kept)) = &checkpoint.kept
+            && len - checkpoint.len <= *rows
+            && let Some(replayed) = self.replay_window(state, checkpoint, kept, len)
+        {
+            return replayed;
+        }
         let tokens = state.tokens[checkpoint.len..len].to_vec();
         if !self.restore_checkpoint(state, checkpoint) {
             // No copy: recompute from an earlier checkpoint or the start.
@@ -1082,6 +1109,64 @@ impl<B: Backend> TextModel<B> {
         };
         self.forward_tensors(state, &tokens, checkpoint.len, &options)
             .map(|_| ())
+    }
+
+    /// [`TextModel::rewind_window`] from the inputs kept by the pass:
+    /// restores the layers that cannot rewind from `checkpoint` and runs
+    /// their state updates again over the first `len - checkpoint.len`
+    /// kept rows; attention caches drop the later positions. `None`
+    /// (nothing changed) when a layer's copy fails.
+    fn replay_window(
+        &self,
+        state: &mut State<B>,
+        checkpoint: &StateCheckpoint<B>,
+        kept: &[Option<Replay<B>>],
+        len: usize,
+    ) -> Option<Result<()>> {
+        let mut restored = Vec::with_capacity(checkpoint.layers.len());
+        for saved in &checkpoint.layers {
+            match saved.as_ref().map(|layer| self.copy_layer(layer)) {
+                Some(Ok(layer)) => restored.push(Some(layer)),
+                Some(Err(_)) => return None,
+                None => restored.push(None),
+            }
+        }
+        let rows = len - checkpoint.len;
+        let kv_rows = state.rows_at(len);
+        let b = &self.backend;
+        let mut replayed = Ok(());
+        for (((layer, layer_state), saved), kept) in self
+            .layers
+            .iter()
+            .zip(&mut state.layers)
+            .zip(restored)
+            .zip(kept)
+        {
+            match saved {
+                Some(saved) => {
+                    *layer_state = saved;
+                    if rows > 0 && replayed.is_ok() {
+                        replayed = match kept {
+                            Some(kept) => layer.replay(b, layer_state, kept, rows),
+                            None => Err(ModelError::State(
+                                "no kept inputs for a recurrent layer".to_owned(),
+                            )),
+                        };
+                    }
+                }
+                None => {
+                    if let LayerState::Attention(cache) = layer_state {
+                        b.kv_truncate(cache, kv_rows);
+                    }
+                }
+            }
+        }
+        if let Err(e) = replayed {
+            self.reset_state(state);
+            return Some(Err(e));
+        }
+        state.tokens.truncate(len);
+        Some(Ok(()))
     }
 
     /// Why `state` cannot be exported ([`TextModel::export_state`]), or
@@ -1352,6 +1437,44 @@ impl<B: Backend> TextModel<B> {
         start_pos: usize,
         options: &ForwardOptions,
     ) -> Result<ForwardTensors<B>> {
+        self.forward_keeping(state, tokens, start_pos, options, None)
+    }
+
+    /// [`TextModel::forward_tensors`] for a speculative pass run from
+    /// `checkpoint` ([`TextModel::window_checkpoint`]): keeps in it the
+    /// inputs of the convolution and Gated DeltaNet state updates, so
+    /// that [`TextModel::rewind_window`] runs only those again over the
+    /// accepted positions. Models with sliding-window rings keep nothing
+    /// (a rewind runs the network again).
+    pub(crate) fn forward_window(
+        &self,
+        state: &mut State<B>,
+        tokens: &[u32],
+        start_pos: usize,
+        options: &ForwardOptions,
+        checkpoint: Option<&mut StateCheckpoint<B>>,
+    ) -> Result<ForwardTensors<B>> {
+        let ring = self
+            .layers
+            .iter()
+            .any(|l| matches!(&l.mixer, Mixer::Attention(attn) if attn.sliding_window().is_some()));
+        let Some(checkpoint) = checkpoint.filter(|c| !ring && c.len == state.len()) else {
+            return self.forward_tensors(state, tokens, start_pos, options);
+        };
+        let mut kept = Vec::with_capacity(self.layers.len());
+        let out = self.forward_keeping(state, tokens, start_pos, options, Some(&mut kept))?;
+        checkpoint.kept = Some((tokens.len(), kept));
+        Ok(out)
+    }
+
+    fn forward_keeping(
+        &self,
+        state: &mut State<B>,
+        tokens: &[u32],
+        start_pos: usize,
+        options: &ForwardOptions,
+        kept: Option<&mut Vec<Option<Replay<B>>>>,
+    ) -> Result<ForwardTensors<B>> {
         if tokens.is_empty() {
             return Err(ModelError::State("no tokens to process".to_owned()));
         }
@@ -1393,7 +1516,7 @@ impl<B: Backend> TextModel<B> {
                 self.layers.len()
             )));
         }
-        match self.run_layers(state, tokens, start_pos, options) {
+        match self.run_layers(state, tokens, start_pos, options, kept) {
             Ok(out) => {
                 state.tokens.extend_from_slice(tokens);
                 state.computed += tokens.len();
@@ -1623,6 +1746,7 @@ impl<B: Backend> TextModel<B> {
         tokens: &[u32],
         start_pos: usize,
         options: &ForwardOptions,
+        mut kept_inputs: Option<&mut Vec<Option<Replay<B>>>>,
     ) -> Result<ForwardTensors<B>> {
         let b = &self.backend;
         let positions = Self::positions(state, start_pos, tokens.len());
@@ -1633,7 +1757,15 @@ impl<B: Backend> TextModel<B> {
             kept.push((0, h.clone()));
         }
         for (i, (layer, layer_state)) in self.layers.iter().zip(&mut state.layers).enumerate() {
-            h = layer.forward(b, &h, layer_state, &positions, start_pos)?;
+            h = match kept_inputs.as_deref_mut() {
+                Some(inputs) => {
+                    let (out, replay) =
+                        layer.forward_keeping(b, &h, layer_state, &positions, start_pos)?;
+                    inputs.push(replay);
+                    out
+                }
+                None => layer.forward(b, &h, layer_state, &positions, start_pos)?,
+            };
             if options.hidden_states.contains(&(i + 1)) {
                 kept.push((i + 1, h.clone()));
             }
