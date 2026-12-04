@@ -7,6 +7,13 @@ name: Bench
 # to the job summary and to the `bench-<arch>` artifact. The inputs narrow a
 # run to some models, formats and thread counts, or skip llama.cpp; the CPU
 # kernel tests run first on each runner (every instruction set it has).
+#
+# `browser` runs the WebAssembly part of the browser benchmark
+# (`pnpm bench:browser`) in headless Chromium on SmolLM2-135M: the `threads`
+# build on a cross-origin isolated page and the single-threaded build,
+# speculative decoding and the prefix cache on OPFS (runners have no GPU, so
+# no WebGPU). Its report goes to the job summary and the `bench-browser`
+# artifact.
 on:
   workflow_dispatch:
     inputs:
@@ -32,6 +39,14 @@ on:
         description: Also run llama.cpp
         type: boolean
         default: true
+      cpu:
+        description: Run the CPU benchmark (webslm bench and llama.cpp)
+        type: boolean
+        default: true
+      browser:
+        description: Run the browser benchmark (WebAssembly in headless Chromium)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -57,6 +72,7 @@ env:
 jobs:
   bench:
     name: Bench ${{ matrix.arch }}
+    if: inputs.cpu
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     strategy:
@@ -193,5 +209,88 @@ jobs:
         if: always()
         with:
           name: bench-${{ matrix.arch }}
+          path: results/
+          if-no-files-found: warn
+
+  browser:
+    name: Browser bench (WebAssembly)
+    if: inputs.browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # Keep in sync with ci.yml.
+      WASM_BINDGEN_VERSION: 0.2.128
+      BINARYEN_VERSION: "133"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-browser
+
+      - name: Install wasm-bindgen CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ env.WASM_BINDGEN_VERSION }}
+
+      - name: Install wasm-opt (binaryen)
+        run: |
+          curl -sSfL "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-x86_64-linux.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-version_${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Build wasm
+        run: cargo xtask build-wasm --release
+
+      # The cache entry of ci.yml.
+      - name: Cache SmolLM2 checkpoint
+        id: smollm2
+        uses: actions/cache@v6
+        with:
+          path: |
+            fixtures/cache/HuggingFaceTB__SmolLM2-135M-Instruct
+            fixtures/cache/adapters
+          key: fixtures-smollm2-${{ hashFiles('scripts/fixtures/make_fixtures.py') }}
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        if: steps.smollm2.outputs.cache-hit != 'true'
+
+      - name: Download SmolLM2 checkpoint
+        if: steps.smollm2.outputs.cache-hit != 'true'
+        run: uv run scripts/fixtures/make_fixtures.py --models smollm2 --download-only
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm -r build
+
+      - name: Install Chromium
+        run: pnpm --filter demo exec playwright install --with-deps chromium
+
+      - name: Browser bench
+        run: |
+          lscpu | sed -n 's/^Model name: *//p' | head -1
+          pnpm bench:browser --models smollm2-135m --configs wasm-threads,wasm --quants q8,q4 \
+            --tokens "${{ inputs.decode_tokens }}" --out "$PWD/results"
+
+      - name: Report
+        if: always()
+        run: cat results/*.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bench-browser
           path: results/
           if-no-files-found: warn
