@@ -8,14 +8,12 @@
 // groups of channels each):
 // - key codes, `[R, w]` 4-bit codes, channel c of position p at bits
 //   `4 (n % 8)` of word `n / 8`, `n = p w + c`;
-// - value codes, the same;
-// - key scales: per position, head and group of channels, the f16 minimum
-//   and step (`pack2x16float(min, step)`);
-// - value scales, the same;
-// - key means: per group of 32 positions, the rotated f16 mean of each
-//   channel, two channels per word.
-// A value is stored as `clamp(floor((x - min) / step + 0.5), 0, 15)` and
-// read as `min + code · step` (plus the mean, for keys), rotated.
+// - value codes (of the rotated values), the same;
+// - key scales: per group of 32 positions and channel, the f16 minimum and
+//   step (`pack2x16float(min, step)`);
+// - value scales: per position, head and group of channels, the same.
+// A value is stored as `clamp(floor((x - min) · (1 / step) + 0.5), 0, 15)`
+// and read as `min + code · step`.
 //
 // Positions below `split` come from the f32 ring (`ring_k`, `ring_v`,
 // position p in row p % slots), the others from the appended rows (`in_k`,
@@ -46,7 +44,6 @@ struct Params {
 const GROUP: u32 = 32u;
 const BIG: f32 = 3.0e38;
 
-var<workgroup> mean: array<f32, 256>;
 var<workgroup> group_min: array<f32, 32>;
 var<workgroup> group_inv: array<f32, 32>;
 
@@ -65,9 +62,23 @@ fn source(values: bool, p: u32, c: u32) -> f32 {
     return in_k[at];
 }
 
-// Quantizes the row held in `rot` (rotated, and smoothed for keys) of
-// position `local` (in the page), head `kv`: its scales at `scales`, its
-// codes at `codes` (word offsets of the sections).
+// f16 `(min, step)` of values from `lo` to `hi`, packed.
+fn scale_of(lo: f32, hi: f32) -> u32 {
+    // 1 / 15 rounded to f32, as the reference multiplies by it.
+    return pack2x16float(vec2<f32>(lo, (hi - lo) * bitcast<f32>(0x3d888889u)));
+}
+
+fn code(x: f32, ms: vec2<f32>) -> u32 {
+    var inv = 0.0;
+    if (ms.y > 0.0) {
+        inv = 1.0 / ms.y;
+    }
+    return u32(clamp(floor((x - ms.x) * inv + 0.5), 0.0, 15.0));
+}
+
+// Quantizes the rotated value held in `rot` of position `local` (in the
+// page), head `kv`: its scales at `scales`, its codes at `codes` (word
+// offsets of the sections).
 fn quantize_row(tid: u32, local: u32, kv: u32, scales: u32, codes: u32) {
     let d = P.head_dim;
     let g = P.group;
@@ -80,8 +91,7 @@ fn quantize_row(tid: u32, local: u32, kv: u32, scales: u32, codes: u32) {
             lo = min(lo, x);
             hi = max(hi, x);
         }
-        // 1 / 15 rounded to f32, as the reference multiplies by it.
-        let packed = pack2x16float(vec2<f32>(lo, (hi - lo) * bitcast<f32>(0x3d888889u)));
+        let packed = scale_of(lo, hi);
         let ms = unpack2x16float(packed);
         var inv = 0.0;
         if (ms.y > 0.0) {
@@ -111,45 +121,39 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
     let d = P.head_dim;
     let w = P.width;
     let rows = P.page_rows;
-    let groups = d / P.group;
     let p0 = P.first + wg.x * GROUP;
     let local0 = p0 - P.page_start;
     let value_codes = rows * w / 8u;
     let key_scales = rows * w / 4u;
-    let value_scales = key_scales + rows * P.kv_heads * groups;
-    let key_means = value_scales + rows * P.kv_heads * groups;
+    let value_scales = key_scales + (rows / GROUP) * w;
 
-    // The keys' mean, summed in position order, rotated, rounded to f16.
-    for (var c = tid; c < d; c += 64u) {
-        var s = 0.0;
+    // Keys, per channel over the group: eight channels (one code word) per
+    // thread.
+    for (var wi = tid; wi < d / 8u; wi += 64u) {
+        let c0 = kv * d + wi * 8u;
+        var ms: array<vec2<f32>, 8>;
+        for (var e = 0u; e < 8u; e++) {
+            var lo = BIG;
+            var hi = -BIG;
+            for (var r = 0u; r < GROUP; r++) {
+                let x = source(false, p0 + r, c0 + e);
+                lo = min(lo, x);
+                hi = max(hi, x);
+            }
+            let packed = scale_of(lo, hi);
+            page[key_scales + (local0 / GROUP) * w + c0 + e] = packed;
+            ms[e] = unpack2x16float(packed);
+        }
         for (var r = 0u; r < GROUP; r++) {
-            s += source(false, p0 + r, kv * d + c);
+            var word = 0u;
+            for (var e = 0u; e < 8u; e++) {
+                word |= code(source(false, p0 + r, c0 + e), ms[e]) << (4u * e);
+            }
+            page[((local0 + r) * w + c0) / 8u] = word;
         }
-        rot[c] = s * (1.0 / 32.0);
     }
-    rot_forward(tid, d, P.block, P.scale);
-    for (var i = tid; i < d / 2u; i += 64u) {
-        let packed = pack2x16float(vec2<f32>(rot[2u * i], rot[2u * i + 1u]));
-        page[key_means + ((local0 / GROUP) * w + kv * d) / 2u + i] = packed;
-        let m = unpack2x16float(packed);
-        mean[2u * i] = m.x;
-        mean[2u * i + 1u] = m.y;
-    }
-    workgroupBarrier();
 
-    // Keys: rotated, minus the mean.
-    for (var r = 0u; r < GROUP; r++) {
-        for (var c = tid; c < d; c += 64u) {
-            rot[c] = source(false, p0 + r, kv * d + c);
-        }
-        rot_forward(tid, d, P.block, P.scale);
-        for (var c = tid; c < d; c += 64u) {
-            rot[c] = rot[c] - mean[c];
-        }
-        workgroupBarrier();
-        quantize_row(tid, local0 + r, kv, key_scales, 0u);
-    }
-    // Values: rotated.
+    // Values: rotated, then per position.
     for (var r = 0u; r < GROUP; r++) {
         for (var c = tid; c < d; c += 64u) {
             rot[c] = source(true, p0 + r, kv * d + c);

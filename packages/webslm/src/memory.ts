@@ -93,8 +93,9 @@ const DEFAULT_KV_RESIDUAL = 128;
  * Bytes of one full-attention cache holding `positions` positions: f32;
  * int8 in the KIVI layout (8-bit codes, a minimum and scale per channel
  * and group of 32 positions for keys, per position and head for values);
- * or int4 (4-bit codes, an f16 minimum and step per position and group of
- * channels, an f16 key mean per channel and group of 32 positions); each
+ * or int4 (4-bit codes, an f16 minimum and step per channel and group of
+ * 32 positions for keys, per position and group of channels for rotated
+ * values); each
  * quantized type with an f32 ring of `residual + 32` positions.
  * `KvCacheOptions::bytes` in Rust.
  */
@@ -120,7 +121,7 @@ function quantizedBytesPerPosition(type: KvCacheType, kvHeads: number, headDim: 
     // Channels per scale: the largest power of two dividing the head, at most 64.
     let group = 1;
     while (group < 64 && headDim % (group * 2) === 0) group *= 2;
-    return width + kvHeads * (headDim / group) * 8 + (width * 2) / KV_GROUP;
+    return width + (width * 4) / KV_GROUP + kvHeads * (headDim / group) * 4;
   }
   return 2 * width + (width * 8) / KV_GROUP + kvHeads * 8;
 }

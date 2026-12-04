@@ -11,8 +11,8 @@
 // 2. int8 page (KIVI layout, see `kv_quantize.wgsl`), bound to both `kbuf`
 //    and `vbuf`: position j at j - page_start, read back as
 //    `min + code · step`;
-// 3. int4 page (see `kv_quantize4.wgsl`), bound to both: keys and values
-//    are rotated, so the workgroup rotates its query first and its sum of
+// 3. int4 page (see `kv_quantize4.wgsl`), bound to both: keys read back
+//    per channel, values rotated, so the workgroup rotates its sum of
 //    values back at the end (`kv_rotate.wgsl`, prepended).
 // f32 values are read as the bits of `array<u32>`.
 
@@ -91,31 +91,24 @@ fn int4_key_scales() -> u32 {
 }
 
 fn int4_value_scales() -> u32 {
-    return int4_key_scales() + P.page_rows * P.kv_heads * (P.head_dim / P.group);
+    return int4_key_scales() + (P.page_rows / GROUP) * P.kv_heads * P.head_dim;
 }
 
-fn int4_key_means() -> u32 {
-    return int4_value_scales() + P.page_rows * P.kv_heads * (P.head_dim / P.group);
-}
-
-// Score of the int4 key at position j (head kv) with the rotated query, in
-// channel order: `qs[t] · (min + code · step + mean)`.
+// Score of the int4 key at position j (head kv) with the query, in channel
+// order: `qs[t] · (min_t + code · step_t)`.
 fn int4_score(j: u32, kv: u32) -> f32 {
     let d = P.head_dim;
     let w = P.kv_heads * d;
     let local = j - P.page_start;
     let codes = (local * w + kv * d) / 8u;
-    let scales = int4_key_scales() + (local * P.kv_heads + kv) * (d / P.group);
-    let means = int4_key_means() + ((local / GROUP) * w + kv * d) / 2u;
+    let scales = int4_key_scales() + (local / GROUP) * w + kv * d;
     var s = 0.0;
     for (var wi = 0u; wi < d / 8u; wi++) {
         let word = kbuf[codes + wi];
-        let ms = unpack2x16float(kbuf[scales + wi * 8u / P.group]);
-        for (var e = 0u; e < 8u; e += 2u) {
+        for (var e = 0u; e < 8u; e++) {
             let t = wi * 8u + e;
-            let mean = unpack2x16float(kbuf[means + t / 2u]);
-            s += qs[t] * (ms.x + f32((word >> (4u * e)) & 0xfu) * ms.y + mean.x);
-            s += qs[t + 1u] * (ms.x + f32((word >> (4u * e + 4u)) & 0xfu) * ms.y + mean.y);
+            let ms = unpack2x16float(kbuf[scales + t]);
+            s += qs[t] * (ms.x + f32((word >> (4u * e)) & 0xfu) * ms.y);
         }
     }
     return s;
@@ -184,16 +177,6 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
     }
     workgroupBarrier();
     let int4 = P.mode == 3u;
-    if (int4) {
-        for (var t = tid; t < d; t += WG) {
-            rot[t] = qs[t];
-        }
-        rot_forward(tid, d, P.block, P.rot_scale);
-        for (var t = tid; t < d; t += WG) {
-            qs[t] = rot[t];
-        }
-        workgroupBarrier();
-    }
 
     var m = NEG;
     var l = 0.0;

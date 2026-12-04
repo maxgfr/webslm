@@ -120,9 +120,9 @@
           "expected": {
             "activations": 1573264,
             "contextLength": 2048,
-            "decodeBytes": 224656,
-            "kvCache": 273920,
-            "kvPerToken": 100,
+            "decodeBytes": 213136,
+            "kvCache": 250880,
+            "kvPerToken": 88,
             "largestBuffer": 524288,
             "weights": 87696
           },
@@ -160,8 +160,8 @@
           "expected": {
             "activations": 1573264,
             "contextLength": 2048,
-            "decodeBytes": 171856,
-            "kvCache": 168320,
+            "decodeBytes": 166672,
+            "kvCache": 157952,
             "kvPerToken": 0,
             "largestBuffer": 524288,
             "weights": 87696
@@ -387,8 +387,8 @@
           "expected": {
             "activations": 1573264,
             "contextLength": 4096,
-            "decodeBytes": 172752,
-            "kvCache": 67968,
+            "decodeBytes": 171408,
+            "kvCache": 65280,
             "kvPerToken": 0,
             "largestBuffer": 524288,
             "weights": 143264

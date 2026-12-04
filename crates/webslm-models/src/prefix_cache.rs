@@ -301,7 +301,6 @@ pub fn encode(fingerprint: &[u8; 32], snapshot: &StateSnapshot) -> Vec<u8> {
                         for head in 0..q.key_codes.len() {
                             w.bytes(&q.key_codes[head]);
                             w.u16s(&q.key_scales[head]);
-                            w.u16s(&q.key_means[head]);
                             w.bytes(&q.value_codes[head]);
                             w.u16s(&q.value_scales[head]);
                         }
@@ -401,7 +400,6 @@ pub fn decode(fingerprint: &[u8; 32], entry: &[u8]) -> Result<StateSnapshot, Ent
                         for _ in 0..num_kv_heads {
                             q.key_codes.push(r.bytes()?);
                             q.key_scales.push(r.u16s()?);
-                            q.key_means.push(r.u16s()?);
                             q.value_codes.push(r.bytes()?);
                             q.value_scales.push(r.u16s()?);
                         }
@@ -913,8 +911,7 @@ mod tests {
             int8: None,
             int4: Some(Box::new(KvInt4Snapshot {
                 key_codes: vec![vec![0x5a; 128]],
-                key_scales: vec![(0..64).collect()],
-                key_means: vec![vec![0x3c00; 8]],
+                key_scales: vec![(0..16).collect()],
                 value_codes: vec![vec![0xa5; 128]],
                 value_scales: vec![(64..128).collect()],
             })),

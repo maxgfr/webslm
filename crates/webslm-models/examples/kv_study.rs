@@ -32,7 +32,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::Instant;
 
     use pollster::block_on;
@@ -67,13 +67,23 @@ mod native {
         tokens_per_second: f64,
     }
 
-    fn load<B: Backend>(dir: &PathBuf, backend: B, kv: KvCacheOptions, context: usize) -> LanguageModel<B> {
+    fn load<B: Backend>(
+        dir: &Path,
+        backend: B,
+        kv: KvCacheOptions,
+        context: usize,
+    ) -> LanguageModel<B> {
         let options = LoadOptions {
             context_length: Some(context),
             kv_cache: kv,
             ..LoadOptions::default()
         };
-        block_on(LanguageModel::load(LocalDirSource::new(dir), backend, &options)).expect("load")
+        block_on(LanguageModel::load(
+            LocalDirSource::new(dir),
+            backend,
+            &options,
+        ))
+        .expect("load")
     }
 
     /// Prefills `ids` in pieces of [`PIECE`] tokens, returning the last
@@ -134,7 +144,7 @@ mod native {
         ids
     }
 
-    fn name(dir: &PathBuf) -> String {
+    fn name(dir: &Path) -> String {
         dir.file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
     }
@@ -143,7 +153,7 @@ mod native {
         format!("{:.1}", bytes as f64 / 1e6)
     }
 
-    fn study<B: Backend + Clone>(args: &Args, dir: &PathBuf, backend: B, text: &str) {
+    fn study<B: Backend + Clone>(args: &Args, dir: &Path, backend: B, text: &str) {
         println!("\n### {} ({})\n", name(dir), backend.name());
         println!(
             "| context | KV | max abs | mean abs | top-1 = f32 | KL vs f32 | perplexity | KV MB | KV bytes/token | decode tok/s |"
@@ -184,12 +194,25 @@ mod native {
                         }
                         let mut agree = 0;
                         let mut kl = 0f64;
-                        for (row, base) in run.logits.chunks_exact(vocab).zip(r.logits.chunks_exact(vocab)) {
+                        for (row, base) in run
+                            .logits
+                            .chunks_exact(vocab)
+                            .zip(r.logits.chunks_exact(vocab))
+                        {
                             agree += usize::from(argmax(row) == argmax(base));
                             let (p, q) = (log_softmax(base), log_softmax(row));
-                            kl += p.iter().zip(&q).map(|(lp, lq)| lp.exp() * (lp - lq)).sum::<f64>();
+                            kl += p
+                                .iter()
+                                .zip(&q)
+                                .map(|(lp, lq)| lp.exp() * (lp - lq))
+                                .sum::<f64>();
                         }
-                        (max_abs, sum / run.logits.len() as f64, agree, kl / tail as f64)
+                        (
+                            max_abs,
+                            sum / run.logits.len() as f64,
+                            agree,
+                            kl / tail as f64,
+                        )
                     }
                 };
                 println!(
@@ -206,7 +229,7 @@ mod native {
         }
     }
 
-    fn needle<B: Backend + Clone>(args: &Args, dir: &PathBuf, backend: B, text: &str) {
+    fn needle<B: Backend + Clone>(args: &Args, dir: &Path, backend: B, text: &str) {
         println!("\n### {} needle ({})\n", name(dir), backend.name());
         println!("| context | depth | KV | answer | found |");
         println!("| --- | --- | --- | --- | --- |");
@@ -290,7 +313,10 @@ mod native {
                 }
                 "--tail" => args.tail = it.next().and_then(|v| v.parse().ok()).expect("--tail N"),
                 "--residual" => {
-                    args.residual = it.next().and_then(|v| v.parse().ok()).expect("--residual N");
+                    args.residual = it
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .expect("--residual N");
                 }
                 "--text" => args.text = PathBuf::from(it.next().expect("--text FILE")),
                 _ => args.dirs.push(PathBuf::from(arg)),

@@ -1,5 +1,5 @@
 //! KV caches: f32 pages, int8 caches (KIVI layout) and int4 caches
-//! (rotated and smoothed).
+//! (KIVI keys, rotated values).
 //!
 //! - **f32**: keys and values `[rows, kv_heads * head_dim]` in pages of
 //!   at most [`GpuKvCache::page_rows`] positions, the largest that one
@@ -19,10 +19,10 @@
 //!   ring; a decode step that quantizes nothing writes its row to the ring
 //!   in the fused `attention_inputs.wgsl` like an f32 cache.
 //! - **int4** ([`KvDtype::Int4`]): pages and a residual ring like int8
-//!   ones, in the layout of `kv_quantize4.wgsl`. Attention rotates each
-//!   query in its workgroup and rotates its weighted sum of values back
+//!   ones, in the layout of `kv_quantize4.wgsl`. Attention sums the
+//!   weighted values of a page still rotated and rotates the sum back
 //!   before merging it with the other segments; gathering rotates each
-//!   position back.
+//!   value back.
 //!
 //! Eviction ([`Backend::kv_retain`](webslm_ops::Backend::kv_retain)) and
 //! KeyDiff scores gather positions into an f32 tensor first
@@ -253,11 +253,11 @@ fn int8_row_bytes(width: usize, kv_heads: usize) -> u64 {
 }
 
 /// Bytes per position of an int4 page (see `kv_quantize4.wgsl`): key and
-/// value codes, a key and a value scale word per head and group of
-/// channels, key means (an f16 per channel and 32 positions).
+/// value codes, key scales (a word per channel and 32 positions), value
+/// scales (a word per head and group of channels).
 fn int4_row_bytes(width: usize, kv_heads: usize, head_dim: usize) -> u64 {
     let groups = head_dim / kv_int4_channel_group(head_dim);
-    (width + 8 * kv_heads * groups + width / 16) as u64
+    (width + width / 8 + 4 * kv_heads * groups) as u64
 }
 
 /// The byte offsets and lengths of the sections of a quantized page of
@@ -271,14 +271,12 @@ fn page_sections(
     if dtype == KvDtype::Int4 {
         let scales = kv_heads * (head_dim / kv_int4_channel_group(head_dim)) * 4;
         let (values, key_scales) = (rows * w / 2, rows * w);
-        let value_scales = key_scales + rows * scales;
-        let means = value_scales + rows * scales;
+        let value_scales = key_scales + rows / KV_GROUP * w * 4;
         return vec![
             (0, held * w / 2),
             (values, held * w / 2),
-            (key_scales, held * scales),
+            (key_scales, held / KV_GROUP * w * 4),
             (value_scales, held * scales),
-            (means, held / KV_GROUP * w * 2),
         ];
     }
     let (codes, key_scales) = (rows * w, 2 * rows * w);
@@ -786,8 +784,8 @@ impl GpuBackend {
     }
 
     /// Copies the first `held` positions of `old` into `new`, a page of
-    /// `rows` positions: each section ([`page_sections`]: codes, scales,
-    /// means) sits at an offset that depends on the page size.
+    /// `rows` positions: each section ([`page_sections`]: codes and
+    /// scales) sits at an offset that depends on the page size.
     fn copy_quant_page(
         &self,
         dtype: KvDtype,

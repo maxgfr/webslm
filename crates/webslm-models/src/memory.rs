@@ -607,15 +607,15 @@ mod tests {
         assert_eq!(kv8.per_token, 2 * 80);
         assert_eq!(kv8.full_attention.bytes, 2 * (80 * 992 + 32 * 2 * 32 * 4));
         assert_eq!(kv8.sliding_attention, kv.sliding_attention);
-        // Int4: per position 2 x 16 bytes of codes, a key and a value scale
-        // pair (8 bytes), 32 x 2 / 32 bytes of key means.
+        // Int4: per position 2 x 16 bytes of codes, 32 x 4 / 32 bytes of
+        // key scales and a value scale pair (4 bytes).
         let int4 = KvCacheOptions {
             dtype: KvDtype::Int4,
             residual: 0,
         };
         let kv4 = kv_cache_with(&text, 1000, &int4, None);
-        assert_eq!(kv4.per_token, 2 * 42);
-        assert_eq!(kv4.full_attention.bytes, 2 * (42 * 992 + 32 * 2 * 32 * 4));
+        assert_eq!(kv4.per_token, 2 * 40);
+        assert_eq!(kv4.full_attention.bytes, 2 * (40 * 992 + 32 * 2 * 32 * 4));
         // Eviction caps the full-attention caches at the budget.
         let policy = KvEviction::new(100);
         let capped = kv_cache_with(&text, 1000, &KvCacheOptions::default(), Some(&policy));

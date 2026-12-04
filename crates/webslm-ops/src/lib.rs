@@ -478,31 +478,28 @@ pub enum KvDtype {
     /// 0.5)` clamped to `0..=255` and read back as `min + q · (max - min)
     /// / 255`, in f32 ([`reference::KiviCache`] is the ground truth).
     Int8,
-    /// 4 bits per value, rotated and smoothed (arXiv 2504.19874 for the
-    /// rotation, 2410.02367 for the smoothing), with the f32 residual and
-    /// the groups of [`KV_GROUP`] positions of [`KvDtype::Int8`]. About
-    /// 6.7 times smaller than f32 at a head size of 64, twice as small as
-    /// int8. Each group of positions is stored per KV head as:
+    /// 4 bits per value, with the f32 residual and the groups of
+    /// [`KV_GROUP`] positions of [`KvDtype::Int8`]. About 6.7 times
+    /// smaller than f32 at a head size of 64, twice as small as int8.
+    /// Each group of positions is stored per KV head as:
     ///
-    /// - a rotation: every key and value is multiplied by a fixed random
-    ///   orthogonal matrix `R = H · S / sqrt(b)` (`S` a diagonal of ±1
-    ///   signs, [`reference::kv_rotation_sign`], `H` the Walsh–Hadamard
-    ///   matrix of [`kv_rotation_block`] `b` channels), which spreads
-    ///   outlier channels over the whole head, so that 16 levels per
-    ///   position cover them;
-    /// - key smoothing: the mean of the group's keys, rotated and rounded
-    ///   to f16, is subtracted before quantizing and added back when
-    ///   reading, so that a channel's offset costs no levels;
-    /// - asymmetric 4-bit codes per position, in groups of
-    ///   [`kv_int4_channel_group`] channels: an f16 minimum and step per
-    ///   group, `q = floor((x - min) / step + 0.5)` clamped to `0..=15`,
-    ///   read back as `min + q · step` (plus the mean for keys).
+    /// - keys per channel over the group (KIVI, arXiv 2402.02750): an f16
+    ///   minimum and step per channel, so that a channel's offset (what
+    ///   smoothing by the mean key removes, arXiv 2410.02367) and an
+    ///   outlier channel's range cost no levels to the others;
+    /// - values rotated (arXiv 2504.19874), then per position in groups of
+    ///   [`kv_int4_channel_group`] channels with an f16 minimum and step:
+    ///   the rotation `R = H · S / sqrt(b)` (`S` a diagonal of ±1 signs,
+    ///   [`reference::kv_rotation_sign`], `H` the Walsh–Hadamard matrix of
+    ///   [`kv_rotation_block`] `b` channels) spreads outlier channels over
+    ///   the whole head, so that 16 levels per position cover them.
     ///
-    /// Attention never rotates keys or values back: it rotates the query
-    /// (`q · k = Rq · Rk`) and rotates the weighted sum of the quantized
-    /// values back once per query and head (`Σ w v = Rᵀ Σ w Rv`).
-    /// [`reference::KiviCache`] is the ground truth. Head sizes must be
-    /// multiples of 8.
+    /// A value is stored as `q = floor((x - min) · (1 / step) + 0.5)`
+    /// clamped to `0..=15` and read back as `min + q · step`. Attention
+    /// never rotates values back one by one: it sums the weighted rotated
+    /// values and rotates the sum back once per query and head
+    /// (`Σ w v = Rᵀ Σ w Rv`). [`reference::KiviCache`] is the ground
+    /// truth. Head sizes must be multiples of 8.
     Int4,
 }
 
@@ -614,12 +611,12 @@ impl KvCacheOptions {
             KvDtype::Int8 => {
                 2.0 * width + width * 8.0 / KV_GROUP as f64 + num_kv_heads as f64 * 8.0
             }
-            // Half a byte per channel; per position and group of channels
-            // a key and a value f16 minimum and step; per channel and
-            // group of positions an f16 key mean.
+            // Half a byte per channel; per channel and group of positions
+            // a key f16 minimum and step; per position and group of
+            // channels a value f16 minimum and step.
             KvDtype::Int4 => {
                 let groups = (head_dim / kv_int4_channel_group(head_dim)) as f64;
-                width + num_kv_heads as f64 * groups * 8.0 + width * 2.0 / KV_GROUP as f64
+                width + width * 4.0 / KV_GROUP as f64 + num_kv_heads as f64 * groups * 4.0
             }
         }
     }
@@ -697,20 +694,18 @@ pub struct KvInt8Snapshot {
 }
 
 /// The quantized positions of an int4 [`KvSnapshot`] (the layout of
-/// [`KvDtype::Int4`], rotated), one vector per KV head: for `n` positions
-/// of `head_dim` channels in groups of `g` ([`kv_int4_channel_group`]),
-/// key and value codes `[n, head_dim / 2]` (channel `2i` in the low four
-/// bits of byte `i`); key and value scales `[n, head_dim / g, 2]` (f16
-/// bits of the minimum and step per position and group of channels); key
-/// means `[n / KV_GROUP, head_dim]` (f16 bits, rotated).
+/// [`KvDtype::Int4`]), one vector per KV head: for `n` positions of
+/// `head_dim` channels, key and value codes `[n, head_dim / 2]` (channel
+/// `2i` in the low four bits of byte `i`; values rotated); key scales
+/// `[n / KV_GROUP, head_dim, 2]` (f16 bits of the minimum and step per
+/// group of positions and channel); value scales `[n, head_dim / g, 2]`
+/// (per position and group of `g` channels, [`kv_int4_channel_group`]).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct KvInt4Snapshot {
     /// Key codes per head.
     pub key_codes: Vec<Vec<u8>>,
     /// Key `(min, step)` f16 pairs per head.
     pub key_scales: Vec<Vec<u16>>,
-    /// Key means (f16) per head.
-    pub key_means: Vec<Vec<u16>>,
     /// Value codes per head.
     pub value_codes: Vec<Vec<u8>>,
     /// Value `(min, step)` f16 pairs per head.
@@ -768,7 +763,7 @@ impl KvSnapshot {
                     return Err(format!("an int4 snapshot of heads of {d}"));
                 }
                 let n = self.first;
-                let scales = n * d / kv_int4_channel_group(d) * 2;
+                let value_scales = n * d / kv_int4_channel_group(d) * 2;
                 let ok = |v: &Vec<Vec<u8>>, each: usize| {
                     v.len() == kvh && v.iter().all(|h| h.len() == each)
                 };
@@ -777,9 +772,8 @@ impl KvSnapshot {
                 };
                 if ok(&q.key_codes, n * d / 2)
                     && ok(&q.value_codes, n * d / 2)
-                    && ok_h(&q.key_scales, scales)
-                    && ok_h(&q.value_scales, scales)
-                    && ok_h(&q.key_means, n / KV_GROUP * d)
+                    && ok_h(&q.key_scales, n / KV_GROUP * d * 2)
+                    && ok_h(&q.value_scales, value_scales)
                 {
                     Ok(())
                 } else {

@@ -234,40 +234,31 @@ pub fn f16_value(bits: u16) -> f32 {
     half::f16::from_bits(bits).to_f32()
 }
 
-/// Quantizes `x` (one position's channels, rotated) to 4-bit codes in
-/// groups of `group` channels: appends the codes (two per byte, the even
-/// channel in the low bits) and the f16 `(min, step)` pair of each group
-/// (see [`KvDtype::Int4`](crate::KvDtype::Int4)).
-pub fn u4_quantize_row(x: &[f32], group: usize, codes: &mut Vec<u8>, scales: &mut Vec<u16>) {
-    let start = codes.len();
-    codes.resize(start + x.len() / 2, 0);
-    for (g, chunk) in x.chunks_exact(group).enumerate() {
-        let (lo, range) = u8_range(chunk.iter().copied());
-        // `range · (1 / 15)` rather than `range / 15`: a GPU multiplies
-        // exactly but may divide inexactly.
-        let (min, step) = (f16_bits(lo), f16_bits(range * (1.0 / 15.0)));
-        scales.extend([min, step]);
-        let (min, step) = (f16_value(min), f16_value(step));
-        let inv = if step > 0.0 { 1.0 / step } else { 0.0 };
-        for (i, &v) in chunk.iter().enumerate() {
-            let q = ((v - min) * inv + 0.5).floor().clamp(0.0, 15.0) as u8;
-            let c = g * group + i;
-            codes[start + c / 2] |= q << (4 * (c % 2));
-        }
-    }
+/// The f16 `(min, step)` of a 4-bit group of values and its codes' rule:
+/// the minimum and `(max - min) · (1 / 15)` rounded to f16 (a multiply,
+/// not a division: a GPU multiplies exactly but may divide inexactly).
+pub fn u4_scale(values: impl Iterator<Item = f32>) -> [u16; 2] {
+    let (lo, range) = u8_range(values);
+    [f16_bits(lo), f16_bits(range * (1.0 / 15.0))]
 }
 
-/// Reads back one position quantized by [`u4_quantize_row`] (`codes` and
-/// `scales` of that position) into `out`, still rotated.
-pub fn u4_dequantize_row(codes: &[u8], scales: &[u16], group: usize, out: &mut [f32]) {
-    for (c, o) in out.iter_mut().enumerate() {
-        let q = (codes[c / 2] >> (4 * (c % 2))) & 0xf;
-        let (min, step) = (
-            f16_value(scales[2 * (c / group)]),
-            f16_value(scales[2 * (c / group) + 1]),
-        );
-        *o = min + f32::from(q) * step;
-    }
+/// The 4-bit code of `x` for the f16 `(min, step)` of its group:
+/// `floor((x - min) · (1 / step) + 0.5)` clamped to `0..=15`.
+pub fn u4_code(x: f32, [min, step]: [u16; 2]) -> u8 {
+    let (min, step) = (f16_value(min), f16_value(step));
+    let inv = if step > 0.0 { 1.0 / step } else { 0.0 };
+    ((x - min) * inv + 0.5).floor().clamp(0.0, 15.0) as u8
+}
+
+/// The value a 4-bit code stands for: `min + q · step`.
+pub fn u4_value(q: u8, [min, step]: [u16; 2]) -> f32 {
+    f16_value(min) + f32::from(q) * f16_value(step)
+}
+
+/// Channel `c`'s code in a row of 4-bit codes (two per byte, the even
+/// channel in the low bits).
+pub fn u4_get(codes: &[u8], c: usize) -> u8 {
+    (codes[c / 2] >> (4 * (c % 2))) & 0xf
 }
 
 /// One group of [`KV_GROUP`](crate::KV_GROUP) positions of one head of an
@@ -277,71 +268,66 @@ pub fn u4_dequantize_row(codes: &[u8], scales: &[u16], group: usize, out: &mut [
 pub struct U4Group {
     /// Key codes, `[KV_GROUP, head_dim / 2]`.
     pub key_codes: Vec<u8>,
-    /// Key `(min, step)` f16 pairs, `[KV_GROUP, head_dim / g, 2]`.
+    /// Key `(min, step)` f16 pairs per channel, `[head_dim, 2]`.
     pub key_scales: Vec<u16>,
-    /// The rotated mean key, f16, `[head_dim]`.
-    pub key_means: Vec<u16>,
-    /// Value codes.
+    /// Value codes (rotated values).
     pub value_codes: Vec<u8>,
-    /// Value `(min, step)` f16 pairs.
+    /// Value `(min, step)` f16 pairs, `[KV_GROUP, head_dim / g, 2]`.
     pub value_scales: Vec<u16>,
 }
 
 /// Quantizes one group of positions of one head (`keys` and `values`
-/// `[KV_GROUP, d]`, as computed) into the int4 layout: the keys' mean per
-/// channel (summed in position order, times `1 / KV_GROUP`), rotated and
-/// rounded to f16; each key rotated minus that mean, each value rotated,
-/// quantized per position ([`u4_quantize_row`]). Every backend quantizes
-/// in this order.
+/// `[KV_GROUP, d]`, as computed) into the int4 layout: keys per channel
+/// over the group, values rotated ([`kv_rotate`]) then per position in
+/// groups of [`kv_int4_channel_group`](crate::kv_int4_channel_group)
+/// channels. Every backend quantizes in this order.
 pub fn u4_quantize_group(keys: &[f32], values: &[f32], d: usize) -> U4Group {
     let group = crate::kv_int4_channel_group(d);
     let n = keys.len() / d;
-    let mut out = U4Group::default();
-    let mut mean = vec![0f32; d];
-    for row in keys.chunks_exact(d) {
-        for (m, &x) in mean.iter_mut().zip(row) {
-            *m += x;
+    let mut out = U4Group {
+        key_codes: vec![0; n * d / 2],
+        value_codes: vec![0; n * d / 2],
+        ..U4Group::default()
+    };
+    for c in 0..d {
+        let scale = u4_scale((0..n).map(|r| keys[r * d + c]));
+        out.key_scales.extend(scale);
+        for r in 0..n {
+            out.key_codes[(r * d + c) / 2] |= u4_code(keys[r * d + c], scale) << (4 * (c % 2));
         }
     }
-    let inv = 1.0 / n as f32;
-    for m in &mut mean {
-        *m *= inv;
-    }
-    kv_rotate(&mut mean);
-    out.key_means = mean.iter().map(|&m| f16_bits(m)).collect();
-    let mean: Vec<f32> = out.key_means.iter().map(|&b| f16_value(b)).collect();
     let mut row = vec![0f32; d];
-    for k in keys.chunks_exact(d) {
-        row.copy_from_slice(k);
-        kv_rotate(&mut row);
-        for (x, m) in row.iter_mut().zip(&mean) {
-            *x -= m;
-        }
-        u4_quantize_row(&row, group, &mut out.key_codes, &mut out.key_scales);
-    }
-    for v in values.chunks_exact(d) {
+    for (r, v) in values.chunks_exact(d).enumerate() {
         row.copy_from_slice(v);
         kv_rotate(&mut row);
-        u4_quantize_row(&row, group, &mut out.value_codes, &mut out.value_scales);
+        for (g, chunk) in row.chunks_exact(group).enumerate() {
+            let scale = u4_scale(chunk.iter().copied());
+            out.value_scales.extend(scale);
+            for (i, &x) in chunk.iter().enumerate() {
+                let c = g * group + i;
+                out.value_codes[(r * d + c) / 2] |= u4_code(x, scale) << (4 * (c % 2));
+            }
+        }
     }
     out
 }
 
-/// Key `r` of a group quantized by [`u4_quantize_group`], rotated (as
-/// attention reads it with a rotated query): codes and scales of that
-/// position, then the group's mean.
-pub fn u4_key(codes: &[u8], scales: &[u16], means: &[u16], out: &mut [f32]) {
-    let d = out.len();
-    u4_dequantize_row(codes, scales, crate::kv_int4_channel_group(d), out);
-    for (o, &m) in out.iter_mut().zip(means) {
-        *o += f16_value(m);
+/// A key quantized by [`u4_quantize_group`]: its `codes` (`head_dim / 2`
+/// bytes) and its group's per-channel `scales` (`[head_dim, 2]`).
+pub fn u4_key(codes: &[u8], scales: &[u16], out: &mut [f32]) {
+    for (c, o) in out.iter_mut().enumerate() {
+        *o = u4_value(u4_get(codes, c), [scales[2 * c], scales[2 * c + 1]]);
     }
 }
 
-/// Value `r` of a group quantized by [`u4_quantize_group`], rotated.
-pub fn u4_value(codes: &[u8], scales: &[u16], out: &mut [f32]) {
-    let d = out.len();
-    u4_dequantize_row(codes, scales, crate::kv_int4_channel_group(d), out);
+/// A value quantized by [`u4_quantize_group`], still rotated: its `codes`
+/// and `scales` (`[head_dim / g, 2]`).
+pub fn u4_rotated_value(codes: &[u8], scales: &[u16], out: &mut [f32]) {
+    let group = crate::kv_int4_channel_group(out.len());
+    for (c, o) in out.iter_mut().enumerate() {
+        let g = c / group;
+        *o = u4_value(u4_get(codes, c), [scales[2 * g], scales[2 * g + 1]]);
+    }
 }
 
 /// Ground truth of an int8 or int4 KV cache
@@ -440,15 +426,9 @@ impl KiviCache {
                 let mut row = vec![0f32; d];
                 for i in 0..group {
                     let at = (first + i) * w + head * d;
-                    u4_key(
-                        &q.key_codes[i * h..][..h],
-                        &q.key_scales[i * s..][..s],
-                        &q.key_means,
-                        &mut row,
-                    );
-                    kv_unrotate(&mut row);
+                    u4_key(&q.key_codes[i * h..][..h], &q.key_scales, &mut row);
                     self.keys[at..at + d].copy_from_slice(&row);
-                    u4_value(
+                    u4_rotated_value(
                         &q.value_codes[i * h..][..h],
                         &q.value_scales[i * s..][..s],
                         &mut row,
@@ -1095,11 +1075,11 @@ mod tests {
     }
 
     #[test]
-    fn int4_groups_spread_outliers_and_smooth_keys() {
+    fn int4_groups_keep_key_offsets_and_spread_value_outliers() {
         let (kvh, d, g) = (2, 64, crate::KV_GROUP);
         let w = kvh * d;
         // Keys with a large offset and an outlier channel, as in real
-        // models; values plain.
+        // models; values with an outlier channel too.
         let k: Vec<f32> = (0..3 * g * w)
             .map(|i| {
                 let c = i % d;
@@ -1108,7 +1088,10 @@ mod tests {
             })
             .collect();
         let v: Vec<f32> = (0..3 * g * w)
-            .map(|i| ((i * 104_729 % 1000) as f32 / 500.0) - 1.0)
+            .map(|i| {
+                let x = ((i * 104_729 % 1000) as f32 / 500.0) - 1.0;
+                x + if i % d == 5 { 8.0 * x } else { 0.0 }
+            })
             .collect();
         let mut cache = KiviCache::int4(kvh, d, 32);
         cache.append(&k, &v);
@@ -1117,25 +1100,21 @@ mod tests {
             (a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>() / a.len() as f32).sqrt()
         };
         let n = 2 * g * w;
-        // Without rotation and smoothing, the outlier channel would set a
-        // step above 20 / 15 for every position.
+        // Keys get one step per channel: the offsets cost nothing. Values
+        // are rotated: the outlier channel spreads over the head instead
+        // of setting the step of every position.
         let key_error = rms(&cache.keys()[..n], &k[..n]);
         let value_error = rms(&cache.values()[..n], &v[..n]);
-        assert!(key_error < 0.1, "{key_error}");
-        assert!(value_error < 0.1, "{value_error}");
+        assert!(key_error < 0.08, "{key_error}");
+        assert!(value_error < 0.4, "{value_error}");
         assert_eq!(cache.keys()[n..], k[n..]);
-        // A quantized row reads back as stored.
-        let mut row = k[..d].to_vec();
-        kv_rotate(&mut row);
-        let (mut codes, mut scales) = (Vec::new(), Vec::new());
-        u4_quantize_row(&row, 64, &mut codes, &mut scales);
-        assert_eq!((codes.len(), scales.len()), (32, 2));
-        let mut back = vec![0f32; d];
-        u4_value(&codes, &scales, &mut back);
-        let step = f16_value(scales[1]);
-        for (a, b) in row.iter().zip(&back) {
-            assert!((a - b).abs() <= step * 0.5 + 1e-3, "{a} vs {b}");
-        }
+        // Codes and scales read back within half a step.
+        let scale = u4_scale([-1.0f32, 2.0].into_iter());
+        assert_eq!(u4_code(-1.0, scale), 0);
+        assert_eq!(u4_code(2.0, scale), 15);
+        assert!((u4_value(15, scale) - 2.0).abs() < 2e-3);
+        assert_eq!(u4_get(&[0x5a], 0), 0xa);
+        assert_eq!(u4_get(&[0x5a], 1), 0x5);
         assert_eq!(f16_value(f16_bits(1.5)), 1.5);
     }
 

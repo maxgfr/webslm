@@ -238,7 +238,8 @@ impl CpuInt8Kv {
 }
 
 /// The quantized positions of an int4 KV cache ([`KvDtype::Int4`], the
-/// layout of [`KvInt4Snapshot`]), per kv head, rotated.
+/// layout of [`KvInt4Snapshot`]), per kv head: keys per channel, values
+/// rotated.
 #[derive(Debug, Clone)]
 struct CpuInt4Kv {
     /// f32 positions kept behind the quantized ones (a multiple of
@@ -248,7 +249,6 @@ struct CpuInt4Kv {
     len: usize,
     key_codes: Vec<Vec<u8>>,
     key_scales: Vec<Vec<u16>>,
-    key_means: Vec<Vec<u16>>,
     value_codes: Vec<Vec<u8>>,
     value_scales: Vec<Vec<u16>>,
 }
@@ -260,23 +260,44 @@ impl CpuInt4Kv {
             len: 0,
             key_codes: vec![Vec::new(); kv_heads],
             key_scales: vec![Vec::new(); kv_heads],
-            key_means: vec![Vec::new(); kv_heads],
             value_codes: vec![Vec::new(); kv_heads],
             value_scales: vec![Vec::new(); kv_heads],
         }
     }
 
-    /// Keys (`values == false`) or values of head `kv` at positions
-    /// `from..from + n` of one group, still rotated, into `out` (`[n, d]`):
-    /// the arithmetic of [`reference::u4_key`] and
-    /// [`reference::u4_value`], each f16 decoded once.
-    fn rotated(&self, kv: usize, from: usize, d: usize, values: bool, out: &mut [f32]) {
+    /// Keys of head `kv` at positions `from..from + n` of one group into
+    /// `out` (`[n, d]`): the arithmetic of [`reference::u4_key`], each f16
+    /// decoded once.
+    fn keys(&self, kv: usize, from: usize, d: usize, out: &mut [f32]) {
+        let scales = &self.key_scales[kv][from / KV_GROUP * 2 * d..][..2 * d];
+        let codes = &self.key_codes[kv][from * d / 2..];
+        let (mut min, mut step) = ([0f32; 64], [0f32; 64]);
+        for at in (0..d).step_by(64) {
+            let n = 64.min(d - at);
+            for (i, &[m, s]) in scales[2 * at..2 * (at + n)]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                (min[i], step[i]) = (reference::f16_value(m), reference::f16_value(s));
+            }
+            for (row, codes) in out.chunks_exact_mut(d).zip(codes.chunks_exact(d / 2)) {
+                let pairs = row[at..at + n].as_chunks_mut::<2>().0;
+                for (i, (o, &b)) in pairs.iter_mut().zip(&codes[at / 2..]).enumerate() {
+                    o[0] = min[2 * i] + f32::from(b & 0xf) * step[2 * i];
+                    o[1] = min[2 * i + 1] + f32::from(b >> 4) * step[2 * i + 1];
+                }
+            }
+        }
+    }
+
+    /// Values of head `kv` at positions `from..from + n`, still rotated,
+    /// into `out` (`[n, d]`): the arithmetic of
+    /// [`reference::u4_rotated_value`], each f16 decoded once.
+    fn rotated_values(&self, kv: usize, from: usize, d: usize, out: &mut [f32]) {
         let g = webslm_ops::kv_int4_channel_group(d);
-        let (codes, scales) = if values {
-            (&self.value_codes[kv], &self.value_scales[kv])
-        } else {
-            (&self.key_codes[kv], &self.key_scales[kv])
-        };
+        let (codes, scales) = (&self.value_codes[kv], &self.value_scales[kv]);
         for (i, row) in out.chunks_exact_mut(d).enumerate() {
             let pos = from + i;
             let codes = &codes[pos * d / 2..][..d / 2];
@@ -295,23 +316,6 @@ impl CpuInt4Kv {
                 }
             }
         }
-        if values {
-            return;
-        }
-        // The group's mean key, 64 channels at a time.
-        let bits = &self.key_means[kv][from / KV_GROUP * d..][..d];
-        let mut mean = [0f32; 64];
-        for at in (0..d).step_by(64) {
-            let n = 64.min(d - at);
-            for (m, &b) in mean[..n].iter_mut().zip(&bits[at..at + n]) {
-                *m = reference::f16_value(b);
-            }
-            for row in out.chunks_exact_mut(d) {
-                for (o, m) in row[at..at + n].iter_mut().zip(&mean[..n]) {
-                    *o += m;
-                }
-            }
-        }
     }
 
     /// Quantizes one group of positions of head `kv` (`keys` and `values`
@@ -320,7 +324,6 @@ impl CpuInt4Kv {
         let q = reference::u4_quantize_group(keys, values, d);
         self.key_codes[kv].extend(q.key_codes);
         self.key_scales[kv].extend(q.key_scales);
-        self.key_means[kv].extend(q.key_means);
         self.value_codes[kv].extend(q.value_codes);
         self.value_scales[kv].extend(q.value_scales);
     }
@@ -329,23 +332,18 @@ impl CpuInt4Kv {
     /// [`KV_GROUP`]).
     fn truncate(&mut self, len: usize, d: usize) {
         self.len = len;
-        let scales = 2 * len * d / webslm_ops::kv_int4_channel_group(d);
+        let value_scales = 2 * len * d / webslm_ops::kv_int4_channel_group(d);
         for kv in 0..self.key_codes.len() {
             self.key_codes[kv].truncate(len * d / 2);
             self.value_codes[kv].truncate(len * d / 2);
-            self.key_scales[kv].truncate(scales);
-            self.value_scales[kv].truncate(scales);
-            self.key_means[kv].truncate(len / KV_GROUP * d);
+            self.key_scales[kv].truncate(len / KV_GROUP * 2 * d);
+            self.value_scales[kv].truncate(value_scales);
         }
     }
 
     fn bytes(&self) -> usize {
         let codes = self.key_codes.iter().chain(&self.value_codes);
-        let halves = self
-            .key_scales
-            .iter()
-            .chain(&self.value_scales)
-            .chain(&self.key_means);
+        let halves = self.key_scales.iter().chain(&self.value_scales);
         codes.map(Vec::len).sum::<usize>() + 2 * halves.map(Vec::len).sum::<usize>()
     }
 }
@@ -406,8 +404,12 @@ impl CpuKvCache {
         if let Some(q) = &self.int4
             && pos < q.len
         {
-            q.rotated(kv, pos, d, values, out);
-            reference::kv_unrotate(out);
+            if values {
+                q.rotated_values(kv, pos, d, out);
+                reference::kv_unrotate(out);
+            } else {
+                q.keys(kv, pos, d, out);
+            }
             return;
         }
         match &self.int8 {
@@ -471,7 +473,6 @@ impl CpuKvCache {
                 Some(Box::new(KvInt4Snapshot {
                     key_codes: q.key_codes.clone(),
                     key_scales: q.key_scales.clone(),
-                    key_means: q.key_means.clone(),
                     value_codes: q.value_codes.clone(),
                     value_scales: q.value_scales.clone(),
                 })),
@@ -556,7 +557,6 @@ impl CpuKvCache {
             q.len = s.first;
             q.key_codes.clone_from(&src.key_codes);
             q.key_scales.clone_from(&src.key_scales);
-            q.key_means.clone_from(&src.key_means);
             q.value_codes.clone_from(&src.value_codes);
             q.value_scales.clone_from(&src.value_scales);
         }
@@ -1443,21 +1443,22 @@ impl Backend for CpuBackend {
         // are one f32 panel per run (the reference dot product per key).
         // The quantized positions of an int8 cache are dequantized a group
         // at a time first (the same panel and axpy kernels after that).
-        // Those of an int4 cache are read still rotated: their scores use
-        // the rotated query, and their weighted values are summed rotated
-        // and rotated back once (see `KvDtype::Int4`).
+        // The values of an int4 cache are read still rotated: they are
+        // summed rotated and rotated back once (see `KvDtype::Int4`).
         let int4 = cache.int4.as_deref();
         let mut out = vec![0f32; m * h * d];
         let work_per_row = 2 * cache.len() * d;
         parallel::for_each_chunk(&mut out, d, work_per_row, |first, chunk| {
             let mut scores = Vec::with_capacity(cache.len());
             let mut block = vec![0f32; if quantized > 0 { KV_GROUP * d } else { 0 }];
-            let rotated = if int4.is_some() && quantized > 0 {
-                d
-            } else {
-                0
-            };
-            let (mut qrot, mut acc) = (vec![0f32; rotated], vec![0f32; rotated]);
+            let mut acc = vec![
+                0f32;
+                if int4.is_some() && quantized > 0 {
+                    d
+                } else {
+                    0
+                }
+            ];
             for (t, orow) in (first..).zip(chunk.chunks_exact_mut(d)) {
                 let (i, head) = (t / h, t % h);
                 let kv = head / group;
@@ -1468,26 +1469,19 @@ impl Backend for CpuBackend {
                 scores.resize(pos + 1 - lo, 0.0);
                 // Quantized positions `lo..qhi`, group by group.
                 let qhi = quantized.min(pos + 1).max(lo);
-                let qkeys = if int4.is_some() && qhi > lo {
-                    qrot.copy_from_slice(qrow);
-                    reference::kv_rotate(&mut qrot);
-                    &qrot[..]
-                } else {
-                    qrow
-                };
                 let mut from = lo;
                 while from < qhi {
                     let end = ((from / KV_GROUP + 1) * KV_GROUP).min(qhi);
                     let rows = &mut block[..(end - from) * d];
                     match int4 {
-                        Some(q4) => q4.rotated(kv, from, d, false, rows),
+                        Some(q4) => q4.keys(kv, from, d, rows),
                         None => {
                             for (j, row) in (from..end).zip(rows.chunks_exact_mut(d)) {
                                 cache.read(kv, j, false, row);
                             }
                         }
                     }
-                    (kern.f32_panel)(rows, qkeys, d, &mut scores[from - lo..end - lo]);
+                    (kern.f32_panel)(rows, qrow, d, &mut scores[from - lo..end - lo]);
                     from = end;
                 }
                 let flo = qhi;
@@ -1514,7 +1508,7 @@ impl Backend for CpuBackend {
                         while from < qhi {
                             let end = ((from / KV_GROUP + 1) * KV_GROUP).min(qhi);
                             let rows = &mut block[..(end - from) * d];
-                            q4.rotated(kv, from, d, true, rows);
+                            q4.rotated_values(kv, from, d, rows);
                             for (row, &weight) in rows.chunks_exact(d).zip(&scores[from - lo..]) {
                                 (kern.axpy)(weight, row, &mut acc);
                             }

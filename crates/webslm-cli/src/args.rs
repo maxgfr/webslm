@@ -444,9 +444,9 @@ pub struct GenerationArgs {
 pub struct KvArgs {
     /// KV cache storage: f32; int8 (keys quantized per channel, values per
     /// token, the most recent positions kept in f32; about 3 times smaller
-    /// at 4096 positions); or int4 (keys and values rotated, keys smoothed,
-    /// 4-bit codes per token, the most recent positions kept in f32; about
-    /// 6 times smaller at 4096 positions).
+    /// at 4096 positions); or int4 (4-bit codes, keys per channel, values
+    /// per token after a Hadamard rotation, the most recent positions kept
+    /// in f32; about 6 times smaller at 4096 positions).
     #[arg(long, default_value = "f32", value_parser = parse_kv_dtype, env = "WEBSLM_KV_CACHE")]
     pub kv_cache: KvDtype,
     /// Most recent positions an int8 or int4 KV cache keeps in f32 (rounded

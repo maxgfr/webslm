@@ -3,8 +3,7 @@
 // head kv is the key (or value) at position `positions[kv * n + i]`, when
 // that position lies in `lo..hi`. Workgroup (i, kv). Used to evict
 // positions, to rewind a quantized cache into its quantized part, and to
-// score keys. Int4 positions are rotated back (`kv_rotate.wgsl`,
-// prepended).
+// score keys. Int4 values are rotated back (`kv_rotate.wgsl`, prepended).
 
 struct Params {
     kv_heads: u32,
@@ -55,29 +54,23 @@ fn load_at(j: u32, c: u32) -> f32 {
     return bitcast<f32>(src[s]) + f32(code) * bitcast<f32>(src[s + 1u]);
 }
 
-// Channel t of head kv of the int4 key or value at position j, rotated.
+// Channel t of head kv of the int4 key (or rotated value) at position j.
 fn load4(j: u32, kv: u32, t: u32) -> f32 {
     let d = P.head_dim;
     let w = P.kv_heads * d;
     let local = j - P.page_start;
-    let groups = d / P.group;
     let key_scales = P.page_rows * w / 4u;
     let n = local * w + kv * d + t;
-    var codes = 0u;
-    var scales = key_scales;
-    if (P.values != 0u) {
-        codes = P.page_rows * w / 8u;
-        scales = key_scales + P.page_rows * P.kv_heads * groups;
-    }
-    let code = (src[codes + n / 8u] >> ((n % 8u) * 4u)) & 0xfu;
-    let ms = unpack2x16float(src[scales + (local * P.kv_heads + kv) * groups + t / P.group]);
-    var x = ms.x + f32(code) * ms.y;
     if (P.values == 0u) {
-        let means = key_scales + 2u * P.page_rows * P.kv_heads * groups;
-        let c = kv * d + t;
-        x += unpack2x16float(src[means + ((local / GROUP) * w + c) / 2u])[c % 2u];
+        let code = (src[n / 8u] >> ((n % 8u) * 4u)) & 0xfu;
+        let ms = unpack2x16float(src[key_scales + (local / GROUP) * w + kv * d + t]);
+        return ms.x + f32(code) * ms.y;
     }
-    return x;
+    let groups = d / P.group;
+    let scales = key_scales + (P.page_rows / GROUP) * w;
+    let code = (src[P.page_rows * w / 8u + n / 8u] >> ((n % 8u) * 4u)) & 0xfu;
+    let ms = unpack2x16float(src[scales + (local * P.kv_heads + kv) * groups + t / P.group]);
+    return ms.x + f32(code) * ms.y;
 }
 
 @compute @workgroup_size(64)
@@ -88,7 +81,9 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
     let held = j >= P.lo && j < P.hi;
     let d = P.head_dim;
     let w = P.kv_heads * d;
-    if (P.mode == 3u) {
+    // Rotated int4 values: the whole workgroup rotates them back (uniform
+    // control flow around the barriers).
+    if (P.mode == 3u && P.values != 0u) {
         for (var t = tid; t < d; t += 64u) {
             var x = 0.0;
             if (held) {
@@ -108,6 +103,10 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
         return;
     }
     for (var t = tid; t < d; t += 64u) {
-        out[i * w + kv * d + t] = load_at(j, kv * d + t);
+        if (P.mode == 3u) {
+            out[i * w + kv * d + t] = load4(j, kv, t);
+        } else {
+            out[i * w + kv * d + t] = load_at(j, kv * d + t);
+        }
     }
 }
