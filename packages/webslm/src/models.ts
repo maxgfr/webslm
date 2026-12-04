@@ -395,6 +395,7 @@ export async function loadModel(
           ...prefixCache,
           ...(options.deterministic === true ? { deterministic: true } : {}),
           ...(options.vision === false ? { vision: false } : {}),
+          ...(options.mtp === true ? { mtp: true } : {}),
           ...(options.activations === undefined ? {} : { activations: options.activations }),
           ...(options.wasmFlavour === undefined ? {} : { wasmFlavour: options.wasmFlavour }),
           ...(options.threads === undefined ? {} : { threads: options.threads }),

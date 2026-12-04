@@ -154,6 +154,9 @@ pub struct LoadRequest {
     /// Load the vision encoder of a vision-language checkpoint (`false`:
     /// text only).
     pub vision: bool,
+    /// Load the multi-token prediction head of checkpoints that have one
+    /// (see `webslm_models::mtp`).
+    pub mtp: bool,
 }
 
 /// A model loaded by [`load`].
@@ -323,6 +326,7 @@ pub fn load(request: &LoadRequest, report: &mut dyn FnMut(&str)) -> Result<Loade
             context_length: request.context_length,
             kv_cache: request.kv_cache,
             kv_eviction: request.kv_eviction,
+            mtp: request.mtp,
             ..LoadOptions::default()
         },
         device,
@@ -364,6 +368,7 @@ pub fn load(request: &LoadRequest, report: &mut dyn FnMut(&str)) -> Result<Loade
         kv_eviction: request.kv_eviction,
         deterministic: request.deterministic,
         vision: request.vision,
+        mtp: request.mtp,
         adapter,
         adapter_mode: request
             .adapter
@@ -686,6 +691,7 @@ mod tests {
             quantized_dir: None,
             deterministic: true,
             vision: true,
+            mtp: false,
         };
         let mut lines = Vec::new();
         let loaded = load(&request, &mut |line| lines.push(line.to_owned())).unwrap();

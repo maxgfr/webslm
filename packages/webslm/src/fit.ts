@@ -410,7 +410,7 @@ export function autoQuant(
   resources: BrowserResources,
   contextLength?: number,
   vision?: boolean,
-  kv: Pick<EstimateOptions, "kvCache" | "kvResidual" | "kvBudget"> = {},
+  kv: Pick<EstimateOptions, "kvCache" | "kvResidual" | "kvBudget" | "mtp"> = {},
 ): { readonly quant: Quant; readonly note?: string } {
   const estimates = AUTO_QUANTS.map((quant) =>
     estimateModelMemory(shapes.config, shapes.tensors, {
@@ -420,6 +420,7 @@ export function autoQuant(
       ...(kv.kvCache === undefined ? {} : { kvCache: kv.kvCache }),
       ...(kv.kvResidual === undefined ? {} : { kvResidual: kv.kvResidual }),
       ...(kv.kvBudget === undefined ? {} : { kvBudget: kv.kvBudget }),
+      ...(kv.mtp === undefined ? {} : { mtp: kv.mtp }),
     }),
   );
   const all = deviceLimits(resources);

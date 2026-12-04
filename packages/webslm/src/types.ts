@@ -15,6 +15,12 @@ import type { WasmFlavour } from "./wasm-flavour.js";
 export type Device = "auto" | "cpu" | "gpu" | "webgpu";
 
 /**
+ * The `speculative` option of a generation (see
+ * {@link GenerateOptions.speculative}).
+ */
+export type SpeculativeMode = "off" | "auto" | "mtp" | `mtp:${number}` | number | boolean;
+
+/**
  * Which build of the engine runs a model in Node (see
  * {@link LoadModelOptions.backend}): `"native"` is the Node-API addon of the
  * engine (native SIMD kernels on every core, the GPU through Metal, Vulkan or
@@ -290,6 +296,14 @@ export interface LoadModelOptions {
    */
   readonly vision?: boolean;
   /**
+   * Load the multi-token prediction head of checkpoints that ship one
+   * (Qwen3.5), so that `speculative: "mtp"` (and `"auto"`) can draft with
+   * it. Default `false`: the head costs memory (about 57 MB on
+   * Qwen3.5-0.8B in Q8, plus a one-layer KV cache per generation).
+   * Ignored for checkpoints without a head.
+   */
+  readonly mtp?: boolean;
+  /**
    * WebAssembly build to run (advanced; defaults to the fastest one the
    * environment supports: `"threads"` when the page is cross-origin
    * isolated or in Node, `"relaxed"` with relaxed SIMD, else `"simd"`). Each
@@ -488,15 +502,20 @@ export interface GenerateOptions {
    */
   readonly contextShift?: boolean | { readonly keep?: number };
   /**
-   * Draft-free speculative decoding: the same tokens, several per forward
-   * pass when the text repeats its context (code edits, extraction,
-   * summaries). `"off"` (the default), `"auto"` (as many drafted tokens per
-   * pass as pay off on this device, none when nothing does), or the number
-   * of tokens to draft per pass (1 to 15); `true` is `"auto"`. Steps that
-   * need every logit (`logprobs`, `json`, `schema`) run one token at a time.
-   * See `acceptedTokens` and `draftedTokens` in the result.
+   * Speculative decoding: the same tokens, several per forward pass when
+   * the drafted ones hold. `"off"` (the default); `"auto"` (drafts from the
+   * text itself, which pays off when the answer repeats its context: code
+   * edits, extraction, summaries; with the MTP head loaded, see
+   * {@link LoadModelOptions.mtp}, it drafts with the head otherwise; as
+   * many drafted tokens per pass as pay off on this device, none when
+   * nothing does); the number of tokens to draft per pass (1 to 15);
+   * `"mtp"` (drafts of the checkpoint's multi-token prediction head, as
+   * many as pay off) or `"mtp:k"` (k per pass), which need the head;
+   * `true` is `"auto"`. Steps that need every logit (`logprobs`, `json`,
+   * `schema`) run one token at a time. See `acceptedTokens` and
+   * `draftedTokens` in the result.
    */
-  readonly speculative?: "off" | "auto" | number | boolean;
+  readonly speculative?: SpeculativeMode;
   /** How the images and videos of the messages are read (vision-language models). */
   readonly media?: MediaOptions;
   /**

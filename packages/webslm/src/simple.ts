@@ -18,6 +18,7 @@ import type {
   MediaOptions,
   ModelInfo,
   ModelSource,
+  SpeculativeMode,
   VideoInput,
 } from "./types.js";
 
@@ -95,11 +96,12 @@ export interface PromptOptions {
    */
   readonly contextShift?: boolean;
   /**
-   * Draft-free speculative decoding: `"off"` (the default), `"auto"` or a
-   * number of drafted tokens per pass. Same answer, faster when it repeats
-   * its context (see `GenerateOptions.speculative`).
+   * Speculative decoding: `"off"` (the default), `"auto"`, a number of
+   * drafted tokens per pass, or `"mtp"` / `"mtp:k"` (the checkpoint's
+   * multi-token prediction head, loaded with the `mtp` load option). Same
+   * answer, faster when the drafts hold (see `GenerateOptions.speculative`).
    */
-  readonly speculative?: "off" | "auto" | number | boolean;
+  readonly speculative?: SpeculativeMode;
   /** Extra chat template variables, passed as is (`think` sets `enable_thinking`). */
   readonly templateKwargs?: Readonly<Record<string, unknown>>;
   /** Aborts the generation: `ask` then rejects with a `WebslmError` whose code is `"ABORTED"`. */

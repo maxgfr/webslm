@@ -118,6 +118,7 @@ export type {
   Quant,
   ScoreOptions,
   ScoreOutput,
+  SpeculativeMode,
   SpeechInfo,
   StepOptions,
   TranscribeOptions,

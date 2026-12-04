@@ -55,6 +55,31 @@
 //! with a wall clock, natively `std::time::Instant`; in a browser the
 //! bindings install one ([`set_clock`]). Without a clock the costs follow
 //! a fixed model.
+//!
+//! # MTP drafting
+//!
+//! Qwen3.5 checkpoints ship a multi-token prediction head ([`crate::mtp`]),
+//! loaded on request ([`LoadOptions::mtp`](crate::LoadOptions::mtp)): one
+//! extra attention layer that reads the model's last hidden state and the
+//! next token and predicts the token after it, so it drafts on free-form
+//! text too, where the n-gram model has nothing to copy.
+//! [`Speculative::Mtp`] drafts with it alone; [`Speculative::Auto`] uses the
+//! n-gram drafts when they pay and the head otherwise, when it is loaded.
+//! Drafting stops once the product of the drafts' probabilities, scaled by
+//! how well those probabilities predicted acceptance so far, falls below
+//! 0.4; the window is then the prefix with the best expected
+//! tokens per unit of pass cost, a rejection counting the re-run that
+//! recurrent layers need. The head keeps its own attention cache, rolled
+//! back with the model's state. Verification is unchanged, so the output
+//! is the plain output.
+//!
+//! On Qwen3.5-0.8B the head's drafts are accepted far more often than the
+//! n-gram drafts on free-form text, but a rejection costs a re-run of the
+//! Gated DeltaNet layers over the accepted tokens, which eats the gain
+//! there; where the answer echoes its context (code edits, extraction,
+//! summaries) the head speeds decoding up about as much as the n-gram
+//! drafts do. So `Auto` does not load the head on its own: loaders load it
+//! for the MTP modes, and `Auto` uses it when it is loaded.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -68,11 +93,22 @@ pub enum Speculative {
     #[default]
     Off,
     /// Drafts as many tokens per pass as pay off on this device, from none
-    /// (plain decoding) to [`AUTO_MAX_DRAFT`].
+    /// (plain decoding) to [`AUTO_MAX_DRAFT`]. With the multi-token
+    /// prediction head loaded, drafts with it where the n-gram drafts do
+    /// not pay.
     Auto,
     /// Drafts up to this many tokens per pass (1 to [`MAX_DRAFT`])
     /// whenever the drafter proposes some, whatever they cost.
     Draft(usize),
+    /// Drafts with the checkpoint's multi-token prediction head (see
+    /// [MTP drafting](self#mtp-drafting)), as many tokens per pass as pay
+    /// off on this device, from none to [`AUTO_MAX_DRAFT`]. Needs a model
+    /// loaded with [`LoadOptions::mtp`](crate::LoadOptions::mtp) from a
+    /// checkpoint that has the head.
+    Mtp,
+    /// Drafts this many tokens per pass (1 to [`MAX_DRAFT`]) with the
+    /// multi-token prediction head, whatever they cost.
+    MtpDraft(usize),
 }
 
 /// Most tokens [`Speculative::Draft`] drafts per pass.
@@ -91,21 +127,36 @@ impl Speculative {
     pub fn max_draft(self) -> usize {
         match self {
             Self::Off => 0,
-            Self::Auto => AUTO_MAX_DRAFT,
-            Self::Draft(k) => k.min(MAX_DRAFT),
+            Self::Auto | Self::Mtp => AUTO_MAX_DRAFT,
+            Self::Draft(k) | Self::MtpDraft(k) => k.min(MAX_DRAFT),
         }
+    }
+
+    /// Whether the multi-token prediction head drafts. Loaders that know
+    /// the mode in advance (the CLI, the server) load the head
+    /// ([`LoadOptions::mtp`](crate::LoadOptions::mtp)) when this holds;
+    /// [`Speculative::Auto`] uses it only when it was loaded anyway, as
+    /// it does not pay on every prompt ([MTP drafting](self#mtp-drafting)).
+    pub fn uses_mtp(self) -> bool {
+        matches!(self, Self::Mtp | Self::MtpDraft(_))
+    }
+
+    /// Whether the width of each pass is chosen from measured costs
+    /// ([`Speculative::Auto`], [`Speculative::Mtp`]).
+    pub fn is_adaptive(self) -> bool {
+        matches!(self, Self::Auto | Self::Mtp)
     }
 }
 
 impl Speculative {
     /// Reads the JSON form the bindings and the server take: `"off"`,
-    /// `"auto"`, a number of drafted tokens per pass (`0` is off), or a
-    /// boolean (`true` is auto); `null` is off.
+    /// `"auto"`, `"mtp"` (or `"mtp:k"`), a number of drafted tokens per
+    /// pass (`0` is off), or a boolean (`true` is auto); `null` is off.
     pub fn from_json(value: &serde_json::Value) -> Result<Self, String> {
         use serde_json::Value;
         let invalid = || {
             format!(
-                "speculative must be \"off\", \"auto\", a draft length from 1 to {MAX_DRAFT} or a boolean, got {value}"
+                "speculative must be \"off\", \"auto\", \"mtp\", \"mtp:k\", a draft length from 1 to {MAX_DRAFT} or a boolean, got {value}"
             )
         };
         match value {
@@ -128,6 +179,8 @@ impl fmt::Display for Speculative {
             Self::Off => f.write_str("off"),
             Self::Auto => f.write_str("auto"),
             Self::Draft(k) => write!(f, "{k}"),
+            Self::Mtp => f.write_str("mtp"),
+            Self::MtpDraft(k) => write!(f, "mtp:{k}"),
         }
     }
 }
@@ -135,16 +188,25 @@ impl fmt::Display for Speculative {
 impl FromStr for Speculative {
     type Err = String;
 
-    /// `off` (or `0`), `auto`, or the number of tokens drafted per pass.
+    /// `off` (or `0`), `auto`, the number of tokens drafted per pass,
+    /// `mtp`, or `mtp:k` (k tokens drafted per pass by the MTP head).
     fn from_str(s: &str) -> Result<Self, String> {
+        let invalid = || {
+            format!(
+                "speculative `{s}` (expected off, auto, mtp, mtp:k or a draft length k from 1 to {MAX_DRAFT})"
+            )
+        };
+        let length = |k: &str| match k.parse::<usize>() {
+            Ok(k) if (1..=MAX_DRAFT).contains(&k) => Ok(k),
+            _ => Err(invalid()),
+        };
         match s.trim().to_ascii_lowercase().as_str() {
             "off" | "false" | "none" | "0" => Ok(Self::Off),
             "auto" | "true" => Ok(Self::Auto),
-            other => match other.parse::<usize>() {
-                Ok(k) if (1..=MAX_DRAFT).contains(&k) => Ok(Self::Draft(k)),
-                _ => Err(format!(
-                    "speculative `{s}` (expected off, auto or a draft length from 1 to {MAX_DRAFT})"
-                )),
+            "mtp" => Ok(Self::Mtp),
+            other => match other.strip_prefix("mtp:") {
+                Some(k) => length(k).map(Self::MtpDraft),
+                None => length(other).map(Self::Draft),
             },
         }
     }
@@ -342,6 +404,21 @@ struct Cost {
     samples: u32,
 }
 
+impl Cost {
+    /// Adds a measurement; the first one is skipped (one-time costs).
+    fn add(&mut self, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        self.samples = self.samples.saturating_add(1);
+        match self.samples {
+            1 => {}
+            2 => self.ms = ms,
+            _ => self.ms += COST_EMA * (ms - self.ms),
+        }
+    }
+}
+
 /// Measured cost of forward passes by number of positions, on one model
 /// and device; shared by the generations of a model.
 #[derive(Debug, Clone, Default)]
@@ -361,18 +438,44 @@ impl CostProfile {
     /// of each width is skipped: it includes one-time costs (GPU pipeline
     /// compilation, buffer growth).
     pub(crate) fn record(&mut self, rows: usize, ms: f64) {
-        let Some(cost) = self.rows.get_mut(rows) else {
-            return;
+        if let Some(cost) = self.rows.get_mut(rows) {
+            cost.add(ms);
+        }
+    }
+
+    /// Whether plain steps were measured.
+    pub(crate) fn measured(&self) -> bool {
+        self.estimate(1).is_some()
+    }
+
+    /// How many of the tokens the MTP head drafted to verify (0: a plain
+    /// step): the count that maximises the expected tokens per
+    /// millisecond. `probs` are the head's probabilities of its drafts;
+    /// `calibration` scales the chance that the first `j` are all
+    /// accepted (their product) to what was seen; `recurrent` models pay
+    /// a run of the accepted tokens after a rejection. The drafting itself
+    /// is spent already and does not count.
+    pub(crate) fn mtp_window(&self, probs: &[f32], calibration: f64, recurrent: bool) -> usize {
+        let Some(plain) = self.estimate(1) else {
+            return 0;
         };
-        if !ms.is_finite() || ms < 0.0 {
-            return;
+        let rerun = if recurrent { plain } else { 0.0 };
+        let (mut best, mut rate) = (0, 1.0 / plain);
+        let (mut all, mut expected) = (1.0, 1.0);
+        for (i, &p) in probs.iter().enumerate() {
+            let j = i + 1;
+            all *= f64::from(p);
+            let accepted = (calibration * all).min(1.0);
+            expected += accepted;
+            let verify = self
+                .estimate(j + 1)
+                .unwrap_or(plain * (1.0 + PRIOR_SLOPE * j as f64));
+            let r = expected / (verify + (1.0 - accepted) * rerun);
+            if r > rate {
+                (best, rate) = (j, r);
+            }
         }
-        cost.samples = cost.samples.saturating_add(1);
-        match cost.samples {
-            1 => {}
-            2 => cost.ms = ms,
-            _ => cost.ms += COST_EMA * (ms - cost.ms),
-        }
+        best
     }
 
     /// The cost of a pass over `rows` positions: measured, else
@@ -387,6 +490,10 @@ impl CostProfile {
         (plain.samples >= 2).then(|| plain.ms * (1.0 + PRIOR_SLOPE * (rows - 1) as f64))
     }
 }
+
+/// [`Speculative::Mtp`] drafts another token while the calibrated chance
+/// that every drafted token is accepted stays at or above this.
+pub(crate) const MTP_FLOOR: f64 = 0.4;
 
 /// Plain steps with a draft available between two probes, when
 /// [`Speculative::Auto`] decided speculation does not pay off.
@@ -407,6 +514,12 @@ pub(crate) struct Controller {
     /// Plain steps taken while a draft was available, since the last
     /// window.
     skipped: usize,
+    /// Decayed sums of the drafted tokens the MTP head expected to be
+    /// accepted (the sum over a window of the products of its
+    /// probabilities) and of those accepted, which calibrate its
+    /// probabilities.
+    mtp_expected: f64,
+    mtp_accepted: f64,
 }
 
 impl Controller {
@@ -417,7 +530,22 @@ impl Controller {
             accepted: 1.0,
             checked: 2.0,
             skipped: 0,
+            mtp_expected: 1.0,
+            mtp_accepted: 1.0,
         }
+    }
+
+    /// The factor from the MTP head's probabilities to the acceptance seen
+    /// so far.
+    pub(crate) fn mtp_calibration(&self) -> f64 {
+        (self.mtp_accepted / self.mtp_expected).clamp(0.25, 2.0)
+    }
+
+    /// Records a window of drafts of the MTP head whose acceptance the
+    /// head put at `expected` tokens, and that accepted `accepted`.
+    pub(crate) fn record_mtp(&mut self, expected: f64, accepted: usize) {
+        self.mtp_expected = self.mtp_expected * ACCEPT_DECAY + expected;
+        self.mtp_accepted = self.mtp_accepted * ACCEPT_DECAY + accepted as f64;
     }
 
     pub(crate) fn mode(&self) -> Speculative {
@@ -437,7 +565,7 @@ impl Controller {
         if available == 0 {
             return 0;
         }
-        if let Speculative::Draft(_) = self.mode {
+        if !self.mode.is_adaptive() {
             return available;
         }
         let alpha = self.acceptance();

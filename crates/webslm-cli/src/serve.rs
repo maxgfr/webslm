@@ -321,6 +321,7 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
         quantized_dir: spec.quantized_dir.clone(),
         deterministic: false,
         vision: true,
+        mtp: options.speculative.uses_mtp(),
     };
     let max_concurrent = options.max_concurrent.max(1);
     let prefix_store = options.prefix_cache.clone();
@@ -427,6 +428,7 @@ fn spawn_encoder(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHan
         quantized_dir: None,
         deterministic: false,
         vision: false,
+        mtp: false,
     };
     let id = spec.id.clone();
     std::thread::Builder::new()
@@ -521,6 +523,7 @@ fn spawn_speech(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHand
         quantized_dir: None,
         deterministic: false,
         vision: false,
+        mtp: false,
     };
     let id = spec.id.clone();
     std::thread::Builder::new()
@@ -1082,9 +1085,10 @@ struct Common {
     /// Extension: stop when the answer starts repeating itself.
     #[serde(default)]
     loop_detection: Option<bool>,
-    /// Extension: draft-free speculative decoding, `"off"`, `"auto"`, a
-    /// number of drafted tokens per pass or a boolean (default: the
-    /// server's `--speculative`).
+    /// Extension: speculative decoding, `"off"`, `"auto"`, a number of
+    /// drafted tokens per pass, `"mtp"` or `"mtp:k"` (when the server
+    /// loaded the MTP head: `--speculative mtp`), or a boolean
+    /// (default: the server's `--speculative`).
     #[serde(default)]
     speculative: Option<Value>,
 }
