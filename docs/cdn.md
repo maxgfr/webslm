@@ -14,7 +14,7 @@ A page with no build step can import webslm from [jsDelivr](https://www.jsdelivr
 </script>
 ```
 
-Pin an exact version (`webslm@0.19.0`) in production. `https://unpkg.com/webslm@0.19/dist/index.js` serves the same files.
+Pin an exact version (`webslm@0.19.1`) in production. `https://unpkg.com/webslm@0.19/dist/index.js` serves the same files.
 
 Browsers refuse to start a worker from a script of another origin; webslm then starts a same-origin `blob:` worker that imports its worker script from the CDN (jsDelivr sends CORS headers), for the engine and for its thread pool alike. Cross-origin isolated pages work too, since jsDelivr also sends `Cross-Origin-Resource-Policy: cross-origin`: with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on the page, the CPU backend runs multithreaded.
 
@@ -24,7 +24,7 @@ Browsers refuse to start a worker from a script of another origin; webslm then s
 
 ```html
 <script type="importmap">
-  { "imports": { "webslm": "https://esm.sh/webslm@0.19.0" } }
+  { "imports": { "webslm": "https://esm.sh/webslm@0.19.1" } }
 </script>
 ```
 
