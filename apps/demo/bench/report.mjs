@@ -194,13 +194,12 @@ export function renderMarkdown({ meta, entries }) {
         "warm from an empty session (reads the longest stored prefix back).",
     );
   }
-  const busy = entries.filter((e) => e.gpuBusyBefore !== undefined && e.gpuBusyBefore > 20);
+  const busy = entries.map((e) => e.gpuBusyBefore).filter((b) => b !== undefined);
   if (busy.length > 0) {
+    const [low, high] = [Math.min(...busy), Math.max(...busy)];
     out.push(
       "",
-      "The GPU was busy with other work before these WebGPU loads (their numbers are low): " +
-        busy.map((e) => `${modelName(e)} ${e.quant} (${e.kind}) ${e.gpuBusyBefore}%`).join(", ") +
-        ".",
+      `GPU utilization by other work before the WebGPU loads (\`ioreg\`): ${low === high ? low : `${low}–${high}`}%.`,
     );
   }
   const errors = entries.filter((e) => e.error !== undefined);
@@ -215,10 +214,19 @@ export function renderMarkdown({ meta, entries }) {
 export function mergeReports(reports) {
   const [first] = reports;
   const join = (key) => [...new Set(reports.map((r) => r.meta[key]).filter((v) => v !== undefined))].join(" / ");
-  return {
-    meta: { ...first.meta, browser: join("browser"), date: join("date") },
-    entries: reports.flatMap((r) => r.entries),
-  };
+  // Grouped by model, then by config, in the order of MODELS and CONFIGS.
+  const rank = (keys, key) => (keys.includes(key) ? keys.indexOf(key) : keys.length);
+  const entries = reports
+    .flatMap((r) => r.entries)
+    .map((entry, i) => ({ entry, i }))
+    .sort(
+      (a, b) =>
+        rank(Object.keys(MODELS), a.entry.model) - rank(Object.keys(MODELS), b.entry.model) ||
+        rank(Object.keys(CONFIGS), a.entry.config) - rank(Object.keys(CONFIGS), b.entry.config) ||
+        a.i - b.i,
+    )
+    .map(({ entry }) => entry);
+  return { meta: { ...first.meta, browser: join("browser"), date: join("date") }, entries };
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {

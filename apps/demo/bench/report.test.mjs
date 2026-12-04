@@ -105,14 +105,20 @@ test("the report has the speed, speculative and prefix tables", () => {
   assert.match(md, /\| 650 \| 640 \| 400 \| 100 \| 4\.00x \|/);
   assert.match(md, /† the greedy tokens differ/);
   assert.match(md, /SmolLM2-135M q4 WebAssembly, 1 thread \(speed\): boom/);
+  assert.doesNotMatch(md, /GPU utilization/);
+  const busy = renderMarkdown({ meta, entries: [{ ...entries[0], gpuBusyBefore: 41 }, { ...entries[1], gpuBusyBefore: 47 }] });
+  assert.match(busy, /GPU utilization by other work before the WebGPU loads \(`ioreg`\): 41–47%\./);
 });
 
 test("merging keeps every entry and both dates", () => {
   const a = { meta, entries: [{ model: "smollm2-135m", kind: "speed" }] };
   const b = { meta: { ...meta, date: "2026-12-05" }, entries: [{ model: "qwen3-0.6b", kind: "speed" }] };
-  const merged = mergeReports([a, b]);
-  assert.equal(merged.entries.length, 2);
-  assert.equal(merged.meta.date, "2026-12-04 / 2026-12-05");
+  const merged = mergeReports([b, a]);
+  assert.deepEqual(
+    merged.entries.map((e) => e.model),
+    ["smollm2-135m", "qwen3-0.6b"],
+  );
+  assert.equal(merged.meta.date, "2026-12-05 / 2026-12-04");
   assert.equal(merged.meta.browser, meta.browser);
 });
 

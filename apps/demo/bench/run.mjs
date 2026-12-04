@@ -132,7 +132,10 @@ async function openPage(isolated) {
     const text = message.text();
     if (text.startsWith("[bench]")) console.log(`  ${text.slice(8)}`);
   });
-  page.on("pageerror", (error) => console.log(`  [page error] ${error.message}`));
+  page.on("pageerror", (error) => {
+    // coi-serviceworker fails on the plain origin, where service workers are blocked.
+    if (!(error.stack ?? "").includes("coi-serviceworker")) console.log(`  [page error] ${error.message}`);
+  });
   await page.goto(`${origin(isolated)}/webslm/bench.html`);
   await page.waitForFunction(() => window.webslmBench !== undefined);
   return page;
@@ -143,14 +146,17 @@ const env = await probe.evaluate(async () => {
   const gpu = navigator.gpu;
   const adapter = gpu === undefined ? null : await gpu.requestAdapter();
   const info = adapter?.info;
+  // The user agent string reduces the version to `major.0.0.0`.
+  const brands = (await navigator.userAgentData?.getHighEntropyValues(["fullVersionList"]))?.fullVersionList ?? [];
   return {
+    version: brands.find((b) => /Chrom/.test(b.brand))?.version,
     userAgent: navigator.userAgent,
     crossOriginIsolated: globalThis.crossOriginIsolated === true,
     gpu: info === undefined ? undefined : [info.vendor, info.architecture, info.description].filter((s) => s).join(" "),
   };
 });
 await probe.close();
-const version = /(?:Headless)?Chrome\/([\d.]+)/.exec(env.userAgent)?.[1] ?? "unknown";
+const version = env.version ?? /(?:Headless)?Chrome\/([\d.]+)/.exec(env.userAgent)?.[1] ?? "unknown";
 const date = new Date().toISOString().slice(0, 10);
 const meta = {
   machine: `${cpus()[0]?.model ?? "unknown CPU"} (${cpus().length} cores, ${Math.round(totalmem() / 2 ** 30)} GB), ${platform()} ${release()}`,
