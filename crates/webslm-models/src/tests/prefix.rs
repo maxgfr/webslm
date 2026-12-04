@@ -52,10 +52,17 @@ fn int8() -> KvCacheOptions {
     }
 }
 
+fn int4() -> KvCacheOptions {
+    KvCacheOptions {
+        dtype: KvDtype::Int4,
+        residual: 32,
+    }
+}
+
 #[test]
 fn cache_hits_generate_bit_identical_tokens() {
     for source in all_checkpoints() {
-        for kv in [KvCacheOptions::default(), int8()] {
+        for kv in [KvCacheOptions::default(), int8(), int4()] {
             let lm = load_lm(&source, options(kv));
             let store = Rc::new(MemoryStore::new(1 << 30));
             let cache = PrefixCache::new(
@@ -72,7 +79,7 @@ fn cache_hits_generate_bit_identical_tokens() {
             if kv.dtype == KvDtype::F32 {
                 assert_eq!(cold, baseline, "{kv:?}: storing changed the output");
             } else {
-                // An int8 pass quantizes groups before its own queries
+                // A quantized pass quantizes groups before its own queries
                 // attend, so where the prefill stops (here, at the units it
                 // stores) changes the bits, as prefilling in pieces does.
                 assert_eq!(cold.len(), baseline.len());

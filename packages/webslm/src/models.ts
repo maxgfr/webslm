@@ -271,7 +271,7 @@ function checkScale(scale: number | undefined): void {
   }
 }
 
-const KV_CACHE_TYPES: readonly string[] = ["f32", "int8"];
+const KV_CACHE_TYPES: readonly string[] = ["f32", "int8", "int4"];
 /** Smallest `kvBudget` (`MIN_KV_BUDGET` in Rust). */
 const MIN_KV_BUDGET = 16;
 

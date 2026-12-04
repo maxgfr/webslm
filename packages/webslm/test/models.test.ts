@@ -15,7 +15,7 @@ describe("loadModel", () => {
     });
     await expect(loadModel({ files: {} })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     for (const options of [
-      { kvCache: "int4" as "int8" },
+      { kvCache: "int2" as "int4" },
       { kvResidual: -1 },
       { kvBudget: 8 },
       { kvBudget: 100.5 },

@@ -210,12 +210,16 @@ export interface LoadModelOptions {
    * `"int8"` quantizes them in the KIVI layout (keys per channel, values
    * per token, the most recent {@link LoadModelOptions.kvResidual} positions
    * kept in f32): about 3 times less memory at 4096 positions, on the CPU
-   * and WebGPU, at a small cost in accuracy. Sliding-window and recurrent
+   * and WebGPU, at a small cost in accuracy. `"int4"` rotates keys and
+   * values (a Walsh–Hadamard transform with random signs), subtracts the
+   * mean key of each group of 32 positions and stores 4-bit codes per
+   * position with f16 scales: about 6 times less memory at 4096 positions,
+   * at a larger cost in accuracy (see the README). Sliding-window and recurrent
    * layers keep their own small states. Encoders (embedding models) have
    * no KV cache and ignore this and the other KV options.
    */
   readonly kvCache?: KvCacheType;
-  /** Int8 KV cache: the most recent positions kept in f32 (default 128, rounded up to a multiple of 32). */
+  /** Int8 or int4 KV cache: the most recent positions kept in f32 (default 128, rounded up to a multiple of 32). */
   readonly kvResidual?: number;
   /**
    * Opt-in KV eviction: most positions a full-attention layer keeps (at
@@ -683,7 +687,7 @@ export interface ModelMemory {
   readonly kvPerToken: number;
   /** How full-attention layers store keys and values ({@link LoadModelOptions.kvCache}). */
   readonly kvCacheType: KvCacheType;
-  /** Positions an int8 KV cache keeps in f32. */
+  /** Positions an int8 or int4 KV cache keeps in f32. */
   readonly kvResidual?: number;
   /** The KV eviction budget ({@link LoadModelOptions.kvBudget}), when on. */
   readonly kvBudget?: number;

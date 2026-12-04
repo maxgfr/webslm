@@ -446,6 +446,20 @@ pub const KV_GROUP: usize = 32;
 /// residual length).
 pub const DEFAULT_KV_RESIDUAL: usize = 128;
 
+/// Channels of one head that share a minimum and a step in an int4 KV
+/// cache ([`KvDtype::Int4`]): the largest power of two dividing `head_dim`,
+/// at most 64 (64 for the usual head sizes 64, 128 and 256).
+pub fn kv_int4_channel_group(head_dim: usize) -> usize {
+    (1usize << head_dim.max(1).trailing_zeros()).min(64)
+}
+
+/// Channels one Hadamard rotation of an int4 KV cache ([`KvDtype::Int4`])
+/// mixes: the largest power of two dividing `head_dim` (the whole head for
+/// the usual sizes), the head being rotated block by block otherwise.
+pub fn kv_rotation_block(head_dim: usize) -> usize {
+    1usize << head_dim.max(1).trailing_zeros()
+}
+
 /// How a KV cache stores keys and values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum KvDtype {
@@ -464,15 +478,48 @@ pub enum KvDtype {
     /// 0.5)` clamped to `0..=255` and read back as `min + q · (max - min)
     /// / 255`, in f32 ([`reference::KiviCache`] is the ground truth).
     Int8,
+    /// 4 bits per value, rotated and smoothed (arXiv 2504.19874 for the
+    /// rotation, 2410.02367 for the smoothing), with the f32 residual and
+    /// the groups of [`KV_GROUP`] positions of [`KvDtype::Int8`]. About
+    /// 6.7 times smaller than f32 at a head size of 64, twice as small as
+    /// int8. Each group of positions is stored per KV head as:
+    ///
+    /// - a rotation: every key and value is multiplied by a fixed random
+    ///   orthogonal matrix `R = H · S / sqrt(b)` (`S` a diagonal of ±1
+    ///   signs, [`reference::kv_rotation_sign`], `H` the Walsh–Hadamard
+    ///   matrix of [`kv_rotation_block`] `b` channels), which spreads
+    ///   outlier channels over the whole head, so that 16 levels per
+    ///   position cover them;
+    /// - key smoothing: the mean of the group's keys, rotated and rounded
+    ///   to f16, is subtracted before quantizing and added back when
+    ///   reading, so that a channel's offset costs no levels;
+    /// - asymmetric 4-bit codes per position, in groups of
+    ///   [`kv_int4_channel_group`] channels: an f16 minimum and step per
+    ///   group, `q = floor((x - min) / step + 0.5)` clamped to `0..=15`,
+    ///   read back as `min + q · step` (plus the mean for keys).
+    ///
+    /// Attention never rotates keys or values back: it rotates the query
+    /// (`q · k = Rq · Rk`) and rotates the weighted sum of the quantized
+    /// values back once per query and head (`Σ w v = Rᵀ Σ w Rv`).
+    /// [`reference::KiviCache`] is the ground truth. Head sizes must be
+    /// multiples of 8.
+    Int4,
 }
 
 impl KvDtype {
-    /// `"f32"` or `"int8"`, as [`str::parse`] reads it.
+    /// `"f32"`, `"int8"` or `"int4"`, as [`str::parse`] reads it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::F32 => "f32",
             Self::Int8 => "int8",
+            Self::Int4 => "int4",
         }
+    }
+
+    /// Whether positions are quantized (int8 or int4) behind an f32
+    /// residual.
+    pub fn is_quantized(self) -> bool {
+        self != Self::F32
     }
 }
 
@@ -489,7 +536,10 @@ impl std::str::FromStr for KvDtype {
         match s.to_ascii_lowercase().as_str() {
             "f32" => Ok(Self::F32),
             "int8" | "i8" | "q8" => Ok(Self::Int8),
-            other => Err(format!("KV cache type `{other}` (expected f32 or int8)")),
+            "int4" | "i4" | "q4" => Ok(Self::Int4),
+            other => Err(format!(
+                "KV cache type `{other}` (expected f32, int8 or int4)"
+            )),
         }
     }
 }
@@ -499,7 +549,8 @@ impl std::str::FromStr for KvDtype {
 pub struct KvCacheOptions {
     /// How keys and values are stored.
     pub dtype: KvDtype,
-    /// [`KvDtype::Int8`] only: the most recent positions kept in f32,
+    /// [`KvDtype::Int8`] and [`KvDtype::Int4`] only: the most recent
+    /// positions kept in f32,
     /// rounded up to a multiple of [`KV_GROUP`]. Positions are quantized
     /// a group at a time, once at least `residual` newer positions follow
     /// the group, so between `residual` and `residual + KV_GROUP - 1` of
@@ -525,19 +576,29 @@ impl KvCacheOptions {
         }
     }
 
+    /// An int4 cache with the default residual.
+    pub fn int4() -> Self {
+        Self {
+            dtype: KvDtype::Int4,
+            ..Self::default()
+        }
+    }
+
     /// [`KvCacheOptions::residual`] rounded up to a multiple of
     /// [`KV_GROUP`].
     pub fn residual_positions(&self) -> usize {
         self.residual.next_multiple_of(KV_GROUP)
     }
 
-    /// Positions quantized in an int8 cache holding `len` positions (all
+    /// Positions quantized in an int8 or int4 cache holding `len` positions (all
     /// appended in order): whole groups followed by at least
     /// [`KvCacheOptions::residual_positions`] newer positions. 0 for f32.
     pub fn quantized_len(&self, len: usize) -> usize {
         match self.dtype {
             KvDtype::F32 => 0,
-            KvDtype::Int8 => len.saturating_sub(self.residual_positions()) / KV_GROUP * KV_GROUP,
+            KvDtype::Int8 | KvDtype::Int4 => {
+                len.saturating_sub(self.residual_positions()) / KV_GROUP * KV_GROUP
+            }
         }
     }
 
@@ -553,6 +614,13 @@ impl KvCacheOptions {
             KvDtype::Int8 => {
                 2.0 * width + width * 8.0 / KV_GROUP as f64 + num_kv_heads as f64 * 8.0
             }
+            // Half a byte per channel; per position and group of channels
+            // a key and a value f16 minimum and step; per channel and
+            // group of positions an f16 key mean.
+            KvDtype::Int4 => {
+                let groups = (head_dim / kv_int4_channel_group(head_dim)) as f64;
+                width + num_kv_heads as f64 * groups * 8.0 + width * 2.0 / KV_GROUP as f64
+            }
         }
     }
 
@@ -562,7 +630,7 @@ impl KvCacheOptions {
         let f32_position = 2 * num_kv_heads * head_dim * 4;
         match self.dtype {
             KvDtype::F32 => (positions * f32_position) as u64,
-            KvDtype::Int8 => {
+            KvDtype::Int8 | KvDtype::Int4 => {
                 let quantized = self.quantized_len(positions);
                 let ring = (self.residual_positions() + KV_GROUP).min(positions);
                 (self.bytes_per_position(num_kv_heads, head_dim) * quantized as f64).ceil() as u64
@@ -579,8 +647,9 @@ impl KvCacheOptions {
 ///
 /// Positions `first..len` are held in f32 in [`KvSnapshot::keys`] and
 /// [`KvSnapshot::values`], as stored: for a cache that keeps every
-/// position, `first` is 0 (f32) or the positions quantized (int8, whose
-/// codes and scales are in [`KvSnapshot::int8`]); for a ring
+/// position, `first` is 0 (f32) or the positions quantized (int8 or int4,
+/// whose codes and scales are in [`KvSnapshot::int8`] or
+/// [`KvSnapshot::int4`]); for a ring
 /// ([`Backend::kv_cache_ring`]), the last `min(len, slots)` positions,
 /// read from their slots.
 #[derive(Debug, Clone, PartialEq)]
@@ -605,6 +674,9 @@ pub struct KvSnapshot {
     pub values: Vec<f32>,
     /// The quantized positions `0..first` of an int8 cache.
     pub int8: Option<KvInt8Snapshot>,
+    /// The quantized positions `0..first` of an int4 cache (boxed: most
+    /// snapshots have none).
+    pub int4: Option<Box<KvInt4Snapshot>>,
 }
 
 /// The quantized positions of an int8 [`KvSnapshot`] (the KIVI layout of
@@ -622,6 +694,27 @@ pub struct KvInt8Snapshot {
     pub value_codes: Vec<Vec<u8>>,
     /// Value `(min, step)` pairs per head.
     pub value_scales: Vec<Vec<f32>>,
+}
+
+/// The quantized positions of an int4 [`KvSnapshot`] (the layout of
+/// [`KvDtype::Int4`], rotated), one vector per KV head: for `n` positions
+/// of `head_dim` channels in groups of `g` ([`kv_int4_channel_group`]),
+/// key and value codes `[n, head_dim / 2]` (channel `2i` in the low four
+/// bits of byte `i`); key and value scales `[n, head_dim / g, 2]` (f16
+/// bits of the minimum and step per position and group of channels); key
+/// means `[n / KV_GROUP, head_dim]` (f16 bits, rotated).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct KvInt4Snapshot {
+    /// Key codes per head.
+    pub key_codes: Vec<Vec<u8>>,
+    /// Key `(min, step)` f16 pairs per head.
+    pub key_scales: Vec<Vec<u16>>,
+    /// Key means (f16) per head.
+    pub key_means: Vec<Vec<u16>>,
+    /// Value codes per head.
+    pub value_codes: Vec<Vec<u8>>,
+    /// Value `(min, step)` f16 pairs per head.
+    pub value_scales: Vec<Vec<u16>>,
 }
 
 impl KvSnapshot {
@@ -649,8 +742,8 @@ impl KvSnapshot {
             ));
         }
         if self.slots > 0 {
-            if self.int8.is_some() || self.options.dtype != KvDtype::F32 {
-                return Err("an int8 ring buffer".to_owned());
+            if self.int8.is_some() || self.int4.is_some() || self.options.dtype != KvDtype::F32 {
+                return Err("a quantized ring buffer".to_owned());
             }
             if rows != self.len.min(self.slots) {
                 return Err(format!(
@@ -660,17 +753,42 @@ impl KvSnapshot {
             }
             return Ok(());
         }
-        match (&self.int8, self.options.dtype) {
-            (None, KvDtype::F32) if self.first == 0 => Ok(()),
-            (Some(q), KvDtype::Int8) => {
-                // Truncation may leave more positions quantized than
-                // appending alone would, never a partial group.
-                if !self.first.is_multiple_of(KV_GROUP) {
-                    return Err(format!(
-                        "{} quantized positions, not whole groups of {KV_GROUP}",
-                        self.first
-                    ));
+        if self.options.dtype.is_quantized() && !self.first.is_multiple_of(KV_GROUP) {
+            // Truncation may leave more positions quantized than appending
+            // alone would, never a partial group.
+            return Err(format!(
+                "{} quantized positions, not whole groups of {KV_GROUP}",
+                self.first
+            ));
+        }
+        match (&self.int8, &self.int4, self.options.dtype) {
+            (None, None, KvDtype::F32) if self.first == 0 => Ok(()),
+            (None, Some(q), KvDtype::Int4) => {
+                if !d.is_multiple_of(8) {
+                    return Err(format!("an int4 snapshot of heads of {d}"));
                 }
+                let n = self.first;
+                let scales = n * d / kv_int4_channel_group(d) * 2;
+                let ok = |v: &Vec<Vec<u8>>, each: usize| {
+                    v.len() == kvh && v.iter().all(|h| h.len() == each)
+                };
+                let ok_h = |v: &Vec<Vec<u16>>, each: usize| {
+                    v.len() == kvh && v.iter().all(|h| h.len() == each)
+                };
+                if ok(&q.key_codes, n * d / 2)
+                    && ok(&q.value_codes, n * d / 2)
+                    && ok_h(&q.key_scales, scales)
+                    && ok_h(&q.value_scales, scales)
+                    && ok_h(&q.key_means, n / KV_GROUP * d)
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "int4 codes or scales of the wrong size for {n} positions"
+                    ))
+                }
+            }
+            (Some(q), None, KvDtype::Int8) => {
                 let n = self.first;
                 let ok = |v: &Vec<Vec<u8>>, each: usize| {
                     v.len() == kvh && v.iter().all(|h| h.len() == each)
@@ -691,9 +809,10 @@ impl KvSnapshot {
                 }
             }
             _ => Err(format!(
-                "a {} snapshot with{} int8 codes from position {}",
+                "a {} snapshot with{} int8 and with{} int4 codes from position {}",
                 self.options.dtype,
                 if self.int8.is_some() { "" } else { "out" },
+                if self.int4.is_some() { "" } else { "out" },
                 self.first
             )),
         }

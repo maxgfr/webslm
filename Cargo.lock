@@ -2937,6 +2937,7 @@ dependencies = [
 name = "webslm-ops"
 version = "0.16.0"
 dependencies = [
+ "half",
  "webslm-core",
 ]
 

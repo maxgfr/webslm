@@ -11,6 +11,7 @@ publish.workspace = true
 
 [dependencies]
 webslm-core.workspace = true
+half.workspace = true
 
 [lints]
 workspace = true

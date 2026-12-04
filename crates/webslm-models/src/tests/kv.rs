@@ -1,4 +1,5 @@
-//! Int8 KV caches and KV eviction on the tiny synthetic checkpoints.
+//! Int8 and int4 KV caches and KV eviction on the tiny synthetic
+//! checkpoints.
 
 use webslm_ops::{Backend, KvCacheOptions, KvDtype};
 
@@ -20,6 +21,14 @@ fn options(kv_cache: KvCacheOptions, kv_eviction: Option<KvEviction>) -> LoadOpt
 fn int8() -> KvCacheOptions {
     KvCacheOptions {
         dtype: KvDtype::Int8,
+        residual: 0,
+    }
+}
+
+/// Int4 with no residual window.
+fn int4() -> KvCacheOptions {
+    KvCacheOptions {
+        dtype: KvDtype::Int4,
         residual: 0,
     }
 }
@@ -53,19 +62,27 @@ fn score(lm: &LanguageModel<CpuBackend>, ids: &[u32]) -> (Vec<f32>, State<CpuBac
 }
 
 #[test]
-fn int8_kv_caches_stay_close_to_f32() {
+fn quantized_kv_caches_stay_close_to_f32() {
     let ids = tokens(100);
-    for source in all_checkpoints() {
+    for (source, kv) in all_checkpoints()
+        .into_iter()
+        .flat_map(|s| [(s.clone(), int8()), (s, int4())])
+    {
         let exact = load_lm(&source, options(KvCacheOptions::default(), None));
-        let quantized = load_lm(&source, options(int8(), None));
-        assert_eq!(quantized.model.kv_cache_options().dtype, KvDtype::Int8);
+        let quantized = load_lm(&source, options(kv, None));
+        assert_eq!(quantized.model.kv_cache_options().dtype, kv.dtype);
         let (expected, exact_state) = score(&exact, &ids);
         let (got, state) = score(&quantized, &ids);
         // The first group is exact until it is quantized; the rest within a
         // small margin of the f32 logits.
         let diff = max_diff(&got, &expected);
         let scale = expected.iter().fold(0f32, |m, x| m.max(x.abs()));
-        assert!(diff < 0.1 * scale, "{diff} vs logits up to {scale}");
+        let margin = if kv.dtype == KvDtype::Int4 { 0.3 } else { 0.1 };
+        eprintln!(
+            "{} KV: logits within {diff} of f32 (up to {scale})",
+            kv.dtype
+        );
+        assert!(diff < margin * scale, "{diff} vs logits up to {scale}");
         assert_ne!(got, expected);
         // Decoding on top of the quantized prefill stays close to one pass
         // (a pass quantizes groups before its own queries attend).
@@ -76,7 +93,7 @@ fn int8_kv_caches_stay_close_to_f32() {
             last = block_on(quantized.model.forward(&mut decoded, &[id], i)).unwrap();
         }
         let vocab = quantized.model.vocab_size();
-        assert!(max_diff(&last, &got[99 * vocab..]) < 0.1 * scale);
+        assert!(max_diff(&last, &got[99 * vocab..]) < margin * scale);
         // Smaller than the f32 caches, once something is quantized.
         let full = exact.model.state_kv_bytes(&exact_state).unwrap();
         let small = quantized.model.state_kv_bytes(&state).unwrap();
@@ -115,7 +132,7 @@ fn eviction_keeps_the_cache_within_the_budget() {
     let ids = tokens(100);
     for source in all_checkpoints() {
         let full = load_lm(&source, options(KvCacheOptions::default(), None));
-        for kv_cache in [KvCacheOptions::default(), int8()] {
+        for kv_cache in [KvCacheOptions::default(), int8(), int4()] {
             let lm = load_lm(&source, options(kv_cache, Some(policy())));
             let evicts = lm.model.evicting().is_some();
             let (logits, mut state) = score(&lm, &ids);

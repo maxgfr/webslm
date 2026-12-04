@@ -2,8 +2,9 @@
 // `kv_attention.wgsl` for the segments) into an f32 tensor: output row i of
 // head kv is the key (or value) at position `positions[kv * n + i]`, when
 // that position lies in `lo..hi`. Workgroup (i, kv). Used to evict
-// positions, to rewind an int8 cache into its quantized part, and to score
-// keys.
+// positions, to rewind a quantized cache into its quantized part, and to
+// score keys. Int4 positions are rotated back (`kv_rotate.wgsl`,
+// prepended).
 
 struct Params {
     kv_heads: u32,
@@ -16,8 +17,12 @@ struct Params {
     page_rows: u32,
     mode: u32,
     values: u32,      // 1: values, 0: keys
+    group: u32,       // int4: channels per scale
+    block: u32,       // int4: channels per Hadamard block
+    rot_scale: f32,   // int4: 1 / sqrt(block)
     _pad0: u32,
     _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<storage, read> positions: array<u32>;
@@ -50,16 +55,58 @@ fn load_at(j: u32, c: u32) -> f32 {
     return bitcast<f32>(src[s]) + f32(code) * bitcast<f32>(src[s + 1u]);
 }
 
+// Channel t of head kv of the int4 key or value at position j, rotated.
+fn load4(j: u32, kv: u32, t: u32) -> f32 {
+    let d = P.head_dim;
+    let w = P.kv_heads * d;
+    let local = j - P.page_start;
+    let groups = d / P.group;
+    let key_scales = P.page_rows * w / 4u;
+    let n = local * w + kv * d + t;
+    var codes = 0u;
+    var scales = key_scales;
+    if (P.values != 0u) {
+        codes = P.page_rows * w / 8u;
+        scales = key_scales + P.page_rows * P.kv_heads * groups;
+    }
+    let code = (src[codes + n / 8u] >> ((n % 8u) * 4u)) & 0xfu;
+    let ms = unpack2x16float(src[scales + (local * P.kv_heads + kv) * groups + t / P.group]);
+    var x = ms.x + f32(code) * ms.y;
+    if (P.values == 0u) {
+        let means = key_scales + 2u * P.page_rows * P.kv_heads * groups;
+        let c = kv * d + t;
+        x += unpack2x16float(src[means + ((local / GROUP) * w + c) / 2u])[c % 2u];
+    }
+    return x;
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
     let i = wg.x;
     let kv = wg.y;
     let j = positions[kv * P.n + i];
-    if (j < P.lo || j >= P.hi) {
-        return;
-    }
+    let held = j >= P.lo && j < P.hi;
     let d = P.head_dim;
     let w = P.kv_heads * d;
+    if (P.mode == 3u) {
+        for (var t = tid; t < d; t += 64u) {
+            var x = 0.0;
+            if (held) {
+                x = load4(j, kv, t);
+            }
+            rot[t] = x;
+        }
+        rot_inverse(tid, d, P.block, P.rot_scale);
+        if (held) {
+            for (var t = tid; t < d; t += 64u) {
+                out[i * w + kv * d + t] = rot[t];
+            }
+        }
+        return;
+    }
+    if (!held) {
+        return;
+    }
     for (var t = tid; t < d; t += 64u) {
         out[i * w + kv * d + t] = load_at(j, kv * d + t);
     }

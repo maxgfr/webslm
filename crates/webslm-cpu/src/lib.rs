@@ -43,8 +43,8 @@ use webslm_core::{HostWeight, WeightFormat};
 pub use webslm_ops::Activations;
 use webslm_ops::{
     AttentionParams, Backend, Conv2dParams, DeltaNetParams, EncoderAttentionParams, Gelu, KV_GROUP,
-    KvCacheOptions, KvDtype, KvInt8Snapshot, KvSnapshot, LinearAttentionParams, Rope,
-    SequenceAttentionParams, Shape, Unary, reference,
+    KvCacheOptions, KvDtype, KvInt4Snapshot, KvInt8Snapshot, KvSnapshot, LinearAttentionParams,
+    Rope, SequenceAttentionParams, Shape, Unary, reference,
 };
 
 pub mod isa;
@@ -135,8 +135,9 @@ impl CpuTensor {
 /// per kv head (so attention reads a head's keys contiguously), or of the
 /// last `slots` positions in a ring buffer (position `p` in row `p %
 /// slots`, see [`Backend::kv_cache_ring`]). An int8 cache
-/// ([`KvDtype::Int8`]) keeps its quantized positions in [`CpuInt8Kv`] and
-/// the f32 residual in these buffers (position `p` in row `p - quantized`).
+/// ([`KvDtype::Int8`]) keeps its quantized positions in [`CpuInt8Kv`], an
+/// int4 cache ([`KvDtype::Int4`]) in [`CpuInt4Kv`], and the f32 residual
+/// in these buffers (position `p` in row `p - quantized`).
 #[derive(Debug, Clone)]
 pub struct CpuKvCache {
     width: usize,
@@ -150,6 +151,8 @@ pub struct CpuKvCache {
     ring_len: usize,
     /// The quantized positions of an int8 cache.
     int8: Option<Box<CpuInt8Kv>>,
+    /// The quantized positions of an int4 cache.
+    int4: Option<Box<CpuInt4Kv>>,
 }
 
 /// The quantized positions of an int8 KV cache (KIVI layout, see
@@ -234,6 +237,119 @@ impl CpuInt8Kv {
     }
 }
 
+/// The quantized positions of an int4 KV cache ([`KvDtype::Int4`], the
+/// layout of [`KvInt4Snapshot`]), per kv head, rotated.
+#[derive(Debug, Clone)]
+struct CpuInt4Kv {
+    /// f32 positions kept behind the quantized ones (a multiple of
+    /// [`KV_GROUP`]).
+    residual: usize,
+    /// Positions quantized (a multiple of [`KV_GROUP`]).
+    len: usize,
+    key_codes: Vec<Vec<u8>>,
+    key_scales: Vec<Vec<u16>>,
+    key_means: Vec<Vec<u16>>,
+    value_codes: Vec<Vec<u8>>,
+    value_scales: Vec<Vec<u16>>,
+}
+
+impl CpuInt4Kv {
+    fn new(residual: usize, kv_heads: usize) -> Self {
+        Self {
+            residual,
+            len: 0,
+            key_codes: vec![Vec::new(); kv_heads],
+            key_scales: vec![Vec::new(); kv_heads],
+            key_means: vec![Vec::new(); kv_heads],
+            value_codes: vec![Vec::new(); kv_heads],
+            value_scales: vec![Vec::new(); kv_heads],
+        }
+    }
+
+    /// Keys (`values == false`) or values of head `kv` at positions
+    /// `from..from + n` of one group, still rotated, into `out` (`[n, d]`):
+    /// the arithmetic of [`reference::u4_key`] and
+    /// [`reference::u4_value`], each f16 decoded once.
+    fn rotated(&self, kv: usize, from: usize, d: usize, values: bool, out: &mut [f32]) {
+        let g = webslm_ops::kv_int4_channel_group(d);
+        let (codes, scales) = if values {
+            (&self.value_codes[kv], &self.value_scales[kv])
+        } else {
+            (&self.key_codes[kv], &self.key_scales[kv])
+        };
+        for (i, row) in out.chunks_exact_mut(d).enumerate() {
+            let pos = from + i;
+            let codes = &codes[pos * d / 2..][..d / 2];
+            let scales = &scales[pos * 2 * (d / g)..][..2 * (d / g)];
+            for ((&[min, step], bytes), out) in scales
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(codes.chunks_exact(g / 2))
+                .zip(row.chunks_exact_mut(g))
+            {
+                let (min, step) = (reference::f16_value(min), reference::f16_value(step));
+                for (&b, o) in bytes.iter().zip(out.as_chunks_mut::<2>().0) {
+                    o[0] = min + f32::from(b & 0xf) * step;
+                    o[1] = min + f32::from(b >> 4) * step;
+                }
+            }
+        }
+        if values {
+            return;
+        }
+        // The group's mean key, 64 channels at a time.
+        let bits = &self.key_means[kv][from / KV_GROUP * d..][..d];
+        let mut mean = [0f32; 64];
+        for at in (0..d).step_by(64) {
+            let n = 64.min(d - at);
+            for (m, &b) in mean[..n].iter_mut().zip(&bits[at..at + n]) {
+                *m = reference::f16_value(b);
+            }
+            for row in out.chunks_exact_mut(d) {
+                for (o, m) in row[at..at + n].iter_mut().zip(&mean[..n]) {
+                    *o += m;
+                }
+            }
+        }
+    }
+
+    /// Quantizes one group of positions of head `kv` (`keys` and `values`
+    /// `[KV_GROUP, d]`) and appends it.
+    fn push_group(&mut self, kv: usize, keys: &[f32], values: &[f32], d: usize) {
+        let q = reference::u4_quantize_group(keys, values, d);
+        self.key_codes[kv].extend(q.key_codes);
+        self.key_scales[kv].extend(q.key_scales);
+        self.key_means[kv].extend(q.key_means);
+        self.value_codes[kv].extend(q.value_codes);
+        self.value_scales[kv].extend(q.value_scales);
+    }
+
+    /// Forgets the quantized positions from `len` on (a multiple of
+    /// [`KV_GROUP`]).
+    fn truncate(&mut self, len: usize, d: usize) {
+        self.len = len;
+        let scales = 2 * len * d / webslm_ops::kv_int4_channel_group(d);
+        for kv in 0..self.key_codes.len() {
+            self.key_codes[kv].truncate(len * d / 2);
+            self.value_codes[kv].truncate(len * d / 2);
+            self.key_scales[kv].truncate(scales);
+            self.value_scales[kv].truncate(scales);
+            self.key_means[kv].truncate(len / KV_GROUP * d);
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        let codes = self.key_codes.iter().chain(&self.value_codes);
+        let halves = self
+            .key_scales
+            .iter()
+            .chain(&self.value_scales)
+            .chain(&self.key_means);
+        codes.map(Vec::len).sum::<usize>() + 2 * halves.map(Vec::len).sum::<usize>()
+    }
+}
+
 impl CpuKvCache {
     fn len(&self) -> usize {
         if self.slots > 0 {
@@ -245,7 +361,11 @@ impl CpuKvCache {
 
     /// Positions held quantized (the first ones), 0 for f32 caches.
     fn quantized(&self) -> usize {
-        self.int8.as_ref().map_or(0, |q| q.len)
+        match (&self.int8, &self.int4) {
+            (Some(q), _) => q.len,
+            (_, Some(q)) => q.len,
+            _ => 0,
+        }
     }
 
     /// The rows holding positions `lo..=hi`, as at most two runs of
@@ -283,6 +403,13 @@ impl CpuKvCache {
     /// (not in a ring), as attention sees it.
     fn read(&self, kv: usize, pos: usize, values: bool, out: &mut [f32]) {
         let d = self.head_dim;
+        if let Some(q) = &self.int4
+            && pos < q.len
+        {
+            q.rotated(kv, pos, d, values, out);
+            reference::kv_unrotate(out);
+            return;
+        }
         match &self.int8 {
             Some(q) if pos < q.len => {
                 if values {
@@ -335,6 +462,22 @@ impl CpuKvCache {
             ),
             None => (KvCacheOptions::default(), None),
         };
+        let (options, int4) = match &self.int4 {
+            Some(q) => (
+                KvCacheOptions {
+                    dtype: KvDtype::Int4,
+                    residual: q.residual,
+                },
+                Some(Box::new(KvInt4Snapshot {
+                    key_codes: q.key_codes.clone(),
+                    key_scales: q.key_scales.clone(),
+                    key_means: q.key_means.clone(),
+                    value_codes: q.value_codes.clone(),
+                    value_scales: q.value_scales.clone(),
+                })),
+            ),
+            None => (options, None),
+        };
         KvSnapshot {
             num_kv_heads: self.keys.len(),
             head_dim: d,
@@ -345,6 +488,7 @@ impl CpuKvCache {
             keys,
             values,
             int8,
+            int4,
         }
     }
 
@@ -352,9 +496,10 @@ impl CpuKvCache {
     fn import(&mut self, s: &KvSnapshot) -> Result<(), CpuError> {
         s.validate().map_err(|e| shape_error("kv_import", e))?;
         let (d, w) = (self.head_dim, self.width);
-        let same_storage = match (&self.int8, &s.int8) {
-            (None, None) => true,
-            (Some(q), Some(_)) => q.residual == s.options.residual_positions(),
+        let same_storage = match (&self.int8, &s.int8, &self.int4, &s.int4) {
+            (None, None, None, None) => true,
+            (Some(q), Some(_), None, None) => q.residual == s.options.residual_positions(),
+            (None, None, Some(q), Some(_)) => q.residual == s.options.residual_positions(),
             _ => false,
         };
         if s.num_kv_heads != self.keys.len()
@@ -376,7 +521,7 @@ impl CpuKvCache {
                     self.capacity,
                     self.keys.len(),
                     self.slots,
-                    if self.int8.is_some() { "int8" } else { "f32" },
+                    self.dtype(),
                     self.len()
                 ),
             ));
@@ -407,13 +552,41 @@ impl CpuKvCache {
             q.value_codes.clone_from(&src.value_codes);
             q.value_scales.clone_from(&src.value_scales);
         }
+        if let (Some(q), Some(src)) = (self.int4.as_mut(), &s.int4) {
+            q.len = s.first;
+            q.key_codes.clone_from(&src.key_codes);
+            q.key_scales.clone_from(&src.key_scales);
+            q.key_means.clone_from(&src.key_means);
+            q.value_codes.clone_from(&src.value_codes);
+            q.value_scales.clone_from(&src.value_scales);
+        }
         Ok(())
     }
 
-    /// Quantizes the oldest residual groups of an int8 cache while more
-    /// than `residual` f32 positions follow them.
+    fn dtype(&self) -> KvDtype {
+        match (&self.int8, &self.int4) {
+            (Some(_), _) => KvDtype::Int8,
+            (_, Some(_)) => KvDtype::Int4,
+            _ => KvDtype::F32,
+        }
+    }
+
+    /// Quantizes the oldest residual groups of an int8 or int4 cache while
+    /// more than `residual` f32 positions follow them.
     fn quantize_residual(&mut self) {
         let d = self.head_dim;
+        if let Some(q) = self.int4.as_mut() {
+            let group = KV_GROUP * d;
+            while self.keys[0].len() >= (q.residual + KV_GROUP) * d {
+                for (kv, (keys, values)) in self.keys.iter_mut().zip(&mut self.values).enumerate() {
+                    q.push_group(kv, &keys[..group], &values[..group], d);
+                    keys.drain(..group);
+                    values.drain(..group);
+                }
+                q.len += KV_GROUP;
+            }
+            return;
+        }
         let Some(q) = self.int8.as_mut() else {
             return;
         };
@@ -943,6 +1116,7 @@ impl Backend for CpuBackend {
             slots: 0,
             ring_len: 0,
             int8: None,
+            int4: None,
         })
     }
 
@@ -967,6 +1141,20 @@ impl Backend for CpuBackend {
                 value_codes: vec![Vec::new(); num_kv_heads],
                 value_scales: vec![Vec::new(); num_kv_heads],
             }));
+        }
+        if options.dtype == KvDtype::Int4 {
+            if !head_dim.is_multiple_of(8) {
+                return Err(shape_error(
+                    "kv_cache_with",
+                    format!(
+                        "int4 KV caches need a head size that is a multiple of 8, not {head_dim}"
+                    ),
+                ));
+            }
+            cache.int4 = Some(Box::new(CpuInt4Kv::new(
+                options.residual_positions(),
+                num_kv_heads,
+            )));
         }
         Ok(cache)
     }
@@ -998,7 +1186,9 @@ impl Backend for CpuBackend {
 
     fn kv_bytes(&self, cache: &CpuKvCache) -> Option<u64> {
         let f32s: usize = cache.keys.iter().chain(&cache.values).map(Vec::len).sum();
-        Some((4 * f32s + cache.int8.as_ref().map_or(0, |q| q.bytes())) as u64)
+        let quantized = cache.int8.as_ref().map_or(0, |q| q.bytes())
+            + cache.int4.as_ref().map_or(0, |q| q.bytes());
+        Some((4 * f32s + quantized) as u64)
     }
 
     fn kv_copy(&self, cache: &CpuKvCache) -> Option<Result<CpuKvCache, CpuError>> {
@@ -1059,7 +1249,8 @@ impl Backend for CpuBackend {
         let quantized = cache.quantized();
         if len < quantized {
             // Positions back from the quantized part keep their stored
-            // values, as f32 (see `KvDtype::Int8`).
+            // values, as f32 (see `KvDtype::Int8`; int4 values rotated
+            // back).
             let first = len / KV_GROUP * KV_GROUP;
             let mut row = vec![0f32; d];
             for kv in 0..cache.keys.len() {
@@ -1074,6 +1265,9 @@ impl Backend for CpuBackend {
                 cache.values[kv] = values;
             }
             if let Some(q) = cache.int8.as_mut() {
+                q.truncate(first, d);
+            }
+            if let Some(q) = cache.int4.as_mut() {
                 q.truncate(first, d);
             }
             return;
@@ -1180,11 +1374,15 @@ impl Backend for CpuBackend {
                 cache.read(kv, pos as usize, true, &mut v[at..at + d]);
             }
         }
-        // Start over and append what is kept (an int8 cache requantizes).
+        // Start over and append what is kept (a quantized cache
+        // requantizes).
         for buffer in cache.keys.iter_mut().chain(&mut cache.values) {
             buffer.clear();
         }
         if let Some(q) = cache.int8.as_mut() {
+            q.truncate(0, d);
+        }
+        if let Some(q) = cache.int4.as_mut() {
             q.truncate(0, d);
         }
         Some(self.kv_append(
@@ -1245,11 +1443,21 @@ impl Backend for CpuBackend {
         // are one f32 panel per run (the reference dot product per key).
         // The quantized positions of an int8 cache are dequantized a group
         // at a time first (the same panel and axpy kernels after that).
+        // Those of an int4 cache are read still rotated: their scores use
+        // the rotated query, and their weighted values are summed rotated
+        // and rotated back once (see `KvDtype::Int4`).
+        let int4 = cache.int4.as_deref();
         let mut out = vec![0f32; m * h * d];
         let work_per_row = 2 * cache.len() * d;
         parallel::for_each_chunk(&mut out, d, work_per_row, |first, chunk| {
             let mut scores = Vec::with_capacity(cache.len());
             let mut block = vec![0f32; if quantized > 0 { KV_GROUP * d } else { 0 }];
+            let rotated = if int4.is_some() && quantized > 0 {
+                d
+            } else {
+                0
+            };
+            let (mut qrot, mut acc) = (vec![0f32; rotated], vec![0f32; rotated]);
             for (t, orow) in (first..).zip(chunk.chunks_exact_mut(d)) {
                 let (i, head) = (t / h, t % h);
                 let kv = head / group;
@@ -1260,14 +1468,26 @@ impl Backend for CpuBackend {
                 scores.resize(pos + 1 - lo, 0.0);
                 // Quantized positions `lo..qhi`, group by group.
                 let qhi = quantized.min(pos + 1).max(lo);
+                let qkeys = if int4.is_some() && qhi > lo {
+                    qrot.copy_from_slice(qrow);
+                    reference::kv_rotate(&mut qrot);
+                    &qrot[..]
+                } else {
+                    qrow
+                };
                 let mut from = lo;
                 while from < qhi {
                     let end = ((from / KV_GROUP + 1) * KV_GROUP).min(qhi);
                     let rows = &mut block[..(end - from) * d];
-                    for (j, row) in (from..end).zip(rows.chunks_exact_mut(d)) {
-                        cache.read(kv, j, false, row);
+                    match int4 {
+                        Some(q4) => q4.rotated(kv, from, d, false, rows),
+                        None => {
+                            for (j, row) in (from..end).zip(rows.chunks_exact_mut(d)) {
+                                cache.read(kv, j, false, row);
+                            }
+                        }
                     }
-                    (kern.f32_panel)(rows, qrow, d, &mut scores[from - lo..end - lo]);
+                    (kern.f32_panel)(rows, qkeys, d, &mut scores[from - lo..end - lo]);
                     from = end;
                 }
                 let flo = qhi;
@@ -1287,10 +1507,29 @@ impl Backend for CpuBackend {
                     *s *= p.scale;
                 }
                 kernels::softmax_in_place(&mut scores);
-                let row = &mut block[..if qhi > lo { d } else { 0 }];
-                for (j, &weight) in (lo..qhi).zip(&scores) {
-                    cache.read(kv, j, true, row);
-                    (kern.axpy)(weight, row, orow);
+                match int4 {
+                    Some(q4) if qhi > lo => {
+                        acc.fill(0.0);
+                        let mut from = lo;
+                        while from < qhi {
+                            let end = ((from / KV_GROUP + 1) * KV_GROUP).min(qhi);
+                            let rows = &mut block[..(end - from) * d];
+                            q4.rotated(kv, from, d, true, rows);
+                            for (row, &weight) in rows.chunks_exact(d).zip(&scores[from - lo..]) {
+                                (kern.axpy)(weight, row, &mut acc);
+                            }
+                            from = end;
+                        }
+                        reference::kv_unrotate(&mut acc);
+                        orow.copy_from_slice(&acc);
+                    }
+                    _ => {
+                        let row = &mut block[..if qhi > lo { d } else { 0 }];
+                        for (j, &weight) in (lo..qhi).zip(&scores) {
+                            cache.read(kv, j, true, row);
+                            (kern.axpy)(weight, row, orow);
+                        }
+                    }
                 }
                 let mut at = flo - lo;
                 for &(row, count) in &runs {

@@ -2,8 +2,8 @@
  * Memory a model needs, estimated from its `config.json` and safetensors
  * headers before downloading it: a port of the Rust estimate
  * (`crates/webslm-models/src/memory.rs`). Weights in the load format, the
- * KV cache layer by layer (full attention grows with the context, in f32
- * or int8, up to the KV eviction budget; sliding-window layers keep a ring
+ * KV cache layer by layer (full attention grows with the context, in f32,
+ * int8 or int4, up to the KV eviction budget; sliding-window layers keep a ring
  * of `2 × window - 1` positions, convolution and linear-attention layers a
  * fixed state) and the activations of a 512-token prefill. Both
  * implementations are checked against the same cases
@@ -55,7 +55,7 @@ export interface MemoryEstimate {
 }
 
 /** How full-attention layers store keys and values (`kvCache` load option). */
-export type KvCacheType = "f32" | "int8";
+export type KvCacheType = "f32" | "int8" | "int4";
 
 export interface EstimateOptions {
   /** Weight format (default `"q8"`). */
@@ -69,7 +69,7 @@ export interface EstimateOptions {
   readonly vision?: boolean;
   /** KV cache storage of full-attention layers (default `"f32"`). */
   readonly kvCache?: KvCacheType;
-  /** Int8 KV cache: the most recent positions kept in f32 (default 128). */
+  /** Int8 or int4 KV cache: the most recent positions kept in f32 (default 128). */
   readonly kvResidual?: number;
   /** KV eviction: most positions a full-attention layer holds. */
   readonly kvBudget?: number;
@@ -84,17 +84,19 @@ export interface EstimateOptions {
 /** Tokens the MTP head drafts from (`webslm_models::mtp::DRAFT_VOCAB`). */
 const MTP_DRAFT_VOCAB = 32768;
 
-/** Positions an int8 KV cache quantizes together. */
+/** Positions an int8 or int4 KV cache quantizes together. */
 const KV_GROUP = 32;
-/** Most recent positions an int8 KV cache keeps in f32 by default. */
+/** Most recent positions an int8 or int4 KV cache keeps in f32 by default. */
 const DEFAULT_KV_RESIDUAL = 128;
 
 /**
- * Bytes of one full-attention cache holding `positions` positions: f32, or
+ * Bytes of one full-attention cache holding `positions` positions: f32;
  * int8 in the KIVI layout (8-bit codes, a minimum and scale per channel
- * and group of 32 positions for keys, per position and head for values,
- * and an f32 ring of `residual + 32` positions). `KvCacheOptions::bytes`
- * in Rust.
+ * and group of 32 positions for keys, per position and head for values);
+ * or int4 (4-bit codes, an f16 minimum and step per position and group of
+ * channels, an f16 key mean per channel and group of 32 positions); each
+ * quantized type with an f32 ring of `residual + 32` positions.
+ * `KvCacheOptions::bytes` in Rust.
  */
 export function kvCacheBytes(
   kvHeads: number,
@@ -108,12 +110,18 @@ export function kvCacheBytes(
   const residualPositions = Math.ceil(residual / KV_GROUP) * KV_GROUP;
   const quantized = Math.floor(Math.max(positions - residualPositions, 0) / KV_GROUP) * KV_GROUP;
   const ring = Math.min(residualPositions + KV_GROUP, positions);
-  return Math.ceil(int8BytesPerPosition(kvHeads, headDim) * quantized) + ring * f32Position;
+  return Math.ceil(quantizedBytesPerPosition(type, kvHeads, headDim) * quantized) + ring * f32Position;
 }
 
-/** Bytes of one quantized position of an int8 KV cache. */
-function int8BytesPerPosition(kvHeads: number, headDim: number): number {
+/** Bytes of one quantized position of an int8 or int4 KV cache. */
+function quantizedBytesPerPosition(type: KvCacheType, kvHeads: number, headDim: number): number {
   const width = kvHeads * headDim;
+  if (type === "int4") {
+    // Channels per scale: the largest power of two dividing the head, at most 64.
+    let group = 1;
+    while (group < 64 && headDim % (group * 2) === 0) group *= 2;
+    return width + kvHeads * (headDim / group) * 8 + (width * 2) / KV_GROUP;
+  }
   return 2 * width + (width * 8) / KV_GROUP + kvHeads * 8;
 }
 
@@ -375,8 +383,8 @@ export function estimateModelMemory(
   const hidden = text.hiddenSize;
   const f32PerToken = 2 * kvWidth * 4;
   const kvType = options.kvCache ?? "f32";
-  if (kvType !== "f32" && kvType !== "int8") {
-    throw new WebslmError("INVALID_ARGUMENT", "kvCache must be f32 or int8");
+  if (kvType !== "f32" && kvType !== "int8" && kvType !== "int4") {
+    throw new WebslmError("INVALID_ARGUMENT", "kvCache must be f32, int8 or int4");
   }
   const held = options.kvBudget === undefined ? context : Math.min(context, options.kvBudget);
   const fullBytes = kvCacheBytes(
@@ -391,7 +399,7 @@ export function estimateModelMemory(
       ? 0
       : kvType === "f32"
         ? f32PerToken
-        : Math.ceil(int8BytesPerPosition(text.numKeyValueHeads, text.headDim));
+        : Math.ceil(quantizedBytesPerPosition(kvType, text.numKeyValueHeads, text.headDim));
   const kv = {
     fullAttention: { layers: 0, bytes: 0 },
     slidingAttention: { layers: 0, bytes: 0 },

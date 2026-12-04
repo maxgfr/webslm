@@ -73,9 +73,10 @@ pub struct MemoryInfo {
     /// What one more position adds to the KV cache (0 once KV eviction
     /// caps it).
     pub kv_per_token: u64,
-    /// How full-attention layers store their KV caches: `"f32"` or `"int8"`.
+    /// How full-attention layers store their KV caches: `"f32"`, `"int8"`
+    /// or `"int4"`.
     pub kv_cache_type: &'static str,
-    /// Positions an int8 KV cache keeps in f32.
+    /// Positions an int8 or int4 KV cache keeps in f32.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv_residual: Option<usize>,
     /// Most positions a full-attention layer keeps (KV eviction).
@@ -98,13 +99,13 @@ pub struct MemoryInfo {
 impl MemoryInfo {
     pub fn new(report: &MemoryReport) -> Self {
         let e = &report.estimate;
-        let int8 = report.kv_cache.dtype == KvDtype::Int8;
+        let quantized = report.kv_cache.dtype.is_quantized();
         Self {
             weights: e.weights,
             kv_cache: e.kv_cache,
             kv_per_token: e.kv_per_token,
             kv_cache_type: report.kv_cache.dtype.as_str(),
-            kv_residual: int8.then(|| report.kv_cache.residual_positions()),
+            kv_residual: quantized.then(|| report.kv_cache.residual_positions()),
             kv_budget: report.kv_budget,
             scratch: e.activations,
             total: e.total(),

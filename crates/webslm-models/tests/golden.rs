@@ -1213,13 +1213,18 @@ fn smollm2_with_kv<B: Backend>(
     Some((golden, Rc::new(lm)))
 }
 
-/// Int8 KV caches on SmolLM2-135M's golden cases (33 to 67 prompt tokens,
-/// 32 greedy tokens): with the default residual of 128 positions nothing
-/// is quantized and the greedy tokens are the golden ones; with 32 and 0,
-/// every group of 32 positions behind the residual is quantized and the
-/// logits move by the reported error (native only, like [`run_cases`]).
+/// Int8 and int4 KV caches on SmolLM2-135M's golden cases (33 to 67
+/// prompt tokens, 32 greedy tokens): with the default residual of 128
+/// positions nothing is quantized and the greedy tokens are the golden
+/// ones; with 32 and 0, every group of 32 positions behind the residual is
+/// quantized and the logits move by the reported error, below `tolerance`
+/// (native only, like [`run_cases`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn assert_int8_kv_cache<B: Backend>(backend: impl Fn() -> Option<B>) {
+fn assert_quantized_kv_cache<B: Backend>(
+    backend: impl Fn() -> Option<B>,
+    dtype: KvDtype,
+    tolerance: f32,
+) {
     let Some((golden, exact)) =
         backend().and_then(|b| smollm2_with_kv(b, KvCacheOptions::default(), None))
     else {
@@ -1229,10 +1234,7 @@ fn assert_int8_kv_cache<B: Backend>(backend: impl Fn() -> Option<B>) {
     drop(exact);
     for residual in [128, 32, 0] {
         let Some(b) = backend() else { return };
-        let options = KvCacheOptions {
-            dtype: KvDtype::Int8,
-            residual,
-        };
+        let options = KvCacheOptions { dtype, residual };
         let (_, lm) = smollm2_with_kv(b, options, None).expect("checkpoint");
         let got = run_cases(&golden, &lm);
         let mut same_greedy = 0;
@@ -1249,7 +1251,7 @@ fn assert_int8_kv_cache<B: Backend>(backend: impl Fn() -> Option<B>) {
                 .count();
             same_greedy += usize::from(greedy == expected_greedy);
             eprintln!(
-                "{} int8 KV (residual {residual}) {}: prompt logits max |diff| {diff:.3e}, {agree}/32 greedy tokens before the first change",
+                "{} {dtype} KV (residual {residual}) {}: prompt logits max |diff| {diff:.3e}, {agree}/32 greedy tokens before the first change",
                 lm.model.backend().name(),
                 case.name
             );
@@ -1258,25 +1260,37 @@ fn assert_int8_kv_cache<B: Backend>(backend: impl Fn() -> Option<B>) {
             }
         }
         eprintln!(
-            "{} int8 KV (residual {residual}): {same_greedy}/{} cases with the f32-cache greedy tokens, prompt logits within {worst:.3e}",
+            "{} {dtype} KV (residual {residual}): {same_greedy}/{} cases with the f32-cache greedy tokens, prompt logits within {worst:.3e}",
             lm.model.backend().name(),
             golden.cases.len()
         );
         // Quantized keys and values move the logits a little, never far.
-        assert!(worst < 1.0, "residual {residual}: {worst}");
+        assert!(worst < tolerance, "{dtype} residual {residual}: {worst}");
     }
 }
 
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn smollm2_int8_kv_cache() {
-    assert_int8_kv_cache(|| Some(CpuBackend));
+    assert_quantized_kv_cache(|| Some(CpuBackend), KvDtype::Int8, 1.0);
 }
 
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn smollm2_int8_kv_cache_gpu() {
-    assert_int8_kv_cache(gpu_backend);
+    assert_quantized_kv_cache(gpu_backend, KvDtype::Int8, 1.0);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn smollm2_int4_kv_cache() {
+    assert_quantized_kv_cache(|| Some(CpuBackend), KvDtype::Int4, 4.0);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn smollm2_int4_kv_cache_gpu() {
+    assert_quantized_kv_cache(gpu_backend, KvDtype::Int4, 4.0);
 }
 
 /// KV eviction on SmolLM2-135M's golden cases: a budget above every
