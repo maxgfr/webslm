@@ -4,7 +4,7 @@ A page with no build step can import webslm from [jsDelivr](https://www.jsdelivr
 
 ```html
 <script type="importmap">
-  { "imports": { "webslm": "https://cdn.jsdelivr.net/npm/webslm@0.16/dist/index.js" } }
+  { "imports": { "webslm": "https://cdn.jsdelivr.net/npm/webslm@0.17/dist/index.js" } }
 </script>
 <script type="module">
   import { load } from "webslm";
@@ -14,7 +14,7 @@ A page with no build step can import webslm from [jsDelivr](https://www.jsdelivr
 </script>
 ```
 
-Pin an exact version (`webslm@0.16.0`) in production. `https://unpkg.com/webslm@0.16/dist/index.js` serves the same files.
+Pin an exact version (`webslm@0.17.0`) in production. `https://unpkg.com/webslm@0.17/dist/index.js` serves the same files.
 
 Browsers refuse to start a worker from a script of another origin; webslm then starts a same-origin `blob:` worker that imports its worker script from the CDN (jsDelivr sends CORS headers), for the engine and for its thread pool alike. Cross-origin isolated pages work too, since jsDelivr also sends `Cross-Origin-Resource-Policy: cross-origin`: with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on the page, the CPU backend runs multithreaded.
 
@@ -24,7 +24,7 @@ Browsers refuse to start a worker from a script of another origin; webslm then s
 
 ```html
 <script type="importmap">
-  { "imports": { "webslm": "https://esm.sh/webslm@0.16.0" } }
+  { "imports": { "webslm": "https://esm.sh/webslm@0.17.0" } }
 </script>
 ```
 
@@ -34,4 +34,4 @@ Do not add `?bundle` (or `?standalone`): esm.sh then serves the whole package as
 
 ## How it is tested
 
-The example's test (`examples/cdn/e2e/cdn.spec.ts`) checks the package of the checkout rather than the one on npm: it serves the packed package (`npm pack`, unpacked) in place of `https://cdn.jsdelivr.net/npm/webslm@0.16/`, from that origin, so the page loads the worker and the WebAssembly from another origin exactly as it does from jsDelivr, with and without cross-origin isolation. esm.sh builds what it serves from npm, so it cannot serve the checkout: a second test answers the module the page's import map names with a re-export of `https://esm.sh/webslm@<version>` (the version the page pins), so that every other module, the workers and the WebAssembly come from esm.sh, and checks that the published package answers, with and without cross-origin isolation; it is skipped when esm.sh cannot be reached or does not have the pinned version yet (between a release commit and its publication on npm).
+The example's test (`examples/cdn/e2e/cdn.spec.ts`) checks the package of the checkout rather than the one on npm: it serves the packed package (`npm pack`, unpacked) in place of `https://cdn.jsdelivr.net/npm/webslm@0.17/`, from that origin, so the page loads the worker and the WebAssembly from another origin exactly as it does from jsDelivr, with and without cross-origin isolation. esm.sh builds what it serves from npm, so it cannot serve the checkout: a second test answers the module the page's import map names with a re-export of `https://esm.sh/webslm@<version>` (the version the page pins), so that every other module, the workers and the WebAssembly come from esm.sh, and checks that the published package answers, with and without cross-origin isolation; it is skipped when esm.sh cannot be reached or does not have the pinned version yet (between a release commit and its publication on npm).
