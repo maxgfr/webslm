@@ -74,17 +74,19 @@
 //! how well those probabilities predicted acceptance so far, falls below
 //! 0.4; the window is then the prefix with the best expected
 //! tokens per unit of pass cost, a rejection counting the re-run that
-//! recurrent layers need. The head keeps its own attention cache, rolled
-//! back with the model's state. Verification is unchanged, so the output
-//! is the plain output.
+//! sliding-window rings need. The head keeps its own attention cache,
+//! rolled back with the model's state. Verification is unchanged, so the
+//! output is the plain output.
 //!
 //! On Qwen3.5-0.8B the head's drafts are accepted far more often than the
-//! n-gram drafts on free-form text, but a rejection costs a re-run of the
-//! Gated DeltaNet layers over the accepted tokens, which eats the gain
-//! there; where the answer echoes its context (code edits, extraction,
-//! summaries) the head speeds decoding up about as much as the n-gram
-//! drafts do. So `Auto` does not load the head on its own: loaders load it
-//! for the MTP modes, and `Auto` uses it when it is loaded.
+//! n-gram drafts on free-form text, and since a rejection only runs the
+//! Gated DeltaNet recurrences again over the accepted rows (see
+//! [Rollback](self#rollback)), it speeds free-form answers up too (about
+//! 1.2x on Metal, against 0.9x when a rejection ran the whole network
+//! again); where the answer echoes its context (code edits, extraction,
+//! summaries) `Auto` takes the n-gram drafts or the head's, whichever
+//! pays. Loaders that know the mode load the head for `Auto` and the MTP
+//! modes ([`Speculative::loads_mtp`]); `Auto` uses it when it is loaded.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -137,13 +139,20 @@ impl Speculative {
         }
     }
 
-    /// Whether the multi-token prediction head drafts. Loaders that know
-    /// the mode in advance (the CLI, the server) load the head
-    /// ([`LoadOptions::mtp`](crate::LoadOptions::mtp)) when this holds;
-    /// [`Speculative::Auto`] uses it only when it was loaded anyway, as
-    /// it does not pay on every prompt ([MTP drafting](self#mtp-drafting)).
+    /// Whether only the multi-token prediction head drafts (the MTP modes,
+    /// which need it loaded).
     pub fn uses_mtp(self) -> bool {
         matches!(self, Self::Mtp | Self::MtpDraft(_))
+    }
+
+    /// Whether loaders that know the mode in advance (the CLI, the server)
+    /// load the multi-token prediction head
+    /// ([`LoadOptions::mtp`](crate::LoadOptions::mtp), ignored for
+    /// checkpoints without one): for the MTP modes, and for
+    /// [`Speculative::Auto`], which drafts with it where the n-gram drafts
+    /// do not pay ([MTP drafting](self#mtp-drafting)).
+    pub fn loads_mtp(self) -> bool {
+        matches!(self, Self::Auto | Self::Mtp | Self::MtpDraft(_))
     }
 
     /// Whether the width of each pass is chosen from measured costs

@@ -391,9 +391,10 @@ pub struct GenerationArgs {
     /// Speculative decoding: off, auto (as many drafted tokens per pass as
     /// pay off on this device, none when nothing does), the number of
     /// tokens to draft per pass (1-15), mtp (drafts of the checkpoint's
-    /// multi-token prediction head, Qwen3.5) or mtp:N. mtp loads the head
-    /// (about 57 MB on Qwen3.5-0.8B); auto then uses it too where the
-    /// n-gram drafts do not pay. The output is the same.
+    /// multi-token prediction head, Qwen3.5) or mtp:N. auto and mtp load
+    /// the head when the checkpoint has one (about 57 MB on Qwen3.5-0.8B);
+    /// auto drafts with it where the n-gram drafts do not pay. The output
+    /// is the same.
     #[arg(long, value_name = "off|auto|N|mtp|mtp:N", default_value = "off", value_parser = parse_speculative)]
     pub speculative: Speculative,
     /// Weight format: auto (q8, or q4 when q8 does not fit in memory), q8,
@@ -618,8 +619,8 @@ pub struct ServeArgs {
     pub cors: bool,
     /// Speculative decoding of requests that do not set `speculative`: off,
     /// auto, a number of drafted tokens per pass, mtp or mtp:N (see `run
-    /// --help`). With mtp the checkpoint's multi-token prediction head is
-    /// loaded, so requests may ask for mtp too.
+    /// --help`). With auto or mtp the checkpoint's multi-token prediction
+    /// head is loaded (when it has one), so requests may ask for mtp too.
     #[arg(long, value_name = "off|auto|N|mtp|mtp:N", default_value = "off", env = "WEBSLM_SPECULATIVE", value_parser = parse_speculative)]
     pub speculative: Speculative,
     /// Fetch the http(s) URLs of image_url and video_url parts (public

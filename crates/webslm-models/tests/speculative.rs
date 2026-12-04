@@ -551,6 +551,42 @@ mod gpu {
         model_on_gpu("qwen35");
     }
 
+    /// Int8 and int4 caches on the GPU: verification passes write their
+    /// rows into the residual ring in one dispatch, and windows stop short
+    /// of each quantization point.
+    #[test]
+    fn smollm2_quantized_caches_gpu() {
+        let Some((dir, cases)) = golden("smollm2") else {
+            return;
+        };
+        let prompts = prompts(&cases);
+        for kv_cache in [KvCacheOptions::int8(), KvCacheOptions::int4()] {
+            let Some(backend) = gpu_backend() else {
+                return;
+            };
+            let kv_cache = KvCacheOptions {
+                residual: 32,
+                ..kv_cache
+            };
+            let lm = load(
+                &dir,
+                backend,
+                LoadOptions {
+                    kv_cache,
+                    ..LoadOptions::default()
+                },
+            );
+            check(
+                &format!("smollm2 gpu {}", kv_cache.dtype),
+                &lm,
+                &prompts,
+                &["greedy"],
+                &MODES,
+                96,
+            );
+        }
+    }
+
     #[test]
     fn qwen35_mtp_gpu() {
         let Some(backend) = gpu_backend() else {
