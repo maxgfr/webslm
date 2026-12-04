@@ -234,38 +234,36 @@ fn gpu_cache_hits_generate_bit_identical_tokens() {
             return;
         }
     };
-    for source in all_checkpoints() {
-        let lm = Rc::new(
-            block_on(LanguageModel::load(
-                &source,
-                gpu.clone(),
-                &options(KvCacheOptions::default()),
-            ))
-            .unwrap(),
-        );
-        let store = Rc::new(MemoryStore::new(1 << 30));
-        let cache = PrefixCache::new(
-            Rc::clone(&store) as Rc<dyn PrefixStore>,
-            lm.prefix_fingerprint(&["tiny"]),
-        )
-        .with_units(16, 16);
-        // The cold run stores the unit at 96 after one pass over the
-        // prompt (odd: the history and the DeltaNet state sit in their
-        // second buffer) and the one at 144 after two (even).
-        let long = prompt(150, 3);
-        let (cold, stats) = run(&lm, Some(&cache), &long, &[100]);
-        assert_eq!(stats.restored_tokens, 0);
-        assert_eq!(cache.stats().stored, 2);
-        let (warm, stats) = run(&lm, Some(&cache), &long, &[100]);
-        assert_eq!(warm, cold, "a GPU cache hit changed the output");
-        assert_eq!(stats.restored_tokens, 144);
-        // Another prompt sharing the first 100 tokens loads the unit at 96.
-        let mut other = prompt(150, 3)[..100].to_vec();
-        other.extend(prompt(57, 8));
-        let (got, stats) = run(&lm, Some(&cache), &other, &[]);
-        assert_eq!(stats.restored_tokens, 96);
-        let (again, stats) = run(&lm, Some(&cache), &other, &[]);
-        assert_eq!(again, got, "a second GPU hit changed the output");
-        assert_eq!(stats.restored_tokens, 144);
+    // f32, int8 and int4 KV caches (the quantized ones hold quantized
+    // groups at 96 and 144 positions with a residual of 32).
+    for kv in [KvCacheOptions::default(), int8(), int4()] {
+        for source in all_checkpoints() {
+            let lm =
+                Rc::new(block_on(LanguageModel::load(&source, gpu.clone(), &options(kv))).unwrap());
+            let store = Rc::new(MemoryStore::new(1 << 30));
+            let cache = PrefixCache::new(
+                Rc::clone(&store) as Rc<dyn PrefixStore>,
+                lm.prefix_fingerprint(&["tiny"]),
+            )
+            .with_units(16, 16);
+            // The cold run stores the unit at 96 after one pass over the
+            // prompt (odd: the history and the DeltaNet state sit in their
+            // second buffer) and the one at 144 after two (even).
+            let long = prompt(150, 3);
+            let (cold, stats) = run(&lm, Some(&cache), &long, &[100]);
+            assert_eq!(stats.restored_tokens, 0);
+            assert_eq!(cache.stats().stored, 2, "{kv:?}");
+            let (warm, stats) = run(&lm, Some(&cache), &long, &[100]);
+            assert_eq!(warm, cold, "{kv:?}: a GPU cache hit changed the output");
+            assert_eq!(stats.restored_tokens, 144);
+            // Another prompt sharing the first 100 tokens loads the unit at 96.
+            let mut other = prompt(150, 3)[..100].to_vec();
+            other.extend(prompt(57, 8));
+            let (got, stats) = run(&lm, Some(&cache), &other, &[]);
+            assert_eq!(stats.restored_tokens, 96);
+            let (again, stats) = run(&lm, Some(&cache), &other, &[]);
+            assert_eq!(again, got, "{kv:?}: a second GPU hit changed the output");
+            assert_eq!(stats.restored_tokens, 144);
+        }
     }
 }

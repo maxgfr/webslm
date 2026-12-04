@@ -526,6 +526,154 @@ fn fusions_record_one_dispatch_each() {
     );
 }
 
+/// The attention inputs of a few positions (a speculative verification
+/// pass) take one dispatch on int8 and int4 caches too when they land in
+/// the f32 residual ring, and attend like the inputs appended op by op.
+#[test]
+fn quantized_caches_take_multi_row_attention_inputs() {
+    let Some(g) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    let (h, kvh, d) = (4, 2, 32);
+    let rope = Rope::new(d, (0..d / 2).map(|i| 1.0 / (i as f32 + 1.0)).collect());
+    let width = (h + 2 * kvh) * d;
+    let qn = g.tensor(&random(d, 30, 1.0), [1, d]).unwrap();
+    let kn = g.tensor(&random(d, 31, 1.0), [1, d]).unwrap();
+    for dtype in [KvDtype::Int8, KvDtype::Int4] {
+        let options = KvCacheOptions {
+            dtype,
+            residual: 32,
+        };
+        let mut fused = g.kv_cache_with(kvh, d, 256, &options).unwrap();
+        let mut apart = g.kv_cache_with(kvh, d, 256, &options).unwrap();
+        let (mut start, mut quantized) = (0, 0);
+        // 70 positions quantize a group, then rows of 3 to 5 land in the
+        // ring until 12 complete the next group (through the append).
+        for (step, len) in [70, 3, 5, 1, 3, 4, 12, 3].into_iter().enumerate() {
+            let data = random(len * width, 40 + step as u64, 1.0);
+            let proj = g.tensor(&data, [len, width]).unwrap();
+            let parts = g.split_cols(&proj, &[h * d, kvh * d, kvh * d]).unwrap();
+            // The same values in separate buffers: the op-by-op path.
+            let pieces: Vec<GpuTensor> = [(0, h * d), (h * d, kvh * d), (h * d + kvh * d, kvh * d)]
+                .iter()
+                .map(|&(at, cols)| {
+                    let v: Vec<f32> = data
+                        .chunks_exact(width)
+                        .flat_map(|row| row[at..at + cols].to_vec())
+                        .collect();
+                    g.tensor(&v, [len, cols]).unwrap()
+                })
+                .collect();
+            let positions: Vec<u32> = (start..start + len).map(|p| p as u32).collect();
+            let norms = Some((&qn, &kn, 1e-6));
+            let before = g.counters().dispatches;
+            let q1 = g
+                .attention_inputs(
+                    &parts[0], &parts[1], &parts[2], norms, &positions, &rope, &mut fused,
+                )
+                .unwrap();
+            let n = g.counters().dispatches - before;
+            let in_ring = (2..=MATVEC_MAX_M).contains(&len) && start + len < quantized + 64;
+            if in_ring {
+                assert_eq!(n, 1, "{dtype:?}: {len} rows at {start}");
+            }
+            while start + len >= quantized + 64 {
+                quantized += 32;
+            }
+            let q2 = g
+                .attention_inputs(
+                    &pieces[0], &pieces[1], &pieces[2], norms, &positions, &rope, &mut apart,
+                )
+                .unwrap();
+            assert_eq!(g.kv_len(&fused), g.kv_len(&apart));
+            let params = AttentionParams {
+                num_heads: h,
+                num_kv_heads: kvh,
+                head_dim: d,
+                scale: 0.2,
+                start_pos: start,
+                sliding_window: None,
+            };
+            let y1 = g.attention(&q1, &fused, &params).unwrap();
+            let y2 = g.attention(&q2, &apart, &params).unwrap();
+            assert_close(
+                &format!("{dtype:?} {len} rows at {start}"),
+                &block_on(g.read(&y1)).unwrap(),
+                &block_on(g.read(&y2)).unwrap(),
+                1e-5,
+                1e-4,
+            )
+            .unwrap();
+            start += len;
+        }
+    }
+}
+
+/// A Gated DeltaNet decode step from Qwen3.5-0.8B's stacked projection
+/// takes two dispatches (convolution, recurrence) after the split, with
+/// browser WebGPU's 256-byte storage offset alignment too: the gate `a`
+/// starts 16 values after `b`, an offset no binding can take, so both
+/// gates are read from one packed binding instead of copying `a` out.
+#[test]
+fn delta_net_decode_needs_no_gate_copy() {
+    let Some(mut g) = gpu(&GpuOptions::default()) else {
+        return;
+    };
+    // Browser WebGPU's default (and the most adapters give there).
+    Rc::get_mut(&mut g.rt)
+        .expect("no tensor holds the runtime yet")
+        .limits
+        .min_storage_buffer_offset_alignment = 256;
+    let p = DeltaNetParams {
+        num_k_heads: 16,
+        num_v_heads: 16,
+        k_head_dim: 128,
+        v_head_dim: 128,
+    };
+    let (nv, qkv_width, z_width) = (p.num_v_heads, p.qkv_width(), p.num_v_heads * p.v_head_dim);
+    let cols = qkv_width + z_width + 2 * nv;
+    let proj = g.tensor(&random(cols, 20, 1.0), [1, cols]).unwrap();
+    let weight = g
+        .tensor(&random(qkv_width * 4, 21, 0.5), [qkv_width, 4])
+        .unwrap();
+    let a_log = g.tensor(&random(nv, 22, 1.0), [1, nv]).unwrap();
+    let dt_bias = g.tensor(&random(nv, 23, 1.0), [1, nv]).unwrap();
+    let shape = p.state_shape();
+    let mut conv = g.conv_state(qkv_width, 4).unwrap();
+    let state = g.tensor(&vec![0.0; shape[0] * shape[1]], shape).unwrap();
+    let before = g.counters().dispatches;
+    let parts = g.split_cols(&proj, &[qkv_width, z_width, 2 * nv]).unwrap();
+    let qkv = g
+        .causal_conv1d(&parts[0], &weight, None, &mut conv)
+        .unwrap();
+    let packed = g
+        .gated_delta_net_packed(&qkv, &parts[2], &a_log, &dt_bias, state.clone(), &p)
+        .unwrap();
+    assert_eq!(
+        g.counters().dispatches - before,
+        2,
+        "split, convolution and recurrence"
+    );
+
+    // The same step on the gates split apart (`a` is copied out here).
+    let gates = g.split_cols(&parts[2], &[nv, nv]).unwrap();
+    let mut conv = g.conv_state(qkv_width, 4).unwrap();
+    let qkv = g
+        .causal_conv1d(&parts[0], &weight, None, &mut conv)
+        .unwrap();
+    let apart = g
+        .gated_delta_net(&qkv, &gates[1], &gates[0], &a_log, &dt_bias, state, &p)
+        .unwrap();
+    assert_eq!(
+        block_on(g.read(&packed.0)).unwrap(),
+        block_on(g.read(&apart.0)).unwrap()
+    );
+    assert_eq!(
+        block_on(g.read(&packed.1)).unwrap(),
+        block_on(g.read(&apart.1)).unwrap()
+    );
+}
+
 /// Throughput of the main kernels (`cargo test --release -p webslm-gpu
 /// kernel_throughput -- --ignored --nocapture`).
 #[test]

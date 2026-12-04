@@ -1419,6 +1419,26 @@ pub trait Backend {
         }
     }
 
+    /// [`Backend::gated_delta_net`] with its two gate projections packed in
+    /// one tensor: `gates` is `[m, 2 * num_v_heads]`, `b` then `a`, as
+    /// Qwen3.5's stacked input projection lays them out. A backend reading
+    /// both from one tensor saves the copy that splitting it can cost (a
+    /// slice of a few columns at an offset a WebGPU binding cannot take).
+    #[allow(clippy::too_many_arguments)]
+    fn gated_delta_net_packed(
+        &self,
+        qkv: &Self::Tensor,
+        gates: &Self::Tensor,
+        a_log: &Self::Tensor,
+        dt_bias: &Self::Tensor,
+        state: Self::Tensor,
+        p: &DeltaNetParams,
+    ) -> Result<(Self::Tensor, Self::Tensor), Self::Error> {
+        let nv = p.num_v_heads;
+        let parts = self.split_cols(gates, &[nv, nv])?;
+        self.gated_delta_net(qkv, &parts[1], &parts[0], a_log, dt_bias, state, p)
+    }
+
     /// `residual + rms_norm(x, weight, eps, unit_offset)`: a norm of a
     /// block's output before its residual connection (LFM3's sandwich
     /// norms).

@@ -647,11 +647,12 @@ impl GpuBackend {
         )
     }
 
-    /// [`Backend::attention_inputs`] of a few positions into an f32 cache
+    /// [`Backend::attention_inputs`] of a few positions into an f32 page
+    /// or ring, or the f32 residual ring of an int8 or int4 cache
     /// (`attention_inputs_rows.wgsl`): one dispatch for the query and key
     /// heads and the values, instead of separate norms, RoPE and appends.
     /// `q`, `k` and `v` are pieces of one buffer, in that order (the split
-    /// projection).
+    /// projection). `(row0, slots)` comes from [`GpuBackend::kv_rows_ready`].
     #[allow(clippy::too_many_arguments)]
     fn attention_inputs_rows(
         &self,
@@ -662,14 +663,10 @@ impl GpuBackend {
         positions: &[u32],
         rope: &Rope,
         cache: &mut GpuKvCache,
-        row0: usize,
+        (row0, slots): (usize, usize),
     ) -> Result<GpuTensor, GpuError> {
         let (m, d) = (q.rows(), rope.head_dim);
-        let Some(page) = (if cache.slots > 0 {
-            cache.pages.first()
-        } else {
-            cache.pages.get(cache.len / cache.page_rows)
-        }) else {
+        let Some(page) = cache.rows_target() else {
             return Err(GpuError::Unsupported("unallocated KV cache".to_owned()));
         };
         let q_out = self.output(q.shape);
@@ -696,7 +693,7 @@ impl GpuBackend {
             d as u32,
             half as u32,
             row0 as u32,
-            cache.slots as u32,
+            slots as u32,
             u32::from(head_norms.is_some()),
             eps.to_bits(),
             ((k.offset - q.offset) / 4) as u32,
@@ -1474,9 +1471,9 @@ impl Backend for GpuBackend {
             && Rc::ptr_eq(&q.buf, &v.buf)
             && k.offset >= q.offset + q.len() as u64 * 4
             && v.offset >= k.offset + k.len() as u64 * 4
-            && let Some(row0) = self.kv_rows_ready(cache, q.rows())?
+            && let Some(target) = self.kv_rows_ready(cache, q.rows())?
         {
-            return self.attention_inputs_rows(q, k, v, head_norms, positions, rope, cache, row0);
+            return self.attention_inputs_rows(q, k, v, head_norms, positions, rope, cache, target);
         }
         if !fused {
             let (q, k) = match head_norms {
@@ -1810,12 +1807,7 @@ impl Backend for GpuBackend {
         cache: &GpuKvCache,
     ) -> impl Future<Output = Option<Result<KvSnapshot, GpuError>>> {
         let pending = self.kv_export_impl(cache);
-        async move {
-            match pending {
-                Some(pending) => Some(pending.await),
-                None => None,
-            }
-        }
+        async move { Some(pending.await) }
     }
 
     fn kv_import(
@@ -2876,12 +2868,66 @@ impl Backend for GpuBackend {
         state: GpuTensor,
         p: &DeltaNetParams,
     ) -> Result<(GpuTensor, GpuTensor), GpuError> {
+        let (m, nv) = (qkv.rows(), p.num_v_heads);
+        if a.shape != [m, nv] || b.shape != [m, nv] {
+            return Err(shape_error(
+                "gated_delta_net",
+                format!(
+                    "qkv {:?}, a {:?}, b {:?} for {p:?}",
+                    qkv.shape, a.shape, b.shape
+                ),
+            ));
+        }
+        self.delta_net(qkv, (a, nv, 0), (b, nv, 0), a_log, dt_bias, state, p)
+    }
+
+    fn gated_delta_net_packed(
+        &self,
+        qkv: &GpuTensor,
+        gates: &GpuTensor,
+        a_log: &GpuTensor,
+        dt_bias: &GpuTensor,
+        state: GpuTensor,
+        p: &DeltaNetParams,
+    ) -> Result<(GpuTensor, GpuTensor), GpuError> {
+        let (m, nv) = (qkv.rows(), p.num_v_heads);
+        if gates.shape != [m, 2 * nv] {
+            return Err(shape_error(
+                "gated_delta_net_packed",
+                format!("qkv {:?}, gates {:?} for {p:?}", qkv.shape, gates.shape),
+            ));
+        }
+        // `b` then `a` in each row of one binding.
+        self.delta_net(
+            qkv,
+            (gates, 2 * nv, nv),
+            (gates, 2 * nv, 0),
+            a_log,
+            dt_bias,
+            state,
+            p,
+        )
+    }
+}
+
+impl GpuBackend {
+    /// The Gated DeltaNet recurrence (`delta_net.wgsl`), the gates `a` and
+    /// `b` each read as `(tensor, row stride, first column)`.
+    #[allow(clippy::too_many_arguments)]
+    fn delta_net(
+        &self,
+        qkv: &GpuTensor,
+        (a, a_stride, a_col): (&GpuTensor, usize, usize),
+        (b, b_stride, b_col): (&GpuTensor, usize, usize),
+        a_log: &GpuTensor,
+        dt_bias: &GpuTensor,
+        state: GpuTensor,
+        p: &DeltaNetParams,
+    ) -> Result<(GpuTensor, GpuTensor), GpuError> {
         let (nv, dk, dv) = (p.num_v_heads, p.k_head_dim, p.v_head_dim);
         let m = qkv.rows();
         if !p.is_valid()
             || qkv.cols() != p.qkv_width()
-            || a.shape != [m, nv]
-            || b.shape != [m, nv]
             || a_log.shape != [1, nv]
             || dt_bias.shape != [1, nv]
             || state.shape != p.state_shape()
@@ -2930,13 +2976,18 @@ impl Backend for GpuBackend {
             &[Read, Read, Read, Read, Read, Read, Write, Write, Uniform],
             &[],
         );
+        let u = |v: usize| to_u32("gated_delta_net", v);
         let params = self.params(&[
-            to_u32("gated_delta_net", m)?,
-            to_u32("gated_delta_net", p.num_k_heads)?,
-            to_u32("gated_delta_net", nv)?,
-            to_u32("gated_delta_net", dk)?,
-            to_u32("gated_delta_net", dv)?,
-            to_u32("gated_delta_net", qkv.cols())?,
+            u(m)?,
+            u(p.num_k_heads)?,
+            u(nv)?,
+            u(dk)?,
+            u(dv)?,
+            u(qkv.cols())?,
+            u(a_stride)?,
+            u(a_col)?,
+            u(b_stride)?,
+            u(b_col)?,
             0,
             0,
         ]);

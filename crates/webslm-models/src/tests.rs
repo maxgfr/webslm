@@ -7,7 +7,7 @@ use serde_json::json;
 use webslm_core::checkpoint::Checkpoint;
 use webslm_core::{ChatMessage, FilesSource, HostWeight, ModelConfig, WeightCache, WeightFormat};
 use webslm_cpu::CpuBackend;
-use webslm_ops::conformance::random;
+use webslm_ops::conformance::{assert_close, random};
 
 use super::*;
 use crate::blocks::{DecoderLayer, Mixer};
@@ -513,6 +513,106 @@ fn recurrent_states_rewind_by_recomputing() {
         assert_eq!(rewound, expected);
         assert!(model.truncate_state(&mut state, 0));
         assert!(state.is_empty());
+    }
+}
+
+/// After a speculative pass, a rewind brings convolution histories and
+/// Gated DeltaNet states to the accepted position from the inputs the pass
+/// kept, without running the network again: the state continues exactly
+/// like one rewound by running the accepted positions again, and like one
+/// that never ran the rejected positions. LFM3 (sliding-window rings)
+/// keeps nothing and runs the network again.
+#[test]
+fn speculative_rewinds_replay_recurrent_layers() {
+    let tokens = [5u32, 77, 200, 13, 42, 9, 101, 3, 250];
+    let base = 3;
+    for (source, replays) in [
+        (lfm2_checkpoint(), true),
+        (lfm3_checkpoint(), false),
+        (qwen3_5_checkpoint(), true),
+    ] {
+        let model = load_text(&source, WeightFormat::F32);
+        let options = ForwardOptions {
+            logits: Logits::All,
+            hidden_states: Vec::new(),
+        };
+        let prefix = |state: &mut State<CpuBackend>| {
+            block_on(model.forward(state, &tokens[..base], 0)).unwrap();
+        };
+        for keep in [base, base + 1, base + 3, tokens.len() - 1] {
+            // A window of every remaining token, rewound to `keep`.
+            let mut state = model.new_state().unwrap();
+            prefix(&mut state);
+            let mut checkpoint = model.window_checkpoint(&state).unwrap();
+            model
+                .forward_window(
+                    &mut state,
+                    &tokens[base..],
+                    base,
+                    &options,
+                    checkpoint.as_mut(),
+                )
+                .unwrap();
+            assert_eq!(
+                checkpoint.as_ref().unwrap().keeps_inputs(),
+                replays,
+                "inputs kept"
+            );
+            let computed = state.computed();
+            model
+                .rewind_window(&mut state, checkpoint.as_ref(), keep)
+                .unwrap();
+            assert_eq!(state.tokens(), &tokens[..keep]);
+            let rerun = if replays { 0 } else { keep - base };
+            assert_eq!(state.computed() - computed, rerun, "positions run again");
+            let replayed = block_on(model.forward(&mut state, &[7], keep)).unwrap();
+
+            // The same window rewound by running the network again.
+            let mut again = model.new_state().unwrap();
+            prefix(&mut again);
+            let checkpoint = model.window_checkpoint(&again).unwrap();
+            model
+                .forward_tensors(&mut again, &tokens[base..], base, &options)
+                .unwrap();
+            model
+                .rewind_window(&mut again, checkpoint.as_ref(), keep)
+                .unwrap();
+            let rerun = block_on(model.forward(&mut again, &[7], keep)).unwrap();
+            assert_close("replay = re-run", &replayed, &rerun, 1e-5, 1e-4).unwrap();
+
+            // A state that never ran the rejected positions.
+            let mut fresh = model.new_state().unwrap();
+            block_on(model.forward(&mut fresh, &tokens[..keep], 0)).unwrap();
+            let expected = block_on(model.forward(&mut fresh, &[7], keep)).unwrap();
+            assert_close("replay = fresh", &replayed, &expected, 1e-5, 1e-4).unwrap();
+
+            // A second rewind from the same checkpoint (a dropped queue).
+            if keep > base {
+                let mut state = model.new_state().unwrap();
+                prefix(&mut state);
+                let mut checkpoint = model.window_checkpoint(&state).unwrap();
+                model
+                    .forward_window(
+                        &mut state,
+                        &tokens[base..],
+                        base,
+                        &options,
+                        checkpoint.as_mut(),
+                    )
+                    .unwrap();
+                model
+                    .rewind_window(&mut state, checkpoint.as_ref(), keep)
+                    .unwrap();
+                model
+                    .rewind_window(&mut state, checkpoint.as_ref(), keep - 1)
+                    .unwrap();
+                let twice = block_on(model.forward(&mut state, &[7], keep - 1)).unwrap();
+                let mut fresh = model.new_state().unwrap();
+                block_on(model.forward(&mut fresh, &tokens[..keep - 1], 0)).unwrap();
+                let expected = block_on(model.forward(&mut fresh, &[7], keep - 1)).unwrap();
+                assert_close("rewound twice", &twice, &expected, 1e-5, 1e-4).unwrap();
+            }
+        }
     }
 }
 

@@ -316,7 +316,7 @@ pub struct FileInfo {
 #[serde(rename_all = "camelCase")]
 pub struct WeightCacheOutcome {
     /// `"hit"`: the weights came from the stored file (`misses` of them
-    /// were converted again: the file is stale and should be removed);
+    /// were damaged and converted again: the file should be removed);
     /// `"written"`: they were converted and the new file is complete;
     /// `"failed"`: writing failed (the partial file should be removed);
     /// `"unused"`: nothing was read or written (formats that are not
@@ -326,6 +326,10 @@ pub struct WeightCacheOutcome {
     pub weights: usize,
     /// Bytes read from the file, or its size once written.
     pub bytes: u64,
+    /// `"hit"`: weights the file holds but that could not be read (damaged),
+    /// converted again. Weights the file does not hold (a multi-token
+    /// prediction head loaded after a plain load) are converted without
+    /// counting here, and leave the file in use.
     pub misses: usize,
 }
 

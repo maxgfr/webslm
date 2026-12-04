@@ -2319,5 +2319,65 @@ pub async fn check_dispatch_fusions<B: Backend>(backend: &B) -> Result<(), Strin
             }
         }
     }
+
+    // A Gated DeltaNet step reading its gates from one packed tensor (`b`
+    // then `a`, as a column slice of a wider projection) equals the step
+    // on the two gates apart, outputs and state.
+    let p = DeltaNetParams {
+        num_k_heads: 2,
+        num_v_heads: 4,
+        k_head_dim: 16,
+        v_head_dim: 8,
+    };
+    let (nv, width) = (p.num_v_heads, p.qkv_width());
+    let shape = p.state_shape();
+    let a_log = t(&random(nv, 140, 1.0), [1, nv])?;
+    let dt_bias = t(&random(nv, 141, 1.0), [1, nv])?;
+    let initial = random(shape[0] * shape[1], 142, 0.5);
+    for m in [1, 3, 9] {
+        let qkv = t(&random(m * width, 143 + m as u64, 2.0), [m, width])?;
+        // The projection's columns: 5 others, then b and a.
+        let proj = random(m * (5 + 2 * nv), 150 + m as u64, 3.0);
+        let projt = t(&proj, [m, 5 + 2 * nv])?;
+        let parts = backend
+            .split_cols(&projt, &[5, 2 * nv])
+            .map_err(err("split_cols"))?;
+        let gates = &parts[1];
+        let column = |from: usize| {
+            let v: Vec<f32> = proj
+                .chunks_exact(5 + 2 * nv)
+                .flat_map(|row| row[from..from + nv].to_vec())
+                .collect();
+            t(&v, [m, nv])
+        };
+        let (b, a) = (column(5)?, column(5 + nv)?);
+        let (y, s) = backend
+            .gated_delta_net(&qkv, &a, &b, &a_log, &dt_bias, t(&initial, shape)?, &p)
+            .map_err(err("gated_delta_net"))?;
+        let (py, ps) = backend
+            .gated_delta_net_packed(&qkv, gates, &a_log, &dt_bias, t(&initial, shape)?, &p)
+            .map_err(err("gated_delta_net_packed"))?;
+        if backend.shape(&py) != backend.shape(&y) || backend.shape(&ps) != backend.shape(&s) {
+            return Err(format!(
+                "gated_delta_net_packed m={m}: shapes {:?} {:?}",
+                backend.shape(&py),
+                backend.shape(&ps)
+            ));
+        }
+        assert_close(
+            &format!("gated_delta_net_packed m={m} outputs"),
+            &read(backend, &py).await?,
+            &read(backend, &y).await?,
+            0.0,
+            0.0,
+        )?;
+        assert_close(
+            &format!("gated_delta_net_packed m={m} state"),
+            &read(backend, &ps).await?,
+            &read(backend, &s).await?,
+            0.0,
+            0.0,
+        )?;
+    }
     Ok(())
 }

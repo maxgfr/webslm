@@ -90,6 +90,11 @@ impl Entries {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Every entry, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = &Entry> {
+        self.0.values()
+    }
 }
 
 impl Entry {
@@ -225,6 +230,23 @@ impl WeightFileWriter {
         data.resize(padded as usize, 0);
         self.offset += padded;
         data
+    }
+
+    /// The bytes to append for an entry of another file, `data` being its
+    /// bytes there ([`Entry::range`]): copied as they are, CRC included,
+    /// without decoding the weight.
+    pub fn add_copy(&mut self, entry: &Entry, data: &[u8]) -> Vec<u8> {
+        let len = data.len() as u64;
+        self.entries.push(Entry {
+            offset: self.offset,
+            len,
+            ..entry.clone()
+        });
+        let padded = len.next_multiple_of(8);
+        let mut out = data.to_vec();
+        out.resize(padded as usize, 0);
+        self.offset += padded;
+        out
     }
 
     /// Number of distinct weights added.

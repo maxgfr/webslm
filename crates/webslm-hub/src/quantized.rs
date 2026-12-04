@@ -14,6 +14,10 @@
 //! The file format is [`webslm_core::weight_file`]'s, shared with the npm
 //! package's cache. A file whose versions or key (repository, commit,
 //! format) differ, or that fails a check, is ignored and written again.
+//! A load that needs weights the file does not hold (a model loaded with
+//! its multi-token prediction head after a plain load) converts them and
+//! writes a new file holding the old weights (copied, not decoded) and the
+//! new ones, renamed over the old one: no load ever deletes a valid file.
 
 use std::cell::RefCell;
 use std::fs::{self, File};
@@ -53,6 +57,11 @@ enum State {
         entries: Entries,
         hits: usize,
         misses: usize,
+        /// Weights found in the file but damaged.
+        damaged: usize,
+        /// Weights the file does not hold, converted by this load: a new
+        /// file with the old weights and these (from the first one put).
+        extended: Option<Extension>,
     },
     /// No valid file: converted weights are written to a temporary one.
     Writing {
@@ -65,11 +74,20 @@ enum State {
     Off,
 }
 
+/// A new file being written with a valid file's weights and more.
+struct Extension {
+    out: BufWriter<File>,
+    tmp: PathBuf,
+    writer: WeightFileWriter,
+    error: Option<std::io::Error>,
+}
+
 /// What [`QuantizedWeights::finish`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuantizedOutcome {
-    /// Weights came from the file; `misses` were converted again (the
-    /// file was then removed, to be rebuilt by the next load).
+    /// Weights came from the file; `misses` were converted (weights the
+    /// file did not hold are added to it; when some were damaged, the file
+    /// is removed instead, to be rebuilt by the next load).
     Reused {
         weights: usize,
         bytes: u64,
@@ -114,6 +132,8 @@ impl QuantizedWeights {
                 entries,
                 hits: 0,
                 misses: 0,
+                damaged: 0,
+                extended: None,
             },
             None => start_writing(dir, &path).unwrap_or(State::Off),
         };
@@ -142,13 +162,32 @@ impl QuantizedWeights {
                 bytes,
                 hits,
                 misses,
+                damaged,
+                extended,
                 ..
             } => {
                 let size = bytes.as_slice().len() as u64;
                 drop(bytes);
-                if misses > 0 {
+                if damaged > 0 {
                     // Stale or damaged: let the next load write it again.
+                    if let Some(extension) = extended {
+                        let _ = fs::remove_file(&extension.tmp);
+                    }
                     let _ = fs::remove_file(&self.path);
+                } else if let Some(Extension {
+                    out,
+                    tmp,
+                    writer,
+                    error,
+                }) = extended
+                {
+                    // The file with the weights this load added replaces
+                    // it; on failure the old file stays.
+                    let written = finish_writing(out, &writer, &self.key, error)
+                        .and_then(|()| fs::rename(&tmp, &self.path));
+                    if written.is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
                 }
                 Ok(QuantizedOutcome::Reused {
                     weights: hits,
@@ -187,8 +226,15 @@ impl Drop for QuantizedWeights {
     fn drop(&mut self) {
         // A load that failed (or was never finished) leaves no temporary
         // file behind.
-        if let State::Writing { tmp, .. } = &*self.state.borrow() {
-            let _ = fs::remove_file(tmp);
+        match &*self.state.borrow() {
+            State::Writing { tmp, .. }
+            | State::Reading {
+                extended: Some(Extension { tmp, .. }),
+                ..
+            } => {
+                let _ = fs::remove_file(tmp);
+            }
+            _ => {}
         }
     }
 }
@@ -201,31 +247,55 @@ impl WeightCache for QuantizedWeights {
             entries,
             hits,
             misses,
+            damaged,
+            ..
         } = &mut *state
         else {
             return None;
         };
-        let weight = entries.get(name, format).and_then(|entry| {
+        let entry = entries.get(name, format);
+        let weight = entry.and_then(|entry| {
             let range = entry.range();
             let data = bytes
                 .as_slice()
                 .get(range.start as usize..range.end as usize)?;
             entry.decode(data)
         });
-        match weight {
-            Some(_) => *hits += 1,
-            None => *misses += 1,
+        match (&weight, entry) {
+            (Some(_), _) => *hits += 1,
+            (None, Some(_)) => {
+                *misses += 1;
+                *damaged += 1;
+            }
+            (None, None) => *misses += 1,
         }
         weight
     }
 
     fn put(&self, name: &str, format: WeightFormat, weight: &HostWeight) {
         let mut state = self.state.borrow_mut();
-        let State::Writing {
-            out, writer, error, ..
-        } = &mut *state
-        else {
-            return;
+        let (out, writer, error) = match &mut *state {
+            State::Writing {
+                out, writer, error, ..
+            } => (out, writer, error),
+            State::Reading {
+                bytes,
+                entries,
+                damaged: 0,
+                extended,
+                ..
+            } => {
+                if extended.is_none() {
+                    *extended = extend(&self.path, bytes.as_slice(), entries);
+                }
+                match extended {
+                    Some(Extension {
+                        out, writer, error, ..
+                    }) => (out, writer, error),
+                    None => return,
+                }
+            }
+            _ => return,
         };
         if error.is_some() {
             return;
@@ -234,6 +304,40 @@ impl WeightCache for QuantizedWeights {
             *error = Some(e);
         }
     }
+}
+
+/// Starts a new file holding every weight of the valid file `bytes`
+/// (copied as they are), to which a load adds the weights it lacked.
+fn extend(path: &Path, bytes: &[u8], entries: &Entries) -> Option<Extension> {
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut out = BufWriter::with_capacity(1 << 20, File::create(&tmp).ok()?);
+    let mut writer = WeightFileWriter::new();
+    let mut copied = out.write_all(&weight_file::header());
+    // In file order, so the copy reads the old file once, front to back.
+    let mut old: Vec<_> = entries.iter().collect();
+    old.sort_by_key(|entry| entry.range().start);
+    for entry in old {
+        if copied.is_err() {
+            break;
+        }
+        let range = entry.range();
+        let Some(data) = bytes.get(range.start as usize..range.end as usize) else {
+            copied = Err(std::io::Error::other("an entry past the end of the file"));
+            break;
+        };
+        copied = out.write_all(&writer.add_copy(entry, data));
+    }
+    if copied.is_err() {
+        drop(out);
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    Some(Extension {
+        out,
+        tmp,
+        writer,
+        error: None,
+    })
 }
 
 fn start_writing(dir: &Path, path: &Path) -> Option<State> {
@@ -340,14 +444,44 @@ mod tests {
         for (name, format, w) in &all {
             assert_eq!(cache.get(name, *format).as_ref(), Some(w), "{name}");
         }
-        // Not in the file: a miss, and the file is dropped for a rebuild.
-        assert!(cache.get("missing", WeightFormat::Q8_0).is_none());
+        // Not in the file (a weight only another load needs, like a
+        // multi-token prediction head): a miss, converted and added to the
+        // file, which keeps every weight it had.
+        let (_, _, extra) = weights().swap_remove(1);
+        assert!(cache.get("extra", WeightFormat::Q8_0).is_none());
+        cache.put("extra", WeightFormat::Q8_0, &extra);
         let outcome = cache.finish().unwrap();
         assert!(
             matches!(outcome, QuantizedOutcome::Reused { weights, misses: 1, .. } if weights == all.len()),
             "{outcome:?}"
         );
-        assert!(!dir.join(QUANTIZED_FILE).exists());
+        drop(cache);
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, [QUANTIZED_FILE]);
+        let cache = QuantizedWeights::open(&dir, "org/model@abc q8_0");
+        assert!(cache.is_hit());
+        for (name, format, w) in &all {
+            assert_eq!(cache.get(name, *format).as_ref(), Some(w), "{name}");
+        }
+        assert_eq!(cache.get("extra", WeightFormat::Q8_0), Some(extra));
+        // A plain load again: every weight it asks for is a hit, and the
+        // file stays as it is.
+        assert!(matches!(
+            cache.finish().unwrap(),
+            QuantizedOutcome::Reused { misses: 0, .. }
+        ));
+        assert!(dir.join(QUANTIZED_FILE).exists());
+
+        // A miss that is never converted (a load that failed) leaves the
+        // file as it was.
+        let cache = QuantizedWeights::open(&dir, "org/model@abc q8_0");
+        assert!(cache.get("missing", WeightFormat::Q8_0).is_none());
+        drop(cache);
+        assert!(QuantizedWeights::open(&dir, "org/model@abc q8_0").is_hit());
         let _ = fs::remove_dir_all(&dir);
     }
 
