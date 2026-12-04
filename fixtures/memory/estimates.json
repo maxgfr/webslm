@@ -914,7 +914,15 @@
         },
         {
           "contextLength": 100,
-          "expected": {},
+          "expected": {
+            "activations": 307600,
+            "contextLength": 100,
+            "decodeBytes": 298176,
+            "kvCache": 139264,
+            "kvPerToken": 1024,
+            "largestBuffer": 102400,
+            "weights": 216912
+          },
           "mtp": true,
           "quant": "q8"
         }
@@ -1569,7 +1577,15 @@
           "vision": false
         },
         {
-          "expected": {},
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 4096,
+            "decodeBytes": 2344128,
+            "kvCache": 4231168,
+            "kvPerToken": 1024,
+            "largestBuffer": 524288,
+            "weights": 478544
+          },
           "mtp": true,
           "quant": "q8"
         }
