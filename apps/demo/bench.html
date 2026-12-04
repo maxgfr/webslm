@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Measures webslm in this browser: prefill and decode speed on WebGPU or WebAssembly, speculative decoding and the prefix cache."
+    />
+    <meta name="color-scheme" content="light dark" />
+    <title>webslm browser benchmark</title>
+    <script>
+      window.coi = { coepCredentialless: () => false, quiet: true };
+    </script>
+    <script src="/coi-serviceworker.min.js"></script>
+  </head>
+  <body>
+    <main class="sdk">
+      <h1>Browser benchmark</h1>
+      <p class="sdk-lead">
+        Loads a model with <code>loadModel</code> from <code>webslm</code> and measures greedy answers of a fixed
+        length: prefill and decode tokens per second, time to the first token, WebGPU dispatches per token,
+        speculative decoding, or the prefix cache cold and warm. Each number is the median of the runs after a
+        warm-up. <code>pnpm bench:browser</code> runs the whole matrix in headless Chromium.
+        <a href="./">Back to the chat demo</a>
+      </p>
+      <form id="form" class="sdk-form">
+        <label>
+          Model (a Hugging Face repository)
+          <input id="repo" name="repo" type="text" required spellcheck="false" list="models" value="HuggingFaceTB/SmolLM2-360M-Instruct" />
+          <datalist id="models">
+            <option value="HuggingFaceTB/SmolLM2-135M-Instruct"></option>
+            <option value="HuggingFaceTB/SmolLM2-360M-Instruct"></option>
+            <option value="Qwen/Qwen3-0.6B"></option>
+            <option value="LiquidAI/LFM2.5-350M"></option>
+            <option value="Qwen/Qwen3.5-0.8B"></option>
+          </datalist>
+        </label>
+        <div class="sdk-row">
+          <label>
+            Weights
+            <select name="quant">
+              <option value="q8">q8</option>
+              <option value="q4">q4</option>
+            </select>
+          </label>
+          <label>
+            Device
+            <select name="device">
+              <option value="gpu">WebGPU</option>
+              <option value="cpu">CPU (WebAssembly)</option>
+            </select>
+          </label>
+          <label>
+            Speculative modes
+            <input name="modes" type="text" value="off,auto" spellcheck="false" />
+          </label>
+          <label>
+            Tokens
+            <input name="tokens" type="number" min="2" max="1024" value="128" />
+          </label>
+          <label>
+            Runs
+            <input name="runs" type="number" min="1" max="20" value="3" />
+          </label>
+          <label>
+            <input name="prefix" type="checkbox" value="on" />
+            Prefix cache cold / warm
+          </label>
+        </div>
+        <div class="sdk-row">
+          <button type="submit">Run</button>
+        </div>
+      </form>
+      <pre id="log" class="sdk-output" aria-live="polite"></pre>
+    </main>
+    <script type="module" src="/src/bench.ts"></script>
+  </body>
+</html>

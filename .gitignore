@@ -40,3 +40,6 @@ examples/nextjs/AGENTS.md
 
 # Release binaries staged for the Docker image (release workflow)
 /docker-bin/
+
+# Browser benchmark reports (`pnpm bench:browser`)
+apps/demo/bench-results/

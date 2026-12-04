@@ -13,6 +13,7 @@
     "dev": "pnpm --filter webslm --filter webslm-react build && pnpm --filter demo dev",
     "test": "pnpm -r --workspace-concurrency=1 test",
     "test:e2e": "pnpm --filter demo test:e2e",
+    "bench:browser": "pnpm --filter demo bench",
     "typecheck": "pnpm -r typecheck",
     "lint": "pnpm -r typecheck && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings"
   },
