@@ -833,6 +833,7 @@ Other commands:
 pnpm build        # wasm + all packages + demo
 pnpm test         # vitest in every package (wasm smoke and Node script tests run after a build, with fixtures)
 pnpm --filter demo test:e2e   # Playwright: the built demo loads SmolLM2 from fixtures/cache
+pnpm bench:browser            # the browser benchmark in headless Chromium (see Performance)
 node examples/scripts/pack.mjs && pnpm --dir examples install && pnpm --dir examples test   # the examples, one at a time
 pnpm typecheck    # tsc --noEmit in every package (run after a build)
 cargo test --workspace
@@ -855,6 +856,7 @@ The earlier development syntax, `--model <dir> --prompt <text> [--format q8]`, s
 cargo xtask test-wasm   # ops, CPU kernels and golden tests built for wasm32-wasip1 (SIMD128, relaxed SIMD), run under Node
 cargo xtask parity      # deterministic logits of SmolLM2 (f32, q8, q8 with f32 activations, q4): every native kernel set and wasm build, bit for bit
 cargo xtask bench       # prefill and decode tokens/s natively (1 and 4 threads) and in wasm under Node
+cargo xtask bench --speculative off,auto,mtp --prefix-cache   # plus speculative decoding on fixed chat prompts and the prefix KV cache, cold and warm
 WEBSLM_CPU_KERNELS=scalar cargo test --release -p webslm-models --test golden   # force a kernel set natively
 ```
 
