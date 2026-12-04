@@ -1,4 +1,11 @@
 // The benchmark matrix and its Markdown report (see run.mjs).
+//
+//   node bench/report.mjs a.json [b.json...]   merges runs into one report
+//
+// (e.g. a WebGPU run and a WebAssembly run made at different times).
+
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
 /** Models of the benchmark, by short name. */
 export const MODELS = {
@@ -202,4 +209,23 @@ export function renderMarkdown({ meta, entries }) {
     for (const e of errors) out.push(`- ${modelName(e)} ${e.quant} ${CONFIGS[e.config]?.label ?? e.config} (${e.kind}): ${e.error}`);
   }
   return out.join("\n") + "\n";
+}
+
+/** Merges reports: the entries of all, the settings of the first, every browser and date. */
+export function mergeReports(reports) {
+  const [first] = reports;
+  const join = (key) => [...new Set(reports.map((r) => r.meta[key]).filter((v) => v !== undefined))].join(" / ");
+  return {
+    meta: { ...first.meta, browser: join("browser"), date: join("date") },
+    entries: reports.flatMap((r) => r.entries),
+  };
+}
+
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const files = process.argv.slice(2);
+  if (files.length === 0) {
+    console.error("usage: node bench/report.mjs a.json [b.json...]");
+    process.exit(2);
+  }
+  process.stdout.write(renderMarkdown(mergeReports(files.map((f) => JSON.parse(readFileSync(f, "utf8"))))));
 }

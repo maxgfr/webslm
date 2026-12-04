@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { fmt, median, renderMarkdown } from "./report.mjs";
+import { fmt, median, mergeReports, renderMarkdown } from "./report.mjs";
 import { FAKE_SHA, revisionInfo, startServer } from "./server.mjs";
 
 const sample = (decode, extra = {}) => ({
@@ -105,6 +105,15 @@ test("the report has the speed, speculative and prefix tables", () => {
   assert.match(md, /\| 650 \| 640 \| 400 \| 100 \| 4\.00x \|/);
   assert.match(md, /† the greedy tokens differ/);
   assert.match(md, /SmolLM2-135M q4 WebAssembly, 1 thread \(speed\): boom/);
+});
+
+test("merging keeps every entry and both dates", () => {
+  const a = { meta, entries: [{ model: "smollm2-135m", kind: "speed" }] };
+  const b = { meta: { ...meta, date: "2026-12-05" }, entries: [{ model: "qwen3-0.6b", kind: "speed" }] };
+  const merged = mergeReports([a, b]);
+  assert.equal(merged.entries.length, 2);
+  assert.equal(merged.meta.date, "2026-12-04 / 2026-12-05");
+  assert.equal(merged.meta.browser, meta.browser);
 });
 
 test("the Hub stand-in serves revisions, ranges and the isolation headers", async () => {
