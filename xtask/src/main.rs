@@ -46,7 +46,9 @@ Commands:
   test-wasm                Run the op, CPU and model tests for wasm32 (SIMD128 and relaxed SIMD) under Node
   parity [--model smollm2] Check that deterministic logits are bit-identical natively and in wasm32
   bench [--models a,b] [--formats f32,q8,q4] [--threads 1,4] [--no-wasm]
-                           Measure prefill and decode tokens/s natively and in wasm32 under Node
+        [--speculative off,auto,mtp] [--prefix-cache]
+                           Measure prefill and decode tokens/s natively and in wasm32 under Node,
+                           speculative decoding on fixed chat prompts and the prefix KV cache
   help                     Show this message";
 
 fn main() -> ExitCode {

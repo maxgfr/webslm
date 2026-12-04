@@ -528,7 +528,7 @@ See [packages/webslm](packages/webslm/README.md#generation-controls) for the det
 - **Not combined** with `logprobs`, JSON output, logits processors or forced tokens: those steps decode one token at a time.
 - **Stats.** `GenerationStats` (`speculative_passes`, `drafted_tokens`, `accepted_tokens`), the JavaScript result (`speculativePasses`, `draftedTokens`, `acceptedTokens`), the `run` summary line, and the server's `usage.completion_tokens_details` report how many guesses were accepted.
 
-Measured speed-ups are in [Performance](#speculative-decoding-1). `off` stays the default because `auto` does not pay on every text. On free-form answers it falls back to plain decoding, but where its guesses are mostly wrong, its tries still cost a few percent (up to 5% on LFM2.5's extraction answer).
+Measured speed-ups are in [Performance](#speculative-decoding-1), natively, and [in Chrome](#in-chrome). `off` stays the default because `auto` does not pay on every text. On free-form answers it falls back to plain decoding, but where its guesses are mostly wrong, its tries still cost a few percent (up to 5% on LFM2.5's extraction answer).
 
 ## React
 
@@ -726,7 +726,7 @@ At batch 1 every dispatch pays its validation and encoding on the CPU, which cos
 `cargo run --release -p webslm-models --example dispatches -- MODEL_DIR...` (here a development build with the webslm crates at `opt-level = 3`), the build of main and this one alternating, two rounds each: decode tokens per second is the best of 3 greedy answers of 64 tokens, the counts are per decoded token, and the step times (recording the step's dispatches, and the whole step with its top-1 readback) are medians over 64 steps after a 64-token context. Every step is one compute pass and one submission; `--breakdown` lists the dispatches of each kernel.
 
 - **What was fused.** The attention inputs of a decode position (query and key norms, RoPE, the KV-cache write) run inside the one-pass decode attention (`Backend::attend`): one dispatch per attention layer instead of two, and one instead of two for the inputs of a [speculative](#speculative-decoding) pass. A short convolution (LFM2, LFM3, Qwen3.5's DeltaNet) writes its new history in the same kernel, into a second buffer it swaps with the first, so warm steps also stop creating bind groups (LFM2.5: 926 created over 63 steps before, 38 to 62 after; Qwen3.5: 779 before, 94 after, with its DeltaNet state swapping between two buffers the same way). The attention output gate (Qwen3.5, LFM3) runs in the output projection's input (`Backend::sigmoid_mul_matmul`), LFM3's sandwich norms run with their residual add (`Backend::rms_norm_add`) and its SwiGLU in the down projection (`Backend::swiglu_matmul`), and Qwen3.5's DeltaNet output norm with its SiLU gate (`Backend::rms_norm_swiglu`). Every fusion has a conformance test against the ops it replaces (`check_dispatch_fusions`); the goldens, the CPU-against-GPU checks and speculative decoding's token identity pass unchanged.
-- **What it changes natively.** Nothing measurable in tokens per second: on Metal a decode step is bound by the GPU's work, and recording it takes 1 to 3% of the step. Fusing cut that recording time by 5 to 48% (most on LFM2.5, whose convolutions also stopped creating bind groups), and the step times and decode speeds stayed within the run-to-run noise of this machine (±3%; a longer run of 128 tokens, 5 answers and 3 rounds gave SmolLM2-360M 188 → 189 and Qwen3.5-0.8B 106 → 105 tok/s). The gain is meant for browsers, where each dispatch costs more on the CPU; WebGPU in Chrome was not measured in this pass.
+- **What it changes natively.** Nothing measurable in tokens per second: on Metal a decode step is bound by the GPU's work, and recording it takes 1 to 3% of the step. Fusing cut that recording time by 5 to 48% (most on LFM2.5, whose convolutions also stopped creating bind groups), and the step times and decode speeds stayed within the run-to-run noise of this machine (±3%; a longer run of 128 tokens, 5 answers and 3 rounds gave SmolLM2-360M 188 → 189 and Qwen3.5-0.8B 106 → 105 tok/s). The gain is meant for browsers, where each dispatch costs more on the CPU; [In Chrome](#in-chrome) measures WebGPU in Chromium.
 - **Counting them.** `GpuBackend::counters` (dispatches, pipeline and bind-group switches, passes, submissions, bind groups created) and `GpuBackend::kernel_dispatches`, `Backend::dispatches`, and per generation `GenerationStats::decode_dispatches` (`decodeDispatches` in the JavaScript result on WebGPU): the dispatches recorded for the tokens after the first.
 - **Not fused yet.** Past 512 cached keys, decode attention still takes three dispatches (inputs, split pass, merge). The convolution and the DeltaNet recurrence still run apart from the projections around them, and LFM3's sandwich norm apart from the next layer's normed projection: these would need more storage bindings than WebGPU guarantees (8 per kernel) or a whole-row reduction in every workgroup of the next matrix-vector product.
 
@@ -765,7 +765,7 @@ At batch 1 every dispatch pays its validation and encoding on the CPU, which cos
 - **Where the head pays.** Where the answer echoes its context, 77–98% of the head's guesses are accepted, and `mtp` gains about as much as the n-gram drafts on Metal and more on the CPU. On free-form text the head's guesses are often right too. Only a few windows pay, though: each rejection restores the 18 Gated DeltaNet layers and runs them again, so `mtp` drafts little there and lands at 0.93–0.97x.
 - **Possible follow-up.** Re-running only the recurrent mixers from the inputs kept during the verification pass, instead of the whole network, would make rejections cheap. This is what would make the head pay on free-form text.
 
-Not measured yet: the WebAssembly builds and WebGPU in Chrome.
+[In Chrome](#in-chrome) has the same prompts on WebGPU and the WebAssembly builds in Chromium.
 
 ### Node: native and WebAssembly
 
@@ -779,7 +779,7 @@ Not measured yet: the WebAssembly builds and WebGPU in Chrome.
 
 The `webslm` package in Node 24, `loadModel(repo, { backend, device, quant: "q8", threads })` from the converted-weight cache: a 151-token chat prompt then 64 greedy tokens, best of 3 runs after a warm-up, on a machine with other load. Prefill is the prompt over the time to the first token, decode the tokens after the first one per second, as `GenerationResult` reports them, so they include the hop from the engine's thread to the calling one. `webslm bench` on SmolLM2-360M right after, on the same machine (128-token prompt): decode 120 / 183 / 164 tok/s on 1 / 4 / 10 threads and 193 on Metal, so the native engine in Node decodes as fast as the command-line tool on the CPU (runs vary by about 20% on this loaded machine) and about 15% slower on Metal, where each token also crosses to JavaScript. On one thread the native kernels (NEON with i8mm, packed panels) decode 2.1 to 2.2 times faster than the relaxed SIMD build; on the GPU, decode of these small models is bound by the per-step latency, so the CPU decodes them faster and `device: "auto"` only moves models above 100M parameters to the GPU, where prefill gains most. The WebAssembly `threads` build (up to 8 Web Worker threads, the default in Node without the native engine) was not measured here.
 
-### Browser
+### WebAssembly under Node
 
 | SmolLM2-360M, 1 thread, Node | SIMD128 prefill / decode | relaxed SIMD prefill / decode |
 | --- | ---: | ---: |
@@ -787,7 +787,7 @@ The `webslm` package in Node 24, `loadModel(repo, { backend, device, quant: "q8"
 | `q4` (`q4_0_16`) | 79 / 63 | 152 / 95 |
 | `q4_0` | 87 / 69 | 168 / 106 |
 
-Tokens per second under Node 24 on the same M5 (`cargo xtask bench`: the `wasm32-wasip1` builds of the `simd` and `relaxed` flavours). Relaxed SIMD's `relaxed_dot` makes the 4-bit formats about 1.9 times and Q8 1.5 times faster than SIMD128; `q4_0` is about 10% faster than `q4` (`q4_0_16`: two scales per 32 values). The `threads` build (Web Workers) and WebGPU in Chrome were not measured in this pass (no headless browser run).
+Tokens per second under Node 24 on the same M5 (`cargo xtask bench`: the `wasm32-wasip1` builds of the `simd` and `relaxed` flavours). Relaxed SIMD's `relaxed_dot` makes the 4-bit formats about 1.9 times and Q8 1.5 times faster than SIMD128; `q4_0` is about 10% faster than `q4` (`q4_0_16`: two scales per 32 values). The `threads` build (Web Workers) and WebGPU are measured in Chromium in [In Chrome](#in-chrome).
 
 The WebAssembly builds repack `Q8_0`, `Q4_0` and `Q4_0_16` weights into panels of eight rows at upload, like x86_64 (the table above predates it):
 
@@ -798,6 +798,105 @@ The WebAssembly builds repack `Q8_0`, `Q4_0` and `Q4_0_16` weights into panels o
 | `f32` | 297 → 298 / 128 → 126 | 335 → 338 / 129 → 129 |
 
 Tokens per second before and after, 64-token prompt and 32 decoded tokens (`cargo run -p webslm-models --example bench -- speed`, best of 3 runs), median of three runs of each build, alternating. The peak resident memory of a load is unchanged (`q8` 335 MB, `q4` 292 MB, `f32` 764 MB, both flavours): weights are repacked in place.
+
+### In Chrome
+
+Measured in the browser, apart from the native numbers above. `pnpm bench:browser` (Playwright) opens `apps/demo/bench.html` in headless Chromium, which loads each model with `loadModel` (checkpoints from `fixtures/cache/`, served by a local stand-in for the Hub and kept in OPFS like any download) and answers fixed prompts (`fixtures/bench/prompts.json`, the prompts of the native speculative decoding table) greedily, 128 tokens past stop tokens, median of 3 runs after a warm-up. Three configurations: WebGPU (`device: "gpu"`), the `threads` WebAssembly build (`device: "cpu"` on a cross-origin isolated page: 8 Web Worker threads) and the single-threaded `relaxed` build (the same page served without COOP/COEP). Every answer gave the same tokens with and without speculation, and with the prefix cache cold and warm.
+
+Apple M5 (10 cores, 16 GB), macOS 27.2, Chromium 159.0.8154.6 (Playwright 1.65, headless, WebGPU on Metal: `apple metal-3`), 2026-12-04. The machine had other load (load average 4 to 13), and other work kept the GPU 40–52% busy before each WebGPU load: absolute numbers are a little low.
+
+| Model | Weights | Runs on | Prompt tokens | Prefill tok/s | TTFT ms | Decode tok/s | Dispatches / token |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| SmolLM2-135M | q8 | WebGPU | 171 | 2,876 | 59.5 | 206 | 154 |
+| SmolLM2-135M | q4 | WebGPU | 171 | 2,953 | 57.9 | 251 | 154 |
+| SmolLM2-135M | q8 | wasm `threads`, 8 threads | 171 | 840 | 204 | 187 | – |
+| SmolLM2-135M | q4 | wasm `threads`, 8 threads | 171 | 1,299 | 132 | 241 | – |
+| SmolLM2-135M | q8 | wasm `relaxed`, 1 thread | 171 | 283 | 603 | 157 | – |
+| SmolLM2-135M | q4 | wasm `relaxed`, 1 thread | 171 | 357 | 479 | 177 | – |
+| SmolLM2-360M | q8 | WebGPU | 171 | 1,344 | 127 | 141 | 164 |
+| SmolLM2-360M | q4 | WebGPU | 171 | 1,363 | 125 | 162 | 164 |
+| SmolLM2-360M | q8 | wasm `threads`, 8 threads | 171 | 374 | 457 | 87.7 | – |
+| SmolLM2-360M | q4 | wasm `threads`, 8 threads | 171 | 626 | 273 | 107 | – |
+| SmolLM2-360M | q8 | wasm `relaxed`, 1 thread | 171 | 108 | 1,579 | 68.1 | – |
+| SmolLM2-360M | q4 | wasm `relaxed`, 1 thread | 171 | 157 | 1,088 | 91.1 | – |
+| Qwen3-0.6B | q8 | WebGPU | 128 | 1,055 | 121 | 95.4 | 144 |
+| Qwen3-0.6B | q4 | WebGPU | 128 | 1,159 | 110 | 121 | 144 |
+| Qwen3-0.6B | q8 | wasm `threads`, 8 threads | 128 | 284 | 451 | 55.2 | – |
+| Qwen3-0.6B | q4 | wasm `threads`, 8 threads | 128 | 435 | 294 | 71.4 | – |
+| Qwen3-0.6B | q8 | wasm `relaxed`, 1 thread | 128 | 80.8 | 1,584 | 44.5 | – |
+| Qwen3-0.6B | q4 | wasm `relaxed`, 1 thread | 128 | 130 | 982 | 62.8 | – |
+| LFM2.5-350M | q8 | WebGPU | 134 | 1,991 | 67.3 | 224 | 84.0 |
+| LFM2.5-350M | q4 | WebGPU | 134 | 2,092 | 64.0 | 235 | 84.0 |
+| LFM2.5-350M | q8 | wasm `threads`, 8 threads | 134 | 559 | 240 | 131 | – |
+| LFM2.5-350M | q4 | wasm `threads`, 8 threads | 134 | 822 | 163 | 157 | – |
+| LFM2.5-350M | q8 | wasm `relaxed`, 1 thread | 134 | 153 | 878 | 97.3 | – |
+| LFM2.5-350M | q4 | wasm `relaxed`, 1 thread | 134 | 220 | 610 | 125 | – |
+| Qwen3.5-0.8B | q8 | WebGPU | 129 | 831 | 155 | 91.0 | 178 |
+| Qwen3.5-0.8B | q4 | WebGPU | 129 | 884 | 146 | 100 | 178 |
+| Qwen3.5-0.8B | q8 | wasm `threads`, 8 threads | 129 | 264 | 488 | 58.3 | – |
+| Qwen3.5-0.8B | q4 | wasm `threads`, 8 threads | 129 | 378 | 341 | 69.6 | – |
+| Qwen3.5-0.8B | q8 | wasm `relaxed`, 1 thread | 129 | 76.3 | 1,690 | 40.5 | – |
+| Qwen3.5-0.8B | q4 | wasm `relaxed`, 1 thread | 129 | 89.8 | 1,437 | 41.5 | – |
+
+The `extract` prompt (128 to 171 tokens with the chat template) with speculation off. Prefill is the prompt over the time to the first token (TTFT), decode the tokens after the first per second, as `GenerationResult` reports them; dispatches per decoded token from `decodeDispatches`.
+
+- **WebGPU or the CPU.** WebGPU prefills 2.2 to 3.7 times faster than the `threads` build (SmolLM2-360M `q8`: 1,344 against 374 tok/s) and decodes 1.4 to 1.7 times faster, except on SmolLM2-135M, where the 8-thread build decodes about as fast (187 against 206 tok/s in `q8`): the reason `device: "auto"` keeps models under 100M parameters on the CPU.
+- **Threads.** The `threads` build prefills 3 to 4.2 times faster than one thread and decodes 1.1 to 1.7 times faster: decode is bound by memory bandwidth.
+- **Against native Metal.** WebGPU decode in Chrome reaches 70 to 96% of the native decode of the same models on Metal ([Dispatches per decoded token](#dispatches-per-decoded-token): 194, 136, 234 and 108 tok/s in `q8`): LFM2.5-350M, with the fewest dispatches per token (84), loses the least; SmolLM2-360M and Qwen3-0.6B, with 144 to 164, about 30%, the cost of validating and encoding each dispatch in the browser. Qwen3.5-0.8B records 178 dispatches per token in Chrome, against 160 natively.
+- **`q4`.** 4-bit weights decode 5 to 27% faster than `q8` on WebGPU and 13 to 41% faster on the CPU builds (less memory to read), except Qwen3.5 on one thread (2%).
+
+**Speculative decoding** (`q8`, `speculative: "auto"`; `mtp` loads Qwen3.5's head with `mtp: true`):
+
+| Model | Weights | Runs on | Mode | code | extract | free |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| SmolLM2-135M | q8 | WebGPU | `auto` | 243 → 289 (1.19x), 42/76 | 206 → 650 (3.15x), 105/114 | 229 → 235 (1.03x), 1/6 |
+| SmolLM2-135M | q8 | wasm `threads`, 8 threads | `auto` | 191 → 191 (1.00x), 9/18 | 187 → 261 (1.39x), 83/92 | 208 → 208 (1.00x), 0/0 |
+| SmolLM2-135M | q8 | wasm `relaxed`, 1 thread | `auto` | 168 → 161 (0.96x), 12/17 | 157 → 159 (1.02x), 71/79 | 158 → 159 (1.00x), 0/0 |
+| SmolLM2-360M | q8 | WebGPU | `auto` | 142 → 198 (1.40x), 49/77 | 141 → 191 (1.36x), 46/90 | 149 → 149 (1.00x), 1/10 |
+| SmolLM2-360M | q8 | wasm `threads`, 8 threads | `auto` | 93.4 → 92.4 (0.99x), 32/51 | 87.7 → 90.8 (1.04x), 38/75 | 84.2 → 87.5 (1.04x), 0/0 |
+| SmolLM2-360M | q8 | wasm `relaxed`, 1 thread | `auto` | 70.3 → 73.6 (1.05x), 31/37 | 68.1 → 72.7 (1.07x), 7/10 | 82.1 → 83.5 (1.02x), 0/0 |
+| Qwen3-0.6B | q8 | WebGPU | `auto` | 93.6 → 160 (1.70x), 60/83 | 95.4 → 185 (1.94x), 79/117 | 95.6 → 98.7 (1.03x), 4/20 |
+| Qwen3-0.6B | q8 | wasm `threads`, 8 threads | `auto` | 57.9 → 75.5 (1.30x), 56/82 | 55.2 → 85.1 (1.54x), 65/87 | 65.0 → 64.7 (1.00x), 3/9 |
+| Qwen3-0.6B | q8 | wasm `relaxed`, 1 thread | `auto` | 48.0 → 47.8 (1.00x), 12/19 | 44.5 → 49.7 (1.12x), 46/51 | 52.3 → 49.6 (0.95x), 0/0 |
+| LFM2.5-350M | q8 | WebGPU | `auto` | 222 → 518 (2.34x), 92/104 | 224 → 210 (0.94x), 2/21 | 223 → 214 (0.96x), 2/15 |
+| LFM2.5-350M | q8 | wasm `threads`, 8 threads | `auto` | 133 → 181 (1.36x), 62/71 | 131 → 135 (1.03x), 6/6 | 134 → 133 (1.00x), 0/0 |
+| LFM2.5-350M | q8 | wasm `relaxed`, 1 thread | `auto` | 95.6 → 112 (1.17x), 50/51 | 97.3 → 98.6 (1.01x), 5/5 | 98.2 → 97.5 (0.99x), 0/0 |
+| Qwen3.5-0.8B | q8 | WebGPU | `auto` | 89.1 → 170 (1.91x), 80/100 | 91.0 → 117 (1.28x), 46/69 | 90.8 → 88.1 (0.97x), 2/15 |
+| Qwen3.5-0.8B | q8 | WebGPU | `mtp` | 89.1 → 153 (1.72x), 89/104 | 91.0 → 141 (1.55x), 81/103 | 90.8 → 100 (1.11x), 30/35 |
+| Qwen3.5-0.8B | q8 | wasm `threads`, 8 threads | `auto` | 60.3 → 80.4 (1.33x), 74/91 | 58.3 → 61.5 (1.06x), 13/15 | 57.7 → 58.5 (1.01x), 0/0 |
+| Qwen3.5-0.8B | q8 | wasm `threads`, 8 threads | `mtp` | 60.3 → 75.4 (1.25x), 84/96 | 58.3 → 65.2 (1.12x), 69/82 | 57.7 → 59.2 (1.03x), 15/17 |
+| Qwen3.5-0.8B | q8 | wasm `relaxed`, 1 thread | `auto` | 40.0 → 39.8 (1.00x), 38/46 | 40.5 → 39.4 (0.97x), 6/8 | 39.8 → 39.4 (0.99x), 0/0 |
+| Qwen3.5-0.8B | q8 | wasm `relaxed`, 1 thread | `mtp` | 40.0 → 36.1 (0.90x), 67/69 | 40.5 → 34.4 (0.85x), 58/63 | 39.8 → 31.2 (0.78x), 13/14 |
+
+Decode tok/s with `off` → with the mode (speed-up), then accepted / drafted tokens (medians of 3).
+
+- **WebGPU** gains the most, as natively: a pass over a few positions costs little more than one. Answers that copy their context gain 1.2 to 3.2 times (SmolLM2-135M's extraction, 105 of 114 guesses accepted, decodes at 650 tok/s), except LFM2.5's extraction (0.94x: few guesses are right, as natively); free-form text stays within 4%. The MTP head pays on free-form text here (1.11x, 30 of 35 guesses accepted) and beats the n-gram drafts on extraction (1.55x against 1.28x).
+- **The `threads` build** gains up to 1.5x (Qwen3-0.6B's extraction) where many guesses are right; a wider pass costs more on the CPU, so `auto` keeps windows short.
+- **One thread** gains at most 1.17x (LFM2.5's code edit): a pass over several positions costs nearly as many times one on a single core. `mtp` loses 10 to 22% there (the head's draft steps and the Gated DeltaNet re-runs after a rejection): leave it off on single-threaded pages. `q4` gives the same picture (full tables in the benchmark's report).
+
+**Prefix cache on OPFS** (`prefixCache: true`; a system prompt of about 600 tokens and a short question, 32 tokens generated):
+
+| Model | Weights | Runs on | Prompt tokens | Restored | Cold TTFT ms | Warm TTFT ms | Speed-up |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| SmolLM2-135M | q8 | WebGPU | 650 | 640 | 418 | 63.6 | 6.57x |
+| SmolLM2-135M | q8 | wasm `threads`, 8 threads | 650 | 640 | 925 | 67.0 | 13.79x |
+| SmolLM2-135M | q8 | wasm `relaxed`, 1 thread | 650 | 640 | 3,336 | 111 | 29.97x |
+| SmolLM2-360M | q8 | WebGPU | 650 | 640 | 807 | 114 | 7.05x |
+| SmolLM2-360M | q8 | wasm `threads`, 8 threads | 650 | 640 | 1,994 | 115 | 17.29x |
+| SmolLM2-360M | q8 | wasm `relaxed`, 1 thread | 650 | 640 | 6,881 | 196 | 35.04x |
+| Qwen3-0.6B | q8 | WebGPU | 622 | 576 | 921 | 240 | 3.83x |
+| Qwen3-0.6B | q8 | wasm `threads`, 8 threads | 622 | 576 | 2,788 | 356 | 7.84x |
+| Qwen3-0.6B | q8 | wasm `relaxed`, 1 thread | 622 | 576 | 8,023 | 809 | 9.92x |
+| LFM2.5-350M | q8 | WebGPU | 639 | 576 | 336 | 62.3 | 5.40x |
+| LFM2.5-350M | q8 | wasm `threads`, 8 threads | 639 | 576 | 1,163 | 142 | 8.17x |
+| LFM2.5-350M | q8 | wasm `relaxed`, 1 thread | 639 | 576 | 4,353 | 466 | 9.34x |
+| Qwen3.5-0.8B | q8 | WebGPU | 627 | 576 | 698 | 123 | 5.66x |
+| Qwen3.5-0.8B | q8 | wasm `threads`, 8 threads | 627 | 576 | 2,331 | 248 | 9.41x |
+| Qwen3.5-0.8B | q8 | wasm `relaxed`, 1 thread | 627 | 576 | 10,108 | 885 | 11.42x |
+
+Cold: after `clearPrefixCache()`, the prompt is computed and its blocks stored in OPFS. Warm: an empty session (`reset()`) reads the longest stored prefix back from OPFS. A warm answer starts 3.8 to 7 times sooner on WebGPU and 8 to 35 times sooner on the CPU builds, where computing the prompt costs the most. States are stored at multiples of 64 tokens: SmolLM2 restores 640 of its 650 tokens, Qwen3, LFM2.5 and Qwen3.5 576 of their 622 to 639, and compute the other 46 to 63, which takes most of their warm time on the CPU.
+
+`pnpm bench:browser --models smollm2-135m,qwen3.5-0.8b --configs webgpu,wasm-threads,wasm --quants q8,q4 --speculative off,auto --runs 3` narrows or widens the matrix (it writes a Markdown report and the raw JSON to `apps/demo/bench-results/`; `node apps/demo/bench/report.mjs a.json b.json` merges runs). On macOS it reads the GPU's utilization before each WebGPU load (`--gpu-idle 20` waits until it is below 20%): with another process keeping the GPU fully busy, WebGPU decode fell from about 230 to 5 tok/s in a first attempt. The `Bench` workflow (`browser` input) runs the WebAssembly part on a GitHub runner, which has no GPU.
 
 ## Architecture
 
@@ -867,6 +966,7 @@ Other commands:
 pnpm build        # wasm + all packages + demo
 pnpm test         # vitest in every package (wasm smoke and Node script tests run after a build, with fixtures)
 pnpm --filter demo test:e2e   # Playwright: the built demo loads SmolLM2 from fixtures/cache
+pnpm bench:browser            # the browser benchmark in headless Chromium (see Performance)
 node examples/scripts/pack.mjs && pnpm --dir examples install && pnpm --dir examples test   # the examples, one at a time
 pnpm typecheck    # tsc --noEmit in every package (run after a build)
 cargo test --workspace
@@ -889,6 +989,7 @@ The earlier development syntax, `--model <dir> --prompt <text> [--format q8]`, s
 cargo xtask test-wasm   # ops, CPU kernels and golden tests built for wasm32-wasip1 (SIMD128, relaxed SIMD), run under Node
 cargo xtask parity      # deterministic logits of SmolLM2 (f32, q8, q8 with f32 activations, q4): every native kernel set and wasm build, bit for bit
 cargo xtask bench       # prefill and decode tokens/s natively (1 and 4 threads) and in wasm under Node
+cargo xtask bench --speculative off,auto,mtp --prefix-cache   # plus speculative decoding on fixed chat prompts and the prefix KV cache, cold and warm
 WEBSLM_CPU_KERNELS=scalar cargo test --release -p webslm-models --test golden   # force a kernel set natively
 ```
 

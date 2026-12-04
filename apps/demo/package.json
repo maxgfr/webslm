@@ -8,7 +8,9 @@
     "build": "node scripts/copy-coi-serviceworker.mjs && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "bench": "node bench/run.mjs",
+    "test": "node --test bench/*.test.mjs"
   },
   "dependencies": {
     "ai": "^7.0.184",
