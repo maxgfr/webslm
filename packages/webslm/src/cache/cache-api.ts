@@ -125,6 +125,23 @@ export class CacheApiStore implements CacheStore {
       }
     }
   }
+
+  /** Stores the response of `from` under `to` (one atomic `put`), then deletes `from`. */
+  async rename(from: string, to: string): Promise<void> {
+    const source = toUrl(from);
+    const target = toUrl(to);
+    const response = await this.#cache.match(source);
+    if (response === undefined) {
+      const error = new Error(`"${from}" is not in the cache`);
+      error.name = "NotFoundError";
+      throw error;
+    }
+    if (source === target) return;
+    this.#blobs.delete(target);
+    await this.#cache.put(target, response);
+    this.#blobs.delete(source);
+    await this.#cache.delete(source);
+  }
 }
 
 function toUrl(path: string): string {

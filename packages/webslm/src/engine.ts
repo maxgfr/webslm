@@ -146,6 +146,8 @@ interface LoadedModel {
   readonly trainSource?: OpenedSource;
   readonly trainDir?: string;
   readonly threads?: number;
+  /** The persistent prefix cache of a WebAssembly model, closed on unload. */
+  readonly prefixStore?: PrefixKvStore;
 }
 
 /** A source opened for the engine: reads, and what is known of its files. */
@@ -427,6 +429,7 @@ export class Engine {
           for (const session of model.sessions.values()) session.free();
           model.handle.model.free();
           this.#models.delete(request.model);
+          await model.prefixStore?.close().catch(() => {});
         }
         return [true];
       }
@@ -963,6 +966,7 @@ export class Engine {
       weightCache: weightCacheInfo,
       loadTimeMs: now() - started,
     };
+    let prefixStore: PrefixKvStore | undefined;
     if (options.prefixCache !== undefined) {
       // What changes the values and the model cannot see itself: it adds
       // its architecture, backend, weight format, KV storage and file hashes.
@@ -980,10 +984,10 @@ export class Engine {
       ];
       const store =
         opened.store ?? (await openStore(options.cacheDir === undefined ? {} : { cacheDir: options.cacheDir }));
-      wasm.setPrefixCache(
-        new PrefixKvStore(store, options.prefixCache.maxBytes ?? DEFAULT_PREFIX_CACHE_BYTES),
-        JSON.stringify(fingerprint),
-      );
+      prefixStore = new PrefixKvStore(store, {
+        maxBytes: options.prefixCache.maxBytes ?? DEFAULT_PREFIX_CACHE_BYTES,
+      });
+      wasm.setPrefixCache(prefixStore, JSON.stringify(fingerprint));
     }
     const id = this.#nextModel++;
     this.#models.set(id, {
@@ -993,6 +997,7 @@ export class Engine {
       active,
       adapterQueue: Promise.resolve(),
       ...(gguf === undefined ? { trainSource: opened } : {}),
+      ...(prefixStore === undefined ? {} : { prefixStore }),
     });
     progress({
       phase: "ready",

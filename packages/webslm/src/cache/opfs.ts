@@ -4,7 +4,9 @@
  * Files live under the `webslm/` directory of OPFS. In a dedicated worker,
  * writes go through synchronous access handles (fast, and the only writable
  * API in Safari); on the main thread through writable streams. Reads take a
- * `File` snapshot and slice it, which never locks the file.
+ * `File` snapshot and slice it, which never locks the file. Where the
+ * browser has `FileSystemHandle.move` (Chromium), {@link OpfsStore.rename}
+ * moves a file into place; elsewhere the store has no `rename`.
  */
 
 import {
@@ -36,9 +38,11 @@ export interface WritableFileStream {
 export interface FileHandle {
   readonly kind: "file";
   readonly name: string;
-  getFile(): Promise<Blob>;
+  getFile(): Promise<Blob & { readonly lastModified?: number }>;
   createSyncAccessHandle?: () => Promise<SyncAccessHandle>;
   createWritable?: (options?: { keepExistingData?: boolean }) => Promise<WritableFileStream>;
+  /** `FileSystemHandle.move` (Chromium): renames the file, or moves it to another directory. */
+  move?: (destination: DirectoryHandle, name: string) => Promise<void>;
 }
 
 /** The subset of `FileSystemDirectoryHandle` used here. */
@@ -49,6 +53,8 @@ export interface DirectoryHandle {
   getFileHandle(name: string, options?: { create?: boolean }): Promise<FileHandle>;
   removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
   entries(): AsyncIterable<[string, DirectoryHandle | FileHandle]>;
+  /** Present when the browser has `FileSystemHandle.move`. */
+  move?: unknown;
 }
 
 /** Name of the directory holding the cache at the root of OPFS. */
@@ -71,10 +77,13 @@ export class OpfsStore implements CacheStore {
   readonly kind = "opfs";
   readonly resumable = true;
   readonly #root: DirectoryHandle;
+  /** Set when the browser can move files (`FileSystemHandle.move`). */
+  readonly rename?: (from: string, to: string) => Promise<void>;
 
   /** `root` is the directory holding the cache (`webslm/` in OPFS). */
   constructor(root: DirectoryHandle) {
     this.#root = root;
+    if (typeof root.move === "function") this.rename = (from, to) => this.#move(from, to);
   }
 
   /** Opens the cache in OPFS, or returns `undefined` when OPFS is unavailable. */
@@ -189,7 +198,21 @@ export class OpfsStore implements CacheStore {
       for await (const [name, child] of handle.entries()) {
         const path = base === "" ? name : `${base}/${name}`;
         if (child.kind === "directory") await walk(child, path);
-        else entries.push({ path, size: (await child.getFile()).size });
+        else {
+          let file: Awaited<ReturnType<FileHandle["getFile"]>>;
+          try {
+            file = await child.getFile();
+          } catch (error) {
+            // Removed or moved by another tab since the listing.
+            if (isMissing(error)) continue;
+            throw error;
+          }
+          entries.push({
+            path,
+            size: file.size,
+            ...(typeof file.lastModified === "number" ? { modified: file.lastModified } : {}),
+          });
+        }
       }
     };
     await walk(dir, segments.join("/"));
@@ -210,6 +233,34 @@ export class OpfsStore implements CacheStore {
       await dir.removeEntry(name, { recursive: true });
     } catch (error) {
       if (!isMissing(error)) throw error;
+    }
+  }
+
+  async #move(from: string, to: string): Promise<void> {
+    const handle = await this.#file(from, false);
+    if (typeof handle.move !== "function") {
+      const error = new Error("this browser cannot move files in the Origin Private File System");
+      error.name = "NotSupportedError";
+      throw error;
+    }
+    const segments = pathSegments(to);
+    const name = segments.pop();
+    if (name === undefined) throw new Error("empty cache path");
+    const dir = await this.#directory(segments, true);
+    try {
+      await handle.move(dir, name);
+    } catch (error) {
+      // Versions of Chromium that refuse to replace a file: remove it, then
+      // move again (a reader sees no file in between, never part of one).
+      let exists = true;
+      try {
+        await dir.getFileHandle(name, { create: false });
+      } catch {
+        exists = false;
+      }
+      if (!exists) throw error;
+      await dir.removeEntry(name);
+      await handle.move(dir, name);
     }
   }
 }

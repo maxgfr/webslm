@@ -21,6 +21,8 @@ export interface CacheWriter {
 export interface CacheEntry {
   readonly path: string;
   readonly size: number;
+  /** Last modification, in milliseconds since the epoch, when the store knows it. */
+  readonly modified?: number;
 }
 
 export interface CacheStore {
@@ -41,6 +43,17 @@ export interface CacheStore {
   list(prefix: string): Promise<CacheEntry[]>;
   /** Removes a file or a directory tree. Missing paths are ignored. */
   remove(path: string): Promise<void>;
+  /**
+   * Moves the file `from` onto `to`, replacing it, so that a reader of `to`
+   * sees the old file or the new one whole, never part of it. Absent from
+   * stores that cannot do it (OPFS without `FileSystemHandle.move`).
+   */
+  rename?(from: string, to: string): Promise<void>;
+  /**
+   * Sets the modification time of a file to now (its last use, for
+   * eviction). Absent from stores that cannot do it cheaply.
+   */
+  touch?(path: string): Promise<void>;
 }
 
 /** Splits a cache path into its segments, refusing anything that could escape the root. */

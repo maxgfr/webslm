@@ -8,7 +8,7 @@ import {
   listCachedModelsIn,
   type CachedModel,
 } from "./cache/models.js";
-import { PREFIX_CACHE_DIR, type PrefixCacheUsage } from "./cache/prefix.js";
+import { PREFIX_CACHE_DIR, prefixEntries, type PrefixCacheUsage } from "./cache/prefix.js";
 import { toWebslmError, WebslmError } from "./errors.js";
 
 export type { CachedModel, CachedRevision } from "./cache/models.js";
@@ -55,7 +55,7 @@ export async function prefixCacheUsage(options: CacheOptions = {}): Promise<Pref
   let bytes = 0;
   try {
     for (const store of await openAllStores(options)) {
-      for (const entry of await store.list(PREFIX_CACHE_DIR)) {
+      for (const entry of prefixEntries(await store.list(PREFIX_CACHE_DIR))) {
         entries += 1;
         bytes += entry.size;
       }
