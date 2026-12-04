@@ -10,7 +10,8 @@
 //! the CPU backend and, when a GPU adapter exists, the WebGPU backend.
 //! SmolLM2 also runs with an int8 KV cache, KV eviction, a second turn in
 //! the same session, and generations cut short while confirmed tokens are
-//! queued.
+//! queued. Qwen3.5 also drafts with its multi-token prediction head
+//! ([`Speculative::Mtp`]).
 //!
 //! Run with `cargo test --release -p webslm-models --test speculative -- --nocapture`
 //! to see the acceptance rates.
@@ -420,6 +421,64 @@ fn smollm2_queue_is_dropped() {
     assert_eq!(stop(Speculative::Draft(8)), stop(Speculative::Off));
 }
 
+const MTP_MODES: [Speculative; 3] = [
+    Speculative::MtpDraft(1),
+    Speculative::MtpDraft(4),
+    Speculative::Mtp,
+];
+
+/// Qwen3.5 with its multi-token prediction head loaded.
+fn qwen35_mtp<B: Backend>(backend: B) -> Option<(Rc<LanguageModel<B>>, Vec<Case>)> {
+    let (dir, cases) = golden("qwen35")?;
+    let options = LoadOptions {
+        mtp: true,
+        ..LoadOptions::default()
+    };
+    Some((load(&dir, backend, options), cases))
+}
+
+#[test]
+fn qwen35_mtp_cpu() {
+    let Some((lm, cases)) = qwen35_mtp(CpuBackend) else {
+        return;
+    };
+    assert!(lm.model.has_mtp());
+    let (drafted, accepted) = check(
+        "qwen35 mtp cpu",
+        &lm,
+        &prompts(&cases),
+        &["greedy", "top-k", "penalty"],
+        &MTP_MODES,
+        48,
+    );
+    // The head drafts free-form text too: most greedy drafts hold.
+    assert!(
+        accepted * 2 > drafted && accepted <= drafted,
+        "{accepted} of {drafted} drafted tokens accepted"
+    );
+}
+
+#[test]
+fn mtp_needs_the_head() {
+    let Some((dir, _)) = golden("qwen35") else {
+        return;
+    };
+    let lm = load(&dir, CpuBackend, LoadOptions::default());
+    let mut session = Session::new(lm).expect("session");
+    let options = GenerateOptions {
+        speculative: Speculative::Mtp,
+        ..GenerateOptions::default()
+    };
+    let error = session
+        .complete("Hello", true, options)
+        .err()
+        .expect("no MTP head");
+    assert!(
+        error.to_string().contains("multi-token prediction"),
+        "{error}"
+    );
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu {
     use super::*;
@@ -476,5 +535,23 @@ mod gpu {
     #[test]
     fn qwen35_gpu() {
         model_on_gpu("qwen35");
+    }
+
+    #[test]
+    fn qwen35_mtp_gpu() {
+        let Some(backend) = gpu_backend() else {
+            return;
+        };
+        let Some((lm, cases)) = qwen35_mtp(backend) else {
+            return;
+        };
+        check(
+            "qwen35 mtp gpu",
+            &lm,
+            &prompts(&cases),
+            &["greedy", "top-k"],
+            &MTP_MODES,
+            48,
+        );
     }
 }

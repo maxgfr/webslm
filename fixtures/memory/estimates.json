@@ -911,6 +911,12 @@
             "weights": 132944
           },
           "quant": "q4"
+        },
+        {
+          "contextLength": 100,
+          "expected": {},
+          "mtp": true,
+          "quant": "q8"
         }
       ],
       "config": {
@@ -1561,6 +1567,11 @@
           },
           "quant": "q8",
           "vision": false
+        },
+        {
+          "expected": {},
+          "mtp": true,
+          "quant": "q8"
         }
       ],
       "config": {

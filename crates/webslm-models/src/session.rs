@@ -65,6 +65,7 @@ use crate::controls::{
     ContextShift, LogitsProcessor, LoopDetection, ThinkingBudget, ThinkingTracker,
 };
 use crate::error::{ModelError, Result, backend};
+use crate::mtp::MtpDrafter;
 use crate::prefix_cache::{self, PrefixCache};
 use crate::speculative::{Controller, CostProfile, Drafter, Speculative, now_ms};
 use crate::text::{
@@ -1108,9 +1109,15 @@ impl<B: Backend> Session<B> {
             .json
             .as_ref()
             .map(|grammar| JsonMatcher::new(Arc::clone(grammar)));
+        let mtp = if options.speculative.uses_mtp() {
+            Some(MtpDrafter::new(&model.model, self.state.capacity())?)
+        } else {
+            None
+        };
         let spec = (!options.speculative.is_off()).then(|| Speculation {
             controller: Controller::new(options.speculative),
             drafter: None,
+            mtp,
             queue: VecDeque::new(),
             rewind_sampler: None,
             checkpoint: None,
@@ -1269,6 +1276,9 @@ struct Speculation<B: Backend> {
     controller: Controller,
     /// Built at the first decode step, from the state's tokens.
     drafter: Option<Drafter>,
+    /// The multi-token prediction drafter ([`Speculative::Mtp`]), which
+    /// replaces the n-gram one.
+    mtp: Option<MtpDrafter<B>>,
     /// Tokens a pass confirmed, not yet returned, each with the sampler
     /// as it was after picking it. The state holds the positions of all
     /// of them but the last, so it runs `queue.len()` positions ahead of
@@ -1461,20 +1471,13 @@ impl<B: Backend> Generation<'_, B> {
     /// Runs prompt positions `done..end` without logits, stopping at the
     /// planned checkpoints on the way to take them.
     async fn run_prompt(&mut self, done: usize, end: usize) -> Result<()> {
-        let Some(prompt) = &self.prompt else {
+        if self.prompt.is_none() {
             return Ok(());
-        };
-        let options = ForwardOptions {
-            logits: Logits::None,
-            hidden_states: Vec::new(),
-        };
+        }
         let model = Rc::clone(&self.session.model);
         let mut at = done;
         for stop in self.stops().into_iter().filter(|&c| c > done && c <= end) {
-            model
-                .model
-                .forward_with(&mut self.session.state, &prompt[at..stop], at, &options)
-                .await?;
+            self.run_silent(&model, at, stop).await?;
             if self.checkpoints.contains(&stop) {
                 model.model.checkpoint_state(&mut self.session.state);
             }
@@ -1486,12 +1489,89 @@ impl<B: Backend> Generation<'_, B> {
             at = stop;
         }
         if end > at {
-            model
-                .model
-                .forward_with(&mut self.session.state, &prompt[at..end], at, &options)
-                .await?;
+            self.run_silent(&model, at, end).await?;
         }
         Ok(())
+    }
+
+    /// Runs prompt positions `start..end` without logits, handing their
+    /// hidden states to the MTP drafter when there is one.
+    async fn run_silent(
+        &mut self,
+        model: &LanguageModel<B>,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        let Some(prompt) = &self.prompt else {
+            return Ok(());
+        };
+        let tokens = &prompt[start..end];
+        // With KV eviction the prompt runs in pieces that fit the budget;
+        // the head then misses those positions.
+        if self.mtp_active() && model.model.evicting().is_none() {
+            let options = ForwardOptions {
+                logits: Logits::None,
+                hidden_states: vec![model.model.layers().len()],
+            };
+            let out =
+                model
+                    .model
+                    .forward_tensors(&mut self.session.state, tokens, start, &options)?;
+            return self.push_hidden(model, start, out.hidden_states.first().map(|h| &h.1));
+        }
+        let options = ForwardOptions {
+            logits: Logits::None,
+            hidden_states: Vec::new(),
+        };
+        model
+            .model
+            .forward_with(&mut self.session.state, tokens, start, &options)
+            .await?;
+        Ok(())
+    }
+
+    /// Whether the MTP head drafts in this generation.
+    fn mtp_active(&self) -> bool {
+        self.spec.as_ref().is_some_and(|s| s.mtp.is_some())
+    }
+
+    /// Hands the model's last hidden states of positions `start..` to the
+    /// MTP drafter.
+    fn push_hidden(
+        &mut self,
+        model: &LanguageModel<B>,
+        start: usize,
+        hidden: Option<&B::Tensor>,
+    ) -> Result<()> {
+        match (self.spec.as_mut().and_then(|s| s.mtp.as_mut()), hidden) {
+            (Some(mtp), Some(hidden)) => mtp.push(&model.model, start, hidden),
+            _ => Ok(()),
+        }
+    }
+
+    /// Runs `tokens` from position `start` and returns the logits of the
+    /// last one, handing the hidden states to the MTP drafter.
+    fn forward_last(
+        &mut self,
+        model: &LanguageModel<B>,
+        tokens: &[u32],
+        start: usize,
+    ) -> Result<B::Tensor> {
+        if !self.mtp_active() {
+            return model
+                .model
+                .forward_tensor(&mut self.session.state, tokens, start);
+        }
+        let options = ForwardOptions {
+            logits: Logits::Last,
+            hidden_states: vec![model.model.layers().len()],
+        };
+        let out = model
+            .model
+            .forward_tensors(&mut self.session.state, tokens, start, &options)?;
+        self.push_hidden(model, start, out.hidden_states.first().map(|h| &h.1))?;
+        out.logits
+            .ok_or_else(|| ModelError::State("no logits computed".to_owned()))
     }
 
     /// Runs the model once and picks the next token. Returns `None` after
@@ -1547,10 +1627,7 @@ impl<B: Backend> Generation<'_, B> {
                 done = end;
                 model.model.make_room(&mut self.session.state, 1).await?;
             }
-            let logits =
-                model
-                    .model
-                    .forward_tensor(&mut self.session.state, &prompt[done..], done)?;
+            let logits = self.forward_last(&model, &prompt[done..], done)?;
             model.model.checkpoint_state(&mut self.session.state);
             self.pick(&model, &logits).await?
         } else {
@@ -1571,9 +1648,13 @@ impl<B: Backend> Generation<'_, B> {
                 let drop = ((len - keep) / 2).max(1);
                 self.session.shift_context(keep, drop).await?;
                 self.stats.dropped_tokens += drop;
+                // Positions moved: the head starts over.
+                if let Some(mtp) = self.spec.as_mut().and_then(|s| s.mtp.as_mut()) {
+                    mtp.reset(model.model.backend());
+                }
             }
             model.model.make_room(&mut self.session.state, 1).await?;
-            let drafts = self.plan_window(&model);
+            let drafts = self.plan_window(&model).await?;
             let speculated = if drafts.is_empty() {
                 None
             } else {
@@ -1679,9 +1760,7 @@ impl<B: Backend> Generation<'_, B> {
     async fn plain_step(&mut self, model: &LanguageModel<B>, token: u32) -> Result<Picked> {
         let started = self.timing().then(now_ms).flatten();
         let start = self.session.state.len();
-        let logits = model
-            .model
-            .forward_tensor(&mut self.session.state, &[token], start)?;
+        let logits = self.forward_last(model, &[token], start)?;
         let picked = self.pick(model, &logits).await?;
         if let (Some(started), Some(now)) = (started, now_ms()) {
             model.costs.borrow_mut().record(1, now - started);
@@ -1694,12 +1773,12 @@ impl<B: Backend> Generation<'_, B> {
     fn timing(&self) -> bool {
         self.spec
             .as_ref()
-            .is_some_and(|s| s.controller.mode() == Speculative::Auto)
+            .is_some_and(|s| s.controller.mode().is_adaptive())
     }
 
     /// The drafted tokens to verify with the pending one in the next pass;
     /// none for a plain step.
-    fn plan_window(&mut self, model: &LanguageModel<B>) -> Vec<u32> {
+    async fn plan_window(&mut self, model: &LanguageModel<B>) -> Result<Vec<u32>> {
         // Steps that need every logit, or whose token is forced, run alone.
         if self.spec.is_none()
             || !self.forced.is_empty()
@@ -1707,7 +1786,7 @@ impl<B: Backend> Generation<'_, B> {
             || !self.processors.is_empty()
             || self.json_active()
         {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let state = &self.session.state;
         let len = state.len();
@@ -1732,14 +1811,37 @@ impl<B: Backend> Generation<'_, B> {
                 .count();
             room = room.min(same);
         }
+        let timing = self.timing();
         let Some(spec) = self.spec.as_mut() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let room = room.min(spec.controller.mode().max_draft());
         if room == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let last = self.last;
+        if let Some(mtp) = spec.mtp.as_mut() {
+            let width = spec.controller.width(room, &model.costs.borrow());
+            let Some(next) = last.filter(|_| width > 0) else {
+                return Ok(Vec::new());
+            };
+            let options = &self.options;
+            let stops = |t: u32| {
+                (!options.ignore_stop_tokens && model.is_stop_token(t))
+                    || options.stop_tokens.contains(&t)
+            };
+            let started = timing.then(now_ms).flatten();
+            let drafts = mtp.draft(&model.model, state, next, width, stops).await?;
+            if let (Some(started), Some(now)) = (started, now_ms())
+                && !drafts.is_empty()
+            {
+                model
+                    .costs
+                    .borrow_mut()
+                    .record_draft(drafts.len(), now - started);
+            }
+            return Ok(drafts);
+        }
         let drafter = spec.drafter.get_or_insert_with(|| {
             let mut drafter = Drafter::new(state.tokens());
             drafter.extend(last);
@@ -1748,7 +1850,7 @@ impl<B: Backend> Generation<'_, B> {
         let mut drafts = drafter.draft(room);
         let width = spec.controller.width(drafts.len(), &model.costs.borrow());
         drafts.truncate(width);
-        drafts
+        Ok(drafts)
     }
 
     /// Runs the pending `token` and `drafts` in one forward pass and picks
@@ -1773,13 +1875,20 @@ impl<B: Backend> Generation<'_, B> {
         let mut inputs = Vec::with_capacity(k + 1);
         inputs.push(token);
         inputs.extend_from_slice(&drafts);
+        let mtp = self.spec.as_ref().is_some_and(|s| s.mtp.is_some());
         let options = ForwardOptions {
             logits: Logits::All,
-            hidden_states: Vec::new(),
+            hidden_states: if mtp {
+                vec![model.model.layers().len()]
+            } else {
+                Vec::new()
+            },
         };
-        let logits = model
+        let out = model
             .model
-            .forward_tensors(state, &inputs, base, &options)?
+            .forward_tensors(state, &inputs, base, &options)?;
+        let hidden = out.hidden_states.into_iter().next().map(|(_, h)| h);
+        let logits = out
             .logits
             .ok_or_else(|| ModelError::State("no logits computed".to_owned()))?;
         let b = model.model.backend();
@@ -1826,6 +1935,14 @@ impl<B: Backend> Generation<'_, B> {
             checkpoint.as_ref(),
             base + accepted + 1,
         )?;
+        if let Some(hidden) = hidden {
+            let kept = if accepted < k {
+                b.slice_rows(&hidden, 0, accepted + 1).map_err(backend)?
+            } else {
+                hidden
+            };
+            self.push_hidden(model, base, Some(&kept))?;
+        }
         self.stats.speculative_passes += 1;
         self.stats.drafted_tokens += k;
         self.stats.accepted_tokens += accepted;
@@ -1880,10 +1997,14 @@ impl<B: Backend> Generation<'_, B> {
             self.sampler = sampler;
         }
         let len = self.session.state.len().saturating_sub(ahead);
-        self.session
+        let model = Rc::clone(&self.session.model);
+        model
             .model
-            .model
-            .rewind_window(&mut self.session.state, checkpoint.as_ref(), len)
+            .rewind_window(&mut self.session.state, checkpoint.as_ref(), len)?;
+        if let Some(mtp) = self.spec.as_mut().and_then(|s| s.mtp.as_mut()) {
+            mtp.rewind(model.model.backend(), len)?;
+        }
+        Ok(())
     }
 
     /// Marks the tokens confirmed ahead for dropping at the next step.

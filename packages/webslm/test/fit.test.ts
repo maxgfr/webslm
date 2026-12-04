@@ -35,6 +35,7 @@ interface FixtureCase {
   readonly vision?: boolean;
   readonly kvCache?: KvCacheType;
   readonly kvBudget?: number;
+  readonly mtp?: boolean;
   readonly expected: Record<string, number>;
 }
 
@@ -60,6 +61,7 @@ describe("estimateModelMemory", () => {
           ...(c.vision === undefined ? {} : { vision: c.vision }),
           ...(c.kvCache === undefined ? {} : { kvCache: c.kvCache }),
           ...(c.kvBudget === undefined ? {} : { kvBudget: c.kvBudget }),
+          ...(c.mtp === undefined ? {} : { mtp: c.mtp }),
         });
         expect(
           {

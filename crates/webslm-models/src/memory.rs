@@ -15,6 +15,10 @@
 //!   the budget of [`LoadOptions::kv_eviction`]; sliding-window layers a
 //!   ring of `2 × window - 1` positions (f32); convolution histories and
 //!   Gated DeltaNet states a fixed size.
+//! - **Multi-token prediction head** ([`LoadOptions::mtp`], Qwen3.5's
+//!   `mtp.*` tensors): its weights like the model's, and the KV cache of
+//!   its one full-attention layer (f32, the context length). Without the
+//!   option the head is not loaded and does not count.
 //! - **Activations** of a 512-token prefill batch: about
 //!   `512 × (6 × hidden + 3 × intermediate)` f32 values, plus one row of
 //!   logits.
@@ -384,6 +388,7 @@ pub fn estimate_from_shapes<'a>(
     let mut vision_weights = 0u64;
     let mut input_embedding = 0u64;
     let mut widest_matrix = 0u64;
+    let mut mtp = false;
     for (name, shape) in tensors {
         if is_vision(name) {
             if vision {
@@ -391,8 +396,14 @@ pub fn estimate_from_shapes<'a>(
             }
             continue;
         }
-        // The multi-token prediction head is never loaded.
-        if name.contains("mtp.") || (tied && name.starts_with("lm_head")) {
+        // The multi-token prediction head loads only when asked.
+        if name.contains("mtp.") {
+            if !options.mtp {
+                continue;
+            }
+            mtp |= name.ends_with(crate::mtp::MTP_FC);
+        }
+        if tied && name.starts_with("lm_head") {
             continue;
         }
         let elements = shape.iter().product::<usize>() as u64;
@@ -422,19 +433,27 @@ pub fn estimate_from_shapes<'a>(
         &options.kv_cache,
         options.kv_eviction.as_ref(),
     );
+    // The MTP head's cache: one f32 full-attention layer.
+    let mtp_per_token = if mtp {
+        2 * (text.num_key_value_heads * text.head_dim()) as u64 * 4
+    } else {
+        0
+    };
     let hidden = text.hidden_size as u64;
     let intermediate = text.intermediate_size.map_or(4 * hidden, |i| i as u64);
     let vocab = text.vocab_size.map_or(0, |v| v as u64);
     let rows = PREFILL_ROWS.min(context.max(1));
     let activations = rows * (6 * hidden + 3 * intermediate) * 4 + vocab * 4;
     let largest_buffer = (rows * 2 * intermediate * 4).max(rows * widest_matrix.max(hidden) * 4);
-    let kv_cache = kv.total();
+    let mtp_kv = mtp_per_token * context;
+    let kv_cache = kv.total() + mtp_kv;
     // The full-attention caches at half the context, on average.
-    let decode_bytes = weights - input_embedding + kv_cache - kv.full_attention.bytes / 2;
+    let decode_bytes =
+        weights - input_embedding + kv_cache - kv.full_attention.bytes / 2 - mtp_kv / 2;
     Ok(MemoryEstimate {
         weights: weights + vision_weights,
         kv_cache,
-        kv_per_token: kv.per_token,
+        kv_per_token: kv.per_token + mtp_per_token,
         activations,
         largest_buffer,
         context_length: context as usize,
@@ -612,6 +631,7 @@ mod tests {
                     kv_eviction: case["kvBudget"]
                         .as_u64()
                         .map(|budget| KvEviction::new(budget as usize)),
+                    mtp: case["mtp"].as_bool().unwrap_or(false),
                     ..LoadOptions::default()
                 };
                 let e = estimate_from_shapes(

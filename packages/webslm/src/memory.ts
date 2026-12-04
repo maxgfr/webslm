@@ -73,6 +73,12 @@ export interface EstimateOptions {
   readonly kvResidual?: number;
   /** KV eviction: most positions a full-attention layer holds. */
   readonly kvBudget?: number;
+  /**
+   * Count the multi-token prediction head of checkpoints that have one
+   * (Qwen3.5's `mtp.*` tensors) and its KV cache (default `false`, as the
+   * load option `mtp`).
+   */
+  readonly mtp?: boolean;
 }
 
 /** Positions an int8 KV cache quantizes together. */
@@ -330,13 +336,18 @@ export function estimateModelMemory(
   let visionWeights = 0;
   let inputEmbedding = 0;
   let widestMatrix = 0;
+  let mtp = false;
   for (const [name, shape] of entries) {
     if (isVision(name)) {
       if (vision) visionWeights += visionTensorBytes(name, shape, embedding);
       continue;
     }
-    // The multi-token prediction head is never loaded.
-    if (name.includes("mtp.") || (tied && name.startsWith("lm_head"))) continue;
+    // The multi-token prediction head loads only when asked.
+    if (name.includes("mtp.")) {
+      if (options.mtp !== true) continue;
+      if (name.endsWith("mtp.fc.weight")) mtp = true;
+    }
+    if (tied && name.startsWith("lm_head")) continue;
     const elements = shape.reduce((n, d) => n * d, 1);
     const [rows, cols] = shape;
     if (shape.length === 2 && rows !== undefined && cols !== undefined) {
@@ -411,8 +422,16 @@ export function estimateModelMemory(
         break;
     }
   }
+  // The MTP head's cache: one f32 full-attention layer.
+  const mtpPerToken = mtp ? f32PerToken : 0;
+  const mtpKv = mtpPerToken * context;
+  kvPerToken += mtpPerToken;
   const kvCache =
-    kv.fullAttention.bytes + kv.slidingAttention.bytes + kv.conv.bytes + kv.linearAttention.bytes;
+    kv.fullAttention.bytes +
+    kv.slidingAttention.bytes +
+    kv.conv.bytes +
+    kv.linearAttention.bytes +
+    mtpKv;
   const intermediate = text.intermediateSize ?? 4 * hidden;
   const vocab = text.vocabSize ?? 0;
   const rows = Math.min(PREFILL_ROWS, Math.max(context, 1));
@@ -420,7 +439,8 @@ export function estimateModelMemory(
   const largestBuffer = Math.max(rows * 2 * intermediate * 4, rows * Math.max(widestMatrix, hidden) * 4);
   // The full-attention caches at half the context, on average; the vision
   // encoder is not read to decode a token.
-  const decodeBytes = weights - inputEmbedding + kvCache - Math.floor(kv.fullAttention.bytes / 2);
+  const decodeBytes =
+    weights - inputEmbedding + kvCache - Math.floor(kv.fullAttention.bytes / 2) - Math.floor(mtpKv / 2);
   const allWeights = weights + visionWeights;
   return {
     quant,

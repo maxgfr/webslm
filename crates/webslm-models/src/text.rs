@@ -57,6 +57,7 @@ use crate::error::{ModelError, Result, backend};
 use crate::eviction::{KvEviction, KvScorer};
 use crate::family::DecoderLayout;
 use crate::memory::{MemoryEstimate, MemoryReport};
+use crate::mtp::{MtpHead, MtpState};
 
 /// Options for [`TextModel::load`].
 #[derive(Clone)]
@@ -116,6 +117,13 @@ pub struct LoadOptions {
     /// [`crate::eviction`]): their caches never hold more than
     /// [`KvEviction::budget`] positions, whatever the context length.
     pub kv_eviction: Option<KvEviction>,
+    /// Load the multi-token prediction head of checkpoints that have one
+    /// (Qwen3.5's `mtp.*` tensors, see [`crate::mtp`]), to draft with it
+    /// ([`Speculative::Mtp`](crate::Speculative::Mtp)). Off by default:
+    /// the head costs memory (about 21 MB in `Q8_0` on Qwen3.5-0.8B, plus
+    /// a one-layer KV cache per generation). Ignored for checkpoints
+    /// without a head.
+    pub mtp: bool,
 }
 
 impl Default for LoadOptions {
@@ -133,6 +141,7 @@ impl Default for LoadOptions {
             vision: true,
             kv_cache: KvCacheOptions::default(),
             kv_eviction: None,
+            mtp: false,
         }
     }
 }
@@ -152,6 +161,7 @@ impl fmt::Debug for LoadOptions {
             .field("vision", &self.vision)
             .field("kv_cache", &self.kv_cache)
             .field("kv_eviction", &self.kv_eviction)
+            .field("mtp", &self.mtp)
             .finish()
     }
 }
@@ -461,6 +471,8 @@ pub struct TextModel<B: Backend> {
     kv_eviction: Option<KvEviction>,
     /// The memory estimate checked before loading.
     memory: MemoryEstimate,
+    /// The multi-token prediction head ([`LoadOptions::mtp`]).
+    mtp: Option<MtpHead<B>>,
 }
 
 impl<B: Backend> TextModel<B> {
@@ -627,6 +639,30 @@ impl<B: Backend> TextModel<B> {
             layout.unit_offset_norms,
         )
         .await?;
+        let mtp = if options.mtp && custom.is_none() && loader.has(crate::mtp::MTP_FC) {
+            let layer = load_layer(
+                &loader,
+                &layout,
+                &text,
+                &attention_config,
+                crate::mtp::MTP_LAYER,
+                &LayerType::FullAttention,
+            )
+            .await?;
+            Some(
+                MtpHead::load(
+                    &loader,
+                    &embedding_loader,
+                    layer,
+                    hidden_size,
+                    text.norm_eps,
+                    layout.unit_offset_norms,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         if let Some(transform) = &options.transform {
             transform.finish()?;
         }
@@ -658,6 +694,7 @@ impl<B: Backend> TextModel<B> {
             kv_cache: options.kv_cache,
             kv_eviction: options.kv_eviction,
             memory,
+            mtp,
         };
         match (&options.adapter, &merge) {
             (Some(adapter), Some(merge)) => {
@@ -1341,6 +1378,80 @@ impl<B: Backend> TextModel<B> {
                 Err(e)
             }
         }
+    }
+
+    /// Whether the model has a multi-token prediction head loaded
+    /// ([`LoadOptions::mtp`], see [`crate::mtp`]).
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// A fresh KV cache for the MTP head, holding up to `capacity`
+    /// positions. Fails without a head ([`TextModel::has_mtp`]).
+    pub fn new_mtp_state(&self, capacity: usize) -> Result<MtpState<B>> {
+        self.mtp_head()?.new_state(&self.backend, capacity)
+    }
+
+    fn mtp_head(&self) -> Result<&MtpHead<B>> {
+        self.mtp.as_ref().ok_or_else(|| {
+            ModelError::State(
+                "the model has no multi-token prediction head (load a checkpoint that has one with LoadOptions::mtp)".to_owned(),
+            )
+        })
+    }
+
+    /// The final norm of the residual stream: applied to the hidden states
+    /// [`ForwardOptions::hidden_states`] returns at index `num_layers`, it
+    /// gives the rows the output projection reads.
+    pub fn output_norm(&self, x: &B::Tensor) -> Result<B::Tensor> {
+        self.final_norm.forward(&self.backend, x)
+    }
+
+    /// Runs the MTP head (see [`crate::mtp`]) over rows `hidden`
+    /// (`[n, hidden_size]`, after the final norm: [`TextModel::output_norm`]
+    /// of the model's last hidden states, or rows this method returned)
+    /// with the embeddings of `next_tokens` (the token after each row's
+    /// position), at RoPE positions `positions` (one per row, or three
+    /// per row with M-RoPE; [`TextModel::rope_positions`]), the first row
+    /// at sequence position `start_pos`. Appends the rows to `state` and
+    /// returns the head's output rows (`[n, hidden_size]`, normed), which
+    /// [`TextModel::mtp_logits`] projects to the logits of the token after
+    /// next.
+    pub fn mtp_forward(
+        &self,
+        state: &mut MtpState<B>,
+        hidden: &B::Tensor,
+        next_tokens: &[u32],
+        positions: &[u32],
+        start_pos: usize,
+    ) -> Result<B::Tensor> {
+        self.mtp_head()?.forward(
+            &self.backend,
+            &self.embed_tokens,
+            state,
+            hidden,
+            next_tokens,
+            positions,
+            start_pos,
+        )
+    }
+
+    /// The logits (`[n, vocab]`) of rows returned by
+    /// [`TextModel::mtp_forward`]: the model's output projection, without
+    /// the final norm (the head normed them already).
+    pub fn mtp_logits(&self, rows: &B::Tensor) -> Result<B::Tensor> {
+        let b = &self.backend;
+        match &self.lm_head {
+            Some(head) => head.forward(b, rows),
+            None => b.matmul(rows, &self.embed_tokens).map_err(backend),
+        }
+    }
+
+    /// The RoPE positions of rows `start..start + n` of `state`'s
+    /// sequence (positions past its end continue like text), as
+    /// [`TextModel::mtp_forward`] takes them.
+    pub fn rope_positions(&self, state: &State<B>, start: usize, n: usize) -> Vec<u32> {
+        Self::positions(state, start, n)
     }
 
     /// Whether attention layers rotate with multimodal RoPE (three

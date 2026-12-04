@@ -14,8 +14,9 @@
 //!   and streaming generation with KV-cache reuse across turns, forking and
 //!   context shifting;
 //! - [`controls`]: logits processors, thinking budget, loop detection;
-//! - [`speculative`]: draft-free speculative decoding (several tokens per
-//!   forward pass, the same output);
+//! - [`speculative`]: speculative decoding (several tokens per forward
+//!   pass, the same output), drafted from the text itself or by a
+//!   checkpoint's multi-token prediction head ([`mtp`]);
 //! - [`family`]: decoder families registered at run time (custom
 //!   architectures built from the public [`blocks`]);
 //! - [`vision`]: the image and video side of vision-language models
@@ -41,6 +42,7 @@ pub mod eviction;
 pub mod family;
 pub mod fit;
 pub mod memory;
+pub mod mtp;
 pub mod prefix_cache;
 pub mod session;
 pub mod speculative;
@@ -66,6 +68,7 @@ pub use fit::FitLevel;
 pub use memory::{
     KvBreakdown, MemoryEstimate, MemoryReport, estimate_from_shapes, estimate_memory,
 };
+pub use mtp::MtpState;
 pub use prefix_cache::{MemoryStore, PrefixCache, PrefixCacheStats, PrefixStore, TieredStore};
 pub use session::{
     FinishReason, GenerateOptions, Generation, GenerationOutput, GenerationStats, LanguageModel,

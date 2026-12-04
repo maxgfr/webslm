@@ -73,6 +73,15 @@ pub enum Speculative {
     /// Drafts up to this many tokens per pass (1 to [`MAX_DRAFT`])
     /// whenever the drafter proposes some, whatever they cost.
     Draft(usize),
+    /// Drafts with the checkpoint's multi-token prediction head (see
+    /// [MTP drafting](self#mtp-drafting)), as many tokens per pass as pay
+    /// off on this device, from none to [`AUTO_MAX_DRAFT`]. Needs a model
+    /// loaded with [`LoadOptions::mtp`](crate::LoadOptions::mtp) from a
+    /// checkpoint that has the head.
+    Mtp,
+    /// Drafts this many tokens per pass (1 to [`MAX_DRAFT`]) with the
+    /// multi-token prediction head, whatever they cost.
+    MtpDraft(usize),
 }
 
 /// Most tokens [`Speculative::Draft`] drafts per pass.
@@ -91,21 +100,32 @@ impl Speculative {
     pub fn max_draft(self) -> usize {
         match self {
             Self::Off => 0,
-            Self::Auto => AUTO_MAX_DRAFT,
-            Self::Draft(k) => k.min(MAX_DRAFT),
+            Self::Auto | Self::Mtp => AUTO_MAX_DRAFT,
+            Self::Draft(k) | Self::MtpDraft(k) => k.min(MAX_DRAFT),
         }
+    }
+
+    /// Whether the multi-token prediction head drafts.
+    pub fn uses_mtp(self) -> bool {
+        matches!(self, Self::Mtp | Self::MtpDraft(_))
+    }
+
+    /// Whether the width of each pass is chosen from measured costs
+    /// ([`Speculative::Auto`], [`Speculative::Mtp`]).
+    pub fn is_adaptive(self) -> bool {
+        matches!(self, Self::Auto | Self::Mtp)
     }
 }
 
 impl Speculative {
     /// Reads the JSON form the bindings and the server take: `"off"`,
-    /// `"auto"`, a number of drafted tokens per pass (`0` is off), or a
-    /// boolean (`true` is auto); `null` is off.
+    /// `"auto"`, `"mtp"` (or `"mtp:k"`), a number of drafted tokens per
+    /// pass (`0` is off), or a boolean (`true` is auto); `null` is off.
     pub fn from_json(value: &serde_json::Value) -> Result<Self, String> {
         use serde_json::Value;
         let invalid = || {
             format!(
-                "speculative must be \"off\", \"auto\", a draft length from 1 to {MAX_DRAFT} or a boolean, got {value}"
+                "speculative must be \"off\", \"auto\", \"mtp\", \"mtp:k\", a draft length from 1 to {MAX_DRAFT} or a boolean, got {value}"
             )
         };
         match value {
@@ -128,6 +148,8 @@ impl fmt::Display for Speculative {
             Self::Off => f.write_str("off"),
             Self::Auto => f.write_str("auto"),
             Self::Draft(k) => write!(f, "{k}"),
+            Self::Mtp => f.write_str("mtp"),
+            Self::MtpDraft(k) => write!(f, "mtp:{k}"),
         }
     }
 }
@@ -135,16 +157,25 @@ impl fmt::Display for Speculative {
 impl FromStr for Speculative {
     type Err = String;
 
-    /// `off` (or `0`), `auto`, or the number of tokens drafted per pass.
+    /// `off` (or `0`), `auto`, the number of tokens drafted per pass,
+    /// `mtp`, or `mtp:k` (k tokens drafted per pass by the MTP head).
     fn from_str(s: &str) -> Result<Self, String> {
+        let invalid = || {
+            format!(
+                "speculative `{s}` (expected off, auto, mtp, mtp:k or a draft length k from 1 to {MAX_DRAFT})"
+            )
+        };
+        let length = |k: &str| match k.parse::<usize>() {
+            Ok(k) if (1..=MAX_DRAFT).contains(&k) => Ok(k),
+            _ => Err(invalid()),
+        };
         match s.trim().to_ascii_lowercase().as_str() {
             "off" | "false" | "none" | "0" => Ok(Self::Off),
             "auto" | "true" => Ok(Self::Auto),
-            other => match other.parse::<usize>() {
-                Ok(k) if (1..=MAX_DRAFT).contains(&k) => Ok(Self::Draft(k)),
-                _ => Err(format!(
-                    "speculative `{s}` (expected off, auto or a draft length from 1 to {MAX_DRAFT})"
-                )),
+            "mtp" => Ok(Self::Mtp),
+            other => match other.strip_prefix("mtp:") {
+                Some(k) => length(k).map(Self::MtpDraft),
+                None => length(other).map(Self::Draft),
             },
         }
     }
@@ -342,12 +373,30 @@ struct Cost {
     samples: u32,
 }
 
+impl Cost {
+    /// Adds a measurement; the first one is skipped (one-time costs).
+    fn add(&mut self, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        self.samples = self.samples.saturating_add(1);
+        match self.samples {
+            1 => {}
+            2 => self.ms = ms,
+            _ => self.ms += COST_EMA * (ms - self.ms),
+        }
+    }
+}
+
 /// Measured cost of forward passes by number of positions, on one model
 /// and device; shared by the generations of a model.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CostProfile {
     /// Index `i`: passes over `i` positions (1 is a plain decode step).
     rows: [Cost; MAX_DRAFT + 2],
+    /// Index `j`: drafting `j` tokens with the MTP head, the run of the
+    /// target's latest positions through it included.
+    drafts: [Cost; MAX_DRAFT + 1],
 }
 
 /// Weight of a new measurement.
@@ -356,23 +405,48 @@ const COST_EMA: f64 = 0.25;
 /// Relative cost of each extra position when nothing was measured.
 const PRIOR_SLOPE: f64 = 0.1;
 
+/// Relative cost of each token drafted by the MTP head when nothing was
+/// measured (slightly optimistic, so that drafting gets tried).
+const DRAFT_PRIOR: f64 = 0.15;
+
 impl CostProfile {
     /// Records a pass over `rows` positions that took `ms`. The first pass
     /// of each width is skipped: it includes one-time costs (GPU pipeline
     /// compilation, buffer growth).
     pub(crate) fn record(&mut self, rows: usize, ms: f64) {
-        let Some(cost) = self.rows.get_mut(rows) else {
-            return;
-        };
-        if !ms.is_finite() || ms < 0.0 {
-            return;
+        if let Some(cost) = self.rows.get_mut(rows) {
+            cost.add(ms);
         }
-        cost.samples = cost.samples.saturating_add(1);
-        match cost.samples {
-            1 => {}
-            2 => cost.ms = ms,
-            _ => cost.ms += COST_EMA * (ms - cost.ms),
+    }
+
+    /// Records the drafting of `tokens` tokens by the MTP head that took
+    /// `ms` (the first sample of each length skipped, as in
+    /// [`CostProfile::record`]).
+    pub(crate) fn record_draft(&mut self, tokens: usize, ms: f64) {
+        if let Some(cost) = self.drafts.get_mut(tokens) {
+            cost.add(ms);
         }
+    }
+
+    /// The cost of drafting `tokens` tokens with the MTP head: measured,
+    /// else scaled from the nearest measured length, else a fraction of a
+    /// plain step per token.
+    fn draft_estimate(&self, tokens: usize) -> Option<f64> {
+        if tokens == 0 {
+            return Some(0.0);
+        }
+        let cost = self.drafts.get(tokens)?;
+        if cost.samples >= 2 {
+            return Some(cost.ms);
+        }
+        let nearest = (1..self.drafts.len())
+            .filter(|&j| self.drafts[j].samples >= 2)
+            .min_by_key(|&j| j.abs_diff(tokens));
+        if let Some(j) = nearest {
+            return Some(self.drafts[j].ms * tokens as f64 / j as f64);
+        }
+        self.estimate(1)
+            .map(|plain| plain * DRAFT_PRIOR * tokens as f64)
     }
 
     /// The cost of a pass over `rows` positions: measured, else
@@ -437,18 +511,28 @@ impl Controller {
         if available == 0 {
             return 0;
         }
-        if let Speculative::Draft(_) = self.mode {
+        if !self.mode.is_adaptive() {
             return available;
         }
         let alpha = self.acceptance();
         // Expected tokens of a window of `j` drafts: 1 + alpha + ... + alpha^j.
         let expected = |j: usize| (1.0 - alpha.powi(j as i32 + 1)) / (1.0 - alpha);
+        // Drafts of the MTP head cost a run of the head each; n-gram
+        // drafts are free.
+        let mtp = self.mode.uses_mtp();
         let (best, _) = match costs.estimate(1) {
             Some(plain) => (1..=available).fold((0, 1.0 / plain), |(best, rate), j| {
-                let cost = costs
+                let verify = costs
                     .estimate(j + 1)
                     .unwrap_or(plain * (1.0 + PRIOR_SLOPE * j as f64));
-                let r = expected(j) / cost;
+                let draft = if mtp {
+                    costs
+                        .draft_estimate(j)
+                        .unwrap_or(plain * DRAFT_PRIOR * j as f64)
+                } else {
+                    0.0
+                };
+                let r = expected(j) / (verify + draft);
                 if r > rate { (j, r) } else { (best, rate) }
             }),
             // Plain steps are measured first.
