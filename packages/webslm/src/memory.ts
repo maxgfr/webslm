@@ -81,6 +81,9 @@ export interface EstimateOptions {
   readonly mtp?: boolean;
 }
 
+/** Tokens the MTP head drafts from (`webslm_models::mtp::DRAFT_VOCAB`). */
+const MTP_DRAFT_VOCAB = 32768;
+
 /** Positions an int8 KV cache quantizes together. */
 const KV_GROUP = 32;
 /** Most recent positions an int8 KV cache keeps in f32 by default. */
@@ -422,7 +425,11 @@ export function estimateModelMemory(
         break;
     }
   }
-  // The MTP head's cache: one f32 full-attention layer.
+  // The MTP head drafts over a copy of the leading rows of the output
+  // projection, and has a cache: one f32 full-attention layer.
+  if (mtp && (text.vocabSize ?? 0) > MTP_DRAFT_VOCAB) {
+    weights += matrixBytes(MTP_DRAFT_VOCAB, text.hiddenSize, embedding);
+  }
   const mtpPerToken = mtp ? f32PerToken : 0;
   const mtpKv = mtpPerToken * context;
   kvPerToken += mtpPerToken;

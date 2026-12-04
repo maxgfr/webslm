@@ -119,10 +119,13 @@ pub struct LoadOptions {
     pub kv_eviction: Option<KvEviction>,
     /// Load the multi-token prediction head of checkpoints that have one
     /// (Qwen3.5's `mtp.*` tensors, see [`crate::mtp`]), to draft with it
-    /// ([`Speculative::Mtp`](crate::Speculative::Mtp)). Off by default:
-    /// the head costs memory (about 21 MB in `Q8_0` on Qwen3.5-0.8B, plus
-    /// a one-layer KV cache per generation). Ignored for checkpoints
-    /// without a head.
+    /// ([`Speculative::Mtp`](crate::Speculative::Mtp), and
+    /// [`Speculative::Auto`](crate::Speculative::Auto) when the n-gram
+    /// drafts do not pay off). Off by default: the head costs memory
+    /// (about 57 MB on Qwen3.5-0.8B in `Q8_0`: its layer, and a copy of
+    /// the leading rows of the output projection it drafts over; plus a
+    /// one-layer KV cache per generation, 4 KB per position). Ignored for
+    /// checkpoints without a head.
     pub mtp: bool,
 }
 
@@ -471,8 +474,9 @@ pub struct TextModel<B: Backend> {
     kv_eviction: Option<KvEviction>,
     /// The memory estimate checked before loading.
     memory: MemoryEstimate,
-    /// The multi-token prediction head ([`LoadOptions::mtp`]).
-    mtp: Option<MtpHead<B>>,
+    /// The multi-token prediction head ([`LoadOptions::mtp`]), boxed:
+    /// most models have none.
+    mtp: Option<Box<MtpHead<B>>>,
 }
 
 impl<B: Backend> TextModel<B> {
@@ -617,9 +621,29 @@ impl<B: Backend> TextModel<B> {
             format: embedding_format,
             ..loader
         };
-        let embed_tokens = embedding_loader.weight(embed_name).await?;
         let lm_head_name = &format!("{}.weight", layout.lm_head);
         let tied = text.tie_word_embeddings == Some(true) || !loader.has(lm_head_name);
+        let mtp_wanted = options.mtp && custom.is_none() && loader.has(crate::mtp::MTP_FC);
+        // The MTP head drafts over the leading rows of the output
+        // projection (see `crate::mtp::DRAFT_VOCAB`).
+        let (embed_tokens, draft_head) = if mtp_wanted {
+            let head = embedding_loader
+                .host_weight(if tied { embed_name } else { lm_head_name })
+                .await?;
+            let draft = crate::mtp::leading_rows(&head, crate::mtp::DRAFT_VOCAB)
+                .map(|rows| backend.upload_weight(rows))
+                .transpose()
+                .map_err(crate::error::backend)?;
+            let embed = if tied {
+                backend.upload_weight(head).map_err(crate::error::backend)?
+            } else {
+                drop(head);
+                embedding_loader.weight(embed_name).await?
+            };
+            (embed, draft)
+        } else {
+            (embedding_loader.weight(embed_name).await?, None)
+        };
         let lm_head = if tied {
             None
         } else {
@@ -639,7 +663,7 @@ impl<B: Backend> TextModel<B> {
             layout.unit_offset_norms,
         )
         .await?;
-        let mtp = if options.mtp && custom.is_none() && loader.has(crate::mtp::MTP_FC) {
+        let mtp = if mtp_wanted {
             let layer = load_layer(
                 &loader,
                 &layout,
@@ -649,17 +673,18 @@ impl<B: Backend> TextModel<B> {
                 &LayerType::FullAttention,
             )
             .await?;
-            Some(
+            Some(Box::new(
                 MtpHead::load(
                     &loader,
                     &embedding_loader,
                     layer,
+                    draft_head,
                     hidden_size,
                     text.norm_eps,
                     layout.unit_offset_norms,
                 )
                 .await?,
-            )
+            ))
         } else {
             None
         };
@@ -1393,7 +1418,7 @@ impl<B: Backend> TextModel<B> {
     }
 
     fn mtp_head(&self) -> Result<&MtpHead<B>> {
-        self.mtp.as_ref().ok_or_else(|| {
+        self.mtp.as_deref().ok_or_else(|| {
             ModelError::State(
                 "the model has no multi-token prediction head (load a checkpoint that has one with LoadOptions::mtp)".to_owned(),
             )
@@ -1444,6 +1469,16 @@ impl<B: Backend> TextModel<B> {
         match &self.lm_head {
             Some(head) => head.forward(b, rows),
             None => b.matmul(rows, &self.embed_tokens).map_err(backend),
+        }
+    }
+
+    /// Like [`TextModel::mtp_logits`], over the tokens the head drafts
+    /// from: the first [`crate::mtp::DRAFT_VOCAB`] ids (`[n, ids]`; the
+    /// whole vocabulary when the projection could not be cut).
+    pub fn mtp_draft_logits(&self, rows: &B::Tensor) -> Result<B::Tensor> {
+        match self.mtp_head()?.draft_head() {
+            Some(head) => self.backend.matmul(rows, head).map_err(backend),
+            None => self.mtp_logits(rows),
         }
     }
 

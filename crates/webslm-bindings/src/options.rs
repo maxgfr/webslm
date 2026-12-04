@@ -56,6 +56,10 @@ pub struct LoadOptionsJs {
     /// Most positions a full-attention layer keeps before it evicts some
     /// (see `webslm_models::KvEviction`); off when unset.
     pub kv_budget: Option<usize>,
+    /// Load the multi-token prediction head of checkpoints that have one
+    /// (Qwen3.5), for `speculative: "mtp"` (see `webslm_models::mtp`).
+    #[serde(default)]
+    pub mtp: bool,
 }
 
 /// Where a model runs.
@@ -132,6 +136,7 @@ impl LoadOptionsJs {
             vision: self.vision.unwrap_or(true),
             kv_cache,
             kv_eviction,
+            mtp: self.mtp,
             ..LoadOptions::default()
         })
     }
@@ -259,9 +264,10 @@ pub struct GenerateOptionsJs {
     /// How the images and videos of a `chat` call are preprocessed.
     #[serde(default)]
     pub media: crate::media::MediaOptionsJs,
-    /// Draft-free speculative decoding: `"off"` (the default), `"auto"`,
-    /// a number of drafted tokens per pass, or a boolean (`true` is
-    /// `"auto"`).
+    /// Speculative decoding: `"off"` (the default), `"auto"`, a number of
+    /// drafted tokens per pass, `"mtp"` or `"mtp:k"` (drafts of the
+    /// multi-token prediction head, loaded with the `mtp` load option), or
+    /// a boolean (`true` is `"auto"`).
     pub speculative: Option<Value>,
 }
 
@@ -612,6 +618,12 @@ mod tests {
         assert_eq!(o.kv_cache.dtype, KvDtype::Int8);
         assert_eq!(o.kv_cache.residual, 64);
         assert_eq!(o.kv_eviction, Some(KvEviction::new(512)));
+        assert!(!o.mtp);
+        let o = LoadOptionsJs::parse(r#"{"mtp":true}"#)
+            .unwrap()
+            .to_load_options()
+            .unwrap();
+        assert!(o.mtp);
         for bad in [r#"{"kvCache":"int4"}"#, r#"{"kvBudget":4}"#] {
             assert!(
                 LoadOptionsJs::parse(bad)
@@ -670,10 +682,16 @@ mod tests {
             mode(r#"{"speculative":"6"}"#).unwrap(),
             Speculative::Draft(6)
         );
+        assert_eq!(mode(r#"{"speculative":"mtp"}"#).unwrap(), Speculative::Mtp);
+        assert_eq!(
+            mode(r#"{"speculative":"mtp:3"}"#).unwrap(),
+            Speculative::MtpDraft(3)
+        );
         for bad in [
             r#"{"speculative":99}"#,
             r#"{"speculative":-1}"#,
             r#"{"speculative":"fast"}"#,
+            r#"{"speculative":"mtp:0"}"#,
             r#"{"speculative":[1]}"#,
         ] {
             assert!(mode(bad).is_err(), "{bad}");

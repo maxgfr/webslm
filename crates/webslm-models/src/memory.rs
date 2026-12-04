@@ -16,9 +16,11 @@
 //!   ring of `2 × window - 1` positions (f32); convolution histories and
 //!   Gated DeltaNet states a fixed size.
 //! - **Multi-token prediction head** ([`LoadOptions::mtp`], Qwen3.5's
-//!   `mtp.*` tensors): its weights like the model's, and the KV cache of
-//!   its one full-attention layer (f32, the context length). Without the
-//!   option the head is not loaded and does not count.
+//!   `mtp.*` tensors): its weights like the model's, the copy of the
+//!   leading rows of the output projection it drafts over (in the
+//!   embedding format, see [`crate::mtp::DRAFT_VOCAB`]), and the KV cache
+//!   of its one full-attention layer (f32, the context length). Without
+//!   the option the head is not loaded and does not count.
 //! - **Activations** of a 512-token prefill batch: about
 //!   `512 × (6 × hidden + 3 × intermediate)` f32 values, plus one row of
 //!   logits.
@@ -433,7 +435,18 @@ pub fn estimate_from_shapes<'a>(
         &options.kv_cache,
         options.kv_eviction.as_ref(),
     );
-    // The MTP head's cache: one f32 full-attention layer.
+    // The MTP head drafts over a copy of the leading rows of the output
+    // projection, and has a cache: one f32 full-attention layer.
+    if mtp
+        && let Some(vocab) = text.vocab_size
+        && vocab > crate::mtp::DRAFT_VOCAB
+    {
+        weights += matrix_bytes(
+            crate::mtp::DRAFT_VOCAB as u64,
+            text.hidden_size as u64,
+            embedding,
+        );
+    }
     let mtp_per_token = if mtp {
         2 * (text.num_key_value_heads * text.head_dim()) as u64 * 4
     } else {

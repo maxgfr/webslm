@@ -26,13 +26,14 @@
 //! are the model's own (`mtp_use_dedicated_embeddings: false`).
 //!
 //! The head is loaded only when asked ([`LoadOptions::mtp`]): about 20M
-//! parameters on Qwen3.5-0.8B (21 MB in `Q8_0`), plus its KV cache (one
-//! full-attention layer: 4 KB per position in f32, 16 MB for 4096
-//! positions).
+//! parameters on Qwen3.5-0.8B (22 MB in `Q8_0`), a copy of the first
+//! [`DRAFT_VOCAB`] rows of the output projection it drafts over (36 MB in
+//! `Q8_0`), and its KV cache (one full-attention layer: 4 KB per position
+//! in f32, 16 MB for 4096 positions).
 //!
 //! [`LoadOptions::mtp`]: crate::LoadOptions::mtp
 
-use webslm_core::WeightSource;
+use webslm_core::{HostWeight, WeightData, WeightSource};
 use webslm_ops::{Backend, KvCacheOptions};
 
 use crate::blocks::{DecoderLayer, LayerState, Linear, Loader, RmsNorm};
@@ -46,6 +47,48 @@ pub(crate) const MTP_FC: &str = "mtp.fc.weight";
 /// The prefix of the head's decoder layer.
 pub(crate) const MTP_LAYER: &str = "mtp.layers.0";
 
+/// Tokens the head drafts from: the first ids of the vocabulary.
+///
+/// The output projection is most of the cost of a draft step (Qwen3.5's
+/// 248,320 rows are a quarter of the 0.8B model's weights), but byte-level
+/// BPE vocabularies number tokens in merge order, roughly by frequency:
+/// the first 32,768 ids cover about 93% of the tokens of English prose
+/// and code. Drafting over them cuts a draft step about fourfold; a token
+/// past them is never drafted, which only costs a rejected draft (the
+/// model still verifies every token).
+pub const DRAFT_VOCAB: usize = 32_768;
+
+/// The first `rows` rows of a weight matrix (row-major formats), or
+/// `None` when it has no more rows than that.
+pub(crate) fn leading_rows(weight: &HostWeight, rows: usize) -> Option<HostWeight> {
+    if rows >= weight.rows || weight.rows == 0 {
+        return None;
+    }
+    fn head<T: Clone>(values: &[T], all: usize, rows: usize) -> Option<Vec<T>> {
+        values
+            .len()
+            .is_multiple_of(all)
+            .then(|| values[..values.len() / all * rows].to_vec())
+    }
+    let all = weight.rows;
+    let data = match &weight.data {
+        WeightData::F32(v) => WeightData::F32(head(v, all, rows)?),
+        WeightData::F16(v) => WeightData::F16(head(v, all, rows)?),
+        WeightData::BF16(v) => WeightData::BF16(head(v, all, rows)?),
+        WeightData::Q8_0(v) => WeightData::Q8_0(head(v, all, rows)?),
+        WeightData::Q4_0(v) => WeightData::Q4_0(head(v, all, rows)?),
+        WeightData::Q4_1(v) => WeightData::Q4_1(head(v, all, rows)?),
+        WeightData::Q4_K(v) => WeightData::Q4_K(head(v, all, rows)?),
+        // Blocks interleave rows.
+        WeightData::Q4_0_16(_) => return None,
+    };
+    Some(HostWeight {
+        rows,
+        cols: weight.cols,
+        data,
+    })
+}
+
 /// The loaded MTP head (see the [module docs](self)).
 pub(crate) struct MtpHead<B: Backend> {
     pre_fc_norm_embedding: RmsNorm<B>,
@@ -56,6 +99,8 @@ pub(crate) struct MtpHead<B: Backend> {
     /// The head's own embeddings, when the checkpoint has them
     /// (`mtp_use_dedicated_embeddings`); else the model's are used.
     embed_tokens: Option<B::Weight>,
+    /// The leading [`DRAFT_VOCAB`] rows of the output projection.
+    draft_head: Option<B::Weight>,
 }
 
 impl<B: Backend> MtpHead<B> {
@@ -64,6 +109,7 @@ impl<B: Backend> MtpHead<B> {
         loader: &Loader<'_, S, B>,
         embedding_loader: &Loader<'_, S, B>,
         layer: DecoderLayer<B>,
+        draft_head: Option<B::Weight>,
         hidden_size: usize,
         eps: f64,
         unit_offset: bool,
@@ -93,7 +139,14 @@ impl<B: Backend> MtpHead<B> {
             layer,
             norm: norm("norm").await?,
             embed_tokens,
+            draft_head,
         })
+    }
+
+    /// The output projection over the tokens drafted from, when it was cut
+    /// to [`DRAFT_VOCAB`] rows.
+    pub(crate) fn draft_head(&self) -> Option<&B::Weight> {
+        self.draft_head.as_ref()
     }
 
     /// A fresh KV cache for the head, holding up to `capacity` positions.
@@ -291,10 +344,11 @@ impl<B: Backend> MtpDrafter<B> {
     }
 
     /// Drafts up to `max` tokens after `next`, the token that follows the
-    /// `state.len()` positions of `state`, stopping after a token for
-    /// which `stop` holds. Drafts nothing when the hidden state of the
-    /// last position is missing (the last pass ran without handing it
-    /// over).
+    /// `state.len()` positions of `state`, each with the head's
+    /// probability. Stops after a token for which `stop` holds, or once
+    /// `more`, given the product of the probabilities so far, says so.
+    /// Drafts nothing when the hidden state of the last position is
+    /// missing (the last pass ran without handing it over).
     pub(crate) async fn draft(
         &mut self,
         model: &TextModel<B>,
@@ -302,7 +356,8 @@ impl<B: Backend> MtpDrafter<B> {
         next: u32,
         max: usize,
         stop: impl Fn(u32) -> bool,
-    ) -> Result<Vec<u32>> {
+        more: impl Fn(f64) -> bool,
+    ) -> Result<Vec<(u32, f32)>> {
         let len = state.len();
         if max == 0 || self.pending.is_empty() || self.pending_end != len {
             return Ok(Vec::new());
@@ -346,14 +401,19 @@ impl<B: Backend> MtpDrafter<B> {
             out
         };
         let mut drafts = Vec::with_capacity(max);
+        let mut all = 1.0;
         while drafts.len() < max {
-            let logits = model.mtp_logits(&last)?;
-            let top = b.top_k(&logits, 1).await.map_err(backend)?;
-            let Some(&(token, _)) = top.first().and_then(|row| row.first()) else {
+            // The head's probability of its best token, over the tokens it
+            // drafts from.
+            let logits = model.mtp_draft_logits(&last)?;
+            let probs = b.softmax(&logits).map_err(backend)?;
+            let top = b.top_k(&probs, 1).await.map_err(backend)?;
+            let Some(&(token, p)) = top.first().and_then(|row| row.first()) else {
                 break;
             };
-            drafts.push(token);
-            if drafts.len() == max || stop(token) {
+            drafts.push((token, p));
+            all *= f64::from(p);
+            if drafts.len() == max || stop(token) || !more(all) {
                 break;
             }
             // The head's output stands in for the model's hidden state at

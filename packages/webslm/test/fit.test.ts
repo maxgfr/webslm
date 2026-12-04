@@ -117,6 +117,33 @@ describe("estimateModelMemory", () => {
     expect(() => estimateModelMemory(config, {}, { kvCache: "q4" as KvCacheType })).toThrow(/kvCache/);
   });
 
+  it("counts the multi-token prediction head only when asked", () => {
+    const config = {
+      model_type: "qwen3_5_text",
+      hidden_size: 64,
+      num_hidden_layers: 1,
+      num_attention_heads: 2,
+      num_key_value_heads: 1,
+      head_dim: 32,
+      vocab_size: 40000,
+      tie_word_embeddings: true,
+      layer_types: ["full_attention"],
+    };
+    const tensors: [string, number[]][] = [
+      ["model.embed_tokens.weight", [40000, 64]],
+      ["mtp.fc.weight", [64, 128]],
+      ["mtp.norm.weight", [64]],
+    ];
+    const off = estimateModelMemory(config, tensors, { contextLength: 100 });
+    const on = estimateModelMemory(config, tensors, { contextLength: 100, mtp: true });
+    // The head's matrix and norm, and the 32768 leading rows of the tied
+    // output projection it drafts over.
+    expect(on.weights - off.weights).toBe(matrixBytes(64, 128, "q8") + 64 * 4 + matrixBytes(32768, 64, "q8"));
+    // A one-layer f32 cache.
+    expect(on.kvPerToken - off.kvPerToken).toBe(2 * 32 * 4);
+    expect(on.kvCache - off.kvCache).toBe(2 * 32 * 4 * 100);
+  });
+
   it("stores matrices whose rows are not whole blocks in f32", () => {
     expect(matrixBytes(2, 64, "q8")).toBe(4 * 34);
     expect(matrixBytes(2, 64, "q4")).toBe(8 * 10);

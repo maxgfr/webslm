@@ -965,6 +965,7 @@ fn load_request(
         quantized_dir,
         deterministic: options.deterministic,
         vision: options.vision,
+        mtp: options.mtp,
     };
     Ok((request, args.threads.map(|t| t as usize)))
 }

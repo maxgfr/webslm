@@ -38,6 +38,7 @@ pub fn run(args: TranscribeArgs) -> CliResult {
         quantized_dir: None,
         deterministic: false,
         vision: false,
+        mtp: false,
     };
     let loaded = load_speech(&request)?;
     eprintln!(

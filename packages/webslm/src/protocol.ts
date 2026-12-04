@@ -7,7 +7,16 @@
  */
 
 import type { SerializedError } from "./errors.js";
-import type { Activations, AdapterMode, Backend, FileData, LoadProgress, LoraInfo, ModelInfo } from "./types.js";
+import type {
+  Activations,
+  AdapterMode,
+  Backend,
+  FileData,
+  LoadProgress,
+  LoraInfo,
+  ModelInfo,
+  SpeculativeMode,
+} from "./types.js";
 import type { ImageModelInfo, ImagePhase, ImageQuant, ImageTextQuant } from "./image.js";
 import type { KvCacheType } from "./memory.js";
 import type { TrainStep, WireTrainGroup } from "./train.js";
@@ -59,6 +68,7 @@ export interface WireLoadOptions {
   readonly prefixCache?: { readonly maxBytes?: number; readonly memoryBytes?: number };
   readonly deterministic?: boolean;
   readonly vision?: boolean;
+  readonly mtp?: boolean;
   readonly activations?: Activations;
   readonly wasmFlavour?: WasmFlavour;
   readonly threads?: number;
@@ -109,7 +119,7 @@ export interface WireGenerateOptions {
   readonly thinkingBudget?: number;
   readonly loopDetection?: boolean;
   readonly contextShift?: boolean | { readonly keep?: number };
-  readonly speculative?: "off" | "auto" | number | boolean;
+  readonly speculative?: SpeculativeMode;
   readonly media?: {
     readonly maxFrames?: number;
     readonly fps?: number;

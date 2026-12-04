@@ -55,6 +55,23 @@
 //! with a wall clock, natively `std::time::Instant`; in a browser the
 //! bindings install one ([`set_clock`]). Without a clock the costs follow
 //! a fixed model.
+//!
+//! # MTP drafting
+//!
+//! Qwen3.5 checkpoints ship a multi-token prediction head ([`crate::mtp`]),
+//! loaded on request ([`LoadOptions::mtp`](crate::LoadOptions::mtp)): one
+//! extra attention layer that reads the model's last hidden state and the
+//! next token and predicts the token after it, so it drafts on free-form
+//! text too, where the n-gram model has nothing to copy.
+//! [`Speculative::Mtp`] drafts with it alone; [`Speculative::Auto`] uses the
+//! n-gram drafts when they pay and the head otherwise, when it is loaded.
+//! Drafting stops once the product of the drafts' probabilities, scaled by
+//! how well those probabilities predicted acceptance so far, falls below
+//! 0.4; the window is then the prefix with the best expected
+//! tokens per unit of pass cost, a rejection counting the re-run that
+//! recurrent layers need. The head keeps its own attention cache, rolled
+//! back with the model's state. Verification is unchanged, so the output
+//! is the plain output.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -108,6 +125,16 @@ impl Speculative {
     /// Whether the multi-token prediction head drafts.
     pub fn uses_mtp(self) -> bool {
         matches!(self, Self::Mtp | Self::MtpDraft(_))
+    }
+
+    /// Whether this mode drafts with the multi-token prediction head when
+    /// the model has it loaded: the MTP modes, and [`Speculative::Auto`]
+    /// (which takes the n-gram drafts when they pay off, and the head's
+    /// otherwise). Loaders that know the mode in advance (the CLI, the
+    /// server) load the head ([`LoadOptions::mtp`](crate::LoadOptions::mtp))
+    /// when this holds.
+    pub fn wants_mtp(self) -> bool {
+        self.uses_mtp() || self == Self::Auto
     }
 
     /// Whether the width of each pass is chosen from measured costs
@@ -394,9 +421,6 @@ impl Cost {
 pub(crate) struct CostProfile {
     /// Index `i`: passes over `i` positions (1 is a plain decode step).
     rows: [Cost; MAX_DRAFT + 2],
-    /// Index `j`: drafting `j` tokens with the MTP head, the run of the
-    /// target's latest positions through it included.
-    drafts: [Cost; MAX_DRAFT + 1],
 }
 
 /// Weight of a new measurement.
@@ -404,10 +428,6 @@ const COST_EMA: f64 = 0.25;
 
 /// Relative cost of each extra position when nothing was measured.
 const PRIOR_SLOPE: f64 = 0.1;
-
-/// Relative cost of each token drafted by the MTP head when nothing was
-/// measured (slightly optimistic, so that drafting gets tried).
-const DRAFT_PRIOR: f64 = 0.15;
 
 impl CostProfile {
     /// Records a pass over `rows` positions that took `ms`. The first pass
@@ -419,34 +439,39 @@ impl CostProfile {
         }
     }
 
-    /// Records the drafting of `tokens` tokens by the MTP head that took
-    /// `ms` (the first sample of each length skipped, as in
-    /// [`CostProfile::record`]).
-    pub(crate) fn record_draft(&mut self, tokens: usize, ms: f64) {
-        if let Some(cost) = self.drafts.get_mut(tokens) {
-            cost.add(ms);
-        }
+    /// Whether plain steps were measured.
+    pub(crate) fn measured(&self) -> bool {
+        self.estimate(1).is_some()
     }
 
-    /// The cost of drafting `tokens` tokens with the MTP head: measured,
-    /// else scaled from the nearest measured length, else a fraction of a
-    /// plain step per token.
-    fn draft_estimate(&self, tokens: usize) -> Option<f64> {
-        if tokens == 0 {
-            return Some(0.0);
+    /// How many of the tokens the MTP head drafted to verify (0: a plain
+    /// step): the count that maximises the expected tokens per
+    /// millisecond. `probs` are the head's probabilities of its drafts;
+    /// `calibration` scales the chance that the first `j` are all
+    /// accepted (their product) to what was seen; `recurrent` models pay
+    /// a run of the accepted tokens after a rejection. The drafting itself
+    /// is spent already and does not count.
+    pub(crate) fn mtp_window(&self, probs: &[f32], calibration: f64, recurrent: bool) -> usize {
+        let Some(plain) = self.estimate(1) else {
+            return 0;
+        };
+        let rerun = if recurrent { plain } else { 0.0 };
+        let (mut best, mut rate) = (0, 1.0 / plain);
+        let (mut all, mut expected) = (1.0, 1.0);
+        for (i, &p) in probs.iter().enumerate() {
+            let j = i + 1;
+            all *= f64::from(p);
+            let accepted = (calibration * all).min(1.0);
+            expected += accepted;
+            let verify = self
+                .estimate(j + 1)
+                .unwrap_or(plain * (1.0 + PRIOR_SLOPE * j as f64));
+            let r = expected / (verify + (1.0 - accepted) * rerun);
+            if r > rate {
+                (best, rate) = (j, r);
+            }
         }
-        let cost = self.drafts.get(tokens)?;
-        if cost.samples >= 2 {
-            return Some(cost.ms);
-        }
-        let nearest = (1..self.drafts.len())
-            .filter(|&j| self.drafts[j].samples >= 2)
-            .min_by_key(|&j| j.abs_diff(tokens));
-        if let Some(j) = nearest {
-            return Some(self.drafts[j].ms * tokens as f64 / j as f64);
-        }
-        self.estimate(1)
-            .map(|plain| plain * DRAFT_PRIOR * tokens as f64)
+        best
     }
 
     /// The cost of a pass over `rows` positions: measured, else
@@ -461,6 +486,10 @@ impl CostProfile {
         (plain.samples >= 2).then(|| plain.ms * (1.0 + PRIOR_SLOPE * (rows - 1) as f64))
     }
 }
+
+/// [`Speculative::Mtp`] drafts another token while the calibrated chance
+/// that every drafted token is accepted stays at or above this.
+pub(crate) const MTP_FLOOR: f64 = 0.4;
 
 /// Plain steps with a draft available between two probes, when
 /// [`Speculative::Auto`] decided speculation does not pay off.
@@ -481,6 +510,12 @@ pub(crate) struct Controller {
     /// Plain steps taken while a draft was available, since the last
     /// window.
     skipped: usize,
+    /// Decayed sums of the drafted tokens the MTP head expected to be
+    /// accepted (the sum over a window of the products of its
+    /// probabilities) and of those accepted, which calibrate its
+    /// probabilities.
+    mtp_expected: f64,
+    mtp_accepted: f64,
 }
 
 impl Controller {
@@ -491,7 +526,22 @@ impl Controller {
             accepted: 1.0,
             checked: 2.0,
             skipped: 0,
+            mtp_expected: 1.0,
+            mtp_accepted: 1.0,
         }
+    }
+
+    /// The factor from the MTP head's probabilities to the acceptance seen
+    /// so far.
+    pub(crate) fn mtp_calibration(&self) -> f64 {
+        (self.mtp_accepted / self.mtp_expected).clamp(0.25, 2.0)
+    }
+
+    /// Records a window of drafts of the MTP head whose acceptance the
+    /// head put at `expected` tokens, and that accepted `accepted`.
+    pub(crate) fn record_mtp(&mut self, expected: f64, accepted: usize) {
+        self.mtp_expected = self.mtp_expected * ACCEPT_DECAY + expected;
+        self.mtp_accepted = self.mtp_accepted * ACCEPT_DECAY + accepted as f64;
     }
 
     pub(crate) fn mode(&self) -> Speculative {
@@ -517,22 +567,12 @@ impl Controller {
         let alpha = self.acceptance();
         // Expected tokens of a window of `j` drafts: 1 + alpha + ... + alpha^j.
         let expected = |j: usize| (1.0 - alpha.powi(j as i32 + 1)) / (1.0 - alpha);
-        // Drafts of the MTP head cost a run of the head each; n-gram
-        // drafts are free.
-        let mtp = self.mode.uses_mtp();
         let (best, _) = match costs.estimate(1) {
             Some(plain) => (1..=available).fold((0, 1.0 / plain), |(best, rate), j| {
-                let verify = costs
+                let cost = costs
                     .estimate(j + 1)
                     .unwrap_or(plain * (1.0 + PRIOR_SLOPE * j as f64));
-                let draft = if mtp {
-                    costs
-                        .draft_estimate(j)
-                        .unwrap_or(plain * DRAFT_PRIOR * j as f64)
-                } else {
-                    0.0
-                };
-                let r = expected(j) / (verify + draft);
+                let r = expected(j) / cost;
                 if r > rate { (j, r) } else { (best, rate) }
             }),
             // Plain steps are measured first.

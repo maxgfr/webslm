@@ -52,6 +52,7 @@ pub fn run(args: EmbedArgs) -> CliResult {
         quantized_dir: None,
         deterministic: false,
         vision: false,
+        mtp: false,
     };
     let loaded = load_encoder(&request)?;
     eprintln!(

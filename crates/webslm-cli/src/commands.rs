@@ -236,6 +236,7 @@ fn pull(args: PullArgs) -> CliResult {
             quantized_dir: Some(quantized_dir),
             deterministic: false,
             vision: true,
+            mtp: false,
         })?;
         if let Some(note) = &loaded.note {
             println!("{note}");

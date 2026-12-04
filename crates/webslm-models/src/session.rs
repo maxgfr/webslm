@@ -67,7 +67,7 @@ use crate::controls::{
 use crate::error::{ModelError, Result, backend};
 use crate::mtp::MtpDrafter;
 use crate::prefix_cache::{self, PrefixCache};
-use crate::speculative::{Controller, CostProfile, Drafter, Speculative, now_ms};
+use crate::speculative::{Controller, CostProfile, Drafter, MTP_FLOOR, Speculative, now_ms};
 use crate::text::{
     ForwardOptions, ForwardOutput, LoadOptions, Logits, MediaSpan, State, StateCheckpoint,
     TextModel,
@@ -1109,7 +1109,10 @@ impl<B: Backend> Session<B> {
             .json
             .as_ref()
             .map(|grammar| JsonMatcher::new(Arc::clone(grammar)));
-        let mtp = if options.speculative.uses_mtp() {
+        // `auto` drafts with the MTP head too when it is loaded.
+        let mtp = if options.speculative.uses_mtp()
+            || (options.speculative == Speculative::Auto && model.model.has_mtp())
+        {
             Some(MtpDrafter::new(&model.model, self.state.capacity())?)
         } else {
             None
@@ -1118,6 +1121,7 @@ impl<B: Backend> Session<B> {
             controller: Controller::new(options.speculative),
             drafter: None,
             mtp,
+            mtp_expected: None,
             queue: VecDeque::new(),
             rewind_sampler: None,
             checkpoint: None,
@@ -1279,6 +1283,10 @@ struct Speculation<B: Backend> {
     /// The multi-token prediction drafter ([`Speculative::Mtp`]), which
     /// replaces the n-gram one.
     mtp: Option<MtpDrafter<B>>,
+    /// When the MTP head drafted the planned window: the tokens it
+    /// expected to be accepted (the sum of the products of its
+    /// probabilities).
+    mtp_expected: Option<f64>,
     /// Tokens a pass confirmed, not yet returned, each with the sampler
     /// as it was after picking it. The state holds the positions of all
     /// of them but the last, so it runs `queue.len()` positions ahead of
@@ -1811,7 +1819,6 @@ impl<B: Backend> Generation<'_, B> {
                 .count();
             room = room.min(same);
         }
-        let timing = self.timing();
         let Some(spec) = self.spec.as_mut() else {
             return Ok(Vec::new());
         };
@@ -1820,37 +1827,67 @@ impl<B: Backend> Generation<'_, B> {
             return Ok(Vec::new());
         }
         let last = self.last;
+        let mode = spec.controller.mode();
+        spec.mtp_expected = None;
+        // The n-gram drafter's drafts cost nothing: `auto` takes them when
+        // they pay off, and asks the MTP head (when loaded) otherwise.
+        if !mode.uses_mtp() {
+            let drafter = spec.drafter.get_or_insert_with(|| {
+                let mut drafter = Drafter::new(state.tokens());
+                drafter.extend(last);
+                drafter
+            });
+            let mut drafts = drafter.draft(room);
+            let width = spec.controller.width(drafts.len(), &model.costs.borrow());
+            if width > 0 || spec.mtp.is_none() {
+                drafts.truncate(width);
+                return Ok(drafts);
+            }
+        }
         if let Some(mtp) = spec.mtp.as_mut() {
-            let width = spec.controller.width(room, &model.costs.borrow());
-            let Some(next) = last.filter(|_| width > 0) else {
+            let Some(next) = last else {
                 return Ok(Vec::new());
             };
+            // Adaptive: plain steps are measured first; drafting goes on
+            // while the drafts are likely to hold, and the window keeps
+            // the drafts that pay off.
+            let adaptive = mode.is_adaptive();
+            if adaptive && !model.costs.borrow().measured() {
+                return Ok(Vec::new());
+            }
+            let calibration = spec.controller.mtp_calibration();
+            let more = |all: f64| !adaptive || calibration * all >= MTP_FLOOR;
             let options = &self.options;
             let stops = |t: u32| {
                 (!options.ignore_stop_tokens && model.is_stop_token(t))
                     || options.stop_tokens.contains(&t)
             };
-            let started = timing.then(now_ms).flatten();
-            let drafts = mtp.draft(&model.model, state, next, width, stops).await?;
-            if let (Some(started), Some(now)) = (started, now_ms())
-                && !drafts.is_empty()
-            {
+            let drafted = mtp
+                .draft(&model.model, state, next, room, stops, more)
+                .await?;
+            let probs: Vec<f32> = drafted.iter().map(|&(_, p)| p).collect();
+            let width = if adaptive {
+                let recurrent = model.model.has_recurrent_state();
                 model
                     .costs
-                    .borrow_mut()
-                    .record_draft(drafts.len(), now - started);
-            }
-            return Ok(drafts);
+                    .borrow()
+                    .mtp_window(&probs, calibration, recurrent)
+            } else {
+                probs.len()
+            };
+            let mut all = 1.0;
+            spec.mtp_expected = Some(
+                probs[..width]
+                    .iter()
+                    .map(|&p| {
+                        all *= f64::from(p);
+                        all
+                    })
+                    .sum(),
+            );
+            return Ok(drafted[..width].iter().map(|&(t, _)| t).collect());
         }
-        let drafter = spec.drafter.get_or_insert_with(|| {
-            let mut drafter = Drafter::new(state.tokens());
-            drafter.extend(last);
-            drafter
-        });
-        let mut drafts = drafter.draft(room);
-        let width = spec.controller.width(drafts.len(), &model.costs.borrow());
-        drafts.truncate(width);
-        Ok(drafts)
+        Ok(Vec::new())
     }
 
     /// Runs the pending `token` and `drafts` in one forward pass and picks
@@ -1950,7 +1987,10 @@ impl<B: Backend> Generation<'_, B> {
         let Some(spec) = self.spec.as_mut() else {
             return Ok(None);
         };
-        spec.controller.record(k, accepted);
+        match spec.mtp_expected.take() {
+            Some(expected) => spec.controller.record_mtp(expected, accepted),
+            None => spec.controller.record(k, accepted),
+        }
         if timing && let (Some(started), Some(now)) = (started, now_ms()) {
             model.costs.borrow_mut().record(k + 1, now - started);
         }

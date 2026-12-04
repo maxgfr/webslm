@@ -2,12 +2,13 @@
 //!
 //! ```sh
 //! cargo run --release -p webslm-models --example speculative -- \
-//!     [--backend cpu|gpu] [--threads N] [--tokens 128] [--modes off,auto,4,mtp,mtp:2] [--format q8_0] [--no-think] MODEL_DIR
+//!     [--backend cpu|gpu] [--threads N] [--tokens 128] [--modes off,auto,4,mtp,mtp:2] [--format q8_0] [--no-think] [--mtp] MODEL_DIR
 //! ```
 //!
 //! Modes that draft with the multi-token prediction head (`mtp`, `mtp:k`)
-//! load it ([`LoadOptions::mtp`]); the cost of a draft step of the head
-//! is then printed too.
+//! load it ([`LoadOptions::mtp`]), and so does `--mtp` (`auto` then drafts
+//! with the head too); the cost of a draft step of the head is then
+//! printed too.
 //!
 //! Greedy chat answers to prompts whose answers copy or echo their context
 //! (code edit, extraction, summary of the prompt) and to a free-form one,
@@ -62,6 +63,7 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
         modes: Vec<Speculative>,
         format: WeightFormat,
         no_think: bool,
+        mtp: bool,
         dir: PathBuf,
     }
 
@@ -73,6 +75,7 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
             modes: vec![Speculative::Off, Speculative::Auto, Speculative::Draft(4)],
             format: WeightFormat::Q8_0,
             no_think: false,
+            mtp: false,
             dir: PathBuf::new(),
         };
         let mut it = std::env::args().skip(1);
@@ -80,6 +83,7 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
             match arg.as_str() {
                 "--backend" => args.gpu = it.next().as_deref() != Some("cpu"),
                 "--no-think" => args.no_think = true,
+                "--mtp" => args.mtp = true,
                 "--threads" => args.threads = it.next().and_then(|t| t.parse().ok()),
                 "--tokens" => args.tokens = it.next().and_then(|t| t.parse().ok()).expect("tokens"),
                 "--format" => args.format = it.next().unwrap_or_default().parse().expect("format"),
@@ -147,7 +151,7 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
     fn bench<B: Backend>(backend: B, args: &Args) {
         let options = LoadOptions {
             weight_format: args.format,
-            mtp: args.modes.iter().any(|m| m.uses_mtp()),
+            mtp: args.mtp || args.modes.iter().any(|m| m.uses_mtp()),
             ..LoadOptions::default()
         };
         let lm = Rc::new(
@@ -269,7 +273,7 @@ downloaded once, and the time each token takes, which depends on the GPU's memor
             let rows = model
                 .mtp_forward(&mut mtp, &hidden, &[164], &positions, 63)
                 .expect("mtp");
-            let logits = model.mtp_logits(&rows).expect("logits");
+            let logits = model.mtp_draft_logits(&rows).expect("logits");
             block_on(b.top_k(&logits, 1)).expect("top_k");
             if run > 0 {
                 total += start.elapsed().as_secs_f64() * 1e3;
