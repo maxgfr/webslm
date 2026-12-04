@@ -48,7 +48,7 @@ fn load_for(repo: &str, args: &GenerationArgs, adapter: &AdapterArgs) -> CliResu
         quantized_dir: located.quantized_root(),
         deterministic: false,
         vision: true,
-        mtp: args.speculative.wants_mtp(),
+        mtp: args.speculative.uses_mtp(),
     };
     let loaded = load(&request)?;
     let fingerprint = webslm_native::prefix::fingerprint_parts(&request, &loaded);

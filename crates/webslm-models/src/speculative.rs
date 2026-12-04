@@ -72,6 +72,14 @@
 //! recurrent layers need. The head keeps its own attention cache, rolled
 //! back with the model's state. Verification is unchanged, so the output
 //! is the plain output.
+//!
+//! On Qwen3.5-0.8B the head's drafts are accepted far more often than the
+//! n-gram drafts on free-form text, but a rejection costs a re-run of the
+//! Gated DeltaNet layers over the accepted tokens, which eats the gain
+//! there; where the answer echoes its context (code edits, extraction,
+//! summaries) the head speeds decoding up about as much as the n-gram
+//! drafts do. So `Auto` does not load the head on its own: loaders load it
+//! for the MTP modes, and `Auto` uses it when it is loaded.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -85,7 +93,9 @@ pub enum Speculative {
     #[default]
     Off,
     /// Drafts as many tokens per pass as pay off on this device, from none
-    /// (plain decoding) to [`AUTO_MAX_DRAFT`].
+    /// (plain decoding) to [`AUTO_MAX_DRAFT`]. With the multi-token
+    /// prediction head loaded, drafts with it where the n-gram drafts do
+    /// not pay.
     Auto,
     /// Drafts up to this many tokens per pass (1 to [`MAX_DRAFT`])
     /// whenever the drafter proposes some, whatever they cost.
@@ -122,19 +132,13 @@ impl Speculative {
         }
     }
 
-    /// Whether the multi-token prediction head drafts.
+    /// Whether the multi-token prediction head drafts. Loaders that know
+    /// the mode in advance (the CLI, the server) load the head
+    /// ([`LoadOptions::mtp`](crate::LoadOptions::mtp)) when this holds;
+    /// [`Speculative::Auto`] uses it only when it was loaded anyway, as
+    /// it does not pay on every prompt ([MTP drafting](self#mtp-drafting)).
     pub fn uses_mtp(self) -> bool {
         matches!(self, Self::Mtp | Self::MtpDraft(_))
-    }
-
-    /// Whether this mode drafts with the multi-token prediction head when
-    /// the model has it loaded: the MTP modes, and [`Speculative::Auto`]
-    /// (which takes the n-gram drafts when they pay off, and the head's
-    /// otherwise). Loaders that know the mode in advance (the CLI, the
-    /// server) load the head ([`LoadOptions::mtp`](crate::LoadOptions::mtp))
-    /// when this holds.
-    pub fn wants_mtp(self) -> bool {
-        self.uses_mtp() || self == Self::Auto
     }
 
     /// Whether the width of each pass is chosen from measured costs
