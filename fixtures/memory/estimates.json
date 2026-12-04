@@ -120,6 +120,19 @@
           "expected": {
             "activations": 1573264,
             "contextLength": 2048,
+            "decodeBytes": 213136,
+            "kvCache": 250880,
+            "kvPerToken": 88,
+            "largestBuffer": 524288,
+            "weights": 87696
+          },
+          "kvCache": "int4",
+          "quant": "q8"
+        },
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 2048,
             "decodeBytes": 153232,
             "kvCache": 131072,
             "kvPerToken": 0,
@@ -141,6 +154,20 @@
           },
           "kvBudget": 1000,
           "kvCache": "int8",
+          "quant": "q8"
+        },
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 2048,
+            "decodeBytes": 166672,
+            "kvCache": 157952,
+            "kvPerToken": 0,
+            "largestBuffer": 524288,
+            "weights": 87696
+          },
+          "kvBudget": 1000,
+          "kvCache": "int4",
           "quant": "q8"
         }
       ],
@@ -354,6 +381,20 @@
           },
           "kvBudget": 600,
           "kvCache": "int8",
+          "quant": "q8"
+        },
+        {
+          "expected": {
+            "activations": 1573264,
+            "contextLength": 4096,
+            "decodeBytes": 171408,
+            "kvCache": 65280,
+            "kvPerToken": 0,
+            "largestBuffer": 524288,
+            "weights": 143264
+          },
+          "kvBudget": 600,
+          "kvCache": "int4",
           "quant": "q8"
         }
       ],

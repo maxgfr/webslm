@@ -163,9 +163,178 @@ pub fn u8_value(q: u8, min: f32, range: f32) -> f32 {
     min + f32::from(q) * (range / 255.0)
 }
 
-/// Ground truth of an int8 KV cache ([`KvDtype::Int8`](crate::KvDtype::Int8)):
-/// the keys and values attention sees, `[len, num_kv_heads * head_dim]`,
-/// quantized positions holding the values their codes stand for.
+/// The ±1 sign channel `c` of a head is multiplied by before the
+/// Hadamard transform of an int4 KV cache
+/// ([`KvDtype::Int4`](crate::KvDtype::Int4)): bit 31 of a 32-bit hash of
+/// `c`, so that every backend (WGSL has no 64-bit integers) computes it.
+pub fn kv_rotation_sign(c: usize) -> f32 {
+    let mut h = (c as u32).wrapping_add(1).wrapping_mul(0x9e37_79b1);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x85eb_ca77);
+    h ^= h >> 13;
+    if h & 0x8000_0000 != 0 { -1.0 } else { 1.0 }
+}
+
+/// `1 / sqrt(b)` for a rotation block of `b` channels, in f32.
+pub fn kv_rotation_scale(head_dim: usize) -> f32 {
+    1.0 / (crate::kv_rotation_block(head_dim) as f32).sqrt()
+}
+
+/// The unnormalized Walsh–Hadamard transform of each block of `x`, in
+/// place, in the butterfly order every backend follows: stages of
+/// distance 1, 2, 4..., each pair `(a, b)` becoming `(a + b, a - b)`.
+fn hadamard_blocks(x: &mut [f32], block: usize) {
+    for chunk in x.chunks_exact_mut(block) {
+        let mut len = 1;
+        while len < block {
+            for i in (0..block).step_by(2 * len) {
+                for j in i..i + len {
+                    let (a, b) = (chunk[j], chunk[j + len]);
+                    chunk[j] = a + b;
+                    chunk[j + len] = a - b;
+                }
+            }
+            len *= 2;
+        }
+    }
+}
+
+/// Rotates one head of an int4 KV cache (`x.len()` = `head_dim`) in
+/// place: signs, Hadamard blocks, then the scale `1 / sqrt(b)`.
+pub fn kv_rotate(x: &mut [f32]) {
+    let d = x.len();
+    for (c, v) in x.iter_mut().enumerate() {
+        *v *= kv_rotation_sign(c);
+    }
+    hadamard_blocks(x, crate::kv_rotation_block(d));
+    let scale = kv_rotation_scale(d);
+    for v in x.iter_mut() {
+        *v *= scale;
+    }
+}
+
+/// The inverse of [`kv_rotate`]: Hadamard blocks, the scale, then the
+/// signs.
+pub fn kv_unrotate(x: &mut [f32]) {
+    let d = x.len();
+    hadamard_blocks(x, crate::kv_rotation_block(d));
+    let scale = kv_rotation_scale(d);
+    for (c, v) in x.iter_mut().enumerate() {
+        *v = *v * scale * kv_rotation_sign(c);
+    }
+}
+
+/// The f16 bits nearest `x` (round to nearest, ties to even).
+pub fn f16_bits(x: f32) -> u16 {
+    half::f16::from_f32(x).to_bits()
+}
+
+/// The f32 value of f16 bits.
+pub fn f16_value(bits: u16) -> f32 {
+    half::f16::from_bits(bits).to_f32()
+}
+
+/// The f16 `(min, step)` of a 4-bit group of values and its codes' rule:
+/// the minimum and `(max - min) · (1 / 15)` rounded to f16 (a multiply,
+/// not a division: a GPU multiplies exactly but may divide inexactly).
+pub fn u4_scale(values: impl Iterator<Item = f32>) -> [u16; 2] {
+    let (lo, range) = u8_range(values);
+    [f16_bits(lo), f16_bits(range * (1.0 / 15.0))]
+}
+
+/// The 4-bit code of `x` for the f16 `(min, step)` of its group:
+/// `floor((x - min) · (1 / step) + 0.5)` clamped to `0..=15`.
+pub fn u4_code(x: f32, [min, step]: [u16; 2]) -> u8 {
+    let (min, step) = (f16_value(min), f16_value(step));
+    let inv = if step > 0.0 { 1.0 / step } else { 0.0 };
+    ((x - min) * inv + 0.5).floor().clamp(0.0, 15.0) as u8
+}
+
+/// The value a 4-bit code stands for: `min + q · step`.
+pub fn u4_value(q: u8, [min, step]: [u16; 2]) -> f32 {
+    f16_value(min) + f32::from(q) * f16_value(step)
+}
+
+/// Channel `c`'s code in a row of 4-bit codes (two per byte, the even
+/// channel in the low bits).
+pub fn u4_get(codes: &[u8], c: usize) -> u8 {
+    (codes[c / 2] >> (4 * (c % 2))) & 0xf
+}
+
+/// One group of [`KV_GROUP`](crate::KV_GROUP) positions of one head of an
+/// int4 KV cache, in the layout of
+/// [`KvInt4Snapshot`](crate::KvInt4Snapshot).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct U4Group {
+    /// Key codes, `[KV_GROUP, head_dim / 2]`.
+    pub key_codes: Vec<u8>,
+    /// Key `(min, step)` f16 pairs per channel, `[head_dim, 2]`.
+    pub key_scales: Vec<u16>,
+    /// Value codes (rotated values).
+    pub value_codes: Vec<u8>,
+    /// Value `(min, step)` f16 pairs, `[KV_GROUP, head_dim / g, 2]`.
+    pub value_scales: Vec<u16>,
+}
+
+/// Quantizes one group of positions of one head (`keys` and `values`
+/// `[KV_GROUP, d]`, as computed) into the int4 layout: keys per channel
+/// over the group, values rotated ([`kv_rotate`]) then per position in
+/// groups of [`kv_int4_channel_group`](crate::kv_int4_channel_group)
+/// channels. Every backend quantizes in this order.
+pub fn u4_quantize_group(keys: &[f32], values: &[f32], d: usize) -> U4Group {
+    let group = crate::kv_int4_channel_group(d);
+    let n = keys.len() / d;
+    let mut out = U4Group {
+        key_codes: vec![0; n * d / 2],
+        value_codes: vec![0; n * d / 2],
+        ..U4Group::default()
+    };
+    for c in 0..d {
+        let scale = u4_scale((0..n).map(|r| keys[r * d + c]));
+        out.key_scales.extend(scale);
+        for r in 0..n {
+            out.key_codes[(r * d + c) / 2] |= u4_code(keys[r * d + c], scale) << (4 * (c % 2));
+        }
+    }
+    let mut row = vec![0f32; d];
+    for (r, v) in values.chunks_exact(d).enumerate() {
+        row.copy_from_slice(v);
+        kv_rotate(&mut row);
+        for (g, chunk) in row.chunks_exact(group).enumerate() {
+            let scale = u4_scale(chunk.iter().copied());
+            out.value_scales.extend(scale);
+            for (i, &x) in chunk.iter().enumerate() {
+                let c = g * group + i;
+                out.value_codes[(r * d + c) / 2] |= u4_code(x, scale) << (4 * (c % 2));
+            }
+        }
+    }
+    out
+}
+
+/// A key quantized by [`u4_quantize_group`]: its `codes` (`head_dim / 2`
+/// bytes) and its group's per-channel `scales` (`[head_dim, 2]`).
+pub fn u4_key(codes: &[u8], scales: &[u16], out: &mut [f32]) {
+    for (c, o) in out.iter_mut().enumerate() {
+        *o = u4_value(u4_get(codes, c), [scales[2 * c], scales[2 * c + 1]]);
+    }
+}
+
+/// A value quantized by [`u4_quantize_group`], still rotated: its `codes`
+/// and `scales` (`[head_dim / g, 2]`).
+pub fn u4_rotated_value(codes: &[u8], scales: &[u16], out: &mut [f32]) {
+    let group = crate::kv_int4_channel_group(out.len());
+    for (c, o) in out.iter_mut().enumerate() {
+        let g = c / group;
+        *o = u4_value(u4_get(codes, c), [scales[2 * g], scales[2 * g + 1]]);
+    }
+}
+
+/// Ground truth of an int8 or int4 KV cache
+/// ([`KvDtype::Int8`](crate::KvDtype::Int8),
+/// [`KvDtype::Int4`](crate::KvDtype::Int4)): the keys and values attention
+/// sees, `[len, num_kv_heads * head_dim]`, quantized positions holding the
+/// values their codes stand for (rotated back, for int4).
 #[derive(Debug, Clone)]
 pub struct KiviCache {
     num_kv_heads: usize,
@@ -174,10 +343,11 @@ pub struct KiviCache {
     keys: Vec<f32>,
     values: Vec<f32>,
     quantized: usize,
+    int4: bool,
 }
 
 impl KiviCache {
-    /// An empty cache; `residual` is rounded up to a multiple of
+    /// An empty int8 cache; `residual` is rounded up to a multiple of
     /// [`KV_GROUP`](crate::KV_GROUP).
     pub fn new(num_kv_heads: usize, head_dim: usize, residual: usize) -> Self {
         Self {
@@ -187,6 +357,15 @@ impl KiviCache {
             keys: Vec::new(),
             values: Vec::new(),
             quantized: 0,
+            int4: false,
+        }
+    }
+
+    /// An empty int4 cache ([`KvDtype::Int4`](crate::KvDtype::Int4)).
+    pub fn int4(num_kv_heads: usize, head_dim: usize, residual: usize) -> Self {
+        Self {
+            int4: true,
+            ..Self::new(num_kv_heads, head_dim, residual)
         }
     }
 
@@ -231,9 +410,35 @@ impl KiviCache {
         }
     }
 
-    /// Keys per channel over the group, values per position and head.
+    /// Int8: keys per channel over the group, values per position and
+    /// head. Int4: see [`u4_quantize_group`].
     fn quantize_group(&mut self, first: usize) {
         let (w, d, group) = (self.width(), self.head_dim, crate::KV_GROUP);
+        if self.int4 {
+            for head in 0..self.num_kv_heads {
+                let gather = |x: &[f32]| -> Vec<f32> {
+                    (first..first + group)
+                        .flat_map(|r| x[r * w + head * d..][..d].iter().copied())
+                        .collect()
+                };
+                let q = u4_quantize_group(&gather(&self.keys), &gather(&self.values), d);
+                let (h, s) = (d / 2, 2 * d / crate::kv_int4_channel_group(d));
+                let mut row = vec![0f32; d];
+                for i in 0..group {
+                    let at = (first + i) * w + head * d;
+                    u4_key(&q.key_codes[i * h..][..h], &q.key_scales, &mut row);
+                    self.keys[at..at + d].copy_from_slice(&row);
+                    u4_rotated_value(
+                        &q.value_codes[i * h..][..h],
+                        &q.value_scales[i * s..][..s],
+                        &mut row,
+                    );
+                    kv_unrotate(&mut row);
+                    self.values[at..at + d].copy_from_slice(&row);
+                }
+            }
+            return;
+        }
         for c in 0..w {
             let rows = first..first + group;
             let (min, range) = u8_range(rows.clone().map(|r| self.keys[r * w + c]));
@@ -843,6 +1048,74 @@ mod tests {
         assert_eq!(u8_code(0.5, 0.0, 0.0), 0);
         assert_eq!(u8_code(1.0, -1.0, 2.0), 255);
         assert!((u8_value(255, -1.0, 2.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn kv_rotation_is_orthogonal_and_inverts() {
+        for d in [8, 16, 64, 80, 128, 256] {
+            let x: Vec<f32> = (0..d).map(|i| ((i * 37 % 11) as f32 - 5.0) * 0.3).collect();
+            let mut y = x.clone();
+            kv_rotate(&mut y);
+            let norm = |v: &[f32]| v.iter().map(|a| a * a).sum::<f32>();
+            assert!((norm(&x) - norm(&y)).abs() < 1e-4 * norm(&x), "d={d}");
+            // Dot products are kept: q · k = Rq · Rk.
+            let mut q: Vec<f32> = (0..d).map(|i| (i as f32 * 0.7).sin()).collect();
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+            let before = dot(&q, &x);
+            kv_rotate(&mut q);
+            assert!((dot(&q, &y) - before).abs() < 1e-4, "d={d}");
+            kv_unrotate(&mut y);
+            for (a, b) in x.iter().zip(&y) {
+                assert!((a - b).abs() < 1e-5, "d={d}");
+            }
+        }
+        // The signs are not all equal.
+        let negative = (0..64).filter(|&c| kv_rotation_sign(c) < 0.0).count();
+        assert!((16..48).contains(&negative), "{negative}");
+    }
+
+    #[test]
+    fn int4_groups_keep_key_offsets_and_spread_value_outliers() {
+        let (kvh, d, g) = (2, 64, crate::KV_GROUP);
+        let w = kvh * d;
+        // Keys with a large offset and an outlier channel, as in real
+        // models; values with an outlier channel too.
+        let k: Vec<f32> = (0..3 * g * w)
+            .map(|i| {
+                let c = i % d;
+                let x = ((i * 7919 % 1000) as f32 / 500.0) - 1.0;
+                x + if c == 3 { 20.0 } else { 0.0 } + if c % 2 == 0 { 4.0 } else { 0.0 }
+            })
+            .collect();
+        let v: Vec<f32> = (0..3 * g * w)
+            .map(|i| {
+                let x = ((i * 104_729 % 1000) as f32 / 500.0) - 1.0;
+                x + if i % d == 5 { 8.0 * x } else { 0.0 }
+            })
+            .collect();
+        let mut cache = KiviCache::int4(kvh, d, 32);
+        cache.append(&k, &v);
+        assert_eq!(cache.quantized(), 2 * g);
+        let rms = |a: &[f32], b: &[f32]| {
+            (a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>() / a.len() as f32).sqrt()
+        };
+        let n = 2 * g * w;
+        // Keys get one step per channel: the offsets cost nothing. Values
+        // are rotated: the outlier channel spreads over the head instead
+        // of setting the step of every position.
+        let key_error = rms(&cache.keys()[..n], &k[..n]);
+        let value_error = rms(&cache.values()[..n], &v[..n]);
+        assert!(key_error < 0.08, "{key_error}");
+        assert!(value_error < 0.4, "{value_error}");
+        assert_eq!(cache.keys()[n..], k[n..]);
+        // Codes and scales read back within half a step.
+        let scale = u4_scale([-1.0f32, 2.0].into_iter());
+        assert_eq!(u4_code(-1.0, scale), 0);
+        assert_eq!(u4_code(2.0, scale), 15);
+        assert!((u4_value(15, scale) - 2.0).abs() < 2e-3);
+        assert_eq!(u4_get(&[0x5a], 0), 0xa);
+        assert_eq!(u4_get(&[0x5a], 1), 0x5);
+        assert_eq!(f16_value(f16_bits(1.5)), 1.5);
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //!   to decode a token, so [`MemoryEstimate::decode_bytes`] leaves them
 //!   out.
 //! - **KV cache** of one sequence at the context length: full-attention
-//!   layers keep keys and values for every position (f32, or int8 with
+//!   layers keep keys and values for every position (f32, or int8 or int4 with
 //!   [`LoadOptions::kv_cache`], see [`KvCacheOptions::bytes`]), or at most
 //!   the budget of [`LoadOptions::kv_eviction`]; sliding-window layers a
 //!   ring of `2 × window - 1` positions (f32); convolution histories and
@@ -93,8 +93,8 @@ impl MemoryReport {
     pub fn describe_kv(&self) -> String {
         let mut text = match self.kv_cache.dtype {
             KvDtype::F32 => "f32".to_owned(),
-            KvDtype::Int8 => format!(
-                "int8 ({} positions in f32)",
+            dtype @ (KvDtype::Int8 | KvDtype::Int4) => format!(
+                "{dtype} ({} positions in f32)",
                 self.kv_cache.residual_positions()
             ),
         };
@@ -152,7 +152,7 @@ pub struct KvLayers {
 /// - short-convolution layers (LFM2, LFM3) their last `kernel` inputs;
 /// - linear-attention layers (Gated DeltaNet) a fixed-size state.
 ///
-/// Everything is f32 but full-attention caches stored as int8. Unknown
+/// Everything is f32 but full-attention caches stored as int8 or int4. Unknown
 /// layer types count as full attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KvBreakdown {
@@ -196,7 +196,9 @@ pub fn kv_cache_with(
     let full_per_token = match options.dtype {
         _ if held < context => 0,
         KvDtype::F32 => f32_per_token,
-        KvDtype::Int8 => options.bytes_per_position(kv_heads, head_dim).ceil() as u64,
+        KvDtype::Int8 | KvDtype::Int4 => {
+            options.bytes_per_position(kv_heads, head_dim).ceil() as u64
+        }
     };
     let mut kv = KvBreakdown::default();
     for layer in &text.layer_types {
@@ -605,6 +607,15 @@ mod tests {
         assert_eq!(kv8.per_token, 2 * 80);
         assert_eq!(kv8.full_attention.bytes, 2 * (80 * 992 + 32 * 2 * 32 * 4));
         assert_eq!(kv8.sliding_attention, kv.sliding_attention);
+        // Int4: per position 2 x 16 bytes of codes, 32 x 4 / 32 bytes of
+        // key scales and a value scale pair (4 bytes).
+        let int4 = KvCacheOptions {
+            dtype: KvDtype::Int4,
+            residual: 0,
+        };
+        let kv4 = kv_cache_with(&text, 1000, &int4, None);
+        assert_eq!(kv4.per_token, 2 * 40);
+        assert_eq!(kv4.full_attention.bytes, 2 * (40 * 992 + 32 * 2 * 32 * 4));
         // Eviction caps the full-attention caches at the budget.
         let policy = KvEviction::new(100);
         let capped = kv_cache_with(&text, 1000, &KvCacheOptions::default(), Some(&policy));

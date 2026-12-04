@@ -125,9 +125,10 @@ fn exports_and_imports_caches_bit_for_bit() {
     }
 }
 
-/// A long int8 cache takes about a third of the f32 one, pages included.
+/// A long int8 cache takes about a third of the f32 one, an int4 cache
+/// about half the int8 one, pages included.
 #[test]
-fn int8_kv_caches_take_a_third_of_f32_ones() {
+fn quantized_kv_caches_take_a_fraction_of_f32_ones() {
     let Some(b) = gpu(&GpuOptions::default()) else {
         return;
     };
@@ -138,6 +139,7 @@ fn int8_kv_caches_take_a_third_of_f32_ones() {
     for options in [
         webslm_ops::KvCacheOptions::default(),
         webslm_ops::KvCacheOptions::int8(),
+        webslm_ops::KvCacheOptions::int4(),
     ] {
         let mut cache = b.kv_cache_with(kvh, d, len, &options).unwrap();
         for _ in 0..len / 512 {
@@ -147,6 +149,10 @@ fn int8_kv_caches_take_a_third_of_f32_ones() {
         bytes.push(b.kv_bytes(&cache).unwrap());
     }
     assert!(bytes[1] * 5 < bytes[0] * 2, "{bytes:?}");
+    assert!(
+        bytes[2] * 4 < bytes[0] && bytes[2] * 3 < bytes[1] * 2,
+        "{bytes:?}"
+    );
 }
 
 /// The kernels always multiply decoded weights by f32 activations: both

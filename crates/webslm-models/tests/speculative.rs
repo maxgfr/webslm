@@ -8,7 +8,7 @@
 //! drafts are long and mostly right), with greedy decoding and with seeded
 //! sampling (top-k candidates, and penalties that need every logit), on
 //! the CPU backend and, when a GPU adapter exists, the WebGPU backend.
-//! SmolLM2 also runs with an int8 KV cache, KV eviction, a second turn in
+//! SmolLM2 also runs with int8 and int4 KV caches, KV eviction, a second turn in
 //! the same session, and generations cut short while confirmed tokens are
 //! queued. Qwen3.5 also drafts with its multi-token prediction head
 //! ([`Speculative::Mtp`]).
@@ -292,8 +292,8 @@ fn repetition_is_mostly_accepted() {
     );
 }
 
-/// int8 KV caches quantize at the same positions, KV eviction evicts at
-/// the same positions, with and without speculation.
+/// int8 and int4 KV caches quantize at the same positions, KV eviction
+/// evicts at the same positions, with and without speculation.
 #[test]
 fn smollm2_int8_cache_and_eviction() {
     let Some((dir, cases)) = golden("smollm2") else {
@@ -314,6 +314,20 @@ fn smollm2_int8_cache_and_eviction() {
         },
     );
     check("smollm2 cpu int8", &int8, &prompts, &["greedy"], &MODES, 96);
+    drop(int8);
+    let int4 = load(
+        &dir,
+        CpuBackend,
+        LoadOptions {
+            kv_cache: KvCacheOptions {
+                residual: 32,
+                ..KvCacheOptions::int4()
+            },
+            ..LoadOptions::default()
+        },
+    );
+    check("smollm2 cpu int4", &int4, &prompts, &["greedy"], &MODES, 96);
+    drop(int4);
     let evicting = load(
         &dir,
         CpuBackend,

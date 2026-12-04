@@ -1,4 +1,5 @@
-//! KV caches: f32 pages and int8 caches (KIVI layout).
+//! KV caches: f32 pages, int8 caches (KIVI layout) and int4 caches
+//! (KIVI keys, rotated values).
 //!
 //! - **f32**: keys and values `[rows, kv_heads * head_dim]` in pages of
 //!   at most [`GpuKvCache::page_rows`] positions, the largest that one
@@ -17,6 +18,11 @@
 //!   from the ring and the new rows, then write the newest rows to the
 //!   ring; a decode step that quantizes nothing writes its row to the ring
 //!   in the fused `attention_inputs.wgsl` like an f32 cache.
+//! - **int4** ([`KvDtype::Int4`]): pages and a residual ring like int8
+//!   ones, in the layout of `kv_quantize4.wgsl`. Attention sums the
+//!   weighted values of a page still rotated and rotates the sum back
+//!   before merging it with the other segments; gathering rotates each
+//!   value back.
 //!
 //! Eviction ([`Backend::kv_retain`](webslm_ops::Backend::kv_retain)) and
 //! KeyDiff scores gather positions into an f32 tensor first
@@ -25,15 +31,18 @@
 
 use std::future::Future;
 
-use webslm_ops::{AttentionParams, KV_GROUP, KvCacheOptions, KvDtype, KvSnapshot};
+use webslm_ops::{
+    AttentionParams, KV_GROUP, KvCacheOptions, KvDtype, KvSnapshot, kv_int4_channel_group,
+    kv_rotation_block, reference,
+};
 
 use crate::runtime::Kind::{ArenaRead, Read, Uniform, Write};
 use crate::runtime::{Bind, PooledBuffer, ReadFuture, size_class};
 use crate::{GpuBackend, GpuError, GpuTensor, shape_error, to_u32, u32s};
 
-/// Positions of the first int8 page, which grows by doubling up to the
-/// largest page the device binds.
-const FIRST_INT8_PAGE: usize = 64;
+/// Positions of the first quantized page, which grows by doubling up to
+/// the largest page the device binds.
+const FIRST_QUANT_PAGE: usize = 64;
 
 /// Keys and values of one attention layer (see the module docs); for a
 /// ring buffer ([`Backend::kv_cache_ring`](webslm_ops::Backend::kv_cache_ring)),
@@ -51,8 +60,8 @@ pub struct GpuKvCache {
     pub(crate) page_rows: usize,
     /// f32 pages, `page_rows` positions apart.
     pub(crate) pages: Vec<KvPage>,
-    /// The quantized positions and residual ring of an int8 cache.
-    pub(crate) int8: Option<Int8Kv>,
+    /// The quantized positions and residual ring of an int8 or int4 cache.
+    pub(crate) quant: Option<QuantKv>,
 }
 
 /// Keys and values of up to `rows` positions, f32.
@@ -63,29 +72,36 @@ pub(crate) struct KvPage {
     pub(crate) values: PooledBuffer,
 }
 
-/// The int8 part of a cache.
+/// The quantized part of an int8 or int4 cache.
 #[derive(Debug)]
-pub(crate) struct Int8Kv {
+pub(crate) struct QuantKv {
+    /// [`KvDtype::Int8`] or [`KvDtype::Int4`].
+    dtype: KvDtype,
     /// f32 positions kept behind the quantized ones (a multiple of 32).
     residual: usize,
     /// Positions quantized (a multiple of 32).
     quantized: usize,
     /// Most positions of one page.
     max_rows: usize,
-    pages: Vec<Int8Page>,
+    pages: Vec<QuantPage>,
     /// `residual + 32` f32 positions, position `p` in row `p % slots`.
     ring: Option<KvPage>,
 }
 
-impl Int8Kv {
+impl QuantKv {
     fn slots(&self) -> usize {
         self.residual + KV_GROUP
+    }
+
+    /// The segment mode of its pages (see [`Segment::mode`]).
+    fn mode(&self) -> u32 {
+        if self.dtype == KvDtype::Int4 { 3 } else { 2 }
     }
 }
 
 /// Codes and scales of positions `start..start + rows`.
 #[derive(Debug)]
-struct Int8Page {
+struct QuantPage {
     start: usize,
     rows: usize,
     buffer: PooledBuffer,
@@ -101,7 +117,7 @@ struct Segment<'a> {
     page_start: usize,
     slots: usize,
     page_rows: usize,
-    /// 0: f32 page, 1: f32 ring, 2: int8 page.
+    /// 0: f32 page, 1: f32 ring, 2: int8 page, 3: int4 page.
     mode: u32,
 }
 
@@ -119,24 +135,24 @@ impl GpuKvCache {
         self.width / self.head_dim
     }
 
-    /// Whether the cache stores f32 (not [`KvDtype::Int8`]).
+    /// Whether the cache stores f32 (not int8 or int4).
     pub(crate) fn is_f32(&self) -> bool {
-        self.int8.is_none()
+        self.quant.is_none()
     }
 
     /// The one f32 page of a cache the original kernels can read.
     pub(crate) fn single_page(&self) -> Option<&KvPage> {
-        match (&self.int8, &self.pages[..]) {
+        match (&self.quant, &self.pages[..]) {
             (None, [page]) => Some(page),
             _ => None,
         }
     }
 
     /// Where the fused decode kernel writes position `len` (row, f32
-    /// keys and values): its f32 page, or the residual ring of an int8
+    /// keys and values): its f32 page, or the residual ring of a quantized
     /// cache. Room must have been made ([`GpuBackend::kv_fused_ready`]).
     pub(crate) fn fused_target(&self) -> Option<(usize, &KvPage)> {
-        match &self.int8 {
+        match &self.quant {
             Some(q) => q.ring.as_ref().map(|ring| (self.len % q.slots(), ring)),
             None if self.slots > 0 => self.pages.first().map(|p| (self.len % self.slots, p)),
             None => self
@@ -148,7 +164,7 @@ impl GpuKvCache {
 
     fn segments(&self) -> Vec<Segment<'_>> {
         let mut segments = Vec::new();
-        match &self.int8 {
+        match &self.quant {
             None if self.slots > 0 => {
                 if let Some(page) = self.pages.first()
                     && self.len > 0
@@ -191,7 +207,7 @@ impl GpuKvCache {
                             page_start: page.start,
                             slots: 0,
                             page_rows: page.rows,
-                            mode: 2,
+                            mode: q.mode(),
                         });
                     }
                 }
@@ -236,26 +252,69 @@ fn int8_row_bytes(width: usize, kv_heads: usize) -> u64 {
     (2 * width + width / 4 + 8 * kv_heads) as u64
 }
 
+/// Bytes per position of an int4 page (see `kv_quantize4.wgsl`): key and
+/// value codes, key scales (a word per channel and 32 positions), value
+/// scales (a word per head and group of channels).
+fn int4_row_bytes(width: usize, kv_heads: usize, head_dim: usize) -> u64 {
+    let groups = head_dim / kv_int4_channel_group(head_dim);
+    (width + width / 8 + 4 * kv_heads * groups) as u64
+}
+
+/// The byte offsets and lengths of the sections of a quantized page of
+/// `rows` positions holding `held` positions, in page order.
+fn page_sections(
+    dtype: KvDtype,
+    rows: usize,
+    held: usize,
+    (w, kv_heads, head_dim): (usize, usize, usize),
+) -> Vec<(usize, usize)> {
+    if dtype == KvDtype::Int4 {
+        let scales = kv_heads * (head_dim / kv_int4_channel_group(head_dim)) * 4;
+        let (values, key_scales) = (rows * w / 2, rows * w);
+        let value_scales = key_scales + rows / KV_GROUP * w * 4;
+        return vec![
+            (0, held * w / 2),
+            (values, held * w / 2),
+            (key_scales, held / KV_GROUP * w * 4),
+            (value_scales, held * scales),
+        ];
+    }
+    let (codes, key_scales) = (rows * w, 2 * rows * w);
+    vec![
+        (0, held * w),
+        (codes, held * w),
+        (key_scales, held / KV_GROUP * w * 8),
+        (key_scales + rows / KV_GROUP * w * 8, held * kv_heads * 8),
+    ]
+}
+
+/// Bytes of a quantized page of `rows` positions.
+fn page_bytes(dtype: KvDtype, rows: usize, shape: (usize, usize, usize)) -> u64 {
+    page_sections(dtype, rows, rows, shape)
+        .last()
+        .map_or(0, |&(at, len)| (at + len) as u64)
+}
+
 impl GpuBackend {
     /// Makes room for one more position written by the fused decode
     /// kernel; `false` when the append must go through
-    /// [`GpuBackend::kv_append_int8`] (it quantizes a group).
+    /// [`GpuBackend::kv_append_quantized`] (it quantizes a group).
     pub(crate) fn kv_fused_ready(&self, cache: &mut GpuKvCache) -> Result<bool, GpuError> {
         let len = cache.len;
-        let Some(q) = cache.int8.as_mut() else {
+        let Some(q) = cache.quant.as_mut() else {
             self.kv_reserve(cache, len + 1)?;
             return Ok(true);
         };
         if len + 1 >= q.quantized + q.residual + KV_GROUP {
             return Ok(false);
         }
-        self.int8_ring(q, cache.width);
+        self.quant_ring(q, cache.width);
         Ok(true)
     }
 
     /// Makes room for `m` more positions written by
     /// `attention_inputs_rows.wgsl` and returns the row of the first, when
-    /// they all land in one f32 page or ring (`None`: an int8 cache, or a
+    /// they all land in one f32 page or ring (`None`: a quantized cache, or a
     /// page boundary in between).
     pub(crate) fn kv_rows_ready(
         &self,
@@ -263,7 +322,7 @@ impl GpuBackend {
         m: usize,
     ) -> Result<Option<usize>, GpuError> {
         let len = cache.len;
-        if cache.int8.is_some() || m == 0 {
+        if cache.quant.is_some() || m == 0 {
             return Ok(None);
         }
         self.kv_reserve(cache, len + m)?;
@@ -280,7 +339,7 @@ impl GpuBackend {
     }
 
     /// Allocates the residual ring of `q`, once.
-    fn int8_ring(&self, q: &mut Int8Kv, width: usize) {
+    fn quant_ring(&self, q: &mut QuantKv, width: usize) {
         if q.ring.is_none() {
             let bytes = (q.slots() * width * 4) as u64;
             q.ring = Some(KvPage {
@@ -309,18 +368,23 @@ impl GpuBackend {
         } else {
             rows_within((width * 4) as u64, limit, 32).min(capacity.max(1))
         };
-        let int8 = match options.dtype {
+        let quant = match options.dtype {
             KvDtype::F32 => None,
-            KvDtype::Int8 => {
-                if !head_dim.is_multiple_of(4) || head_dim > 256 {
+            dtype => {
+                let (multiple, row_bytes) = match dtype {
+                    KvDtype::Int4 => (8, int4_row_bytes(width, kv_heads, head_dim)),
+                    _ => (4, int8_row_bytes(width, kv_heads)),
+                };
+                if !head_dim.is_multiple_of(multiple) || head_dim > 256 {
                     return Err(GpuError::Unsupported(format!(
-                        "int8 KV caches need a head size that is a multiple of 4 up to 256, not {head_dim}"
+                        "{dtype} KV caches need a head size that is a multiple of {multiple} up to 256, not {head_dim}"
                     )));
                 }
-                Some(Int8Kv {
+                Some(QuantKv {
+                    dtype,
                     residual: options.residual_positions(),
                     quantized: 0,
-                    max_rows: rows_within(int8_row_bytes(width, kv_heads), limit, KV_GROUP),
+                    max_rows: rows_within(row_bytes, limit, KV_GROUP),
                     pages: Vec::new(),
                     ring: None,
                 })
@@ -334,7 +398,7 @@ impl GpuBackend {
             slots,
             page_rows,
             pages: Vec::new(),
-            int8,
+            quant,
         })
     }
 
@@ -472,6 +536,7 @@ impl GpuBackend {
                 keys,
                 values,
                 int8: None,
+                int4: None,
             })
         })
     }
@@ -587,10 +652,10 @@ impl GpuBackend {
         Ok(())
     }
 
-    /// Appends `m` positions to an int8 cache: quantizes the groups that
+    /// Appends `m` positions to an int8 or int4 cache: quantizes the groups that
     /// now have `residual` positions after them (reading the ring and the
     /// new rows), then writes the newest rows to the ring.
-    pub(crate) fn kv_append_int8(
+    pub(crate) fn kv_append_quantized(
         &self,
         cache: &mut GpuKvCache,
         k: &GpuTensor,
@@ -599,11 +664,11 @@ impl GpuBackend {
         let (w, kv_heads, d) = (cache.width, cache.kv_heads(), cache.head_dim);
         let (old, m, capacity) = (cache.len, k.rows(), cache.capacity);
         let end = old + m;
-        let Some(q) = cache.int8.as_mut() else {
-            return Err(GpuError::Unsupported("not an int8 KV cache".to_owned()));
+        let Some(q) = cache.quant.as_mut() else {
+            return Err(GpuError::Unsupported("not a quantized KV cache".to_owned()));
         };
         let slots = q.slots();
-        self.int8_ring(q, w);
+        self.quant_ring(q, w);
         let mut quantized = q.quantized;
         while end >= quantized + q.residual + KV_GROUP {
             quantized += KV_GROUP;
@@ -619,18 +684,18 @@ impl GpuBackend {
                 (None, None) => (0, 0),
             };
             let rows = (old_rows * 2)
-                .max(FIRST_INT8_PAGE)
+                .max(FIRST_QUANT_PAGE)
                 .max((quantized - start).next_multiple_of(KV_GROUP))
                 .min(q.max_rows)
                 .min((capacity - start).next_multiple_of(KV_GROUP));
-            let buffer = self.rt.alloc(rows as u64 * int8_row_bytes(w, kv_heads));
+            let buffer = self.rt.alloc(page_bytes(q.dtype, rows, (w, kv_heads, d)));
             if old_rows > 0
                 && let Some(old) = q.pages.pop()
             {
                 let held = q.quantized.saturating_sub(start).min(old.rows);
-                self.copy_int8_page(&old, &buffer, rows, held, (w, kv_heads));
+                self.copy_quant_page(q.dtype, &old, &buffer, rows, held, (w, kv_heads, d));
             }
-            q.pages.push(Int8Page {
+            q.pages.push(QuantPage {
                 start,
                 rows,
                 buffer,
@@ -640,12 +705,24 @@ impl GpuBackend {
             return Err(GpuError::Unsupported("unallocated KV ring".to_owned()));
         };
         if quantized > q.quantized {
-            let kernel = self.kernel(
-                "kv_quantize",
-                include_str!("shaders/kv_quantize.wgsl"),
-                &[Read, Read, Read, Read, Write, Uniform],
-                &[],
-            );
+            let kernel = if q.dtype == KvDtype::Int4 {
+                self.kernel(
+                    "kv_quantize4",
+                    concat!(
+                        include_str!("shaders/kv_rotate.wgsl"),
+                        include_str!("shaders/kv_quantize4.wgsl")
+                    ),
+                    &[Read, Read, Read, Read, Write, Uniform],
+                    &[],
+                )
+            } else {
+                self.kernel(
+                    "kv_quantize",
+                    include_str!("shaders/kv_quantize.wgsl"),
+                    &[Read, Read, Read, Read, Write, Uniform],
+                    &[],
+                )
+            };
             for page in &q.pages {
                 let first = q.quantized.max(page.start);
                 let last = quantized.min(page.start + page.rows);
@@ -661,6 +738,10 @@ impl GpuBackend {
                     to_u32("kv_append", first)?,
                     to_u32("kv_append", page.start)?,
                     to_u32("kv_append", page.rows)?,
+                    to_u32("kv_append", kv_int4_channel_group(d))?,
+                    to_u32("kv_append", kv_rotation_block(d))?,
+                    reference::kv_rotation_scale(d).to_bits(),
+                    0,
                 ]);
                 self.rt.dispatch(
                     &kernel,
@@ -703,26 +784,18 @@ impl GpuBackend {
     }
 
     /// Copies the first `held` positions of `old` into `new`, a page of
-    /// `rows` positions: each of the four sections (key codes, value
-    /// codes, key scales, value scales) sits at an offset that depends on
-    /// the page size.
-    fn copy_int8_page(
+    /// `rows` positions: each section ([`page_sections`]: codes and
+    /// scales) sits at an offset that depends on the page size.
+    fn copy_quant_page(
         &self,
-        old: &Int8Page,
+        dtype: KvDtype,
+        old: &QuantPage,
         new: &PooledBuffer,
         rows: usize,
         held: usize,
-        (w, kv_heads): (usize, usize),
+        shape: (usize, usize, usize),
     ) {
-        let sections = |r: usize| {
-            let (codes, key_scales) = (r * w, 2 * r * w);
-            [
-                (0, held * w),
-                (codes, held * w),
-                (key_scales, held / KV_GROUP * w * 8),
-                (key_scales + r / KV_GROUP * w * 8, held * kv_heads * 8),
-            ]
-        };
+        let sections = |r: usize| page_sections(dtype, r, held, shape);
         for ((from, bytes), (to, _)) in sections(old.rows).into_iter().zip(sections(rows)) {
             self.rt.copy_buffer_range(
                 (old.buffer.buffer(), from as u64),
@@ -732,14 +805,14 @@ impl GpuBackend {
         }
     }
 
-    /// Forgets positions from `len` on. An int8 cache rewound into its
+    /// Forgets positions from `len` on. A quantized cache rewound into its
     /// quantized part moves the positions of the last partial group back
     /// to its ring, as stored.
     pub(crate) fn kv_truncate_impl(&self, cache: &mut GpuKvCache, len: usize) {
         if len >= cache.len {
             return;
         }
-        let quantized = cache.int8.as_ref().map_or(0, |q| q.quantized);
+        let quantized = cache.quant.as_ref().map_or(0, |q| q.quantized);
         if len < quantized {
             let first = len / KV_GROUP * KV_GROUP;
             if len > first {
@@ -751,7 +824,7 @@ impl GpuBackend {
                 if let (Ok(keys), Ok(values)) = (
                     self.kv_gather(cache, &rows, false),
                     self.kv_gather(cache, &rows, true),
-                ) && let Some(q) = &cache.int8
+                ) && let Some(q) = &cache.quant
                     && let Some(ring) = &q.ring
                 {
                     let (w, slots) = (cache.width, q.slots());
@@ -773,7 +846,7 @@ impl GpuBackend {
                     }
                 }
             }
-            if let Some(q) = cache.int8.as_mut() {
+            if let Some(q) = cache.quant.as_mut() {
                 q.quantized = first;
             }
         }
@@ -795,7 +868,8 @@ impl GpuBackend {
                 .copy_buffer(page.values.buffer(), copy.values.buffer(), bytes);
             copy
         };
-        let int8 = cache.int8.as_ref().map(|q| Int8Kv {
+        let quant = cache.quant.as_ref().map(|q| QuantKv {
+            dtype: q.dtype,
             residual: q.residual,
             quantized: q.quantized,
             max_rows: q.max_rows,
@@ -807,7 +881,7 @@ impl GpuBackend {
                     let buffer = self.rt.alloc(bytes);
                     self.rt
                         .copy_buffer(page.buffer.buffer(), buffer.buffer(), bytes);
-                    Int8Page {
+                    QuantPage {
                         start: page.start,
                         rows: page.rows,
                         buffer,
@@ -824,7 +898,7 @@ impl GpuBackend {
             slots: cache.slots,
             page_rows: cache.page_rows,
             pages: cache.pages.iter().map(copy_page).collect(),
-            int8,
+            quant,
         }
     }
 
@@ -832,7 +906,7 @@ impl GpuBackend {
     pub(crate) fn kv_bytes_impl(&self, cache: &GpuKvCache) -> u64 {
         let page = |p: &KvPage| p.keys.buffer().size() + p.values.buffer().size();
         let mut bytes: u64 = cache.pages.iter().map(page).sum();
-        if let Some(q) = &cache.int8 {
+        if let Some(q) = &cache.quant {
             bytes += q
                 .pages
                 .iter()
@@ -844,7 +918,7 @@ impl GpuBackend {
     }
 
     /// Attention over a cache the single-buffer kernels cannot read (more
-    /// than one page, or int8): one dispatch of `kv_attention.wgsl` per
+    /// than one page, or quantized): one dispatch of `kv_attention.wgsl` per
     /// segment, then the merge of every split.
     pub(crate) fn paged_attention(
         &self,
@@ -878,7 +952,10 @@ impl GpuBackend {
         let partial = self.rt.alloc((m * h * splits * (d + 2) * 4) as u64);
         let kernel = self.kernel(
             "kv_attention",
-            include_str!("shaders/kv_attention.wgsl"),
+            concat!(
+                include_str!("shaders/kv_rotate.wgsl"),
+                include_str!("shaders/kv_attention.wgsl")
+            ),
             &[Read, Read, Read, Write, Uniform],
             &[],
         );
@@ -901,6 +978,10 @@ impl GpuBackend {
                 to_u32("attention", s.slots)?,
                 to_u32("attention", s.page_rows)?,
                 s.mode,
+                to_u32("attention", kv_int4_channel_group(d))?,
+                to_u32("attention", kv_rotation_block(d))?,
+                reference::kv_rotation_scale(d).to_bits(),
+                0,
                 0,
             ]);
             self.rt.dispatch(
@@ -957,7 +1038,10 @@ impl GpuBackend {
         }
         let kernel = self.kernel(
             "kv_gather",
-            include_str!("shaders/kv_gather.wgsl"),
+            concat!(
+                include_str!("shaders/kv_rotate.wgsl"),
+                include_str!("shaders/kv_gather.wgsl")
+            ),
             &[ArenaRead, Read, Write, Uniform],
             &[],
         );
@@ -974,6 +1058,10 @@ impl GpuBackend {
                 to_u32("kv_gather", s.page_rows)?,
                 s.mode,
                 u32::from(values),
+                to_u32("kv_gather", kv_int4_channel_group(d))?,
+                to_u32("kv_gather", kv_rotation_block(d))?,
+                reference::kv_rotation_scale(d).to_bits(),
+                0,
                 0,
                 0,
             ]);
@@ -1045,14 +1133,14 @@ impl GpuBackend {
         let keys = self.kv_gather(cache, rows, false)?;
         let values = self.kv_gather(cache, rows, true)?;
         cache.len = 0;
-        if let Some(q) = cache.int8.as_mut() {
+        if let Some(q) = cache.quant.as_mut() {
             q.quantized = 0;
         }
         if keep == 0 {
             return Ok(());
         }
-        if cache.int8.is_some() {
-            self.kv_append_int8(cache, &keys, &values)
+        if cache.quant.is_some() {
+            self.kv_append_quantized(cache, &keys, &values)
         } else {
             self.kv_append_f32(cache, &keys, &values)
         }

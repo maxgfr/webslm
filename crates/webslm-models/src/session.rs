@@ -1800,7 +1800,7 @@ impl<B: Backend> Generation<'_, B> {
         let len = state.len();
         // Every confirmed token must fit in the tokens left to generate and
         // in the context. Windows stop short of the next KV eviction and of
-        // the next int8 quantization of a KV group, so that both happen at
+        // the next int8 or int4 quantization of a KV group, so that both happen at
         // the same positions as without speculation.
         let mut room = self
             .options
@@ -1811,7 +1811,7 @@ impl<B: Backend> Generation<'_, B> {
             room = room.min(policy.budget.saturating_sub(state.kv_rows() + 1));
         }
         let kv = model.model.kv_cache_options();
-        if kv.dtype == webslm_ops::KvDtype::Int8 {
+        if kv.dtype.is_quantized() {
             let rows = state.kv_rows() + 1;
             let quantized = kv.quantized_len(rows);
             let same = (0..room)

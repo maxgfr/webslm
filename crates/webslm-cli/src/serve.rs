@@ -367,7 +367,7 @@ fn spawn_model(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHandl
                 let _ = ready_tx.send(Ok(ReadyModel {
                     kv_cache: json!({
                         "type": memory.kv_cache.dtype.as_str(),
-                        "residual": (memory.kv_cache.dtype == webslm_models::KvDtype::Int8)
+                        "residual": memory.kv_cache.dtype.is_quantized()
                             .then(|| memory.kv_cache.residual_positions()),
                         "budget": memory.kv_budget,
                     }),

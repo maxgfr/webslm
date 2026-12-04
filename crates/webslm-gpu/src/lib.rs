@@ -752,7 +752,7 @@ impl GpuBackend {
             && k.shape == [1, kvh * d]
             && v.shape == k.shape
             && k.cols() == cache.width
-            && cache.int8.is_none()
+            && cache.quant.is_none()
             && p.start_pos == pos
             && pos < cache.capacity
             && pos < ONE_PASS_DECODE_KEYS
@@ -1753,9 +1753,10 @@ impl Backend for GpuBackend {
     }
 
     fn supports_kv_dtype(&self, dtype: KvDtype) -> bool {
-        // Int8 is checked per layer (head sizes that are a multiple of 4,
-        // up to 256) when the cache is made.
-        matches!(dtype, KvDtype::F32 | KvDtype::Int8)
+        // Quantized caches are checked per layer (head sizes that are a
+        // multiple of 4 for int8, 8 for int4, up to 256) when the cache is
+        // made.
+        matches!(dtype, KvDtype::F32 | KvDtype::Int8 | KvDtype::Int4)
     }
 
     fn kv_cache_with(
@@ -1861,7 +1862,7 @@ impl Backend for GpuBackend {
         if cache.is_f32() {
             self.kv_append_f32(cache, k, v)
         } else {
-            self.kv_append_int8(cache, k, v)
+            self.kv_append_quantized(cache, k, v)
         }
     }
 
@@ -1918,7 +1919,7 @@ impl Backend for GpuBackend {
                 "{m} queries in one attention"
             )));
         }
-        // Several pages or int8: attend segment by segment.
+        // Several pages or quantized: attend segment by segment.
         let Some(page) = cache.single_page() else {
             return self.paged_attention(q, cache, p);
         };

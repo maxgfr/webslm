@@ -1062,15 +1062,14 @@ pub async fn check_attention<B: Backend>(backend: &B) -> Result<(), String> {
 }
 
 /// The cache layouts a backend supports, for the KV checks: f32, then
-/// int8 with no residual and with one group of residual.
+/// int8 and int4 with no residual and with one group of residual.
 fn kv_layouts<B: Backend>(backend: &B) -> Vec<KvCacheOptions> {
     let mut layouts = vec![KvCacheOptions::default()];
-    if backend.supports_kv_dtype(KvDtype::Int8) {
-        for residual in [0, KV_GROUP] {
-            layouts.push(KvCacheOptions {
-                dtype: KvDtype::Int8,
-                residual,
-            });
+    for dtype in [KvDtype::Int8, KvDtype::Int4] {
+        if backend.supports_kv_dtype(dtype) {
+            for residual in [0, KV_GROUP] {
+                layouts.push(KvCacheOptions { dtype, residual });
+            }
         }
     }
     layouts
@@ -1090,6 +1089,7 @@ impl RefCache {
                 values: Vec::new(),
             },
             KvDtype::Int8 => Self::Int8(reference::KiviCache::new(kvh, d, options.residual)),
+            KvDtype::Int4 => Self::Int8(reference::KiviCache::int4(kvh, d, options.residual)),
         }
     }
 
@@ -1140,11 +1140,14 @@ impl RefCache {
 /// Tolerance of attention over a cache of layout `options`. Int8 codes are
 /// computed in f32 on every backend; a GPU may fuse a multiply-add and
 /// round a value sitting on a code boundary the other way (one step,
-/// `range / 255`), which moves an output by far less than `1e-3`.
+/// `range / 255`), which moves an output by far less than `1e-3`. An int4
+/// step is 17 times larger (`range / 15`), and a GPU may also round a
+/// scale to f16 the other way on a tie.
 fn kv_tolerance(options: &KvCacheOptions) -> (f32, f32) {
     match options.dtype {
         KvDtype::F32 => (1e-5, 1e-4),
         KvDtype::Int8 => (1e-3, 1e-3),
+        KvDtype::Int4 => (2e-3, 2e-3),
     }
 }
 
@@ -1237,8 +1240,8 @@ pub async fn check_kv_layouts<B: Backend>(backend: &B) -> Result<(), String> {
         if len != 108 {
             return Err(format!("kv layouts ({}): kv_len {len}", options.dtype));
         }
-        // Int8 attention stays close to f32 attention.
-        if options.dtype == KvDtype::Int8 {
+        // Quantized attention stays close to f32 attention.
+        if options.dtype.is_quantized() {
             let params = AttentionParams {
                 num_heads: h,
                 num_kv_heads: kvh,
@@ -1253,23 +1256,34 @@ pub async fn check_kv_layouts<B: Backend>(backend: &B) -> Result<(), String> {
                 .attention(&qt, &cache, &params)
                 .map_err(err("attention"))?;
             let exact = reference::attention(qs, &k[..len * w], &v[..len * w], &params);
+            let tolerance = if options.dtype == KvDtype::Int4 {
+                0.1
+            } else {
+                0.02
+            };
             assert_close(
-                &format!("int8 attention against f32 (residual {})", options.residual),
+                &format!(
+                    "{} attention against f32 (residual {})",
+                    options.dtype, options.residual
+                ),
                 &read(backend, &y).await?,
                 &exact,
-                0.02,
+                tolerance,
                 0.0,
             )?;
         }
         match (backend.kv_bytes(&cache), options.dtype) {
             (Some(bytes), KvDtype::F32) => f32_bytes = Some(bytes),
             // Allocation granularity (GPU pages, pooled buffers) blurs the
-            // ratio for a cache this small: int8 must only take less.
-            (Some(bytes), KvDtype::Int8)
-                if options.residual == 0 && f32_bytes.is_some_and(|f| bytes >= f) =>
+            // ratio for a cache this small: quantized caches must only take
+            // less.
+            (Some(bytes), dtype)
+                if dtype.is_quantized()
+                    && options.residual == 0
+                    && f32_bytes.is_some_and(|f| bytes >= f) =>
             {
                 return Err(format!(
-                    "kv_bytes: int8 cache of {len} positions takes {bytes} bytes, f32 {f32_bytes:?}"
+                    "kv_bytes: {dtype} cache of {len} positions takes {bytes} bytes, f32 {f32_bytes:?}"
                 ));
             }
             _ => {}

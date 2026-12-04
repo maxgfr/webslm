@@ -151,6 +151,10 @@ fn smollm2_prefix_cache_hits_are_bit_identical() {
         "HuggingFaceTB__SmolLM2-135M-Instruct",
         KvCacheOptions::int8(),
     );
+    check(
+        "HuggingFaceTB__SmolLM2-135M-Instruct",
+        KvCacheOptions::int4(),
+    );
 }
 
 #[test]

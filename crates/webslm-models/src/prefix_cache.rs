@@ -21,7 +21,7 @@
 //!   followed by the prefix's token ids.
 //! - **Entries.** Every layer's state ([`StateSnapshot`]): the KV caches
 //!   (the window only for sliding-window layers, codes and scales for int8
-//!   caches), convolution histories and Gated DeltaNet states, all as
+//!   and int4 caches), convolution histories and Gated DeltaNet states, all as
 //!   stored, so that a state loaded from the cache continues bit for bit
 //!   like the one that was saved ([`encode`], [`decode`]). An entry starts
 //!   with a magic number, a format version and the fingerprint and ends with
@@ -45,7 +45,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
-use webslm_ops::{Backend, KvCacheOptions, KvDtype, KvInt8Snapshot, KvSnapshot};
+use webslm_ops::{Backend, KvCacheOptions, KvDtype, KvInt4Snapshot, KvInt8Snapshot, KvSnapshot};
 
 use crate::text::{LayerSnapshot, State, StateSnapshot, TextModel};
 
@@ -189,6 +189,13 @@ impl Writer {
         self.u64(v.len());
         self.0.extend_from_slice(v);
     }
+    fn u16s(&mut self, v: &[u16]) {
+        self.u64(v.len());
+        self.0.reserve(v.len() * 2);
+        for x in v {
+            self.0.extend_from_slice(&x.to_le_bytes());
+        }
+    }
 }
 
 struct Reader<'a> {
@@ -232,6 +239,16 @@ impl<'a> Reader<'a> {
             .map(|b| f32::from_le_bytes(*b))
             .collect())
     }
+    fn u16s(&mut self) -> Result<Vec<u16>, EntryError> {
+        let n = self.u64()?;
+        let bytes = self.take(n.checked_mul(2).ok_or_else(short)?)?;
+        Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .collect())
+    }
     fn bytes(&mut self) -> Result<Vec<u8>, EntryError> {
         let n = self.u64()?;
         Ok(self.take(n)?.to_vec())
@@ -263,12 +280,14 @@ pub fn encode(fingerprint: &[u8; 32], snapshot: &StateSnapshot) -> Vec<u8> {
                 w.u8(match kv.options.dtype {
                     KvDtype::F32 => 0,
                     KvDtype::Int8 => 1,
+                    KvDtype::Int4 => 2,
                 });
                 w.u64(kv.options.residual);
                 w.f32s(&kv.keys);
                 w.f32s(&kv.values);
-                match &kv.int8 {
-                    Some(q) => {
+                // Quantized positions: 0 none, 1 int8, 2 int4.
+                match (&kv.int8, &kv.int4) {
+                    (Some(q), _) => {
                         w.u8(1);
                         for head in 0..q.key_codes.len() {
                             w.bytes(&q.key_codes[head]);
@@ -277,7 +296,16 @@ pub fn encode(fingerprint: &[u8; 32], snapshot: &StateSnapshot) -> Vec<u8> {
                             w.f32s(&q.value_scales[head]);
                         }
                     }
-                    None => w.u8(0),
+                    (None, Some(q)) => {
+                        w.u8(2);
+                        for head in 0..q.key_codes.len() {
+                            w.bytes(&q.key_codes[head]);
+                            w.u16s(&q.key_scales[head]);
+                            w.bytes(&q.value_codes[head]);
+                            w.u16s(&q.value_scales[head]);
+                        }
+                    }
+                    (None, None) => w.u8(0),
                 }
             }
             LayerSnapshot::Conv(history) => {
@@ -348,14 +376,16 @@ pub fn decode(fingerprint: &[u8; 32], entry: &[u8]) -> Result<StateSnapshot, Ent
                 let dtype = match r.u8()? {
                     0 => KvDtype::F32,
                     1 => KvDtype::Int8,
+                    2 => KvDtype::Int4,
                     other => return Err(EntryError::Malformed(format!("KV dtype {other}"))),
                 };
                 let residual = r.u64()?;
                 let keys = r.f32s()?;
                 let values = r.f32s()?;
-                let int8 = match r.u8()? {
-                    0 => None,
-                    _ => {
+                let (mut int8, mut int4) = (None, None);
+                match r.u8()? {
+                    0 => {}
+                    1 => {
                         let mut q = KvInt8Snapshot::default();
                         for _ in 0..num_kv_heads {
                             q.key_codes.push(r.bytes()?);
@@ -363,9 +393,24 @@ pub fn decode(fingerprint: &[u8; 32], entry: &[u8]) -> Result<StateSnapshot, Ent
                             q.value_codes.push(r.bytes()?);
                             q.value_scales.push(r.f32s()?);
                         }
-                        Some(q)
+                        int8 = Some(q);
                     }
-                };
+                    2 => {
+                        let mut q = KvInt4Snapshot::default();
+                        for _ in 0..num_kv_heads {
+                            q.key_codes.push(r.bytes()?);
+                            q.key_scales.push(r.u16s()?);
+                            q.value_codes.push(r.bytes()?);
+                            q.value_scales.push(r.u16s()?);
+                        }
+                        int4 = Some(Box::new(q));
+                    }
+                    other => {
+                        return Err(EntryError::Malformed(format!(
+                            "quantized positions of kind {other}"
+                        )));
+                    }
+                }
                 let kv = KvSnapshot {
                     num_kv_heads,
                     head_dim,
@@ -376,6 +421,7 @@ pub fn decode(fingerprint: &[u8; 32], entry: &[u8]) -> Result<StateSnapshot, Ent
                     keys,
                     values,
                     int8,
+                    int4,
                 };
                 kv.validate().map_err(EntryError::Malformed)?;
                 if kv.len != n {
@@ -801,6 +847,7 @@ mod tests {
             keys: (0..12).map(|i| i as f32 * 0.5).collect(),
             values: (0..12).map(|i| -(i as f32)).collect(),
             int8: None,
+            int4: None,
         };
         StateSnapshot {
             tokens: vec![1, 2, 3],
@@ -839,6 +886,35 @@ mod tests {
                 value_codes: vec![vec![9; 64]],
                 value_scales: vec![vec![0.5; 64]],
             }),
+            int4: None,
+        };
+        StateSnapshot {
+            tokens: (0..33).collect(),
+            layers: vec![LayerSnapshot::Attention(kv)],
+        }
+    }
+
+    /// One int4 layer of 33 positions: a quantized group, one f32 position.
+    fn int4_snapshot() -> StateSnapshot {
+        let kv = KvSnapshot {
+            num_kv_heads: 1,
+            head_dim: 8,
+            len: 33,
+            slots: 0,
+            options: KvCacheOptions {
+                dtype: KvDtype::Int4,
+                residual: 0,
+            },
+            first: 32,
+            keys: vec![1.0; 8],
+            values: vec![-2.0; 8],
+            int8: None,
+            int4: Some(Box::new(KvInt4Snapshot {
+                key_codes: vec![vec![0x5a; 128]],
+                key_scales: vec![(0..16).collect()],
+                value_codes: vec![vec![0xa5; 128]],
+                value_scales: vec![(64..128).collect()],
+            })),
         };
         StateSnapshot {
             tokens: (0..33).collect(),
@@ -887,6 +963,13 @@ mod tests {
                 _ => None,
             }
         );
+        let s = int4_snapshot();
+        let back = decode(&fp, &encode(&fp, &s)).unwrap();
+        assert_eq!(back.layers.len(), 1);
+        match (&back.layers[0], &s.layers[0]) {
+            (LayerSnapshot::Attention(a), LayerSnapshot::Attention(b)) => assert_eq!(a, b),
+            _ => panic!("not an attention layer"),
+        }
     }
 
     #[test]

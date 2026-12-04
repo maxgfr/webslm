@@ -48,10 +48,11 @@ pub struct LoadOptionsJs {
     /// `false` loads a vision-language checkpoint without its vision
     /// encoder, as a text-only model (default `true`).
     pub vision: Option<bool>,
-    /// KV cache storage of full-attention layers: `"f32"` (default) or
-    /// `"int8"` (see `webslm_models::KvDtype`).
+    /// KV cache storage of full-attention layers: `"f32"` (default),
+    /// `"int8"` or `"int4"` (see `webslm_models::KvDtype`).
     pub kv_cache: Option<String>,
-    /// Most recent positions an int8 KV cache keeps in f32 (default 128).
+    /// Most recent positions an int8 or int4 KV cache keeps in f32
+    /// (default 128).
     pub kv_residual: Option<usize>,
     /// Most positions a full-attention layer keeps before it evicts some
     /// (see `webslm_models::KvEviction`); off when unset.
@@ -624,7 +625,12 @@ mod tests {
             .to_load_options()
             .unwrap();
         assert!(o.mtp);
-        for bad in [r#"{"kvCache":"int4"}"#, r#"{"kvBudget":4}"#] {
+        let o = LoadOptionsJs::parse(r#"{"kvCache":"int4"}"#)
+            .unwrap()
+            .to_load_options()
+            .unwrap();
+        assert_eq!(o.kv_cache, KvCacheOptions::int4());
+        for bad in [r#"{"kvCache":"int2"}"#, r#"{"kvBudget":4}"#] {
             assert!(
                 LoadOptionsJs::parse(bad)
                     .unwrap()

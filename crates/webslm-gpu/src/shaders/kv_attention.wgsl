@@ -10,7 +10,10 @@
 // 1. f32 ring: position j in row j % slots;
 // 2. int8 page (KIVI layout, see `kv_quantize.wgsl`), bound to both `kbuf`
 //    and `vbuf`: position j at j - page_start, read back as
-//    `min + code · step`.
+//    `min + code · step`;
+// 3. int4 page (see `kv_quantize4.wgsl`), bound to both: keys read back
+//    per channel, values rotated, so the workgroup rotates its sum of
+//    values back at the end (`kv_rotate.wgsl`, prepended).
 // f32 values are read as the bits of `array<u32>`.
 
 struct Params {
@@ -27,9 +30,13 @@ struct Params {
     hi: u32,
     page_start: u32,
     slots: u32,
-    page_rows: u32,   // positions an int8 page holds
+    page_rows: u32,   // positions a quantized page holds
     mode: u32,
-    _pad: u32,
+    group: u32,       // int4: channels per scale
+    block: u32,       // int4: channels per Hadamard block
+    rot_scale: f32,   // int4: 1 / sqrt(block)
+    _pad0: u32,
+    _pad1: u32,
 }
 
 @group(0) @binding(0) var<storage, read> q: array<f32>;
@@ -76,6 +83,45 @@ fn value_at(j: u32, c: u32) -> f32 {
     let s = P.page_rows * w / 2u + (P.page_rows / GROUP) * w * 2u
         + (local * P.kv_heads + c / P.head_dim) * 2u;
     return bitcast<f32>(vbuf[s]) + f32(code) * bitcast<f32>(vbuf[s + 1u]);
+}
+
+// Int4 page sections (word offsets, see `kv_quantize4.wgsl`).
+fn int4_key_scales() -> u32 {
+    return P.page_rows * P.kv_heads * P.head_dim / 4u;
+}
+
+fn int4_value_scales() -> u32 {
+    return int4_key_scales() + (P.page_rows / GROUP) * P.kv_heads * P.head_dim;
+}
+
+// Score of the int4 key at position j (head kv) with the query, in channel
+// order: `qs[t] · (min_t + code · step_t)`.
+fn int4_score(j: u32, kv: u32) -> f32 {
+    let d = P.head_dim;
+    let w = P.kv_heads * d;
+    let local = j - P.page_start;
+    let codes = (local * w + kv * d) / 8u;
+    let scales = int4_key_scales() + (local / GROUP) * w + kv * d;
+    var s = 0.0;
+    for (var wi = 0u; wi < d / 8u; wi++) {
+        let word = kbuf[codes + wi];
+        for (var e = 0u; e < 8u; e++) {
+            let t = wi * 8u + e;
+            let ms = unpack2x16float(kbuf[scales + t]);
+            s += qs[t] * (ms.x + f32((word >> (4u * e)) & 0xfu) * ms.y);
+        }
+    }
+    return s;
+}
+
+// Channel t of the int4 value at position j (head kv), rotated.
+fn int4_value(j: u32, kv: u32, t: u32) -> f32 {
+    let d = P.head_dim;
+    let local = j - P.page_start;
+    let n = local * P.kv_heads * d + kv * d + t;
+    let code = (vbuf[P.page_rows * P.kv_heads * d / 8u + n / 8u] >> ((n % 8u) * 4u)) & 0xfu;
+    let ms = unpack2x16float(vbuf[int4_value_scales() + (local * P.kv_heads + kv) * (d / P.group) + t / P.group]);
+    return ms.x + f32(code) * ms.y;
 }
 
 var<workgroup> qs: array<f32, MAX_DIM>;
@@ -130,6 +176,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
         qs[t] = q[qbase + t];
     }
     workgroupBarrier();
+    let int4 = P.mode == 3u;
 
     var m = NEG;
     var l = 0.0;
@@ -139,8 +186,12 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
         var score = NEG;
         if (j < s1) {
             var s = 0.0;
-            for (var t = 0u; t < d; t++) {
-                s += qs[t] * key_at(j, kv * d + t);
+            if (int4) {
+                s = int4_score(j, kv);
+            } else {
+                for (var t = 0u; t < d; t++) {
+                    s += qs[t] * key_at(j, kv * d + t);
+                }
             }
             score = s * P.scale;
         }
@@ -160,13 +211,36 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) wg: ve
             for (var c = 0u; c < 4u; c++) {
                 let t = tid + c * WG;
                 if (t < d) {
-                    add[c] += pj * value_at(base + jj, kv * d + t);
+                    if (int4) {
+                        add[c] += pj * int4_value(base + jj, kv, t);
+                    } else {
+                        add[c] += pj * value_at(base + jj, kv * d + t);
+                    }
                 }
             }
         }
         acc = acc * corr + add;
         m = new_m;
         workgroupBarrier();
+    }
+
+    // An int4 segment's sum of values is rotated: rotate it back (the
+    // merge of the splits is linear).
+    if (int4) {
+        workgroupBarrier();
+        for (var c = 0u; c < 4u; c++) {
+            let t = tid + c * WG;
+            if (t < d) {
+                rot[t] = acc[c];
+            }
+        }
+        rot_inverse(tid, d, P.block, P.rot_scale);
+        for (var c = 0u; c < 4u; c++) {
+            let t = tid + c * WG;
+            if (t < d) {
+                acc[c] = rot[t];
+            }
+        }
     }
 
     let out = ((i * P.heads + head) * P.splits + P.split_base + split) * (d + 2u);
