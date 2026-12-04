@@ -110,7 +110,7 @@ pub struct LoadOptions {
     /// How full-attention layers store keys and values: f32 (the default)
     /// int8 in the KIVI layout
     /// ([`KvDtype::Int8`](webslm_ops::KvDtype::Int8), about 3.5 times
-    /// smaller) or int4, rotated and smoothed
+    /// smaller) or int4, keys per channel and values Hadamard-rotated
     /// ([`KvDtype::Int4`](webslm_ops::KvDtype::Int4), about 6.7 times
     /// smaller). Sliding-window rings stay f32. Loading fails on backends
     /// that cannot store the requested type.
