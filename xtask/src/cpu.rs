@@ -349,9 +349,16 @@ pub fn parity(args: &[String]) -> Result {
 }
 
 /// `cargo xtask bench [--models a,b] [--formats f32,q8,q4] [--threads 1,4]
-/// [--prefill N] [--decode N] [--no-wasm]`: decode and prefill tokens per
-/// second, natively for each thread count and single-threaded for each
-/// wasm flavour under Node, as Markdown tables.
+/// [--prefill N] [--decode N] [--no-wasm] [--speculative off,auto,mtp]
+/// [--prefix-cache]`: decode and prefill tokens per second, natively for
+/// each thread count and single-threaded for each wasm flavour under Node,
+/// as Markdown tables. `--speculative` adds chat answers to the fixed
+/// prompts of `fixtures/bench/prompts.json` (code edit, extraction,
+/// free-form) in each speculative mode (`mtp` modes only for checkpoints
+/// with a multi-token prediction head); `--prefix-cache` adds the
+/// persistent prefix KV cache, cold and warm, on its long system prompt
+/// (entries in files under the target directory). Both run the `chat`
+/// command of the `bench` example.
 pub fn bench(args: &[String]) -> Result {
     let mut models = vec![
         "HuggingFaceTB__SmolLM2-135M-Instruct".to_owned(),
@@ -365,6 +372,8 @@ pub fn bench(args: &[String]) -> Result {
     let mut prefill = "128".to_owned();
     let mut decode = "64".to_owned();
     let mut wasm = true;
+    let mut speculative: Vec<String> = Vec::new();
+    let mut prefix_cache = false;
     let list = |v: Option<&String>, flag: &str| -> Result<Vec<String>> {
         Ok(v.ok_or(format!("{flag} needs a comma-separated list"))?
             .split(',')
@@ -381,6 +390,8 @@ pub fn bench(args: &[String]) -> Result {
             "--prefill" => prefill = it.next().ok_or("--prefill needs a number")?.clone(),
             "--decode" => decode = it.next().ok_or("--decode needs a number")?.clone(),
             "--no-wasm" => wasm = false,
+            "--speculative" => speculative = list(it.next(), arg)?,
+            "--prefix-cache" => prefix_cache = true,
             other => return Err(format!("unexpected argument `{other}` for bench")),
         }
     }
@@ -454,6 +465,115 @@ pub fn bench(args: &[String]) -> Result {
             }
         }
     }
+    // Chat answers (the `chat` command): native runs at each thread count,
+    // then the wasm flavours on one thread.
+    let mut chat_runners: Vec<(String, Runner, Vec<String>)> = threads
+        .iter()
+        .map(|t| {
+            (
+                format!("native, {t} threads"),
+                Runner::native(&native, None),
+                vec!["--threads".to_owned(), t.clone()],
+            )
+        })
+        .collect();
+    for (flavour, module) in &flavours {
+        chat_runners.push((
+            format!("wasm32 {}, 1 thread", flavour.name()),
+            Runner::wasm(&root, module, *flavour, None),
+            Vec::new(),
+        ));
+    }
+    let chat = |runner: &Runner, model: &str, format: &str, extra: &[String]| -> Result<String> {
+        let mut args: Vec<String> = [
+            "chat",
+            &cache.join(model).display().to_string(),
+            "--format",
+            format,
+            "--decode",
+            &decode,
+            "--runs",
+            "3",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        args.extend(extra.iter().cloned());
+        runner.output(&args)
+    };
+    if !speculative.is_empty() {
+        println!("\n### Speculative decoding\n");
+        println!(
+            "| model | format | runs on | prompt | mode | prefill tok/s | decode tok/s | accepted / drafted |"
+        );
+        println!("| --- | --- | --- | --- | --- | ---: | ---: | ---: |");
+        for (label, runner, extra) in &chat_runners {
+            let chat_models = if label.starts_with("wasm32") {
+                &wasm_models
+            } else {
+                &models
+            };
+            for model in chat_models {
+                let mtp_head = has_mtp_head(&cache.join(model));
+                for format in &formats {
+                    for prompt in ["code", "extract", "free"] {
+                        for mode in &speculative {
+                            if mode.starts_with("mtp") && !mtp_head {
+                                continue;
+                            }
+                            let mut extra = extra.clone();
+                            extra.extend(
+                                ["--prompt", prompt, "--speculative", mode].map(str::to_owned),
+                            );
+                            let line = chat(runner, model, format, &extra)?;
+                            let num = |key| json_num(&line, key).unwrap_or(f64::NAN);
+                            println!(
+                                "| {} | {format} | {label} | {prompt} | {mode} | {:.1} | {:.1} | {} / {} |",
+                                model.replace("__", "/"),
+                                num("prefill_tok_s"),
+                                num("decode_tok_s"),
+                                num("accepted"),
+                                num("drafted"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if prefix_cache {
+        let store = target_dir(&root).join("bench-prefix-kv");
+        println!("\n### Prefix cache\n");
+        println!(
+            "| model | format | runs on | prompt tokens | restored | cold TTFT ms | warm TTFT ms | speed-up |"
+        );
+        println!("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |");
+        for (label, runner, extra) in &chat_runners {
+            let chat_models = if label.starts_with("wasm32") {
+                &wasm_models
+            } else {
+                &models
+            };
+            for model in chat_models {
+                for format in &formats {
+                    let mut extra = extra.clone();
+                    extra.extend(["--prefix-cache".to_owned(), store.display().to_string()]);
+                    let line = chat(runner, model, format, &extra)?;
+                    let num = |key| json_num(&line, key).unwrap_or(f64::NAN);
+                    println!(
+                        "| {} | {format} | {label} | {} | {} | {:.1} | {:.1} | {:.2}x |",
+                        model.replace("__", "/"),
+                        num("prompt_tokens"),
+                        num("restored_tokens"),
+                        num("cold_ttft_ms"),
+                        num("warm_ttft_ms"),
+                        num("cold_ttft_ms") / num("warm_ttft_ms"),
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&store);
+    }
     match Command::new("llama-bench").arg("--help").output() {
         Ok(_) => println!(
             "\nllama-bench is installed: compare with \
@@ -462,6 +582,15 @@ pub fn bench(args: &[String]) -> Result {
         Err(_) => println!("\nllama-bench is not installed: no llama.cpp comparison"),
     }
     Ok(())
+}
+
+/// Whether a checkpoint ships a multi-token prediction head (Qwen3.5's
+/// `mtp_num_hidden_layers` in `config.json`).
+fn has_mtp_head(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|config| json_num(&config.replace([' ', '\n'], ""), "mtp_num_hidden_layers"))
+        .is_some_and(|layers| layers > 0.0)
 }
 
 #[cfg(test)]
@@ -476,6 +605,22 @@ mod tests {
         assert_eq!(json_num(line, "max_abs_diff_top20"), Some(1.5e-5));
         assert_eq!(json_num(line, "x"), Some(3.0));
         assert_eq!(json_str(line, "missing"), None);
+    }
+
+    #[test]
+    fn detects_mtp_heads() {
+        let dir = std::env::temp_dir().join(format!("xtask-mtp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            "{\"text_config\": {\"mtp_num_hidden_layers\": 1}}",
+        )
+        .unwrap();
+        assert!(has_mtp_head(&dir));
+        std::fs::write(dir.join("config.json"), "{\"num_hidden_layers\": 30}").unwrap();
+        assert!(!has_mtp_head(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!has_mtp_head(&dir));
     }
 
     #[test]

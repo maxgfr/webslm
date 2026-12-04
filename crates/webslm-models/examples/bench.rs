@@ -4,11 +4,24 @@
 //! ```text
 //! bench speed  <checkpoint dir> [--format f32|q8|q4] [--activations quantized|f32] [--adapter DIR] [--adapter-mode unmerged|merged] [--threads N] [--prefill N] [--decode N] [--runs N] [--kernels ISA] [--deterministic]
 //! bench logits <checkpoint dir> <golden.json> [--format f32|q8|q4] [--activations quantized|f32] [--adapter DIR] [--adapter-mode unmerged|merged] [--steps N] [--kernels ISA] [--deterministic]
+//! bench chat   <checkpoint dir> [--format f32|q8|q4] [--threads N] [--decode N] [--runs N] [--kernels ISA] [--prompt code|extract|free] [--speculative off|auto|N|mtp|mtp:N] [--mtp] [--prefix-cache DIR]
 //! ```
 //!
 //! `speed` prefills `--prefill` tokens then decodes `--decode` tokens greedily, and prints one JSON
 //! line with prefill and decode tokens per second (best of `--runs`).
 //! `--adapter` applies a PEFT LoRA adapter at load, in `--adapter-mode`.
+//!
+//! `chat` answers one of the fixed prompts of `fixtures/bench/prompts.json`
+//! (shared with the browser benchmark, `apps/demo/bench.html`) through a
+//! chat session, greedily, `--decode` tokens past stop tokens, with
+//! `--speculative` decoding, and prints one JSON line: the time to the
+//! first token, prefill (the prompt over that time) and decode tokens per
+//! second, drafted and accepted tokens (medians of `--runs` after a
+//! warm-up). With `--prefix-cache DIR` it measures the persistent prefix
+//! KV cache instead, in files under `DIR`, on the long system prompt of
+//! the prompt file: each run clears `DIR`, answers once (cold: computes the
+//! prompt and stores its blocks) and again from a new session (warm: loads
+//! the longest stored prefix).
 //!
 //! `logits` runs every golden prompt, then `--steps` greedy decode steps, and
 //! prints one JSON line per case with an FNV-1a hash of the logit bits (to
@@ -16,15 +29,23 @@
 //! top-20 logits.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Instant;
 
 use pollster::block_on;
 use webslm_core::sampling::argmax;
 use webslm_core::{
-    Checkpoint, LocalDirSource, LoraAdapter, ModelConfig, WeightFormat, WeightSource,
+    ChatMessage, Checkpoint, LocalDirSource, LoraAdapter, ModelConfig, WeightFormat, WeightSource,
 };
 use webslm_cpu::{CpuBackend, CpuOptions, Isa};
-use webslm_models::{Activations, AdapterMode, AdapterOptions, LoadOptions, TextModel};
+use webslm_models::prefix_cache::StoreFuture;
+use webslm_models::{
+    Activations, AdapterMode, AdapterOptions, GenerateOptions, LanguageModel, LoadOptions,
+    PrefixCache, PrefixStore, Session, Speculative, TextModel,
+};
+
+/// The fixed prompts of `chat`, shared with the browser benchmark.
+const PROMPTS: &str = include_str!("../../../fixtures/bench/prompts.json");
 
 /// Prompt token ids for throughput runs: arbitrary ids below every
 /// supported vocabulary size (speed does not depend on which tokens run).
@@ -47,6 +68,10 @@ struct Args {
     steps: usize,
     kernels: Option<Isa>,
     deterministic: bool,
+    prompt: String,
+    speculative: Speculative,
+    mtp: bool,
+    prefix_cache: Option<PathBuf>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -66,6 +91,10 @@ fn parse() -> Result<Args, String> {
         steps: 8,
         kernels: None,
         deterministic: false,
+        prompt: "code".to_owned(),
+        speculative: Speculative::Off,
+        mtp: false,
+        prefix_cache: None,
         command,
         dir,
     };
@@ -96,6 +125,14 @@ fn parse() -> Result<Args, String> {
             "--steps" => args.steps = number(value()?)?,
             "--kernels" => args.kernels = Some(value()?.parse()?),
             "--deterministic" => args.deterministic = true,
+            "--prompt" => args.prompt = value()?,
+            "--speculative" => {
+                args.speculative = value()?
+                    .parse()
+                    .map_err(|e| format!("--speculative: {e}"))?
+            }
+            "--mtp" => args.mtp = true,
+            "--prefix-cache" => args.prefix_cache = Some(PathBuf::from(value()?)),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -233,6 +270,195 @@ fn logits(args: &Args) {
     }
 }
 
+/// A [`PrefixStore`] in a directory: one file per entry, `<key>.kv`.
+struct DirStore(PathBuf);
+
+impl DirStore {
+    fn path(&self, key: &str) -> PathBuf {
+        self.0.join(format!("{key}.kv"))
+    }
+}
+
+impl PrefixStore for DirStore {
+    fn contains<'a>(&'a self, key: &'a str) -> StoreFuture<'a, bool> {
+        Box::pin(async move { self.path(key).is_file() })
+    }
+    fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move { std::fs::read(self.path(key)).ok() })
+    }
+    fn put<'a>(&'a self, key: &'a str, entry: Vec<u8>) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            // Best-effort, like every store: a failed write is a later miss.
+            let _ = std::fs::write(self.path(key), entry);
+        })
+    }
+    fn remove<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = std::fs::remove_file(self.path(key));
+        })
+    }
+    fn clear(&self) -> StoreFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::create_dir_all(&self.0);
+        })
+    }
+}
+
+/// One measured answer.
+struct Answer {
+    tokens: Vec<u32>,
+    prompt_tokens: usize,
+    restored: usize,
+    ttft_ms: f64,
+    decode_tok_s: f64,
+    drafted: usize,
+    accepted: usize,
+}
+
+/// A greedy answer of `decode` tokens to `messages` from a new session.
+fn answer(
+    lm: &Rc<LanguageModel<CpuBackend>>,
+    messages: &[ChatMessage],
+    decode: usize,
+    speculative: Speculative,
+    cache: Option<&PrefixCache>,
+) -> Answer {
+    let mut session = Session::new(Rc::clone(lm)).expect("session");
+    session.set_prefix_cache(cache.cloned());
+    let mut options = GenerateOptions {
+        max_new_tokens: decode,
+        ignore_stop_tokens: true,
+        speculative,
+        ..GenerateOptions::default()
+    };
+    // Thinking off for Qwen3 and Qwen3.5 (other templates ignore it).
+    options
+        .template_kwargs
+        .insert("enable_thinking".into(), false.into());
+    let start = Instant::now();
+    let mut generation = session.chat(messages, options).expect("start");
+    let mut tokens = Vec::new();
+    let mut first = None;
+    while let Some(step) = block_on(generation.next()).expect("step") {
+        first.get_or_insert_with(Instant::now);
+        tokens.push(step.token);
+    }
+    let first = first.expect("no token generated");
+    let ttft = first.duration_since(start).as_secs_f64();
+    let decode_time = first.elapsed().as_secs_f64();
+    let stats = generation.stats();
+    Answer {
+        decode_tok_s: tokens.len().saturating_sub(1) as f64 / decode_time.max(1e-9),
+        tokens,
+        prompt_tokens: stats.prompt_tokens,
+        restored: stats.restored_tokens,
+        ttft_ms: ttft * 1e3,
+        drafted: stats.drafted_tokens,
+        accepted: stats.accepted_tokens,
+    }
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        (values[mid - 1] + values[mid]) / 2.0
+    }
+}
+
+fn chat(args: &Args) {
+    let prompts: serde_json::Value = serde_json::from_str(PROMPTS).expect("prompts.json");
+    let text = |key: &str| {
+        prompts[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("no prompt {key} in prompts.json"))
+            .to_owned()
+    };
+    let backend = CpuBackend::new(CpuOptions {
+        isa: args.kernels,
+        deterministic: false,
+        ..CpuOptions::default()
+    })
+    .expect("kernel set");
+    let options = LoadOptions {
+        weight_format: args.format,
+        activations: args.activations,
+        deterministic: args.deterministic,
+        mtp: args.mtp || args.speculative.uses_mtp(),
+        ..LoadOptions::default()
+    };
+    let lm = Rc::new(
+        block_on(LanguageModel::load(
+            LocalDirSource::new(&args.dir),
+            backend,
+            &options,
+        ))
+        .expect("load model"),
+    );
+    let kernels = lm.model.backend().isa();
+    let head = format!(
+        "\"model\":\"{}\",\"format\":\"{}\",\"threads\":{},\"kernels\":\"{kernels}\"",
+        model_name(&args.dir),
+        args.format,
+        webslm_cpu::num_threads(),
+    );
+    if let Some(dir) = &args.prefix_cache {
+        let store = Rc::new(DirStore(dir.clone()));
+        let cache = PrefixCache::new(
+            Rc::clone(&store) as Rc<dyn PrefixStore>,
+            lm.prefix_fingerprint(&["bench"]),
+        );
+        let messages = [
+            ChatMessage::system(text("prefix_system")),
+            ChatMessage::user(text("prefix_question")),
+        ];
+        let (mut cold, mut warm) = (Vec::new(), Vec::new());
+        // One untimed round, then `runs`: clear, answer (cold), answer again
+        // from a new session (warm).
+        for run in 0..=args.runs {
+            block_on(store.clear());
+            let first = answer(&lm, &messages, args.decode, Speculative::Off, Some(&cache));
+            let second = answer(&lm, &messages, args.decode, Speculative::Off, Some(&cache));
+            assert_eq!(first.tokens, second.tokens, "warm answer differs");
+            if run > 0 {
+                cold.push(first);
+                warm.push(second);
+            }
+        }
+        block_on(store.clear());
+        println!(
+            "{{{head},\"prompt\":\"prefix\",\"prompt_tokens\":{},\"restored_tokens\":{},\"cold_ttft_ms\":{:.1},\"warm_ttft_ms\":{:.1}}}",
+            cold[0].prompt_tokens,
+            warm[0].restored,
+            median(cold.iter().map(|a| a.ttft_ms).collect()),
+            median(warm.iter().map(|a| a.ttft_ms).collect()),
+        );
+        return;
+    }
+    let messages = [ChatMessage::user(text(&args.prompt))];
+    // Warm-up: kernels, and the cost profile of `auto`.
+    answer(&lm, &messages, args.decode, args.speculative, None);
+    let runs: Vec<Answer> = (0..args.runs)
+        .map(|_| answer(&lm, &messages, args.decode, args.speculative, None))
+        .collect();
+    let pick = |f: fn(&Answer) -> f64| median(runs.iter().map(f).collect());
+    let ttft = pick(|a| a.ttft_ms);
+    println!(
+        "{{{head},\"prompt\":\"{}\",\"speculative\":\"{}\",\"prompt_tokens\":{},\"generated_tokens\":{},\"ttft_ms\":{ttft:.1},\"prefill_tok_s\":{:.2},\"decode_tok_s\":{:.2},\"drafted\":{},\"accepted\":{}}}",
+        args.prompt,
+        args.speculative,
+        runs[0].prompt_tokens,
+        runs[0].tokens.len(),
+        runs[0].prompt_tokens as f64 / (ttft / 1e3),
+        pick(|a| a.decode_tok_s),
+        pick(|a| a.drafted as f64),
+        pick(|a| a.accepted as f64),
+    );
+}
+
 fn main() {
     let args = match parse() {
         Ok(args) => args,
@@ -248,6 +474,7 @@ fn main() {
     match args.command.as_str() {
         "speed" => speed(&args),
         "logits" => logits(&args),
+        "chat" => chat(&args),
         other => {
             eprintln!("error: unknown command {other}");
             std::process::exit(2);
