@@ -52,6 +52,7 @@ const stores: [string, () => Promise<CacheStore>][] = [
   ["memory", async () => new MemoryStore()],
   ["opfs (sync access handles)", async () => new OpfsStore(new FakeDirectory("webslm", "sync"))],
   ["opfs (writable streams)", async () => new OpfsStore(new FakeDirectory("webslm", "writable"))],
+  ["opfs (with move)", async () => new OpfsStore(new FakeDirectory("webslm", "sync", { move: true }))],
   ["cache-api", async () => new CacheApiStore(new FakeCache())],
   [
     "fs",
@@ -95,7 +96,7 @@ describe.each(stores)("%s store", (_name, open) => {
     await writeText(store, "org/model/sha/config.json", "{}");
     await writeText(store, "org/model/sha/model.safetensors", "1234");
     await writeText(store, "org/other/sha/config.json", "{}");
-    const listed = await store.list("org/model");
+    const listed = (await store.list("org/model")).map(({ path, size }) => ({ path, size }));
     expect(listed).toEqual([
       { path: "org/model/sha/config.json", size: 2 },
       { path: "org/model/sha/model.safetensors", size: 4 },
@@ -107,6 +108,23 @@ describe.each(stores)("%s store", (_name, open) => {
     await store.remove("does/not/exist");
     await store.remove("");
     expect(await store.list("")).toEqual([]);
+  });
+
+  it("renames files over others when it can", async () => {
+    const store = await open();
+    if (store.rename === undefined) {
+      expect(store.kind).toBe("opfs");
+      return;
+    }
+    await writeText(store, "d/a.tmp", "new");
+    await writeText(store, "d/b", "old!");
+    await store.rename("d/a.tmp", "d/b");
+    expect(await readText(store, "d/b")).toBe("new");
+    expect(await store.size("d/a.tmp")).toBeUndefined();
+    await store.rename("d/b", "e/c");
+    expect(await readText(store, "e/c")).toBe("new");
+    expect((await store.list("")).map((e) => e.path)).toEqual(["e/c"]);
+    await expect(store.rename("d/missing", "d/b")).rejects.toThrow();
   });
 });
 

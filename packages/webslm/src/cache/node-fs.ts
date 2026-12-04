@@ -14,6 +14,7 @@ import {
 
 interface Stats {
   size: number;
+  mtimeMs: number;
   isDirectory(): boolean;
 }
 interface FileHandle {
@@ -35,6 +36,8 @@ interface FsPromises {
   mkdir(path: string, options: { recursive: true }): Promise<unknown>;
   readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>;
   rm(path: string, options: { recursive: true; force: true }): Promise<void>;
+  rename(from: string, to: string): Promise<void>;
+  utimes(path: string, atime: Date, mtime: Date): Promise<void>;
 }
 interface PathModule {
   join(...parts: string[]): string;
@@ -204,7 +207,17 @@ export class NodeFsStore implements CacheStore {
         const path = base === "" ? child.name : `${base}/${child.name}`;
         const full = this.#path.join(dir, child.name);
         if (child.isDirectory()) await walk(full, path);
-        else if (child.isFile()) entries.push({ path, size: (await this.#fs.stat(full)).size });
+        else if (child.isFile()) {
+          let stats: Stats;
+          try {
+            stats = await this.#fs.stat(full);
+          } catch (error) {
+            // Removed (or renamed) by another process since the listing.
+            if (isMissing(error)) continue;
+            throw error;
+          }
+          entries.push({ path, size: stats.size, modified: stats.mtimeMs });
+        }
       }
     };
     await walk(this.#path.join(this.root, ...segments), segments.join("/"));
@@ -220,6 +233,18 @@ export class NodeFsStore implements CacheStore {
       return;
     }
     await this.#fs.rm(this.#resolve(path), { recursive: true, force: true });
+  }
+
+  /** `rename(2)`: atomic within the cache directory. */
+  async rename(from: string, to: string): Promise<void> {
+    const target = this.#resolve(to);
+    await this.#fs.mkdir(this.#path.dirname(target), { recursive: true });
+    await this.#fs.rename(this.#resolve(from), target);
+  }
+
+  async touch(path: string): Promise<void> {
+    const now = new Date();
+    await this.#fs.utimes(this.#resolve(path), now, now);
   }
 }
 

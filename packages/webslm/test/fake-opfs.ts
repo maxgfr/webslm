@@ -1,4 +1,8 @@
-/** An in-memory Origin Private File System with the API surface the OPFS store uses. */
+/**
+ * An in-memory Origin Private File System with the API surface the OPFS
+ * store uses. Two `OpfsStore`s over one `FakeDirectory` stand for two tabs
+ * of one origin.
+ */
 
 import type {
   DirectoryHandle,
@@ -13,21 +17,58 @@ function domError(name: string, message: string): Error {
   return error;
 }
 
+/** How a fake OPFS behaves. */
+export interface FakeOpfsOptions {
+  /** Whether handles have `move` (Chromium), default false. */
+  readonly move?: boolean;
+  /** Clock of the files' `lastModified`, default `Date.now`. */
+  readonly clock?: () => number;
+}
+
 class FakeFile implements FileHandle {
   readonly kind = "file";
-  data = new Uint8Array(0);
+  #data: Uint8Array = new Uint8Array(0);
+  lastModified: number;
   locked = false;
   constructor(
-    readonly name: string,
+    public name: string,
+    public parent: FakeDirectory,
     private readonly mode: "sync" | "writable",
+    private readonly options: FakeOpfsOptions,
   ) {
+    this.lastModified = this.#time();
     if (mode === "writable") delete (this as Partial<FakeFile>).createSyncAccessHandle;
     else delete (this as Partial<FakeFile>).createWritable;
+    if (options.move !== true) delete (this as Partial<FakeFile>).move;
   }
 
-  async getFile(): Promise<Blob> {
-    return new Blob([this.data.slice()]);
+  #time(): number {
+    return (this.options.clock ?? Date.now)();
   }
+
+  get data(): Uint8Array {
+    return this.#data;
+  }
+
+  set data(data: Uint8Array) {
+    this.#data = data;
+    this.lastModified = this.#time();
+  }
+
+  async getFile(): Promise<Blob & { lastModified: number }> {
+    return new File([this.data.slice()], this.name, { lastModified: this.lastModified });
+  }
+
+  move? = async (destination: DirectoryHandle, name: string): Promise<void> => {
+    if (this.parent.children.get(this.name) !== this) throw domError("NotFoundError", `${this.name} not found`);
+    if (this.locked) throw domError("NoModificationAllowedError", "locked");
+    const target = destination as FakeDirectory;
+    if (target.children.get(name) instanceof FakeDirectory) throw domError("TypeMismatchError", `${name} is a directory`);
+    this.parent.children.delete(this.name);
+    target.children.set(name, this);
+    this.parent = target;
+    this.name = name;
+  };
 
   createSyncAccessHandle? = async (): Promise<SyncAccessHandle> => {
     if (this.locked) throw domError("NoModificationAllowedError", "locked");
@@ -42,6 +83,7 @@ class FakeFile implements FileHandle {
           this.data = grown;
         }
         this.data.set(buffer, at);
+        this.lastModified = this.#time();
         return buffer.length;
       },
       truncate: (size) => {
@@ -93,14 +135,22 @@ export class FakeDirectory implements DirectoryHandle {
   constructor(
     readonly name: string,
     private readonly mode: "sync" | "writable" = "sync",
-  ) {}
+    private readonly options: FakeOpfsOptions = {},
+  ) {
+    if (options.move !== true) delete (this as Partial<FakeDirectory>).move;
+  }
+
+  /** Only tested for presence: the store moves files. */
+  move? = async (): Promise<void> => {
+    throw domError("NotSupportedError", "directories are not moved here");
+  };
 
   async getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<DirectoryHandle> {
     const child = this.children.get(name);
     if (child instanceof FakeDirectory) return child;
     if (child !== undefined) throw domError("TypeMismatchError", `${name} is a file`);
     if (options?.create !== true) throw domError("NotFoundError", `${name} not found`);
-    const dir = new FakeDirectory(name, this.mode);
+    const dir = new FakeDirectory(name, this.mode, this.options);
     this.children.set(name, dir);
     return dir;
   }
@@ -110,7 +160,7 @@ export class FakeDirectory implements DirectoryHandle {
     if (child instanceof FakeFile) return child;
     if (child !== undefined) throw domError("TypeMismatchError", `${name} is a directory`);
     if (options?.create !== true) throw domError("NotFoundError", `${name} not found`);
-    const file = new FakeFile(name, this.mode);
+    const file = new FakeFile(name, this, this.mode, this.options);
     this.children.set(name, file);
     return file;
   }
