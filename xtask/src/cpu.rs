@@ -70,7 +70,7 @@ fn node_runner(root: &Path) -> String {
 }
 
 /// `cargo xtask test-wasm`: the op, CPU kernel and model tests (golden
-/// tests included when checkpoints are present) and the skycmd port's
+/// tests included when checkpoints are present) and the synthetic custom architecture's
 /// parity test of every wasm flavour, under Node, in release mode.
 pub fn test_wasm(args: &[String]) -> Result {
     if let Some(arg) = args.first() {
@@ -89,7 +89,7 @@ pub fn test_wasm(args: &[String]) -> Result {
                 "-p",
                 "webslm-models",
                 "-p",
-                "webslm-example-skycmd-turn",
+                "webslm-example-custom-architecture",
             ])
             .env("RUSTFLAGS", flavour.rustflags())
             .env("CARGO_TARGET_DIR", flavour.target_dir(&root))

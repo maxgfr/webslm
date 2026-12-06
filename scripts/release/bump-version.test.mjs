@@ -32,7 +32,7 @@ function copyRepo() {
 }
 
 /** Workspace members with a version of their own, which the bump leaves alone. */
-const UNRELEASED_CRATES = ["examples/custom-architecture", "examples/skycmd-turn"];
+const UNRELEASED_CRATES = ["examples/custom-architecture"];
 
 function workspaceCrateDirs() {
   const crates = readdirSync(join(ROOT, "crates"), { withFileTypes: true })
@@ -52,7 +52,6 @@ test("every workspace crate inherits the workspace version", () => {
   assert.equal(crates.length, workspaceCrateDirs().length);
   assert.ok(crates.includes("webslm-wasm") && crates.includes("xtask"));
   assert.ok(!crates.includes("webslm-example-custom-architecture"));
-  assert.ok(!crates.includes("webslm-example-skycmd-turn"));
 });
 
 test("bumps Cargo, npm, the peer range and the pinned docs, then back without a diff", () => {

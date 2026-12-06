@@ -220,33 +220,6 @@ of `src/libImaging/AlphaComposite.c`, so that images resized and
 composited here match those of the `transformers` processors, which use
 Pillow. Its header says so.
 
-## maxgfr/neoteny
-
-- Source: <https://github.com/maxgfr/neoteny>
-- License: Apache-2.0
-- Copyright: maxgfr
-
-`examples/custom-architecture` ports Poucet's backbone layout and memory
-port (`crates/poucet-engine/src/model.rs`, `port.rs`, `config.rs`) to
-webslm's blocks; its test fixture `tests/fixtures/poucet_reference.json`
-holds outputs of neoteny's engine on the published `maxgfr/poucet-demo`
-file.
-
-## maxgfr/skycmd
-
-- Source: <https://github.com/maxgfr/skycmd>
-- License: Apache-2.0
-- Copyright: maxgfr
-
-`examples/skycmd-turn` ports the `skycmd-turn` architecture of sky-infer
-(`crates/sky-infer/src/turn/model.rs`, `turn/mod.rs`), its ternary weight
-layout (`ternary.rs`) and its window normalization (`audio.rs`,
-`normalize_window` and `normalize_hops`) to webslm's blocks. Its test
-fixtures `tests/fixtures/turn_reference.json` and `speech_hops.f32` hold
-outputs of sky-infer on the published `s6-ear2-nano.gguf` file and the
-features of sky-infer's synthetic benchmark signal; `reference/` builds
-against sky-infer at a pinned commit.
-
 ## coi-serviceworker
 
 - Source: <https://github.com/gzuidhof/coi-serviceworker>

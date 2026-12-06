@@ -194,8 +194,7 @@ jobs:
         run: cargo test --release --locked -p webslm-cli --test serve
 
       # The small encoders at the revisions make_encoder_fixtures.py pins
-      # (mmBERT, 560 MB, runs locally), and skycmd's s6-ear2-nano for the
-      # custom-architecture port (examples/skycmd-turn).
+      # (mmBERT, 560 MB, runs locally).
       - name: Cache encoder checkpoints
         id: encoders
         uses: actions/cache@v6
@@ -204,7 +203,6 @@ jobs:
             fixtures/cache/sentence-transformers__all-MiniLM-L6-v2
             fixtures/cache/jhu-clsp__ettin-encoder-17m
             fixtures/cache/minishlab__potion-base-2M
-            fixtures/cache/maxgfr__skycmd
           key: fixtures-encoders-${{ hashFiles('scripts/fixtures/make_encoder_fixtures.py', '.github/workflows/ci.yml') }}
 
       - name: Download encoder checkpoints
@@ -225,19 +223,14 @@ jobs:
             config.json tokenizer.json tokenizer_config.json special_tokens_map.json model.safetensors
           fetch minishlab/potion-base-2M 389b9f64be5aa4ae7a6bc6fe95ef20ce485ae5da \
             config.json tokenizer.json tokenizer_config.json special_tokens_map.json modules.json model.safetensors
-          mkdir -p fixtures/cache/maxgfr__skycmd
-          curl -sSfL -o fixtures/cache/maxgfr__skycmd/s6-ear2-nano.gguf \
-            https://raw.githubusercontent.com/maxgfr/skycmd/57993c58e7b3da78e64f674b10ed230921cd647a/site/public/models/s6-ear2-nano.gguf
-          echo "204354653fd864708c3206f486f255d3fedff81956fd7b82aae560185a9be783  fixtures/cache/maxgfr__skycmd/s6-ear2-nano.gguf" | sha256sum -c
 
-      # Embeddings against sentence-transformers and model2vec, the
-      # OpenAI-compatible /v1/embeddings route, and s6-ear2-nano against
-      # skycmd's own engine.
+      # Embeddings against sentence-transformers and model2vec, plus the
+      # OpenAI-compatible /v1/embeddings route.
       - name: Encoder tests
         run: |
           cargo test --release --locked -p webslm-models --test encoder -- --nocapture
           cargo test --release --locked -p webslm-cli --test serve_embeddings
-          cargo test --release --locked -p webslm-example-skycmd-turn -- --nocapture
+          cargo test --release --locked -p webslm-example-custom-architecture -- --nocapture
 
       # Whisper tiny and tiny.en at the revisions make_audio_fixtures.py pins
       # (whisper-base runs locally).
