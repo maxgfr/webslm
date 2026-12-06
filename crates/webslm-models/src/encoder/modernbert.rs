@@ -99,11 +99,10 @@ impl<B: Backend> ModernBert<B> {
         loader: &Loader<'_, S, B>,
         embedding_format: WeightFormat,
     ) -> Result<Self> {
-        let p = if loader.has("model.embeddings.norm.weight") {
-            "model."
-        } else {
-            ""
-        };
+        let p = ["", "model.", "encoder.", "encoder.model."]
+            .into_iter()
+            .find(|p| loader.has(&format!("{p}embeddings.norm.weight")))
+            .unwrap_or_default();
         let eps = config
             .get("norm_eps")
             .and_then(serde_json::Value::as_f64)

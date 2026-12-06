@@ -11,6 +11,8 @@ import type {
   Activations,
   AdapterMode,
   Backend,
+  DecisionRequest,
+  DecisionOptions,
   FileData,
   LoadProgress,
   LoraInfo,
@@ -232,6 +234,12 @@ export type Request = WithId<
       readonly model: number;
       readonly messages: readonly WireMessage[];
       readonly templateKwargs: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly type: "decide";
+      readonly model: number;
+      readonly request: DecisionRequest;
+      readonly options: Omit<DecisionOptions, "signal">;
     }
   | {
       readonly type: "embed";

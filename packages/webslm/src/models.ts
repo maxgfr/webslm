@@ -6,7 +6,7 @@ import { EngineClient, type RequestBody } from "./client.js";
 import { recommendedSampling, type CheckpointTraits, type SamplingDefaults } from "./curated.js";
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
 import { autoQuant, getBrowserResources, readCheckpointShapes, type CheckpointReader } from "./fit.js";
-import { checkModel, isGgufFile } from "./hub.js";
+import { checkModel, isDecisionListing, isGgufFile } from "./hub.js";
 import { messageParts, prepareMessages, wireMessage } from "./media.js";
 import type {
   LoadResult,
@@ -32,6 +32,9 @@ import type {
   ChatStream,
   CompletionOptions,
   Device,
+  DecisionOptions,
+  DecisionRequest,
+  DecisionResult,
   EmbedOptions,
   Embeddings,
   FetchFile,
@@ -215,7 +218,7 @@ export function normalizeSource(source: string | ModelSource, revision?: string)
       throw new WebslmError("INVALID_ARGUMENT", `\`files\` has no "${file}"`);
     }
     // A GGUF file carries its configuration; a text-to-image pipeline has a model_index.json.
-    if (!("config.json" in files) && !("model_index.json" in files) && !Object.keys(files).some(isGgufFile)) {
+    if (!("config.json" in files) && !("model_index.json" in files) && !isDecisionListing(Object.keys(files)) && !Object.keys(files).some(isGgufFile)) {
       throw new WebslmError("INVALID_ARGUMENT", "`files` must include config.json or a .gguf file");
     }
     return { kind: "files", files, ...withFile };
@@ -906,6 +909,30 @@ export class Model extends Conversation {
     void _lora;
     this.#info = info;
     return removed ?? undefined;
+  }
+
+  /** Answer typed questions without generating text. A trained head is used
+   * by default; any causal LM can explicitly opt in to uncalibrated scoring.
+   * The call leaves existing sessions untouched.
+   */
+  async decide(request: DecisionRequest, options: DecisionOptions = {}): Promise<DecisionResult[]> {
+    if (options.mode === "lm-scoring") {
+      if (this.#info.embedding !== undefined || this.#info.speech !== undefined) {
+        throw new WebslmError("INVALID_ARGUMENT", "lm-scoring requires a causal language model");
+      }
+    } else if (this.#info.decision?.kind !== "head") {
+      throw new WebslmError("INVALID_ARGUMENT", "this model has no decision head; opt in to lm-scoring on a causal LM");
+    }
+    return this.client.request<DecisionResult[]>(
+      {
+        type: "decide", model: this.modelId, request,
+        options: {
+          ...(options.mode === undefined ? {} : { mode: options.mode }),
+          ...(options.reduction === undefined ? {} : { reduction: options.reduction }),
+        },
+      },
+      options.signal === undefined ? {} : { signal: options.signal },
+    );
   }
 
   /**

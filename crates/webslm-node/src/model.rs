@@ -235,6 +235,11 @@ enum Command {
         kwargs_json: String,
         reply: Responder,
     },
+    Decide {
+        request_json: String,
+        options_json: String,
+        reply: Responder,
+    },
     Embed {
         texts_json: String,
         options_json: String,
@@ -351,6 +356,7 @@ impl Command {
             | Command::Tokenize { reply, .. }
             | Command::Detokenize { reply, .. }
             | Command::RenderChat { reply, .. }
+            | Command::Decide { reply, .. }
             | Command::Embed { reply, .. }
             | Command::Transcribe { reply, .. } => Some(reply),
             Command::DisposeSession { .. } => None,
@@ -374,6 +380,7 @@ impl Command {
             Command::Tokenize { .. } => "tokenize",
             Command::Detokenize { .. } => "detokenize",
             Command::RenderChat { .. } => "renderChat",
+            Command::Decide { .. } => "decide",
             Command::Embed { .. } => "embed",
             Command::Transcribe { .. } => "transcribe",
         }
@@ -639,6 +646,21 @@ impl NativeModel {
     ) -> napi::Result<Object<'env>> {
         call(env, self.shared(), |_, reply| Command::Embed {
             texts_json,
+            options_json,
+            reply,
+        })
+    }
+
+    /// Typed decisions from an encoder head or explicit causal-LM scoring.
+    #[napi(ts_return_type = "Promise<unknown>")]
+    pub fn decide<'env>(
+        &self,
+        env: &'env Env,
+        request_json: String,
+        options_json: String,
+    ) -> napi::Result<Object<'env>> {
+        call(env, self.shared(), |_, reply| Command::Decide {
+            request_json,
             options_json,
             reply,
         })
@@ -1168,6 +1190,22 @@ fn describe_encoder<B: Backend + 'static>(encoder: &EncoderModel<B>) -> ModelInf
 /// One command sent to an encoder.
 async fn run_encoder_command<B: Backend>(encoder: &EncoderModel<B>, command: Command) {
     match command {
+        Command::Decide {
+            request_json,
+            options_json,
+            reply,
+        } => {
+            let result = async {
+                let (request, options) =
+                    webslm_bindings::decision::parse(&request_json, &options_json)?;
+                let result = encoder.decide(&request, &options).await?;
+                Ok(Reply::Json(serde_json::to_value(result).map_err(|e| {
+                    BindingError::new(webslm_bindings::error::ENGINE, e.to_string())
+                })?))
+            }
+            .await;
+            reply.settle(result);
+        }
         Command::Embed {
             texts_json,
             options_json,
@@ -1296,6 +1334,10 @@ fn describe_speech<B: Backend + 'static>(model: &SpeechModel<B>) -> ModelInfo {
 /// One command sent to a speech model.
 async fn run_speech_command<B: Backend>(model: &SpeechModel<B>, command: Command) {
     match command {
+        Command::Decide { reply, .. } => reply.reject(BindingError::invalid_argument(
+            "speech models do not support decisions",
+        )),
+
         Command::Transcribe {
             audio,
             options_json,
@@ -1639,6 +1681,24 @@ impl<B: Backend + 'static> Core<B> {
                     let kwargs = parse_kwargs(&kwargs_json)?;
                     Ok(Reply::Text(self.model.render_chat(&messages, &kwargs)?))
                 })();
+                reply.settle(result);
+            }
+            Command::Decide {
+                request_json,
+                options_json,
+                reply,
+            } => {
+                let result = async {
+                    let (request, options) =
+                        webslm_bindings::decision::parse(&request_json, &options_json)?;
+                    let result =
+                        webslm_models::decision::decide_lm(self.model.clone(), &request, &options)
+                            .await?;
+                    Ok(Reply::Json(serde_json::to_value(result).map_err(|e| {
+                        BindingError::new(webslm_bindings::error::ENGINE, e.to_string())
+                    })?))
+                }
+                .await;
                 reply.settle(result);
             }
             Command::Embed { reply, .. } => reply.reject(wrong_task("embed", false)),

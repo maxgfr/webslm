@@ -576,6 +576,37 @@ impl WasmModel {
         })
     }
 
+    /// Typed decisions from an encoder head or explicit causal-LM scoring.
+    pub fn decide(&self, request_json: String, options_json: String) -> Promise {
+        let parsed = webslm_bindings::decision::parse(&request_json, &options_json);
+        let (request, options) = match parsed {
+            Ok(parsed) => parsed,
+            Err(error) => return reject(error),
+        };
+        match &self.kind {
+            Kind::Encoder(encoder) => {
+                let encoder = encoder.clone();
+                future_to_promise(async move {
+                    let result =
+                        with_encoder!(&encoder, enc => enc.decide(&request, &options).await)
+                            .map_err(BindingError::from)?;
+                    Ok(to_js(&result)?)
+                })
+            }
+            Kind::Language { model, .. } => {
+                let model = model.clone();
+                future_to_promise(async move {
+                    let result = with_lm!(&model, lm => webslm_models::decision::decide_lm(lm.clone(), &request, &options).await)
+                        .map_err(BindingError::from)?;
+                    Ok(to_js(&result)?)
+                })
+            }
+            Kind::Speech(_) => reject(BindingError::invalid_argument(
+                "speech models do not support decisions",
+            )),
+        }
+    }
+
     /// The language model, or `UNSUPPORTED_TASK` for an encoder.
     fn language(&self, call: &str) -> Result<(&Engine, &WasmSession), BindingError> {
         match &self.kind {

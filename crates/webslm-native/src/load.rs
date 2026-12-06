@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use webslm_core::checkpoint::Checkpoint;
 use webslm_core::hub::format_bytes;
-use webslm_core::{LocalDirSource, LoraAdapter, WeightCache, WeightFormat};
+use webslm_core::{LocalDirSource, LoraAdapter, WeightCache, WeightFormat, WeightSource};
 
 use crate::source::{open_source, prequantized_format};
 use webslm_cpu::CpuBackend;
@@ -451,7 +451,10 @@ pub struct LoadedEncoder {
 /// Whether `dir` holds an encoder: its `config.json` names a `model_type`
 /// of [`webslm_models::supported_encoder_types`].
 pub fn is_encoder(dir: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(dir.join("config.json")) else {
+    let Ok(source) = open_source(dir) else {
+        return false;
+    };
+    let Ok(bytes) = pollster::block_on(source.read("config.json", None)) else {
         return false;
     };
     webslm_core::ModelConfig::from_slice(&bytes)

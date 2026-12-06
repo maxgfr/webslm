@@ -296,6 +296,35 @@ model.info().embedding; // { dimensions: 384, pooling: ["mean"], normalize: true
 
 Vectors are pooled and normalized as the checkpoint's sentence-transformers files say (mean pooling and no normalization for a plain checkpoint); `embed(texts, { pooling, normalize })` overrides both for one call (`"cls"`, `"mean"`, `"max"`, `"mean_sqrt_len_tokens"`, `"weightedmean"`, `"lasttoken"`). `vectors` are views on one `Float32Array` (`data`), and `tokens` counts the tokens read from each text: texts longer than `maxLength` are cut. Without `quant`, an encoder loads in f32 (`quant: "q8"` moves the vectors by about 1e-3), on the CPU under `device: "auto"`. The embeddings match sentence-transformers and model2vec within 1.3e-6 of the largest value, in the WebAssembly engine, natively and on the GPU (see the [repository README](../../README.md#embeddings)). `chat`, `generate`, sessions and adapters reject on an encoder with `UNSUPPORTED_TASK`, and `embed` on a language model; `searchModels` and `checkModel` mark embedding models with `embedding: true` (supported when their `model_type` is one of `ENCODER_MODEL_TYPES`).
 
+## Typed decisions
+
+```ts
+const model = await loadModel("mgoeckel/oscar-1-17m");
+const [result] = await model.decide({
+  state: "A parcel arrived damaged.",
+  questions: [{ type: "choice", question: "Requested remedy?", options: ["refund", "replacement"] }],
+});
+console.log(result.probs, result.choice, result.confidence, result.calibrated);
+```
+
+`choice` returns a zero-based winning option and confidence, `score`
+returns the expected zero-based level of its ordered options, and `noul`
+takes no options and returns `pTrue` (false then true). Every result has
+a `Float32Array` of probabilities and a `calibrated` flag. Inspect
+`model.info().decision` to discover the capability and temperatures. The
+head runs on CPU or GPU, in native Node and WebAssembly; each call is one
+worker request, irrespective of the number of questions.
+
+A causal LM can explicitly use `model.decide(request, { mode: "lm-scoring" })`
+instead. `reduction: "mean"` is optional (default `"sum"`). This mode
+uses log-probabilities of scored continuations, not generated text or a
+trained decision head, and is uncalibrated unless the checkpoint declares
+temperatures fitted specifically for LM scoring. Calls leave existing sessions
+untouched. A headless model without opt-in rejects with `INVALID_ARGUMENT`.
+
+See the [repository README](../../README.md#typed-decisions-system-one) for
+checkpoint formats, licenses, measurements and reference tests.
+
 ## Speech recognition
 
 Whisper checkpoints (`openai/whisper-tiny`, `whisper-tiny.en`, `whisper-base`...) load with `loadModel` and answer `transcribe`: the text, its language, and one segment per 30 s window.

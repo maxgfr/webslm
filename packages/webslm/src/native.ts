@@ -138,6 +138,7 @@ export interface NativeModel {
   tokenize(text: string, addSpecialTokens: boolean): Promise<Uint32Array>;
   detokenize(ids: Uint32Array, skipSpecialTokens: boolean): Promise<string>;
   renderChat(messagesJson: string, kwargsJson: string): Promise<string>;
+  decide(requestJson: string, optionsJson: string): Promise<unknown>;
   /** Encoders only (`UNSUPPORTED_TASK` otherwise). */
   embed(
     textsJson: string,

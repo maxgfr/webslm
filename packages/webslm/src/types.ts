@@ -809,6 +809,43 @@ export interface Transcription {
   readonly tokens: number;
 }
 
+/** A typed decision question. Noul always orders false before true. */
+export type DecisionQuestion =
+  | { readonly type: "choice" | "score"; readonly question: string; readonly options: readonly string[] }
+  | { readonly type: "noul"; readonly question: string; readonly options?: never };
+
+export interface DecisionRequest {
+  readonly state: string;
+  readonly questions: readonly DecisionQuestion[];
+}
+
+export interface DecisionOptions {
+  /** A trained head by default; opt in to generic, uncalibrated LM scoring. */
+  readonly mode?: "head" | "lm-scoring";
+  /** Reduction of continuation token log-probabilities (LM scoring only). */
+  readonly reduction?: "sum" | "mean";
+  readonly signal?: AbortSignal;
+}
+
+export interface DecisionInfo {
+  readonly kind: "head" | "lm-scoring";
+  readonly types: readonly DecisionQuestion["type"][];
+  readonly temperatures: Readonly<Record<string, number>>;
+}
+
+export interface DecisionResult {
+  readonly type: DecisionQuestion["type"];
+  /** One probability per option, in input order (false, true for noul). */
+  readonly probs: Float32Array;
+  readonly calibrated: boolean;
+  /** Zero-based winning option, for choice. */
+  readonly choice?: number;
+  readonly confidence?: number;
+  /** Expected zero-based level, for score. */
+  readonly expected?: number;
+  readonly pTrue?: number;
+}
+
 export interface ModelInfo {
   /** Hub repository id, when loaded from the hub. */
   readonly repo?: string;
@@ -859,6 +896,7 @@ export interface ModelInfo {
    * BERT, ModernBERT, model2vec); absent for language models.
    */
   readonly embedding?: EmbeddingInfo;
+  readonly decision?: DecisionInfo;
   /**
    * What `transcribe` reads, for a speech recognition model (Whisper);
    * absent for other models.

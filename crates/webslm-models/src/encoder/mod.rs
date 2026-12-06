@@ -29,6 +29,7 @@
 //! ([`EncoderModel::hidden_states`]).
 
 mod bert;
+mod decision_head;
 mod modernbert;
 pub mod pooling;
 mod static_model;
@@ -42,9 +43,13 @@ use webslm_ops::{Backend, EncoderAttentionParams};
 pub use pooling::{Pooling, SentenceConfig, normalize};
 
 use crate::blocks::{Linear, Loader};
+use crate::decision::{
+    DecisionInfo, DecisionMode, DecisionOptions, DecisionRequest, DecisionResult, invalid,
+};
 use crate::error::{ModelError, Result, backend};
 use crate::text::LoadOptions;
 use bert::Bert;
+use decision_head::DecisionHead;
 use modernbert::ModernBert;
 use static_model::StaticModel;
 
@@ -159,6 +164,7 @@ pub struct EncoderModel<B: Backend> {
     /// The tokenizer, cutting texts to [`EncoderModel::max_length`].
     tokenizer: Tokenizer,
     network: Network<B>,
+    decision: Option<Box<DecisionHead<B>>>,
     backend: B,
     architecture: EncoderArchitecture,
     max_length: Option<usize>,
@@ -239,7 +245,8 @@ impl<B: Backend> EncoderModel<B> {
                 "LoRA adapters apply to language models, not encoders".to_owned(),
             ));
         }
-        let source = RecordingSource::new(source);
+        let source =
+            RecordingSource::new(webslm_core::decision::DecisionSource::open(source).await?);
         let config = ModelConfig::from_slice(&source.read("config.json", None).await?)?;
         let architecture = match EncoderArchitecture::from_model_type(&config.model_type) {
             Some(architecture) => architecture,
@@ -304,6 +311,24 @@ impl<B: Backend> EncoderModel<B> {
                 None,
             ),
         };
+        let decision = match &network {
+            Network::ModernBert(model) => {
+                DecisionHead::load(
+                    &config,
+                    &loader,
+                    &tokenizer,
+                    tokenizer_config.as_ref(),
+                    model.hidden_size(),
+                )
+                .await?
+            }
+            _ if config.get("decision").is_some() => {
+                return Err(ModelError::Weights(
+                    "decision head requires ModernBERT".into(),
+                ));
+            }
+            _ => None,
+        };
         let weight_format = loader.stored_format();
         drop(checkpoint);
         // sentence-transformers' rule: `max_seq_length`, else the
@@ -333,6 +358,7 @@ impl<B: Backend> EncoderModel<B> {
             files: source.records(),
             tokenizer,
             network,
+            decision: decision.map(Box::new),
             backend,
             architecture,
             max_length,
@@ -383,7 +409,11 @@ impl<B: Backend> EncoderModel<B> {
 
     /// Number of layers (0 for static embeddings).
     pub fn num_layers(&self) -> usize {
-        self.linears().len() / 4
+        let head_linears = self
+            .decision
+            .as_ref()
+            .map_or(0, |head| head.linears().len());
+        (self.linears().len() - head_linears) / 4
     }
 
     /// Values in the checkpoint's tensors.
@@ -406,11 +436,39 @@ impl<B: Backend> EncoderModel<B> {
 
     /// Every linear layer (none for static embeddings).
     pub fn linears(&self) -> Vec<&Linear<B>> {
-        match &self.network {
+        let mut linears = match &self.network {
             Network::Bert(m) => m.linears(),
             Network::ModernBert(m) => m.linears(),
             Network::Static(_) => Vec::new(),
+        };
+        if let Some(head) = &self.decision {
+            linears.extend(head.linears());
         }
+        linears
+    }
+
+    /// The decision capability, when present in the checkpoint metadata.
+    pub fn decision_info(&self) -> Option<&DecisionInfo> {
+        self.decision.as_deref().map(DecisionHead::info)
+    }
+
+    /// Batch questions through the encoder, and evaluate the head once per type.
+    pub async fn decide(
+        &self,
+        request: &DecisionRequest,
+        options: &DecisionOptions,
+    ) -> Result<Vec<DecisionResult>> {
+        if options.mode != DecisionMode::Head {
+            return Err(invalid("lm-scoring requires a causal language model"));
+        }
+        let head = self
+            .decision
+            .as_ref()
+            .ok_or_else(|| invalid("the encoder has no decision head"))?;
+        let prompts = head.prepare(&self.tokenizer, request, self.max_length)?;
+        let ids = prompts.iter().map(|p| p.ids.clone()).collect::<Vec<_>>();
+        let hidden = self.forward(&ids)?;
+        head.decide(&self.backend, &hidden, &prompts).await
     }
 
     /// The token ids the model reads for `text`: special tokens added, cut

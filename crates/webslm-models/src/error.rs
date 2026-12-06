@@ -55,6 +55,10 @@ pub enum ModelError {
     #[error("cancelled")]
     Cancelled,
 
+    /// Invalid typed-decision request.
+    #[error("invalid decision input: {0}")]
+    InvalidDecision(String),
+
     /// A training run was set up or fed wrongly (unknown target module,
     /// malformed example...).
     #[error("invalid training input: {0}")]

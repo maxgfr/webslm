@@ -59,6 +59,15 @@ export const CHECKPOINT_SIDE_FILES: readonly string[] = [
   "1_Pooling/config.json",
 ];
 
+const DECISION_FILES = [
+  "encoder/config.json", "rl_agent_config.json", "julia_config.json",
+  "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json", "tokenizer/special_tokens_map.json",
+];
+export function isDecisionListing(names: readonly string[]): boolean {
+  return names.includes("encoder/config.json") && (names.includes("rl_agent_config.json") || names.includes("julia_config.json"))
+    && names.includes("tokenizer/tokenizer.json") && names.includes("tokenizer/tokenizer_config.json");
+}
+
 export const SAFETENSORS_INDEX = "model.safetensors.index.json";
 export const SAFETENSORS_SINGLE = "model.safetensors";
 
@@ -71,6 +80,7 @@ export const GGUF_ARCHITECTURES: Readonly<Record<string, string>> = {
   qwen2: "qwen2",
   qwen3: "qwen3",
   lfm2: "lfm2",
+  "modern-bert": "modernbert",
 };
 
 /** Whether `name` is a GGUF file. */
@@ -363,11 +373,12 @@ export function selectCheckpointFiles(
   // A LoRA adapter needs only its two files.
   if (isAdapterListing(names)) return { side: [ADAPTER_CONFIG], weights: [ADAPTER_WEIGHTS] };
   const present = new Set(names);
-  if (gguf === undefined) {
+  const decision = isDecisionListing(names);
+  if (gguf === undefined && !decision) {
     const diffusion = selectDiffusionFiles(names);
     if (diffusion !== undefined) return diffusion;
   }
-  const side = CHECKPOINT_SIDE_FILES.filter((f) => present.has(f));
+  const side = [...CHECKPOINT_SIDE_FILES, ...(decision ? DECISION_FILES : [])].filter((f) => present.has(f));
   const hasSafetensors =
     present.has(SAFETENSORS_INDEX) || names.some((n) => !n.includes("/") && n.endsWith(".safetensors"));
   const ggufFile = gguf ?? (hasSafetensors ? undefined : pickGgufFile(names));
@@ -580,7 +591,7 @@ function toHubModel(entry: SearchEntry, maxParams: number): HubModel | undefined
   const ggufTotal = entry.gguf?.total;
   const params =
     typeof total === "number" ? total : typeof ggufTotal === "number" && ggufType !== undefined ? ggufTotal : undefined;
-  const encoder = modelType !== undefined && ENCODER_MODEL_TYPES.includes(modelType);
+  const encoder = (modelType !== undefined && ENCODER_MODEL_TYPES.includes(modelType)) || (ggufType !== undefined && ENCODER_MODEL_TYPES.includes(ggufType));
   const embedding = encoder || isEmbeddingModel({
     repo: entry.id,
     pipelineTag: typeof entry.pipeline_tag === "string" ? entry.pipeline_tag : undefined,
@@ -588,7 +599,7 @@ function toHubModel(entry: SearchEntry, maxParams: number): HubModel | undefined
     tags: Array.isArray(entry.tags) ? entry.tags.filter((t): t is string => typeof t === "string") : undefined,
   });
   // GGUF files of a supported architecture run whatever else the repository holds.
-  const gguf = ggufType !== undefined && SUPPORTED_MODEL_TYPES.includes(ggufType);
+  const gguf = ggufType !== undefined && (SUPPORTED_MODEL_TYPES.includes(ggufType) || ENCODER_MODEL_TYPES.includes(ggufType));
   let reason = embedding && !encoder ? EMBEDDING_REASON : gguf ? undefined : unsupportedReason(modelType);
   if (reason === undefined && params === undefined) reason = "no safetensors weights";
   if (reason === undefined && !gguf) reason = packedWeightsReason(byDtype);
@@ -728,8 +739,9 @@ export async function checkModel(repo: string, options: CheckModelOptions = {}):
 
   let modelType: string | undefined;
   let config: { model_type?: unknown } | undefined;
-  if (names.includes("config.json")) {
-    config = (await fetchJson(url("config.json"), options)) as { model_type?: unknown };
+  const decision = isDecisionListing(names);
+  if (decision || names.includes("config.json")) {
+    config = (await fetchJson(url(decision ? "encoder/config.json" : "config.json"), options)) as { model_type?: unknown };
     modelType = typeof config.model_type === "string" ? config.model_type : undefined;
     const reason = unsupportedReason(modelType);
     if (reason !== undefined) reasons.push(reason);
@@ -741,7 +753,7 @@ export async function checkModel(repo: string, options: CheckModelOptions = {}):
   const embedding = encoder || isEmbeddingModel({ repo, files: names });
   if (embedding && !encoder) reasons.unshift(EMBEDDING_REASON);
 
-  const hasTokenizer = names.includes("tokenizer.json");
+  const hasTokenizer = names.includes("tokenizer.json") || decision;
   if (!hasTokenizer) reasons.push("no tokenizer.json (only fast tokenizers are supported)");
 
   let hasChatTemplate = names.includes("chat_template.jinja") || names.includes("chat_template.json");
