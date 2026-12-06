@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "xtask", "examples/custom-architecture", "examples/skycmd-turn"]
+members = ["crates/*", "xtask", "examples/custom-architecture"]
 
 [workspace.package]
 version = "0.19.1"

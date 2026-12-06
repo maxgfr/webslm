@@ -2824,22 +2824,6 @@ name = "webslm-example-custom-architecture"
 version = "0.0.0"
 dependencies = [
  "pollster",
- "serde",
- "serde_json",
- "webslm-core",
- "webslm-cpu",
- "webslm-models",
- "webslm-ops",
-]
-
-[[package]]
-name = "webslm-example-skycmd-turn"
-version = "0.0.0"
-dependencies = [
- "libm",
- "pollster",
- "serde",
- "serde_json",
  "webslm-core",
  "webslm-cpu",
  "webslm-gpu",
