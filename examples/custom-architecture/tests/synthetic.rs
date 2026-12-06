@@ -168,7 +168,12 @@ fn reference() -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         }
         hidden.extend(row);
     }
-    let rows: Vec<_> = hidden.chunks_exact(D).map(|x| normalize(x, true)).collect();
+    let rows: Vec<_> = hidden
+        .as_chunks::<D>()
+        .0
+        .iter()
+        .map(|x| normalize(x, true))
+        .collect();
     let rotated: Vec<_> = rows
         .iter()
         .enumerate()
