@@ -4,7 +4,7 @@ Deno 2 imports webslm straight from npm, with no `package.json` and no install s
 
 ```ts
 // main.ts
-import { ask, stream } from "npm:webslm@^0.19.1";
+import { ask, stream } from "npm:webslm@^0.20.0";
 
 const encoder = new TextEncoder();
 for await (const text of stream("What is the capital of France?", { model: "HuggingFaceTB/SmolLM2-135M-Instruct" })) {
