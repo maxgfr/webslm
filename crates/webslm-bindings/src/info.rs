@@ -55,6 +55,8 @@ pub struct ModelInfo {
     /// The embeddings of an encoder (absent for a language model).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding: Option<EmbeddingInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<webslm_models::decision::DecisionInfo>,
     /// What a speech recognition model reads (absent for other models).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speech: Option<SpeechInfo>,
@@ -405,6 +407,9 @@ impl ModelInfo {
             }),
             memory: MemoryInfo::new(&net.memory_report()),
             embedding: None,
+            decision: Some(webslm_models::decision::DecisionInfo::lm_scoring(
+                &model.config,
+            )),
             speech: None,
         }
     }
@@ -473,6 +478,7 @@ impl ModelInfo {
                 normalize: model.normalizes(),
                 max_length: model.max_length(),
             }),
+            decision: model.decision_info().cloned(),
             speech: None,
         }
     }
@@ -532,6 +538,7 @@ impl ModelInfo {
             vision: None,
             memory: MemoryInfo::speech(model),
             embedding: None,
+            decision: None,
             speech: Some(SpeechInfo {
                 sample_rate: mel.sample_rate,
                 mel_bins: mel.n_mels,

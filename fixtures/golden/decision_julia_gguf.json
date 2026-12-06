@@ -1,0 +1,113 @@
+{
+  "repo": "ggml-org/Julia-1-GGUF",
+  "revision": "28ada03933a77bd332c197dc86fc2cb24e43b8f9",
+  "file": "Julia-1-BF16.gguf",
+  "reference": "llama.cpp b13026 (4f96610ea), CPU, F32 weights/activations, no offloading or flash attention",
+  "state": "A parcel arrived damaged. The customer wants a replacement before Friday.",
+  "questions": [
+    {
+      "type": "choice",
+      "question": "What is the requested remedy?",
+      "options": [
+        "refund",
+        "replacement"
+      ]
+    },
+    {
+      "type": "choice",
+      "question": "What is the requested remedy?",
+      "options": [
+        "refund",
+        "replacement",
+        "tracking",
+        "cancel"
+      ]
+    },
+    {
+      "type": "choice",
+      "question": "Which team should handle this?",
+      "options": [
+        "billing",
+        "delivery",
+        "sales",
+        "support",
+        "legal",
+        "returns",
+        "fraud"
+      ]
+    },
+    {
+      "type": "choice",
+      "question": "Which topic is this?",
+      "options": [
+        "billing",
+        "delivery",
+        "sales",
+        "support",
+        "legal",
+        "returns",
+        "fraud",
+        "security",
+        "accounts",
+        "technical",
+        "other"
+      ]
+    },
+    {
+      "type": "score",
+      "question": "How urgent is the request?",
+      "options": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    {
+      "type": "noul",
+      "question": "Is the parcel damaged?"
+    }
+  ],
+  "probabilities": [
+    [
+      7.672026045369937e-06,
+      0.9999923279739547
+    ],
+    [
+      5.059740795799862e-06,
+      0.9961255622072427,
+      1.253937464382039e-06,
+      0.003868124114497107
+    ],
+    [
+      0.0014013231831770177,
+      0.30658590544070086,
+      0.30120170499408205,
+      0.32502046039231913,
+      0.040074028646177484,
+      0.006913755376124521,
+      0.018802821967418823
+    ],
+    [
+      0.00015831514727917924,
+      0.9705462230080856,
+      0.020019382235240742,
+      0.0017608178837626044,
+      0.0007779861902876281,
+      0.0004683812082263266,
+      0.003070127328567339,
+      0.0011630672931253164,
+      0.00014407254296313734,
+      0.0007984981401670346,
+      0.0010931290222952537
+    ],
+    [
+      0.04608412629766705,
+      0.44497085036139994,
+      0.5089450233409331
+    ],
+    [
+      0.009550873994822018,
+      0.990449126005178
+    ]
+  ]
+}

@@ -129,6 +129,7 @@ impl<B: Backend> LanguageModel<B> {
     ) -> Result<Self> {
         let source = RecordingSource::new(source);
         let config = ModelConfig::from_slice(&source.read("config.json", None).await?)?;
+        crate::decision::lm_scoring_temperatures(&config)?;
         let tokenizer = Tokenizer::from_bytes(&source.read("tokenizer.json", None).await?)?;
         let generation_config = match read_optional(&source, "generation_config.json").await? {
             Some(bytes) => GenerationConfig::from_slice(&bytes)?,

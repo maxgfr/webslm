@@ -65,6 +65,7 @@ fn byte_level_pipeline(pre: &str) -> (Value, Value) {
                 byte_level(true),
             ]),
         ),
+        "modern-bert" => (json!({"type": "NFC"}), byte_level(true)),
         "qwen2" | "deepseek-r1-qwen" | "hunyuan" => (
             json!({"type": "NFC"}),
             sequence(vec![split(QWEN2_PATTERN), byte_level(false)]),
@@ -172,20 +173,43 @@ pub fn tokenizer_json(file: &GgufFile) -> Result<Value> {
                 })
                 .collect();
             let pre = file.get_str("tokenizer.ggml.pre").unwrap_or("default");
-            let (normalizer, pre_tokenizer) = byte_level_pipeline(pre);
+            let (mut normalizer, mut pre_tokenizer) = byte_level_pipeline(pre);
+            let mmbert = pre == "mmbert";
+            let decoder = if mmbert {
+                normalizer = json!({"type":"Replace", "pattern":{"String":" "}, "content":"▁"});
+                pre_tokenizer = json!({"type":"Metaspace", "replacement":"▁", "prepend_scheme": file.get_str("tokenizer.ggml.metaspace.prepend_scheme").unwrap_or("always"), "split":true});
+                json!({"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "},{"type":"ByteFallback"},{"type":"Fuse"}]})
+            } else {
+                json!({"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true})
+            };
+            let mut added = added_tokens(&tokens, &types);
+            if matches!(pre, "modern-bert" | "mmbert") {
+                let mask = file.get_u64("tokenizer.ggml.mask_token_id");
+                for tok in &mut added {
+                    if tok.get("id").and_then(Value::as_u64) == mask {
+                        tok["lstrip"] = true.into();
+                    }
+                }
+            }
+            let unk = mmbert
+                .then(|| {
+                    file.get_u64("tokenizer.ggml.unknown_token_id")
+                        .and_then(|id| tokens.get(id as usize).cloned())
+                })
+                .flatten();
             Ok(json!({
                 "version": "1.0",
                 "truncation": null,
                 "padding": null,
-                "added_tokens": added_tokens(&tokens, &types),
+                "added_tokens": added,
                 "normalizer": normalizer,
                 "pre_tokenizer": pre_tokenizer,
                 "post_processor": post_processor(file, &tokens, false),
-                "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+                "decoder": decoder,
                 "model": {
-                    "type": "BPE", "dropout": null, "unk_token": null,
+                    "type": "BPE", "dropout": null, "unk_token": unk,
                     "continuing_subword_prefix": null, "end_of_word_suffix": null,
-                    "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                    "fuse_unk": mmbert, "byte_fallback": mmbert, "ignore_merges": false,
                     "vocab": vocab(&tokens, &types), "merges": merges,
                 },
             }))

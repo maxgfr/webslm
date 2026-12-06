@@ -498,10 +498,18 @@ pub fn check_compatibility(
     max_params: Option<u64>,
 ) -> Compatibility {
     let mut out = Compatibility::default();
+    let split = info.files.as_ref().is_some_and(|files| {
+        let names = files.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        crate::decision::is_decision_listing(&names)
+    });
     let encoder = info
         .model_type
         .as_deref()
-        .is_some_and(|t| architectures.encoders.contains(&t));
+        .is_some_and(|t| architectures.encoders.contains(&t))
+        || info
+            .gguf_model_type()
+            .is_some_and(|t| architectures.encoders.contains(&t))
+        || (split && architectures.encoders.contains(&"modernbert"));
     let speech = info
         .model_type
         .as_deref()
@@ -521,7 +529,8 @@ pub fn check_compatibility(
             .any(|f| crate::checkpoint::is_gguf_file(&f.name))
     });
     if let Some(model_type) = info.gguf_model_type()
-        && supported_model_types.contains(&model_type)
+        && (supported_model_types.contains(&model_type)
+            || architectures.encoders.contains(&model_type))
         && gguf_files != Some(false)
     {
         out.notes.push(format!("GGUF ({model_type})"));
@@ -529,6 +538,7 @@ pub fn check_compatibility(
         return out;
     }
     match info.model_type.as_deref() {
+        None if encoder => {}
         None => out
             .problems
             .push("no config.json model_type (not a transformers checkpoint?)".to_owned()),
@@ -569,7 +579,9 @@ pub fn check_compatibility(
             packed.join(", ")
         ));
     }
-    if let Some(files) = &info.files {
+    if let Some(files) = &info.files
+        && !split
+    {
         for required in REQUIRED_FILES {
             if !files.iter().any(|f| f.name == *required) {
                 out.problems.push(format!("no {required}"));
@@ -815,7 +827,9 @@ pub fn needed_files_for(
         None if !has_safetensors && !is_adapter_listing(available) => pick_gguf(available),
         None => None,
     };
+    let decision = crate::decision::is_decision_listing(available);
     if gguf.is_none()
+        && !decision
         && let Some(pipeline) = crate::diffusion::needed_files(available)
     {
         let (metadata, weights) = pipeline?;
@@ -835,7 +849,7 @@ pub fn needed_files_for(
             WeightFiles::Files(vec![crate::lora::ADAPTER_WEIGHTS_FILE.to_owned()]),
         ));
     }
-    for required in REQUIRED_FILES {
+    for required in if decision { &[][..] } else { REQUIRED_FILES } {
         if !has(required) {
             return Err(Error::NotFound {
                 file: (*required).to_owned(),
@@ -844,6 +858,7 @@ pub fn needed_files_for(
     }
     let metadata = METADATA_FILES
         .iter()
+        .chain(crate::decision::NESTED_FILES.iter().filter(|_| decision))
         .filter(|f| has(f))
         .map(|f| (*f).to_owned())
         .collect();
@@ -1353,6 +1368,23 @@ mod tests {
                 "vae/diffusion_pytorch_model.safetensors",
             ]))
         );
+    }
+
+    #[test]
+    fn selects_split_decision_checkpoint() {
+        let files = [
+            "config.json",
+            "encoder/config.json",
+            "rl_agent_config.json",
+            "tokenizer/tokenizer.json",
+            "tokenizer/tokenizer_config.json",
+            "model.safetensors",
+        ]
+        .map(str::to_owned);
+        let (metadata, weights) = needed_files(&files).unwrap();
+        assert!(metadata.contains(&"encoder/config.json".to_owned()));
+        assert!(metadata.contains(&"tokenizer/tokenizer.json".to_owned()));
+        assert!(matches!(weights, WeightFiles::Files(files) if files == ["model.safetensors"]));
     }
 
     #[test]

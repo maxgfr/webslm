@@ -35,6 +35,10 @@ pub fn resolve_local(path: &Path) -> Option<PathBuf> {
     match pick_gguf(&names) {
         Some(file) if !safetensors => Some(path.join(file)),
         _ => (path.join("config.json").is_file()
+            || (path.join("encoder/config.json").is_file()
+                && webslm_core::decision::DECISION_CONFIGS
+                    .iter()
+                    .any(|name| path.join(name).is_file()))
             || path
                 .join(webslm_core::diffusion::MODEL_INDEX_FILE)
                 .is_file())
@@ -46,7 +50,7 @@ pub fn resolve_local(path: &Path) -> Option<PathBuf> {
 /// the tokenizer files of its directory, see [`GgufSource`]).
 #[derive(Debug)]
 pub enum ModelSource {
-    Dir(LocalDirSource),
+    Dir(webslm_core::decision::DecisionSource<LocalDirSource>),
     Gguf(Box<GgufSource<LocalDirSource>>),
 }
 
@@ -73,7 +77,9 @@ pub fn open_source(path: &Path) -> webslm_core::Result<ModelSource> {
             let source = pollster::block_on(GgufSource::open(LocalDirSource::new(parent), file))?;
             Ok(ModelSource::Gguf(Box::new(source)))
         }
-        _ => Ok(ModelSource::Dir(LocalDirSource::new(path))),
+        _ => Ok(ModelSource::Dir(pollster::block_on(
+            webslm_core::decision::DecisionSource::open(LocalDirSource::new(path)),
+        )?)),
     }
 }
 

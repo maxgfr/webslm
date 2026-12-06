@@ -72,6 +72,7 @@ import type {
   Activations,
   Backend,
   CpuInfo,
+  DecisionResult,
   FileData,
   LoadedFile,
   LoadProgress,
@@ -396,6 +397,14 @@ export class Engine {
             JSON.stringify(request.templateKwargs),
           ),
         ];
+      case "decide": {
+        const { handle } = this.#model(request.model);
+        const result = await handle.model.decide(
+          JSON.stringify(request.request), JSON.stringify(request.options),
+        ) as (Omit<DecisionResult, "probs"> & { probs: number[] })[];
+        const value = result.map((item) => ({ ...item, probs: Float32Array.from(item.probs) }));
+        return [value, value.map((item) => item.probs.buffer)];
+      }
       case "embed": {
         const { handle } = this.#model(request.model);
         const result = (await handle.model.embed(

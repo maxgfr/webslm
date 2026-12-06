@@ -35,6 +35,7 @@ use webslm_core::ModelConfig;
 pub mod adapter;
 pub mod blocks;
 pub mod controls;
+pub mod decision;
 pub mod diffusion;
 pub mod encoder;
 pub mod error;

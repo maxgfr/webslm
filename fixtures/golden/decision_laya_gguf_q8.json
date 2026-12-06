@@ -1,0 +1,113 @@
+{
+  "repo": "ggml-org/Laya-GGUF",
+  "revision": "83d83a173ecc9a04c5360f3a051e82d498c19b69",
+  "file": "Laya-Q8_0.gguf",
+  "reference": "llama.cpp b13026 (4f96610ea), Metal, native Q8_0 kernels",
+  "state": "A parcel arrived damaged. The customer wants a replacement before Friday.",
+  "questions": [
+    {
+      "type": "choice",
+      "question": "What is the requested remedy?",
+      "options": [
+        "refund",
+        "replacement"
+      ]
+    },
+    {
+      "type": "choice",
+      "question": "What is the requested remedy?",
+      "options": [
+        "refund",
+        "replacement",
+        "tracking",
+        "cancel"
+      ]
+    },
+    {
+      "type": "choice",
+      "question": "Which team should handle this?",
+      "options": [
+        "billing",
+        "delivery",
+        "sales",
+        "support",
+        "legal",
+        "returns",
+        "fraud"
+      ]
+    },
+    {
+      "type": "choice",
+      "question": "Which topic is this?",
+      "options": [
+        "billing",
+        "delivery",
+        "sales",
+        "support",
+        "legal",
+        "returns",
+        "fraud",
+        "security",
+        "accounts",
+        "technical",
+        "other"
+      ]
+    },
+    {
+      "type": "score",
+      "question": "How urgent is the request?",
+      "options": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    {
+      "type": "noul",
+      "question": "Is the parcel damaged?"
+    }
+  ],
+  "probabilities": [
+    [
+      0.049227809238221454,
+      0.9507721907617785
+    ],
+    [
+      0.023822873571839716,
+      0.9647629361010968,
+      0.007327844419880009,
+      0.004086345907183506
+    ],
+    [
+      0.00027084224334062703,
+      0.9710076083353251,
+      0.0005595967798347452,
+      0.0052883962190771105,
+      0.0026317157586300197,
+      0.019995878759327044,
+      0.000245961904465237
+    ],
+    [
+      6.978748254100368e-41,
+      1.0,
+      9.048123974338849e-41,
+      6.70750268447829e-30,
+      2.6744922942768223e-31,
+      6.0550952486108955e-22,
+      8.52177876080389e-41,
+      5.725890289972549e-34,
+      1.1753119208799035e-36,
+      5.497347309074404e-34,
+      2.0812635238407142e-29
+    ],
+    [
+      0.03893728899634582,
+      0.6267228889183073,
+      0.3343398220853469
+    ],
+    [
+      0.13236467273276464,
+      0.8676353272672354
+    ]
+  ]
+}

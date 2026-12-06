@@ -94,6 +94,12 @@ verbatim, but the files below adapt these designs and say so in a header.
 | `crates/webslm-core/src/gguf/model.rs` | `gguf-py/gguf/constants.py` and `tensor_mapping.py` (tensor names, metadata keys), `conversion/llama.py` (`LlamaModel.permute`, undone here), `conversion/lfm2.py` |
 | `crates/webslm-core/src/gguf/tokenizer.rs` | `gguf-py/gguf/constants.py` (`tokenizer.ggml.*` keys, token types), `src/llama-vocab.cpp` and `conversion/base.py` (pre-tokenizer names) |
 
+The System One decision layout in `crates/webslm-models/src/encoder/decision_head.rs`
+and `crates/webslm-core/src/decision.rs` follows llama.cpp's
+`src/models/modern-bert.cpp`, `tools/server/server-decision.cpp` and
+`conversion/bert.py` (MIT). The GGUF reader's ModernBERT tensor names,
+metadata and tokenizer conventions follow the same upstream converter.
+
 `scripts/fixtures/make_gguf_fixtures.py` runs llama.cpp's
 `convert_hf_to_gguf.py` at a pinned commit to make test fixtures; it is
 downloaded, not redistributed.

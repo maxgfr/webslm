@@ -1,0 +1,112 @@
+{
+  "repo": "mgoeckel/oscar-1-17m",
+  "revision": "a443c18107534cb3148941de601e15a89a2c6da3",
+  "reference": "Transformers 5.24.1 and PyTorch 2.15.0, F32",
+  "state": "A parcel arrived damaged. The customer wants a replacement before Friday.",
+  "questions": [
+    {
+      "type": "choice",
+      "question": "What is the requested remedy?",
+      "options": [
+        "refund",
+        "replacement"
+      ]
+    },
+    {
+      "type": "choice",
+      "question": "What is the requested remedy?",
+      "options": [
+        "refund",
+        "replacement",
+        "tracking",
+        "cancel"
+      ]
+    },
+    {
+      "type": "choice",
+      "question": "Which team should handle this?",
+      "options": [
+        "billing",
+        "delivery",
+        "sales",
+        "support",
+        "legal",
+        "returns",
+        "fraud"
+      ]
+    },
+    {
+      "type": "choice",
+      "question": "Which topic is this?",
+      "options": [
+        "billing",
+        "delivery",
+        "sales",
+        "support",
+        "legal",
+        "returns",
+        "fraud",
+        "security",
+        "accounts",
+        "technical",
+        "other"
+      ]
+    },
+    {
+      "type": "score",
+      "question": "How urgent is the request?",
+      "options": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    {
+      "type": "noul",
+      "question": "Is the parcel damaged?"
+    }
+  ],
+  "probabilities": [
+    [
+      0.5369552373886108,
+      0.46304476261138916
+    ],
+    [
+      0.08514325320720673,
+      0.11824364960193634,
+      0.35092049837112427,
+      0.44569262862205505
+    ],
+    [
+      0.790986180305481,
+      0.1499154269695282,
+      0.009068562649190426,
+      0.0021783288102597,
+      0.0044723632745444775,
+      0.01697889156639576,
+      0.02640020288527012
+    ],
+    [
+      0.489190012216568,
+      0.3172515034675598,
+      0.01702461577951908,
+      0.002370125148445368,
+      0.001174104050733149,
+      0.0017180725699290633,
+      0.0014047952136024833,
+      0.0105885099619627,
+      0.08678601682186127,
+      0.010961785912513733,
+      0.061530422419309616
+    ],
+    [
+      0.860130250453949,
+      0.047833364456892014,
+      0.09203634411096573
+    ],
+    [
+      0.7388859391212463,
+      0.26111412048339844
+    ]
+  ]
+}

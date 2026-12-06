@@ -1,0 +1,113 @@
+{
+  "repo": "ggml-org/Laya-GGUF",
+  "revision": "83d83a173ecc9a04c5360f3a051e82d498c19b69",
+  "file": "Laya-BF16.gguf",
+  "reference": "llama.cpp b13026 (4f96610ea), CPU, F32 weights/activations, no offloading or flash attention",
+  "state": "A parcel arrived damaged. The customer wants a replacement before Friday.",
+  "questions": [
+    {
+      "type": "choice",
+      "question": "What is the requested remedy?",
+      "options": [
+        "refund",
+        "replacement"
+      ]
+    },
+    {
+      "type": "choice",
+      "question": "What is the requested remedy?",
+      "options": [
+        "refund",
+        "replacement",
+        "tracking",
+        "cancel"
+      ]
+    },
+    {
+      "type": "choice",
+      "question": "Which team should handle this?",
+      "options": [
+        "billing",
+        "delivery",
+        "sales",
+        "support",
+        "legal",
+        "returns",
+        "fraud"
+      ]
+    },
+    {
+      "type": "choice",
+      "question": "Which topic is this?",
+      "options": [
+        "billing",
+        "delivery",
+        "sales",
+        "support",
+        "legal",
+        "returns",
+        "fraud",
+        "security",
+        "accounts",
+        "technical",
+        "other"
+      ]
+    },
+    {
+      "type": "score",
+      "question": "How urgent is the request?",
+      "options": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    {
+      "type": "noul",
+      "question": "Is the parcel damaged?"
+    }
+  ],
+  "probabilities": [
+    [
+      0.04993509241837107,
+      0.950064907581629
+    ],
+    [
+      0.023257859017770315,
+      0.9654630739307405,
+      0.007202909219993823,
+      0.004076157831495173
+    ],
+    [
+      0.0002373667718847492,
+      0.9730844500020125,
+      0.0004959226482420925,
+      0.005014752218402544,
+      0.002496738956415333,
+      0.018442292939367864,
+      0.00022847646367502126
+    ],
+    [
+      1.7244333647375184e-41,
+      1.0,
+      2.9970121243089104e-41,
+      3.9956497803329876e-30,
+      9.99800300345253e-32,
+      1.4480476729296829e-22,
+      2.6638390179431405e-41,
+      1.5589302835290265e-34,
+      3.29841947686375e-37,
+      2.206934916432784e-34,
+      1.0879437154470337e-29
+    ],
+    [
+      0.03975184901528663,
+      0.6297128410919488,
+      0.3305353098927646
+    ],
+    [
+      0.13207730162296472,
+      0.8679226983770353
+    ]
+  ]
+}

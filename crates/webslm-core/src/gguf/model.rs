@@ -35,12 +35,13 @@ pub fn hf_model_type(architecture: &str) -> Option<&'static str> {
         "qwen2" => Some("qwen2"),
         "qwen3" => Some("qwen3"),
         "lfm2" => Some("lfm2"),
+        "modern-bert" => Some("modernbert"),
         _ => None,
     }
 }
 
 /// The GGUF architectures webslm maps to Hugging Face checkpoints.
-pub const MAPPED_ARCHITECTURES: &[&str] = &["llama", "qwen2", "qwen3", "lfm2"];
+pub const MAPPED_ARCHITECTURES: &[&str] = &["llama", "qwen2", "qwen3", "lfm2", "modern-bert"];
 
 /// One tensor of the GGUF file under the name webslm reads it by.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +101,59 @@ fn hf_name(lfm2: bool, name: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!("model.layers.{layer}.{module}.{suffix}"))
+}
+
+/// ModernBERT layers and the appended decision head.
+fn modernbert_name(name: &str, encoder_layers: usize) -> Option<String> {
+    let global = match name {
+        "token_embd.weight" => Some("embeddings.tok_embeddings.weight"),
+        "token_embd_norm.weight" => Some("embeddings.norm.weight"),
+        "output_norm.weight" => Some("final_norm.weight"),
+        "token_types.weight" => Some("type_emb.weight"),
+        _ => None,
+    };
+    if let Some(global) = global {
+        return Some(global.to_owned());
+    }
+    if let Some(rest) = name.strip_prefix("cls.") {
+        let (module, suffix) = rest.rsplit_once('.').unwrap_or(("", rest));
+        let index = match module {
+            "" => 1,
+            "norm" => 0,
+            "output" => 3,
+            _ => return None,
+        };
+        return Some(format!("scorer.{index}.{suffix}"));
+    }
+    let (layer, rest) = name.strip_prefix("blk.")?.split_once('.')?;
+    let layer: usize = layer.parse().ok()?;
+    let (module, suffix) = rest.rsplit_once('.')?;
+    if layer >= encoder_layers {
+        let module = match module {
+            "attn_norm" => "norm1",
+            "attn_qkv" => "self_attn.in_proj",
+            "attn_output" => "self_attn.out_proj",
+            "ffn_norm" => "norm2",
+            "ffn_up" => "linear1",
+            "ffn_down" => "linear2",
+            _ => return None,
+        };
+        Some(format!(
+            "head.layers.{}.{module}.{suffix}",
+            layer - encoder_layers
+        ))
+    } else {
+        let module = match module {
+            "attn_norm" => "attn_norm",
+            "attn_qkv" => "attn.Wqkv",
+            "attn_output" => "attn.Wo",
+            "ffn_norm" => "mlp_norm",
+            "ffn_up" => "mlp.Wi",
+            "ffn_down" => "mlp.Wo",
+            _ => return None,
+        };
+        Some(format!("layers.{layer}.{module}.{suffix}"))
+    }
 }
 
 /// The row order that undoes llama.cpp's `permute(w, n_head, n_head)` of a
@@ -237,8 +291,22 @@ pub fn map_tensors(file: &GgufFile) -> Result<Vec<MappedTensor>> {
         if tensor.name == ROPE_FREQS {
             continue;
         }
-        let name = hf_name(lfm2, &tensor.name).unwrap_or_else(|| tensor.name.clone());
-        let shape = tensor.shape();
+        let name = if architecture == "modern-bert" {
+            let head = file
+                .arch_value("decision.block_count")
+                .and_then(GgufValue::as_u64)
+                .unwrap_or(0) as usize;
+            modernbert_name(&tensor.name, layers.saturating_sub(head))
+        } else {
+            hf_name(lfm2, &tensor.name)
+        }
+        .unwrap_or_else(|| tensor.name.clone());
+        let mut shape = tensor.shape();
+        // GGUF serializes the single-output decision projection as a
+        // vector. Its checkpoint counterpart is a 1 x hidden matrix.
+        if architecture == "modern-bert" && tensor.name == "cls.output.weight" && shape.len() == 1 {
+            shape.insert(0, 1);
+        }
         let rows = if architecture == "llama" {
             let layer = layer_of(&tensor.name);
             let n_head = |counts: &Option<Vec<u64>>| {
@@ -362,6 +430,66 @@ pub fn config_json_with_rope_freqs(
     );
     set("rope_theta", float("rope.freq_base").map(Into::into));
     set("head_dim", num("attention.key_length").map(Into::into));
+    if architecture == "modern-bert" {
+        let count = layers.unwrap_or(0);
+        let head = num("decision.block_count").unwrap_or(0);
+        if head > 0 {
+            if head >= count {
+                return Err(Error::InvalidFile {
+                    file: "GGUF metadata".into(),
+                    reason: "invalid decision block count".into(),
+                });
+            }
+            let temperatures: Map<String, Value> = file
+                .metadata
+                .iter()
+                .filter_map(|(key, value)| {
+                    key.strip_prefix("modern-bert.decision.temperature.")
+                        .map(|key| (key.to_owned(), value.to_json()))
+                })
+                .collect();
+            set(
+                "decision",
+                Some(json!({
+                    "block_count": head,
+                    "max_head_tokens": num("decision.max_head_tokens"),
+                    "temperatures": temperatures,
+                })),
+            );
+            set("num_hidden_layers", Some((count - head).into()));
+        }
+        set(
+            "norm_eps",
+            float("attention.layer_norm_epsilon").map(Into::into),
+        );
+        set("global_rope_theta", float("rope.freq_base").map(Into::into));
+        set(
+            "local_rope_theta",
+            float("rope.freq_base_swa").map(Into::into),
+        );
+        set(
+            "sliding_window",
+            num("attention.sliding_window").map(|n| (n / 2).into()),
+        );
+        set(
+            "global_attn_every_n_layers",
+            Some(
+                if num("attention.sliding_window").unwrap_or(0) == 0 {
+                    1
+                } else {
+                    num("attention.sliding_window_pattern").unwrap_or(3)
+                }
+                .into(),
+            ),
+        );
+        set(
+            "hidden_activation",
+            arch("hidden_activation")
+                .and_then(GgufValue::as_str)
+                .map(Into::into),
+        );
+    }
+
     set("conv_L_cache", num("shortconv.l_cache").map(Into::into));
     let layer_count = layers.unwrap_or(0) as usize;
     let heads = per_layer(file, "attention.head_count", layer_count);
@@ -444,7 +572,7 @@ pub fn config_json_with_rope_freqs(
         1 => set("eos_token_id", Some(eos[0].into())),
         _ => set("eos_token_id", Some(eos.into())),
     }
-    if hf_model_type(architecture).is_some() {
+    if hf_model_type(architecture).is_some() && architecture != "modern-bert" {
         let tied = file.tensor("output.weight").is_none();
         set("tie_word_embeddings", Some(tied.into()));
     }
@@ -473,7 +601,12 @@ pub fn tokenizer_config_json(file: &GgufFile) -> Map<String, Value> {
     if let Some(template) = file.get_str("tokenizer.chat_template") {
         config.insert("chat_template".to_owned(), template.into());
     }
+    if let Some(template) = file.get_str("tokenizer.chat_template.systemone") {
+        config.insert("systemone_template".into(), template.into());
+    }
     for (name, key) in [
+        ("mask_token", "mask_token_id"),
+        ("sep_token", "seperator_token_id"),
         ("bos_token", "bos_token_id"),
         ("eos_token", "eos_token_id"),
         ("unk_token", "unknown_token_id"),

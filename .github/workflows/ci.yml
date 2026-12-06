@@ -203,7 +203,8 @@ jobs:
             fixtures/cache/sentence-transformers__all-MiniLM-L6-v2
             fixtures/cache/jhu-clsp__ettin-encoder-17m
             fixtures/cache/minishlab__potion-base-2M
-          key: fixtures-encoders-${{ hashFiles('scripts/fixtures/make_encoder_fixtures.py', '.github/workflows/ci.yml') }}
+            fixtures/cache/mgoeckel__oscar-1-17m
+          key: fixtures-encoders-${{ hashFiles('scripts/fixtures/make_encoder_fixtures.py', 'scripts/fixtures/make_decision_fixtures.py', '.github/workflows/ci.yml') }}
 
       - name: Download encoder checkpoints
         if: steps.encoders.outputs.cache-hit != 'true'
@@ -223,12 +224,16 @@ jobs:
             config.json tokenizer.json tokenizer_config.json special_tokens_map.json model.safetensors
           fetch minishlab/potion-base-2M 389b9f64be5aa4ae7a6bc6fe95ef20ce485ae5da \
             config.json tokenizer.json tokenizer_config.json special_tokens_map.json modules.json model.safetensors
+          fetch mgoeckel/oscar-1-17m a443c18107534cb3148941de601e15a89a2c6da3 \
+            config.json encoder/config.json rl_agent_config.json tokenizer/tokenizer.json \
+            tokenizer/tokenizer_config.json tokenizer/special_tokens_map.json model.safetensors
 
       # Embeddings against sentence-transformers and model2vec, plus the
       # OpenAI-compatible /v1/embeddings route.
       - name: Encoder tests
         run: |
           cargo test --release --locked -p webslm-models --test encoder -- --nocapture
+          cargo test --release --locked -p webslm-models --test decision -- --nocapture
           cargo test --release --locked -p webslm-cli --test serve_embeddings
           cargo test --release --locked -p webslm-example-custom-architecture -- --nocapture
 

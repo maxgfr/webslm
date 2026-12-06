@@ -109,7 +109,7 @@ impl WeightSource for JsSource {
 /// file among them seen as a checkpoint (see [`GgufSource`]).
 #[derive(Clone)]
 pub enum ModelSource {
-    Js(JsSource),
+    Js(Rc<webslm_core::decision::DecisionSource<JsSource>>),
     Gguf(Rc<GgufSource<JsSource>>),
 }
 
@@ -129,7 +129,9 @@ impl ModelSource {
         };
         Ok(match file {
             Some(file) => Self::Gguf(Rc::new(GgufSource::open(source, file).await?)),
-            None => Self::Js(source),
+            None => Self::Js(Rc::new(
+                webslm_core::decision::DecisionSource::open(source).await?,
+            )),
         })
     }
 }

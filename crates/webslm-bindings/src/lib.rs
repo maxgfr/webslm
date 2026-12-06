@@ -19,6 +19,7 @@
 //! With the `wasm-bindgen` feature, a [`BindingError`] converts into a
 //! JavaScript `Error` (for `webslm-wasm`).
 
+pub mod decision;
 pub mod error;
 pub mod generation;
 pub mod image;

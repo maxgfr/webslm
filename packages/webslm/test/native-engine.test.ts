@@ -49,6 +49,37 @@ if (!ready) {
   );
 }
 
+const decisionCheckpoint = fileURLToPath(new URL("fixtures/cache/mgoeckel__oscar-1-17m/", root));
+describe.skipIf(addon === undefined || !existsSync(decisionCheckpoint + "model.safetensors"))("decision head in native Node", () => {
+  it("downloads the split layout and matches PyTorch", async () => {
+    process.env["WEBSLM_NATIVE_PATH"] = addon;
+    const hub = await serveCheckpoint(decisionCheckpoint, "mgoeckel/oscar-1-17m", SHA);
+    const cacheDir = await mkdtemp(join(tmpdir(), "webslm-decision-native-"));
+    try {
+      const api = await import("../src/index.js");
+      const model = await api.loadModel({ hub: "mgoeckel/oscar-1-17m", revision: SHA, hubUrl: hub.url },
+        { backend: "native", quant: "f32", device: "cpu", cacheDir, worker: false });
+      try {
+        const golden = JSON.parse(readFileSync(new URL("fixtures/golden/decision_oscar.json", root), "utf8")) as
+          import("../src/types.js").DecisionRequest & { probabilities: number[][] };
+        const result = await model.decide({ state: golden.state, questions: golden.questions });
+        expect(model.info()).toMatchObject({ runtime: "native", decision: { kind: "head" } });
+        for (let i = 0; i < result.length; i++) {
+          expect(result[i]?.probs).toBeInstanceOf(Float32Array);
+          for (let j = 0; j < golden.probabilities[i]!.length; j++) {
+            expect(Math.abs(result[i]!.probs[j]! - golden.probabilities[i]![j]!)).toBeLessThan(1e-4);
+          }
+        }
+      } finally {
+        await model.unload();
+      }
+    } finally {
+      await hub.close();
+      await rm(cacheDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+});
+
 interface GoldenCase {
   name: string;
   messages: { role: string; content: string }[] | null;
@@ -112,6 +143,13 @@ describe.skipIf(!ready)("SmolLM2-135M on the native engine (Node)", () => {
       expect(Array.from(await model.tokenize(g!.prompt))).toEqual(g!.input_ids);
       expect(await greedyTokens(model, g!.messages)).toEqual(g!.greedy_ids);
 
+      const decisions = await model.decide({
+        state: "A cat purrs.",
+        questions: [{ type: "choice", question: "Which animal?", options: ["cat", "dog"] }],
+      }, { mode: "lm-scoring" });
+      expect(decisions[0]?.probs).toBeInstanceOf(Float32Array);
+      expect(decisions[0]?.calibrated).toBe(false);
+      expect([...decisions[0]!.probs].reduce((a, b) => a + b)).toBeCloseTo(1);
       const session = await model.session();
       const scored = await session.score(g!.input_ids, { logits: "all", hiddenStates: [0, 30] });
       expect(scored.positions).toBe(g!.input_ids.length);

@@ -30,6 +30,7 @@ pub mod audio;
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
+pub mod decision;
 pub mod diffusion;
 pub mod error;
 pub mod ggml;
