@@ -538,7 +538,8 @@ export class Engine {
     const post = (text: string) => this.#host.post({ type: "delta", id: request.id, text, token: -1 });
     if (handle.runtime === "wasm") {
       const onText = async (text: string): Promise<boolean> => {
-        post(text);
+        // An empty text only asks whether to go on (between two windows).
+        if (text !== "") post(text);
         // Let `abort` messages in before the next token.
         await yieldToEventLoop();
         return !signal.aborted;

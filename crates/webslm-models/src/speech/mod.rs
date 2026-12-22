@@ -644,7 +644,8 @@ impl<B: Backend> SpeechModel<B> {
     /// Transcribes (or translates) `audio`, resampled to 16 kHz when it is
     /// not, 30 s at a time (see the [module docs](self)). `on_text` receives
     /// the text as it is generated and stops the transcription by returning
-    /// `false`.
+    /// `false`. It is also called with an empty text before each window but
+    /// the first, so that a long silence can be stopped too.
     pub async fn transcribe(
         &self,
         audio: &Audio,
@@ -701,6 +702,11 @@ impl<B: Backend> SpeechModel<B> {
         let mut stopped = false;
         let count = samples.len().div_ceil(window);
         for i in 0..count {
+            // Silent windows generate no text: ask here too.
+            if i > 0 && !on_text("").await {
+                stopped = true;
+                break;
+            }
             let chunk = samples
                 .get(i * window..samples.len().min((i + 1) * window))
                 .unwrap_or_default();

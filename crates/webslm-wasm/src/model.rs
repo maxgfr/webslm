@@ -491,7 +491,8 @@ impl WasmModel {
     /// maxNewTokens?: number, sampleRate?: number }` (no language: detected).
     /// `on_text(text)` receives the text as it is generated and stops the
     /// transcription by returning `false` (or a promise resolving to
-    /// `false`). Resolves to `{ text, language,
+    /// `false`); an empty text between two windows only asks whether to
+    /// go on. Resolves to `{ text, language,
     /// duration, segments: [{ id, start, end, text, tokens }], tokens,
     /// stopped }`. Rejects with `UNSUPPORTED_TASK` on other models.
     pub fn transcribe(

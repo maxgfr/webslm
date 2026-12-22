@@ -1366,7 +1366,7 @@ async fn run_speech_command<B: Backend>(model: &SpeechModel<B>, command: Command
                     &audio,
                     &options,
                     async |text: &str| {
-                        if let Some(f) = &on_text {
+                        if let Some(f) = on_text.as_ref().filter(|_| !text.is_empty()) {
                             f.call(text.to_owned(), ThreadsafeFunctionCallMode::NonBlocking);
                             pieces += 1;
                         }
