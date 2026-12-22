@@ -13,6 +13,7 @@
 //! and, when `normalize`, by its L2 norm.
 
 use webslm_core::checkpoint::Checkpoint;
+use webslm_core::size::clamped;
 use webslm_core::{ModelConfig, Tokenizer, WeightSource};
 
 use crate::error::{ModelError, Result};
@@ -42,7 +43,7 @@ pub(crate) struct StaticModel {
 fn unk_token_id(tokenizer_json: &serde_json::Value, tokenizer: &Tokenizer) -> Option<u32> {
     let model = tokenizer_json.get("model")?;
     if let Some(id) = model.get("unk_id").and_then(serde_json::Value::as_u64) {
-        return Some(id as u32);
+        return u32::try_from(id).ok();
     }
     tokenizer.token_to_id(model.get("unk_token")?.as_str()?)
 }
@@ -64,6 +65,9 @@ impl StaticModel {
                 "`{name}` has shape {shape:?}, expected 2-D"
             )));
         };
+        if dim == 0 {
+            return Err(ModelError::Weights(format!("`{name}` is empty")));
+        }
         let table = checkpoint.read_f32(name).await?;
         let weights = if checkpoint.contains("weights") {
             Some(checkpoint.read_f32("weights").await?)
@@ -89,9 +93,9 @@ impl StaticModel {
         let max_length = match config.get("max_length") {
             None => Some(DEFAULT_MAX_LENGTH),
             Some(serde_json::Value::Null) => None,
-            Some(value) => Some(value.as_u64().ok_or_else(|| {
+            Some(value) => Some(clamped(value.as_u64().ok_or_else(|| {
                 ModelError::Weights(format!("config.json: invalid max_length {value}"))
-            })? as usize),
+            })?)),
         };
         let normalize = config
             .get("normalize")
@@ -108,8 +112,8 @@ impl StaticModel {
             normalize,
         };
         // Every token of the vocabulary must have a row.
-        let tokens = vocab.values().max().map_or(0, |&id| id as usize + 1);
-        if model.mapping.is_none() && tokens > rows {
+        let tokens = vocab.values().max().map_or(0, |&id| u64::from(id) + 1);
+        if model.mapping.is_none() && tokens > rows as u64 {
             return Err(ModelError::Weights(format!(
                 "{rows} vectors for a vocabulary of {tokens} tokens"
             )));

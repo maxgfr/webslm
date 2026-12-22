@@ -30,6 +30,7 @@ pub mod languages;
 mod whisper;
 
 use webslm_core::checkpoint::Checkpoint;
+use webslm_core::size::clamped;
 use webslm_core::{
     Audio, FileRecord, IncrementalDecoder, MelConfig, MelExtractor, MelFeatures, ModelConfig,
     RecordingSource, Tokenizer, WeightFormat, WeightSource,
@@ -162,7 +163,7 @@ fn ids(value: Option<&serde_json::Value>) -> Vec<u32> {
         .map(|a| {
             a.iter()
                 .filter_map(serde_json::Value::as_u64)
-                .map(|v| v as u32)
+                .filter_map(|v| u32::try_from(v).ok())
                 .collect()
         })
         .unwrap_or_default()
@@ -183,7 +184,7 @@ impl DecodingRules {
         let id = |key: &str, token: &str| -> Result<u32> {
             field(key)
                 .and_then(serde_json::Value::as_u64)
-                .map(|v| v as u32)
+                .and_then(|v| u32::try_from(v).ok())
                 .or_else(|| tokenizer.token_to_id(token))
                 .ok_or_else(|| ModelError::Weights(format!("no `{key}` and no `{token}` token")))
         };
@@ -194,7 +195,7 @@ impl DecodingRules {
             field("task_to_id")
                 .and_then(|t| t.get(name))
                 .and_then(serde_json::Value::as_u64)
-                .map(|v| v as u32)
+                .and_then(|v| u32::try_from(v).ok())
                 .or_else(|| tokenizer.token_to_id(&format!("<|{name}|>")))
         };
         let mut languages: Vec<(String, u32)> =
@@ -203,7 +204,7 @@ impl DecodingRules {
                     .iter()
                     .filter_map(|(token, id)| {
                         let code = token.strip_prefix("<|")?.strip_suffix("|>")?;
-                        Some((code.to_owned(), id.as_u64()? as u32))
+                        Some((code.to_owned(), u32::try_from(id.as_u64()?).ok()?))
                     })
                     .collect(),
                 None => LANGUAGES
@@ -225,7 +226,7 @@ impl DecodingRules {
         }
         let max_length = field("max_length")
             .and_then(serde_json::Value::as_u64)
-            .map_or(448, |v| v as usize);
+            .map_or(448, clamped);
         Ok(Self {
             start,
             end,
@@ -243,7 +244,7 @@ impl DecodingRules {
     /// The first timestamp token (`<|0.00|>`): ids from it on are
     /// timestamps, removed from the text.
     fn timestamp_begin(&self) -> u32 {
-        self.no_timestamps + 1
+        self.no_timestamps.saturating_add(1)
     }
 }
 
@@ -372,6 +373,14 @@ impl<B: Backend> SpeechModel<B> {
                 "the encoder reads {} mel bins, the feature extractor makes {}",
                 encoder.n_mels(),
                 mel_config.n_mels
+            )));
+        }
+        let positions = encoder.output_len(mel_config.frames());
+        if positions == 0 || positions > encoder.max_positions() {
+            return Err(ModelError::Weights(format!(
+                "a window of {} samples makes {positions} encoder positions, the encoder has {}",
+                mel_config.n_samples,
+                encoder.max_positions()
             )));
         }
         let vocab = decoder.vocab_size();
@@ -660,7 +669,7 @@ impl<B: Backend> SpeechModel<B> {
         let samples = if audio.sample_rate == rate {
             &audio.samples
         } else {
-            resampled = webslm_core::audio::resample(&audio.samples, audio.sample_rate, rate);
+            resampled = audio.resampled(rate)?.samples;
             &resampled
         };
         let duration = audio.duration();

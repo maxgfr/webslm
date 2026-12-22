@@ -7,6 +7,8 @@
 //! base. No projection has a bias; LayerNorms have none either unless
 //! `norm_bias` says so.
 
+use webslm_core::config::MAX_LAYERS;
+use webslm_core::size::clamped;
 use webslm_core::{ModelConfig, RopeConfig, RopeScaling, WeightFormat, WeightSource};
 use webslm_ops::{Backend, EncoderAttentionParams, Gelu, Rope};
 
@@ -88,8 +90,8 @@ fn local_layers(config: &ModelConfig, layers: usize) -> Result<Vec<bool>> {
     let every = config
         .get("global_attn_every_n_layers")
         .and_then(serde_json::Value::as_u64)
-        .unwrap_or(3)
-        .max(1) as usize;
+        .map_or(3, clamped)
+        .max(1);
     Ok((0..layers).map(|i| !i.is_multiple_of(every)).collect())
 }
 
@@ -116,6 +118,11 @@ impl<B: Backend> ModernBert<B> {
         })?;
         let heads = config_usize(config, "num_attention_heads")?;
         let num_layers = config_usize(config, "num_hidden_layers")?;
+        if num_layers > MAX_LAYERS {
+            return Err(ModelError::Weights(format!(
+                "num_hidden_layers = {num_layers} (at most {MAX_LAYERS} are supported)"
+            )));
+        }
         let local = local_layers(config, num_layers)?;
         // `local_attention` is the whole band (`sliding_window`, half of it,
         // in configs saved by `transformers` 5).
@@ -123,16 +130,16 @@ impl<B: Backend> ModernBert<B> {
             .get("local_attention")
             .and_then(serde_json::Value::as_u64)
         {
-            Some(band) => band as usize / 2,
+            Some(band) => clamped(band / 2),
             None => config
                 .get("sliding_window")
                 .and_then(serde_json::Value::as_u64)
-                .unwrap_or(64) as usize,
+                .map_or(64, clamped),
         };
         let max_positions = config
             .get("max_position_embeddings")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(8192) as usize;
+            .map_or(8192, clamped);
 
         // Masked-LM checkpoints tie the token embeddings to the decoder,
         // and some keep the shared matrix only as `decoder.weight` (the
@@ -173,7 +180,11 @@ impl<B: Backend> ModernBert<B> {
         let Some(first) = layers.first() else {
             return Err(ModelError::Weights("no ModernBERT layer".to_owned()));
         };
-        if heads == 0 || !hidden.is_multiple_of(heads) || first.qkv.out_features() != 3 * hidden {
+        if heads == 0
+            || hidden == 0
+            || !hidden.is_multiple_of(heads)
+            || first.qkv.out_features() != 3 * hidden
+        {
             return Err(ModelError::Weights(format!(
                 "{heads} heads for a width of {hidden} (Wqkv yields {})",
                 first.qkv.out_features()

@@ -81,6 +81,9 @@ impl<B: Backend> Bert<B> {
             .await?;
         let b = loader.backend;
         let [max_positions, hidden] = b.weight_shape(&position);
+        if hidden == 0 {
+            return Err(ModelError::Weights(format!("`{position_name}` is empty")));
+        }
         let type_name = format!("{p}embeddings.token_type_embeddings.weight");
         let token_type = if loader.has(&type_name) {
             let table = loader.checkpoint.read_f32(&type_name).await?;
@@ -126,8 +129,10 @@ impl<B: Backend> Bert<B> {
                 layers.len()
             )));
         }
-        if heads == 0 || !hidden.is_multiple_of(heads) || layers[0].qkv.out_features() != 3 * hidden
-        {
+        let Some(first) = layers.first() else {
+            return Err(ModelError::Weights("no BERT layer".to_owned()));
+        };
+        if heads == 0 || !hidden.is_multiple_of(heads) || first.qkv.out_features() != 3 * hidden {
             return Err(ModelError::Weights(format!(
                 "{heads} heads for a width of {hidden}"
             )));

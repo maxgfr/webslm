@@ -35,6 +35,7 @@ pub mod pooling;
 mod static_model;
 
 use webslm_core::checkpoint::Checkpoint;
+use webslm_core::size::clamped;
 use webslm_core::{
     FileRecord, ModelConfig, RecordingSource, Tokenizer, WeightFormat, WeightSource,
 };
@@ -177,7 +178,7 @@ pub(crate) fn config_usize(config: &ModelConfig, key: &str) -> Result<usize> {
     config
         .get(key)
         .and_then(serde_json::Value::as_u64)
-        .map(|v| v as usize)
+        .map(clamped)
         .ok_or_else(|| ModelError::Weights(format!("config.json has no integer `{key}`")))
 }
 
