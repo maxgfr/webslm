@@ -500,6 +500,31 @@ fn pulls_one_gguf_file_at_a_time() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A second file pulled after the first one was cut short: the first is not
+/// listed any more, and pulling it again repairs it.
+#[test]
+fn truncated_files_are_not_listed_and_are_pulled_again() {
+    let hub = mock_hub(false);
+    let root = temp_cache("truncated");
+    let cache = Cache::new(&root);
+    let client = HubClient::new(&hub.url, None);
+    let reference: RepoRef = "Org/Gguf".parse().unwrap();
+    let first = pull(&client, &cache, &reference, &mut |_| {}).unwrap();
+    let path = first.dir.join("m-Q8_0.gguf");
+    std::fs::write(&path, b"G").unwrap();
+    assert!(resolve_offline(&cache, &reference).is_err());
+    assert!(cache.list().unwrap()[0].snapshots[0].manifest.is_none());
+
+    let q4 = Some("m-Q4_K_M.gguf");
+    let second = pull_file(&client, &cache, &reference, q4, &mut |_| {}).unwrap();
+    assert!(second.manifest.has("m-Q4_K_M.gguf") && !second.manifest.has("m-Q8_0.gguf"));
+
+    let third = pull(&client, &cache, &reference, &mut |_| {}).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), GGUF_Q8);
+    assert_eq!(third.manifest.files.len(), 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn hostile_repositories_cannot_write_outside_the_cache() {
     let hub = mock_hub(false);

@@ -50,6 +50,11 @@ impl Manifest {
     pub fn bytes(&self) -> u64 {
         self.files.iter().filter_map(|f| f.size).sum()
     }
+
+    /// Whether `file` is one of the files.
+    pub fn has(&self, file: &str) -> bool {
+        self.files.iter().any(|f| f.name == file)
+    }
 }
 
 /// A complete snapshot in the cache.
@@ -193,8 +198,20 @@ impl Cache {
         write_atomic(&path, sha.as_bytes())
     }
 
-    /// The manifest of a complete snapshot.
+    /// The manifest of a complete snapshot: `None` when one of its files is
+    /// gone or does not have its size any more.
     pub fn manifest(&self, repo: &str, sha: &str) -> Option<Manifest> {
+        let manifest = self.recorded_manifest(repo, sha)?;
+        let dir = self.snapshot_dir(repo, sha);
+        manifest
+            .files
+            .iter()
+            .all(|file| is_intact(&dir, file))
+            .then_some(manifest)
+    }
+
+    /// The manifest as the last pull wrote it, whatever became of its files.
+    pub(crate) fn recorded_manifest(&self, repo: &str, sha: &str) -> Option<Manifest> {
         let bytes = fs::read(self.snapshot_dir(repo, sha).join(MANIFEST_FILE)).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
@@ -298,6 +315,12 @@ impl Cache {
     }
 }
 
+/// Whether `dir` holds `file` with the size its manifest records.
+pub(crate) fn is_intact(dir: &Path, file: &RepoFile) -> bool {
+    fs::metadata(dir.join(&file.name))
+        .is_ok_and(|m| m.is_file() && file.size.is_none_or(|size| size == m.len()))
+}
+
 /// Reads `refs/` recursively (branch names may contain `/`).
 fn collect_refs(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -397,6 +420,15 @@ mod tests {
             ]
         );
         assert!(listed[0].bytes() > 2);
+
+        // A file cut short, or gone, makes the snapshot incomplete.
+        fs::write(dir.join("config.json"), b"{").unwrap();
+        assert!(cache.list().unwrap()[0].snapshots[0].manifest.is_none());
+        assert!(cache.snapshot(&reference).is_none());
+        fs::remove_file(dir.join("config.json")).unwrap();
+        assert!(cache.manifest("Org/Model", SHA).is_none());
+        fs::write(dir.join("config.json"), b"{}").unwrap();
+        assert_eq!(cache.manifest("Org/Model", SHA), Some(manifest));
 
         assert!(cache.remove("Org/Model").unwrap().is_some());
         assert!(cache.remove("Org/Model").unwrap().is_none());

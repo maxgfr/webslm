@@ -13,7 +13,7 @@ use webslm_core::hub::{
     shards_from_index,
 };
 
-use crate::cache::{Cache, Manifest, PARTIAL_SUFFIX, Snapshot};
+use crate::cache::{Cache, Manifest, PARTIAL_SUFFIX, Snapshot, is_intact};
 use crate::client::{FileHeaders, HubClient};
 use crate::{HubError, Result, io_error, offline_mode};
 
@@ -227,7 +227,7 @@ fn resolve_offline_file(
 ) -> Result<Snapshot> {
     let snapshot = resolve_offline(cache, reference)?;
     match file {
-        Some(file) if !snapshot.manifest.files.iter().any(|f| f.name == file) => {
+        Some(file) if !snapshot.manifest.has(file) => {
             Err(HubError::NotCached(format!("{reference} ({file})")))
         }
         _ => Ok(snapshot),
@@ -236,7 +236,7 @@ fn resolve_offline_file(
 
 /// Whether a snapshot already holds what a pull wants.
 fn covers(manifest: &Manifest, wanted: &[String], weights: &WeightFiles) -> bool {
-    let has = |name: &str| manifest.files.iter().any(|f| f.name == name);
+    let has = |name: &str| manifest.has(name);
     wanted.iter().all(|f| has(f))
         && match weights {
             WeightFiles::Files(files) => files.iter().all(|f| has(f)),
@@ -363,9 +363,9 @@ pub fn pull_file(
     }
 
     // Files of an earlier pull of this commit (another GGUF file) stay.
-    if let Some(existing) = existing {
+    if let Some(existing) = cache.recorded_manifest(repo, &sha) {
         for file in existing.files {
-            if !files.iter().any(|f| f.name == file.name) {
+            if is_intact(&dir, &file) && !files.iter().any(|f| f.name == file.name) {
                 files.push(file);
             }
         }

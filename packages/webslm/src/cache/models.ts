@@ -260,11 +260,16 @@ export async function listCachedModelsIn(store: CacheStore): Promise<CachedModel
     const repo = parts.slice(0, -1).join("/");
     if (sha === undefined || repo === "") continue;
     const manifest = await readManifest(store, repo, sha);
-    const complete = manifest?.complete === true || (await readCliManifest(store, repo, sha)) !== undefined;
     const dir = `${revisionDir(repo, sha)}/`;
     const files = entries
       .filter((e) => e.path.startsWith(dir) && !isManifest(e.path))
       .map((e) => ({ name: e.path.slice(dir.length), sizeBytes: e.size }));
+    // What a manifest says of files that were cut short or removed since does not count.
+    const sizes = new Map(files.map((f) => [f.name, f.sizeBytes]));
+    const complete =
+      manifest?.complete === true
+        ? Object.entries(manifest.files).every(([name, info]) => info.complete && sizes.get(name) === info.size)
+        : (await readCliManifest(store, repo, sha)) !== undefined;
     const refs: string[] = [];
     const refDir = `${repo}/refs/`;
     for (const ref of entries.filter((e) => e.path.startsWith(refDir))) {

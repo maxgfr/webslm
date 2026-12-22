@@ -359,6 +359,23 @@ describe("one repository among others", () => {
       expect(await repos(store)).toEqual(["other/x"]);
     }
   });
+
+  it("is complete only while its files are", async () => {
+    const complete = async (store: CacheStore) => (await listCachedModelsIn(store))[0]?.revisions[0]?.complete;
+    for (const [, open] of stores) {
+      const store = await open();
+      await addModel(store, "org/m");
+      const manifest = (await readManifest(store, "org/m", sha))!;
+      await writeCliManifest(store, manifest, "main");
+      expect(await complete(store)).toBe(true);
+      await writeText(store, `org/m/${sha}/config.json`, "{");
+      expect(await complete(store)).toBe(false);
+      await store.remove(`org/m/${sha}/config.json`);
+      expect(await complete(store)).toBe(false);
+      await writeText(store, `org/m/${sha}/config.json`, "{}");
+      expect(await complete(store)).toBe(true);
+    }
+  });
 });
 
 describe("cache directory in Node (the command-line tool's)", () => {
