@@ -17,9 +17,31 @@
 use std::f64::consts::PI;
 
 use crate::error::{Error, Result};
+use crate::size::product;
 
 /// The sample rate of Whisper and of most speech models.
 pub const SPEECH_SAMPLE_RATE: u32 = 16_000;
+
+/// Lowest and highest sample rates of [`Audio`]. No recording is outside
+/// them; a corrupt header is, and resampling one second of audio at 1 Hz
+/// would make 16,000 samples of each of its own.
+pub const SAMPLE_RATES: std::ops::RangeInclusive<u32> = 4_000..=768_000;
+
+/// Most samples [`Audio::resampled`] makes when that is more than it is
+/// given: 4 GiB, 18.6 hours at 16 kHz, or 1 GiB (4.6 hours) in the 4 GiB of
+/// a 32-bit address space.
+pub const MAX_UPSAMPLED: usize = if usize::BITS > 32 { 1 << 30 } else { 1 << 28 };
+
+fn check_rate(sample_rate: u32) -> Result<()> {
+    if SAMPLE_RATES.contains(&sample_rate) {
+        return Ok(());
+    }
+    Err(audio_error(format!(
+        "a sample rate of {sample_rate} Hz: expected {} to {}",
+        SAMPLE_RATES.start(),
+        SAMPLE_RATES.end()
+    )))
+}
 
 fn audio_error(reason: impl Into<String>) -> Error {
     Error::Audio(reason.into())
@@ -35,11 +57,9 @@ pub struct Audio {
 }
 
 impl Audio {
-    /// Mono audio from its samples.
+    /// Mono audio from its samples, at a rate within [`SAMPLE_RATES`].
     pub fn new(samples: Vec<f32>, sample_rate: u32) -> Result<Self> {
-        if sample_rate == 0 {
-            return Err(audio_error("a sample rate of 0 Hz"));
-        }
+        check_rate(sample_rate)?;
         if samples.iter().any(|s| !s.is_finite()) {
             return Err(audio_error("a sample is not a finite number"));
         }
@@ -77,10 +97,19 @@ impl Audio {
         self.samples.len() as f64 / f64::from(self.sample_rate)
     }
 
-    /// The same audio at `sample_rate` Hz (see [`resample`]).
+    /// The same audio at `sample_rate` Hz (see [`resample`]). Refused when
+    /// it would grow past [`MAX_UPSAMPLED`] samples.
     pub fn resampled(&self, sample_rate: u32) -> Result<Self> {
-        if sample_rate == 0 {
-            return Err(audio_error("a sample rate of 0 Hz"));
+        check_rate(self.sample_rate)?;
+        check_rate(sample_rate)?;
+        let len = resampled_len(self.samples.len(), self.sample_rate, sample_rate);
+        if len > (self.samples.len() as u64).max(MAX_UPSAMPLED as u64) {
+            return Err(audio_error(format!(
+                "{:.0} s of audio at {} Hz are too long to resample to {sample_rate} Hz \
+                 (at most {MAX_UPSAMPLED} samples): split it",
+                self.duration(),
+                self.sample_rate
+            )));
         }
         Ok(Self {
             samples: resample(&self.samples, self.sample_rate, sample_rate),
@@ -165,11 +194,11 @@ impl WavFormat {
                 )));
             }
         };
-        if channels == 0 || sample_rate == 0 {
-            return Err(audio_error(format!(
-                "a WAV file of {channels} channels at {sample_rate} Hz"
-            )));
+        if channels == 0 {
+            return Err(audio_error("a WAV file with no channel"));
         }
+        // Before the samples are decoded.
+        check_rate(sample_rate)?;
         Ok(Self {
             float,
             channels,
@@ -270,6 +299,13 @@ fn sinc_table() -> Vec<f64> {
         .collect()
 }
 
+/// Samples [`resample`] makes of `len`: `ceil(len * to / from)`.
+fn resampled_len(len: usize, from: u32, to: u32) -> u64 {
+    (len as u64)
+        .saturating_mul(u64::from(to))
+        .div_ceil(u64::from(from))
+}
+
 /// Resamples `samples` from `from` Hz to `to` Hz with a Kaiser-windowed
 /// sinc (24 zero crossings, cut at the lower of the two Nyquist
 /// frequencies). Output sample `i` sits at input time `i · from / to`; the
@@ -285,7 +321,7 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     let cutoff = ratio.min(1.0);
     // Half-width of the kernel in input samples.
     let half_width = SINC_ZEROS as f64 / cutoff;
-    let out_len = (samples.len() as u64 * u64::from(to)).div_ceil(u64::from(from)) as usize;
+    let out_len = resampled_len(samples.len(), from, to) as usize;
     let step = f64::from(from) / f64::from(to);
     let kernel = |d: f64| -> f64 {
         let x = (d * cutoff).abs() * SINC_RESOLUTION as f64;
@@ -422,6 +458,13 @@ impl Fft {
 
 // ---- Log-mel features -----------------------------------------------------
 
+/// Largest mel settings: far more than any model's (Whisper large-v3 has 128
+/// bins, an STFT of 400 and a window of 480,000 samples), few enough that a
+/// corrupt configuration cannot exhaust memory.
+const MAX_MELS: usize = 1024;
+const MAX_FFT: usize = 8192;
+const MAX_WINDOW_SAMPLES: usize = 1 << 24;
+
 /// Settings of [`MelExtractor`], as `preprocessor_config.json` gives them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MelConfig {
@@ -465,31 +508,34 @@ impl MelConfig {
                 reason: e.to_string(),
             })?;
         let get = |key: &str| json.get(key).and_then(serde_json::Value::as_u64);
-        let mut config = Self::whisper(get("feature_size").unwrap_or(80) as usize);
+        // A value too large for its type stays too large, where a cast
+        // would wrap it to a plausible one; `check` refuses it.
+        let size = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+        let mut config = Self::whisper(get("feature_size").map_or(80, size));
         if let Some(v) = get("n_fft") {
-            config.n_fft = v as usize;
+            config.n_fft = size(v);
         }
         if let Some(v) = get("hop_length") {
-            config.hop_length = v as usize;
+            config.hop_length = size(v);
         }
         if let Some(v) = get("sampling_rate") {
-            config.sample_rate = v as u32;
+            config.sample_rate = u32::try_from(v).unwrap_or(u32::MAX);
         }
         if let Some(v) = get("n_samples") {
-            config.n_samples = v as usize;
+            config.n_samples = size(v);
         } else if let Some(v) = get("chunk_length") {
-            config.n_samples = v as usize * config.sample_rate as usize;
+            config.n_samples = size(product(&[size(v), config.sample_rate as usize]));
         }
         config.check()?;
         Ok(config)
     }
 
     fn check(&self) -> Result<()> {
-        if self.n_mels == 0
-            || self.n_fft < 2
-            || self.hop_length == 0
-            || self.sample_rate == 0
-            || self.n_samples < self.n_fft
+        if !(1..=MAX_MELS).contains(&self.n_mels)
+            || !(2..=MAX_FFT).contains(&self.n_fft)
+            || !(1..=self.n_samples).contains(&self.hop_length)
+            || !SAMPLE_RATES.contains(&self.sample_rate)
+            || !(self.n_fft..=MAX_WINDOW_SAMPLES).contains(&self.n_samples)
         {
             return Err(audio_error(format!("unusable mel settings {self:?}")));
         }
@@ -770,6 +816,75 @@ mod tests {
         assert!(Audio::decode_wav(b"RIFF\0\0\0\0WAVE").is_err());
         assert!(Audio::decode_wav(&wav(2, 1, 8000, 4, &[0])).is_err());
         assert!(!is_wav(b"OggS"));
+    }
+
+    #[test]
+    fn absurd_sample_rates_are_refused() {
+        // 25 MB of 8-bit samples at 1 Hz would be resampled to 1.6 TB.
+        let data = [128u8; 64];
+        for rate in [0, 1, 999, 1_000_000, u32::MAX] {
+            assert!(
+                matches!(
+                    Audio::decode_wav(&wav(1, 1, rate, 8, &data)),
+                    Err(Error::Audio(_))
+                ),
+                "{rate}"
+            );
+            assert!(Audio::new(vec![0.0; 4], rate).is_err(), "{rate}");
+            assert!(
+                Audio::new(vec![0.0; 4], 16000)
+                    .unwrap()
+                    .resampled(rate)
+                    .is_err(),
+                "{rate}"
+            );
+            // The fields are public.
+            let audio = Audio {
+                samples: vec![0.0; 4],
+                sample_rate: rate,
+            };
+            assert!(audio.resampled(16000).is_err(), "{rate}");
+        }
+        for rate in [4_000, 8_000, 44_100, 192_000, 768_000] {
+            let audio = Audio::decode_wav(&wav(1, 1, rate, 8, &data)).unwrap();
+            assert!(!audio.resampled(16000).unwrap().samples.is_empty());
+        }
+    }
+
+    #[test]
+    fn audio_does_not_grow_past_the_limit() {
+        // 192 times as many samples.
+        let audio = Audio {
+            samples: vec![0.0; MAX_UPSAMPLED / 192 + 1],
+            sample_rate: 4_000,
+        };
+        assert!(matches!(audio.resampled(768_000), Err(Error::Audio(_))));
+        // In 32 bits, the product wraps before the division.
+        assert_eq!(resampled_len(1 << 28, 4_000, 16_000), 1 << 30);
+        assert_eq!(resampled_len(3, 44_100, 16_000), 2);
+    }
+
+    #[test]
+    fn absurd_mel_settings_are_refused() {
+        let parse = |field: &str, value: u64| {
+            let json = serde_json::json!({ field: value });
+            MelConfig::from_preprocessor_json(json.to_string().as_bytes())
+        };
+        // The second value of each is a plausible one plus 2^32, which a
+        // 32-bit cast would keep.
+        for (field, plausible) in [
+            ("feature_size", 80),
+            ("n_fft", 400),
+            ("sampling_rate", 16_000),
+            ("n_samples", 480_000),
+            ("chunk_length", 30),
+            ("hop_length", 160),
+        ] {
+            assert!(parse(field, plausible).is_ok(), "{field}");
+            for value in [0, (1 << 32) + plausible, 1 << 40, u64::MAX] {
+                assert!(parse(field, value).is_err(), "{field} {value}");
+            }
+        }
     }
 
     #[test]
