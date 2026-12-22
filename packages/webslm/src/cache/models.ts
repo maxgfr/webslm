@@ -291,12 +291,35 @@ export async function listCachedModelsIn(store: CacheStore): Promise<CachedModel
     .sort((a, b) => a.repo.localeCompare(b.repo));
 }
 
-/** Removes a cached repository (every revision) from `store`. */
+/**
+ * Removes a cached repository (every revision) from `store`, and only that
+ * one: the directory of a repository without an owner (`gpt2`) is also the
+ * one of the repositories of the owner of that name.
+ */
 export async function deleteCachedModelIn(store: CacheStore, repo: string): Promise<void> {
-  await store.remove(checkRepoId(repo));
+  const id = checkRepoId(repo);
+  const [owner = id, name] = id.split("/");
+  if (name !== undefined) await store.remove(id);
+  else {
+    for (const child of ownChildren(id, await store.list(id))) await store.remove(joinPath(id, child));
+  }
   // Drop the owner directory when it became empty.
-  const owner = repo.includes("/") ? repo.split("/")[0] : undefined;
-  if (owner !== undefined && (await store.list(owner)).length === 0) await store.remove(owner);
+  if ((await store.list(owner)).length === 0) await store.remove(owner);
+}
+
+/** The directories of the repository `id` (without an owner) in a listing of its directory. */
+function ownChildren(id: string, entries: readonly { readonly path: string }[]): string[] {
+  const isManifest = (file: string | undefined) => file === MANIFEST_FILE || file === CLI_MANIFEST_FILE;
+  const own = new Set<string>();
+  const repositories = new Set<string>();
+  for (const { path } of entries) {
+    const [child, file, inner] = path.slice(id.length + 1).split("/");
+    if (child === undefined || file === undefined) continue;
+    // `{id}/{sha}/...`, against `{id}/{name}/{sha}/...`.
+    if (isManifest(file) || /^[0-9a-f]{40}$/.test(child) || child === "refs") own.add(child);
+    if (isManifest(inner)) repositories.add(child);
+  }
+  return [...own].filter((child) => !repositories.has(child));
 }
 
 /** Bytes used by `store`. */

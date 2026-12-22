@@ -30,7 +30,7 @@ export async function listCachedModels(options: CacheOptions = {}): Promise<Cach
   }
 }
 
-/** Removes every cached revision of `repo`. Resolves even when it was not cached. */
+/** Removes every cached revision of `repo`, and of no other repository. Resolves even when it was not cached. */
 export async function deleteCachedModel(repo: string, options: CacheOptions = {}): Promise<void> {
   let id: string;
   try {

@@ -317,6 +317,50 @@ describe("cached models", () => {
   });
 });
 
+describe("one repository among others", () => {
+  const sha = "a".repeat(40);
+
+  /** A complete snapshot of `repo` with a ref and converted weights. */
+  async function addModel(store: CacheStore, repo: string): Promise<void> {
+    await writeText(store, `${repo}/${sha}/config.json`, "{}");
+    await writeText(store, `${repo}/${sha}/quantized/q8_0/weights.webslmq`, "q");
+    await writeManifest(store, {
+      version: 1,
+      repo,
+      sha,
+      files: { "config.json": { size: 2, complete: true } },
+      complete: true,
+      updatedAt: new Date(0).toISOString(),
+    });
+    await writeRef(store, repo, "main", sha);
+  }
+
+  const repos = async (store: CacheStore) => (await listCachedModelsIn(store)).map((m) => m.repo);
+
+  it("is removed alone: a name is not the owner of the same name", async () => {
+    for (const [, open] of stores) {
+      const store = await open();
+      for (const repo of ["group/a", "group/b", "other/x"]) await addModel(store, repo);
+      const before = (await store.list("")).map((e) => e.path);
+      await deleteCachedModelIn(store, "group");
+      expect((await store.list("")).map((e) => e.path)).toEqual(before);
+
+      // A repository without an owner, next to those of the owner of that name.
+      await addModel(store, "group");
+      await deleteCachedModelIn(store, "group");
+      expect(await repos(store)).toEqual(["group/a", "group/b", "other/x"]);
+      expect((await store.list("")).map((e) => e.path)).toEqual(before);
+      await addModel(store, "group");
+      await deleteCachedModelIn(store, "group/a");
+      await deleteCachedModelIn(store, "/group/b/");
+      expect(await repos(store)).toEqual(["group", "other/x"]);
+      await deleteCachedModelIn(store, "group");
+      expect((await store.list("group")).length).toBe(0);
+      expect(await repos(store)).toEqual(["other/x"]);
+    }
+  });
+});
+
 describe("cache directory in Node (the command-line tool's)", () => {
   const resolve = (environment: CacheDirEnvironment) =>
     resolveCacheDir(environment, environment.platform === "win32" ? win32 : posix);
