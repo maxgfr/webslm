@@ -16,9 +16,11 @@
 use serde_json::Value;
 use webslm_core::WeightSource;
 use webslm_core::diffusion::{guidance_embedding, timestep_embedding};
+use webslm_core::size::clamped;
 use webslm_ops::{Backend, Unary};
 
 use super::layers::{Conv2d, GroupNorm, Image, ResnetBlock, SpatialTransformer};
+use super::{MAX_LEVELS, size_field};
 use crate::blocks::{Linear, Loader};
 use crate::error::{ModelError, Result, backend};
 
@@ -59,8 +61,8 @@ impl UNetConfig {
             .map_or(4, Vec::len);
         let per_block = |key: &str| -> Option<Vec<usize>> {
             match config.get(key)? {
-                Value::Number(n) => Some(vec![n.as_u64()? as usize; blocks]),
-                Value::Array(a) => a.iter().map(|v| v.as_u64().map(|v| v as usize)).collect(),
+                Value::Number(n) => Some(vec![clamped(n.as_u64()?); blocks]),
+                Value::Array(a) => a.iter().map(|v| v.as_u64().map(clamped)).collect(),
                 _ => None,
             }
         };
@@ -77,10 +79,7 @@ impl UNetConfig {
         let get_f = |k: &str, d: f64| config.get(k).and_then(Value::as_f64).unwrap_or(d);
         Ok(Self {
             heads,
-            groups: config
-                .get("norm_num_groups")
-                .and_then(Value::as_u64)
-                .map_or(32, |v| v as usize),
+            groups: size_field(config, "norm_num_groups")?.unwrap_or(32),
             eps: get_f("norm_eps", 1e-5),
             flip_sin_to_cos: config
                 .get("flip_sin_to_cos")
@@ -88,10 +87,7 @@ impl UNetConfig {
                 .unwrap_or(true),
             freq_shift: get_f("freq_shift", 0.0) as f32,
             only_cross_attention,
-            time_cond_proj_dim: config
-                .get("time_cond_proj_dim")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize),
+            time_cond_proj_dim: size_field(config, "time_cond_proj_dim")?,
         })
     }
 }
@@ -197,8 +193,11 @@ impl<B: Backend> UNet<B> {
                 .await?,
             );
         }
-        if down.is_empty() {
-            return Err(ModelError::Weights("UNet without down blocks".to_owned()));
+        if down.is_empty() || down.len() > MAX_LEVELS {
+            return Err(ModelError::Weights(format!(
+                "UNet with {} down blocks",
+                down.len()
+            )));
         }
         let middle = if loader.has("mid_block.resnets.0.conv1.weight") {
             let mut resnets = Vec::new();
@@ -266,7 +265,7 @@ impl<B: Backend> UNet<B> {
         } else {
             None
         };
-        if time_cond_proj.is_some() != config.time_cond_proj_dim.is_some() {
+        if time_cond_proj.as_ref().map(Linear::in_features) != config.time_cond_proj_dim {
             return Err(ModelError::Weights(
                 "`time_cond_proj_dim` and `time_embedding.cond_proj` disagree".to_owned(),
             ));

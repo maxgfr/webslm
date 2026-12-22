@@ -38,6 +38,7 @@ use webslm_core::diffusion::{
     clip_pad_token, clip_tokenizer, component_shard_index, component_weight_candidates,
     gaussian_noise, sana_prompt, scm_network_time, scm_sin_cos, scm_timesteps, to_rgba,
 };
+use webslm_core::size::product;
 use webslm_core::source::read_optional;
 use webslm_core::{Tokenizer, WeightFormat, WeightSource};
 use webslm_ops::Backend;
@@ -190,7 +191,7 @@ pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>> {
     let (Some(w), Some(h)) = (side(width), side(height)) else {
         return Err(ModelError::State(format!("a {width}x{height} image")));
     };
-    if rgba.len() != width * height * 4 {
+    if rgba.len() as u64 != product(&[width, height, 4]) {
         return Err(ModelError::State(format!(
             "{} bytes are not {width}x{height} RGBA pixels",
             rgba.len()
@@ -407,15 +408,43 @@ async fn load_tokenizer<S: WeightSource>(source: &S) -> Result<(Tokenizer, u32)>
     Ok((tokenizer, pad_id))
 }
 
-/// Pixels per latent of an autoencoder config: `2^(levels - 1)`.
-fn vae_scale(config: &Value) -> usize {
+/// Largest size a component's config may ask for: no head count, width or
+/// latent side is close to it, and two of them multiplied fit in 64 bits.
+const MAX_SIZE: u64 = 1 << 20;
+
+/// Most levels of an image decoder or a UNet; each doubles the sizes, and
+/// images have at most [`MAX_IMAGE_SIDE`] pixels a side.
+pub(crate) const MAX_LEVELS: usize = 12;
+
+/// The size `key` of a component's `config`, `None` when it has none. A
+/// value above [`MAX_SIZE`] is refused.
+pub(crate) fn size_field(config: &Value, key: &str) -> Result<Option<usize>> {
+    match config.get(key).and_then(Value::as_u64) {
+        Some(n) if n > MAX_SIZE => Err(ModelError::Weights(format!(
+            "config.json: {key} = {n} (at most {MAX_SIZE} is supported)"
+        ))),
+        n => Ok(n.map(|n| n as usize)),
+    }
+}
+
+/// Pixels per latent of an autoencoder config: `2^(levels - 1)`, which must
+/// be what `decoder` upsamples by.
+fn vae_scale<B: Backend>(config: &Value, decoder: &Decoder<B>) -> Result<usize> {
     // diffusers: `2 ** (len(vae.config.block_out_channels) - 1)`.
     let levels = config
         .get("block_out_channels")
         .or_else(|| config.get("decoder_block_out_channels"))
         .and_then(Value::as_array)
         .map_or(4, Vec::len);
-    1 << levels.saturating_sub(1)
+    let scale = (levels <= MAX_LEVELS).then(|| 1 << levels.saturating_sub(1));
+    scale
+        .filter(|&scale| decoder.upsampling() == Some(scale))
+        .ok_or_else(|| {
+            ModelError::Weights(format!(
+                "the image decoder upsamples by {:?}, its config has {levels} levels",
+                decoder.upsampling()
+            ))
+        })
 }
 
 impl<B: Backend> DiffusionModel<B> {
@@ -467,11 +496,8 @@ impl<B: Backend> DiffusionModel<B> {
             )));
         }
         backend.synchronize().await.map_err(backend_error)?;
-        let vae_scale = vae_scale(&vae_config);
-        let sample_size = unet_config
-            .get("sample_size")
-            .and_then(Value::as_u64)
-            .map_or(64, |v| v as usize);
+        let vae_scale = vae_scale(&vae_config, &decoder)?;
+        let sample_size = size_field(&unet_config, "sample_size")?.unwrap_or(64);
         let info = DiffusionInfo {
             pipeline: index.class_name.clone(),
             decoder: decoder.kind(),
@@ -521,6 +547,11 @@ impl<B: Backend> DiffusionModel<B> {
             .get("sigma_data")
             .and_then(Value::as_f64)
             .unwrap_or(0.5) as f32;
+        if !(sigma_data.is_finite() && sigma_data > 0.0) {
+            return Err(ModelError::Weights(format!(
+                "scheduler: sigma_data = {sigma_data}"
+            )));
+        }
         let tokenizer =
             Tokenizer::from_bytes(&source.read("tokenizer/tokenizer.json", None).await?)?;
         let format = options.weight_format;
@@ -553,11 +584,8 @@ impl<B: Backend> DiffusionModel<B> {
             )));
         }
         backend.synchronize().await.map_err(backend_error)?;
-        let vae_scale = vae_scale(&vae_config);
-        let sample_size = config
-            .get("sample_size")
-            .and_then(Value::as_u64)
-            .map_or(32, |v| v as usize);
+        let vae_scale = vae_scale(&vae_config, &decoder)?;
+        let sample_size = size_field(&config, "sample_size")?.unwrap_or(32);
         let info = DiffusionInfo {
             pipeline: index.class_name.clone(),
             decoder: decoder.kind(),
@@ -858,8 +886,8 @@ impl<B: Backend> DiffusionModel<B> {
         height: usize,
     ) -> Result<Vec<f32>> {
         let (lh, lw) = (height / self.vae_scale, width / self.vae_scale);
-        let expected = lh * lw * self.decoder.latent_channels();
-        if latents.len() != expected
+        let expected = product(&[lh, lw, self.decoder.latent_channels()]);
+        if latents.len() as u64 != expected
             || !width.is_multiple_of(self.vae_scale)
             || !height.is_multiple_of(self.vae_scale)
         {
