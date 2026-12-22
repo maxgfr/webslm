@@ -1099,7 +1099,11 @@ fn spawn_model(
                 description.weight_cache = weight_cache;
                 core.set_info(&description);
                 let default_session = NativeSession::new(&shared, DEFAULT_SESSION);
-                core.insert_session(DEFAULT_SESSION, Arc::clone(&default_session.length));
+                if let Err(e) =
+                    core.insert_session(DEFAULT_SESSION, Arc::clone(&default_session.length))
+                {
+                    return reply.reject(e);
+                }
                 reply.resolve(Reply::Model(NativeModel {
                     shared: Some(shared),
                     info,
@@ -1532,13 +1536,13 @@ impl<B: Backend + 'static> Core<B> {
         }
     }
 
-    fn insert_session(&self, id: u32, length: Arc<AtomicUsize>) {
-        if let Ok(mut session) = Session::new(Rc::clone(&self.model)) {
-            session.set_prefix_cache(self.prefix_cache.clone());
-            self.sessions
-                .borrow_mut()
-                .insert(id, (Rc::new(RefCell::new(Some(session))), length));
-        }
+    fn insert_session(&self, id: u32, length: Arc<AtomicUsize>) -> Result<(), BindingError> {
+        let mut session = Session::new(Rc::clone(&self.model))?;
+        session.set_prefix_cache(self.prefix_cache.clone());
+        self.sessions
+            .borrow_mut()
+            .insert(id, (Rc::new(RefCell::new(Some(session))), length));
+        Ok(())
     }
 
     fn lease(&self, id: u32) -> Result<Lease<B>, BindingError> {
@@ -1577,8 +1581,8 @@ impl<B: Backend + 'static> Core<B> {
             } => reply.settle(self.apply_adapter(&dir, &options_json).await),
             Command::RemoveAdapter { reply } => reply.settle(self.remove_adapter().await),
             Command::CreateSession { session, reply } => {
-                self.insert_session(session.id, Arc::clone(&session.length));
-                reply.resolve(Reply::Session(session));
+                let created = self.insert_session(session.id, Arc::clone(&session.length));
+                reply.settle(created.map(|()| Reply::Session(session)));
             }
             Command::Fork {
                 from,
