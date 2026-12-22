@@ -13,12 +13,16 @@
 //! of `h x w` tokens takes positions `(t, start + row, start + column)`
 //! and advances the text positions by `max(h, w)`.
 
-use webslm_core::vision::{Image, Resample, Video, normalize, resize};
+use webslm_core::size::{clamped, product};
+use webslm_core::vision::{Image, MAX_RESIZED_PIXELS, Resample, Video, normalize, resize};
 use webslm_core::{ModelConfig, ProcessorConfig, WeightSource};
 use webslm_ops::{Backend, Gelu, Rope};
 
 use super::tower::{QWEN_NAMES, TowerConfig, VisionTower};
-use super::{EncoderInput, MediaOptions, Prepared};
+use super::{
+    EncoderInput, GROUPS, MediaOptions, Norm, PATCHES, Prepared, check_norm, check_setting,
+    position_grid,
+};
 use crate::blocks::{LayerNorm, Linear, Loader};
 use crate::error::{ModelError, Result, backend};
 
@@ -49,12 +53,16 @@ pub(crate) struct QwenProcessor {
 }
 
 impl QwenProcessor {
-    fn from_config(config: &ProcessorConfig, vision: &serde_json::Value, video: bool) -> Self {
+    fn from_config(
+        config: &ProcessorConfig,
+        vision: &serde_json::Value,
+        video: bool,
+    ) -> Result<Self> {
         let from_vision = |key: &str| {
             vision
                 .get(key)
                 .and_then(serde_json::Value::as_u64)
-                .map(|v| v as usize)
+                .map(clamped)
         };
         let (mean, std) = config.normalization([0.5; 3], [0.5; 3]);
         let default_max = if video {
@@ -62,7 +70,7 @@ impl QwenProcessor {
         } else {
             16384 * 32 * 32
         };
-        Self {
+        let processor = Self {
             patch: config
                 .usize("patch_size")
                 .or_else(|| from_vision("patch_size"))
@@ -90,7 +98,26 @@ impl QwenProcessor {
             fps: config.f64("fps").unwrap_or(2.0),
             min_frames: config.usize("min_frames").unwrap_or(4),
             max_frames: config.usize("max_frames").unwrap_or(768),
-        }
+        };
+        processor.check()?;
+        Ok(processor)
+    }
+
+    /// Refuses settings no image can be prepared with.
+    fn check(&self) -> Result<()> {
+        check_setting("patch_size", self.patch, PATCHES)?;
+        check_setting("temporal_patch_size", self.temporal, GROUPS)?;
+        check_setting("merge_size", self.merge, GROUPS)?;
+        check_setting(
+            "size.shortest_edge",
+            self.min_pixels,
+            0..=MAX_RESIZED_PIXELS as usize,
+        )?;
+        check_norm(&Norm {
+            rescale: self.rescale,
+            mean: self.mean,
+            std: self.std,
+        })
     }
 
     /// `(height, width)`: multiples of `patch * merge` within the pixel
@@ -106,11 +133,11 @@ impl QwenProcessor {
         }
         let mut h = ((hf / f as f64).round_ties_even() as usize) * f;
         let mut w = ((wf / f as f64).round_ties_even() as usize) * f;
-        if h * w > self.max_pixels {
+        if product(&[h, w]) > self.max_pixels as u64 {
             let beta = (hf * wf / self.max_pixels as f64).sqrt();
             h = ((hf / beta / f as f64).floor() as usize * f).max(f);
             w = ((wf / beta / f as f64).floor() as usize * f).max(f);
-        } else if h * w < self.min_pixels {
+        } else if product(&[h, w]) < self.min_pixels as u64 {
             let beta = (self.min_pixels as f64 / (hf * wf)).sqrt();
             h = (hf * beta / f as f64).ceil() as usize * f;
             w = (wf * beta / f as f64).ceil() as usize * f;
@@ -129,11 +156,11 @@ impl QwenProcessor {
         width: usize,
     ) -> Result<(usize, usize)> {
         let f = self.patch * self.merge;
-        let frame_cap = 768 * f * f;
+        let frame_cap = product(&[768, f, f]);
         let per_frame = frame_cap
-            .min(self.max_pixels / frames.max(1))
-            .max((self.min_pixels as f64 * 1.05) as usize);
-        let max_pixels = per_frame * frames;
+            .min((self.max_pixels / frames.max(1)) as u64)
+            .max((self.min_pixels as f64 * 1.05) as u64);
+        let max_pixels = per_frame.saturating_mul(frames as u64);
         let (mut hf, mut wf) = (height as f64, width as f64);
         if height < f || width < f {
             let scale = (f as f64 / hf).max(f as f64 / wf);
@@ -150,11 +177,11 @@ impl QwenProcessor {
         let mut h = ((hf / f as f64).round_ties_even() as usize) * f;
         let mut w = ((wf / f as f64).round_ties_even() as usize) * f;
         let n = frames as f64;
-        if t * h * w > max_pixels {
+        if product(&[t, h, w]) > max_pixels {
             let beta = (n * hf * wf / max_pixels as f64).sqrt();
             h = ((hf / beta / f as f64).floor() as usize * f).max(f);
             w = ((wf / beta / f as f64).floor() as usize * f).max(f);
-        } else if t * h * w < self.min_pixels {
+        } else if product(&[t, h, w]) < self.min_pixels as u64 {
             let beta = (self.min_pixels as f64 / (n * hf * wf)).sqrt();
             h = (hf * beta / f as f64).ceil() as usize * f;
             w = (wf * beta / f as f64).ceil() as usize * f;
@@ -203,6 +230,18 @@ impl QwenProcessor {
     }
 }
 
+/// Refuses a processor that cuts patches of another shape than `loaded`, the
+/// one the weights were checked against.
+fn check_same_patches(processor: &QwenProcessor, loaded: &QwenProcessor) -> Result<()> {
+    check_setting("patch_size", processor.patch, loaded.patch..=loaded.patch)?;
+    check_setting(
+        "temporal_patch_size",
+        processor.temporal,
+        loaded.temporal..=loaded.temporal,
+    )?;
+    check_setting("merge_size", processor.merge, loaded.merge..=loaded.merge)
+}
+
 /// The bilinear (`align_corners=True`) taps of a learned `side x side`
 /// grid for row or column `index` of an axis of `size` patches: two
 /// `(grid index, weight)` pairs.
@@ -248,7 +287,7 @@ impl<B: Backend> QwenVision<B> {
         let heads = vision
             .get("num_heads")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(12) as usize;
+            .map_or(12, clamped);
         let gelu = vision
             .get("hidden_act")
             .and_then(serde_json::Value::as_str)
@@ -268,8 +307,6 @@ impl<B: Backend> QwenVision<B> {
             Linear::load_flattened(loader, &format!("{prefix}.patch_embed.proj")).await?;
         let pos_name = format!("{prefix}.pos_embed.weight");
         let positions = loader.checkpoint.read_f32(&pos_name).await?;
-        let num_positions = loader.shape(&pos_name)?[0];
-        let side = (num_positions as f64).sqrt().round() as usize;
         let tower = VisionTower::load(
             loader,
             &TowerConfig {
@@ -286,19 +323,19 @@ impl<B: Backend> QwenVision<B> {
         let merger_norm = LayerNorm::load(loader, &format!("{prefix}.merger.norm"), 1e-6).await?;
         let merger_fc1 = Linear::load(loader, &format!("{prefix}.merger.linear_fc1")).await?;
         let merger_fc2 = Linear::load(loader, &format!("{prefix}.merger.linear_fc2")).await?;
-        let image = QwenProcessor::from_config(processor, vision, false);
-        let video_processor = QwenProcessor::from_config(video.unwrap_or(processor), vision, true);
+        let image = QwenProcessor::from_config(processor, vision, false)?;
+        let video_processor = QwenProcessor::from_config(video.unwrap_or(processor), vision, true)?;
+        check_same_patches(&video_processor, &image)?;
         let hidden = tower.hidden();
-        let m2 = image.merge * image.merge;
-        if side * side != num_positions
-            || positions.len() != num_positions * hidden
-            || patch_embed.in_features() != 3 * image.temporal * image.patch * image.patch
+        let side = position_grid(loader, &pos_name, hidden)?;
+        if patch_embed.in_features() as u64
+            != product(&[3, image.temporal, image.patch, image.patch])
             || patch_embed.out_features() != hidden
-            || merger_fc1.in_features() != hidden * m2
+            || merger_fc1.in_features() as u64 != product(&[hidden, image.merge, image.merge])
             || merger_fc2.in_features() != merger_fc1.out_features()
         {
             return Err(ModelError::Weights(format!(
-                "inconsistent Qwen vision shapes: {num_positions} positions, patch embedding {}x{}, encoder width {hidden}, merger {}x{}",
+                "inconsistent Qwen vision shapes: patch embedding {}x{}, encoder width {hidden}, merger {}x{}",
                 patch_embed.out_features(),
                 patch_embed.in_features(),
                 merger_fc1.out_features(),
@@ -309,6 +346,11 @@ impl<B: Backend> QwenVision<B> {
         // turns with the row, the second with the column (rotate-half
         // over the whole head).
         let head_dim = tower.head_dim();
+        if !head_dim.is_multiple_of(4) {
+            return Err(ModelError::Weights(format!(
+                "a 2-D rotary embedding over heads of {head_dim} dimensions (expected a multiple of 4)"
+            )));
+        }
         let quarter = head_dim / 4;
         let base: Vec<f32> = (0..quarter)
             .map(|i| 1.0 / (theta as f32).powf((2 * i) as f32 / (head_dim / 2) as f32))
@@ -340,24 +382,26 @@ impl<B: Backend> QwenVision<B> {
     }
 
     /// The image or video processor with `options` applied.
-    fn processor_for(&self, options: &MediaOptions, for_video: bool) -> QwenProcessor {
+    fn processor_for(&self, options: &MediaOptions, for_video: bool) -> Result<QwenProcessor> {
         if options.overrides.is_empty() {
-            return if for_video {
+            return Ok(if for_video {
                 self.video.clone()
             } else {
                 self.image.clone()
-            };
+            });
         }
         let base = if for_video {
             self.video_base.as_ref().unwrap_or(&self.base)
         } else {
             &self.base
         };
-        QwenProcessor::from_config(
+        let processor = QwenProcessor::from_config(
             &base.with_overrides(&options.overrides),
             &self.vision_config,
             for_video,
-        )
+        )?;
+        check_same_patches(&processor, &self.image)?;
+        Ok(processor)
     }
 
     pub(crate) fn out_features(&self) -> usize {
@@ -381,7 +425,7 @@ impl<B: Backend> QwenVision<B> {
     }
 
     pub(crate) fn prepare_image(&self, image: &Image, options: &MediaOptions) -> Result<Prepared> {
-        let p = &self.processor_for(options, false);
+        let p = &self.processor_for(options, false)?;
         let (h, w) = p.smart_size(image.height() as usize, image.width() as usize)?;
         let resized = resize(image, w as u32, h as u32, p.resample)?;
         let patches = p.patchify(&[resized]);
@@ -399,7 +443,7 @@ impl<B: Backend> QwenVision<B> {
     /// `max_frames`), resized together, each pair of frames one block of
     /// tokens after its timestamp.
     pub(crate) fn prepare_video(&self, video: &Video, options: &MediaOptions) -> Result<Prepared> {
-        let p = &self.processor_for(options, true);
+        let p = &self.processor_for(options, true)?;
         let max_frames = options.max_frames.unwrap_or(p.max_frames).max(1);
         // `Qwen3VLVideoProcessor.sample_frames`: `int(duration * fps)`
         // frames within the bounds, evenly spread (indices rounded).

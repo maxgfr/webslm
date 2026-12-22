@@ -24,6 +24,8 @@ mod lfm2_vl;
 mod qwen;
 mod tower;
 
+use std::ops::RangeInclusive;
+
 use serde_json::{Map, Value};
 use webslm_core::vision::{Image, Media};
 use webslm_core::{ModelConfig, ProcessorConfig, WeightSource};
@@ -65,6 +67,58 @@ impl Norm {
     pub(crate) fn apply(&self, image: &Image) -> Vec<f32> {
         webslm_core::vision::normalize(image, self.rescale, self.mean, self.std)
     }
+}
+
+/// Values of a patch size, in pixels.
+const PATCHES: RangeInclusive<usize> = 1..=1024;
+/// Values of the factor by which patches are grouped into one token.
+const GROUPS: RangeInclusive<usize> = 1..=64;
+/// Most tokens an image, or one of its tiles, may take.
+const MAX_IMAGE_TOKENS: usize = 1 << 16;
+
+/// Refuses a processor setting outside `range`: sizes are divided by some
+/// of them and multiplied by others, so a corrupt value would divide by
+/// zero, wrap in 32 bits or exhaust memory.
+fn check_setting(name: &str, value: usize, range: RangeInclusive<usize>) -> Result<()> {
+    if range.contains(&value) {
+        return Ok(());
+    }
+    Err(webslm_core::Error::Media(format!(
+        "processor setting {name} = {value} (expected {} to {})",
+        range.start(),
+        range.end()
+    ))
+    .into())
+}
+
+/// Refuses a normalization that yields no number (a zero deviation).
+fn check_norm(norm: &Norm) -> Result<()> {
+    let finite = |v: &[f32; 3]| v.iter().all(|v| v.is_finite());
+    if norm.rescale.is_finite()
+        && finite(&norm.mean)
+        && finite(&norm.std)
+        && norm.std.iter().all(|&v| v != 0.0)
+    {
+        return Ok(());
+    }
+    Err(webslm_core::Error::Media(format!("processor normalization {norm:?}")).into())
+}
+
+/// The side of the square grid whose position embeddings tensor `name`
+/// holds (`[side * side, hidden]`).
+fn position_grid<S: WeightSource, B: Backend>(
+    loader: &Loader<'_, S, B>,
+    name: &str,
+    hidden: usize,
+) -> Result<usize> {
+    let shape = loader.shape(name)?;
+    let side = shape.first().map_or(0, |&n| n.isqrt());
+    if side == 0 || shape[..] != [side * side, hidden] {
+        return Err(ModelError::Weights(format!(
+            "`{name}` has shape {shape:?}, expected a square grid of positions of width {hidden}"
+        )));
+    }
+    Ok(side)
 }
 
 /// Whether a medium is an image or a video.
@@ -338,6 +392,14 @@ impl<B: Backend> VisionModel<B> {
                 out.len(),
                 media.runs().len()
             )));
+        }
+        for (tensor, &tokens) in out.iter().zip(media.runs()) {
+            let rows = b.shape(tensor)[0];
+            if rows != tokens {
+                return Err(ModelError::State(format!(
+                    "the encoder returned {rows} embeddings for {tokens} image tokens"
+                )));
+            }
         }
         Ok(out)
     }

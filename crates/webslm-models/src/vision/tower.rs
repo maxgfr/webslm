@@ -112,7 +112,11 @@ impl<B: Backend> VisionTower<B> {
         };
         let hidden = first.out.out_features();
         let heads = config.heads;
-        if heads == 0 || !hidden.is_multiple_of(heads) || first.qkv.out_features() != 3 * hidden {
+        if heads == 0
+            || hidden == 0
+            || !hidden.is_multiple_of(heads)
+            || first.qkv.out_features() != 3 * hidden
+        {
             return Err(ModelError::Weights(format!(
                 "{}: {heads} heads for a width of {hidden} (qkv yields {})",
                 config.layers,

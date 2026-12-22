@@ -16,17 +16,28 @@
 //! attention does not depend on the order; position ids follow each
 //! patch), so the shuffle is a reshape of its output.
 
+use webslm_core::size::{clamped, product};
 use webslm_core::vision::{Image, Resample, Video, linspace_indices, resize};
 use webslm_core::{ModelConfig, ProcessorConfig, WeightFormat, WeightSource};
 use webslm_ops::{Backend, Gelu};
 
 use super::tower::{SIGLIP_NAMES, TowerConfig, VisionTower};
-use super::{EncoderInput, MediaOptions, Norm, Prepared};
+use super::{
+    EncoderInput, GROUPS, MAX_IMAGE_TOKENS, MediaOptions, Norm, Prepared, check_norm,
+    check_setting, position_grid,
+};
 use crate::blocks::{Linear, Loader};
 use crate::error::{ModelError, Result, backend};
 
 /// Largest image side the processor accepts after its first resize.
 const MAX_IMAGE_SIZE: usize = 4096;
+
+/// Largest longest edge the settings may ask for (images are capped at
+/// [`MAX_IMAGE_SIZE`] after it).
+const MAX_EDGE: usize = 1 << 20;
+
+/// Most tiles of one image; the released checkpoints make 65 at most.
+const MAX_TILES: u64 = 4096;
 
 /// SmolVLM's processor settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,17 +66,17 @@ impl Idefics3Processor {
         config: &ProcessorConfig,
         video: Option<&ProcessorConfig>,
         image_seq_len: usize,
-    ) -> Self {
+    ) -> Result<Self> {
         let tile = config
             .nested_usize("max_image_size", "longest_edge")
             .unwrap_or(364);
         let (mean, std) = config.normalization([0.5; 3], [0.5; 3]);
         let video = video.unwrap_or(config);
-        Self {
+        let processor = Self {
             do_resize: config.flag("do_resize", true),
             longest_edge: config
                 .nested_usize("size", "longest_edge")
-                .unwrap_or(4 * tile),
+                .unwrap_or(tile.saturating_mul(4)),
             do_image_splitting: config.flag("do_image_splitting", true),
             tile,
             resample: config.resample(Resample::Lanczos),
@@ -78,7 +89,7 @@ impl Idefics3Processor {
                 .and_then(|v| v.get("video_size"))
                 .and_then(|v| v.get("longest_edge"))
                 .and_then(serde_json::Value::as_u64)
-                .map_or(tile, |v| v as usize),
+                .map_or(tile, clamped),
             video_fps: video
                 .get("video_sampling")
                 .and_then(|v| v.get("fps"))
@@ -89,10 +100,30 @@ impl Idefics3Processor {
                 .get("video_sampling")
                 .and_then(|v| v.get("max_frames"))
                 .and_then(serde_json::Value::as_u64)
-                .map(|v| v as usize)
+                .map(clamped)
                 .or_else(|| video.usize("num_frames"))
                 .unwrap_or(64),
-        }
+        };
+        processor.check()?;
+        Ok(processor)
+    }
+
+    /// Refuses settings no image can be prepared with.
+    fn check(&self) -> Result<()> {
+        check_setting("size.longest_edge", self.longest_edge, 1..=MAX_EDGE)?;
+        check_setting("max_image_size.longest_edge", self.tile, 1..=MAX_IMAGE_SIZE)?;
+        check_setting("image_seq_len", self.image_seq_len, 1..=MAX_IMAGE_TOKENS)?;
+        check_setting(
+            "video_sampling.video_size.longest_edge",
+            self.video_edge,
+            1..=MAX_EDGE,
+        )?;
+        check_setting(
+            "video_sampling.max_frames",
+            self.video_max_frames,
+            1..=usize::MAX,
+        )?;
+        check_norm(&self.norm())
     }
 
     /// `(height, width)` after the first resize: longest edge to
@@ -156,6 +187,12 @@ impl Idefics3Processor {
             return Ok((vec![image], 0, 0));
         }
         let (rows, cols) = (h.div_ceil(t), w.div_ceil(t));
+        if product(&[rows, cols]) > MAX_TILES {
+            return Err(webslm_core::Error::Media(format!(
+                "a {w}x{h} image makes {rows}x{cols} tiles of {t} pixels (at most {MAX_TILES} in all)"
+            ))
+            .into());
+        }
         let mut tiles = Vec::with_capacity(rows * cols + 1);
         for r in 0..rows {
             for c in 0..cols {
@@ -316,6 +353,26 @@ fn number_words(n: usize) -> String {
     }
 }
 
+/// Refuses tiles that do not split into patches of `patch` pixels grouped by
+/// `scale`, or whose tokens are not the ones of the prompt.
+fn check_tiles(processor: &Idefics3Processor, patch: usize, scale: usize) -> Result<()> {
+    let tile = processor.tile;
+    let group = patch * scale;
+    if !tile.is_multiple_of(group) {
+        return Err(ModelError::Weights(format!(
+            "tiles of {tile} pixels do not split into {patch}-pixel patches grouped by {scale}"
+        )));
+    }
+    let tokens = (tile / group).pow(2);
+    if tokens != processor.image_seq_len {
+        return Err(ModelError::Weights(format!(
+            "tiles of {tile} pixels make {tokens} tokens, not the {} of image_seq_len",
+            processor.image_seq_len
+        )));
+    }
+    Ok(())
+}
+
 /// The encoder, the projection and the processor of an Idefics3 model.
 pub(crate) struct Idefics3<B: Backend> {
     patch: Linear<B>,
@@ -346,7 +403,7 @@ impl<B: Backend> Idefics3<B> {
             .get("vision_config")
             .ok_or_else(|| ModelError::Weights("no vision_config".to_owned()))?;
         let get = |key: &str| vision.get(key).and_then(serde_json::Value::as_u64);
-        let heads = get("num_attention_heads").unwrap_or(12) as usize;
+        let heads = clamped(get("num_attention_heads").unwrap_or(12));
         let eps = vision
             .get("layer_norm_eps")
             .and_then(serde_json::Value::as_f64)
@@ -359,7 +416,8 @@ impl<B: Backend> Idefics3<B> {
         let scale = config
             .get("scale_factor")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(2) as usize;
+            .map_or(2, clamped);
+        check_setting("scale_factor", scale, GROUPS)?;
         let prefix = "model.vision_model";
         let num_layers = (0..)
             .take_while(|i| loader.has(&format!("{prefix}.encoder.layers.{i}.layer_norm1.weight")))
@@ -367,13 +425,6 @@ impl<B: Backend> Idefics3<B> {
         let patch =
             Linear::load_flattened(loader, &format!("{prefix}.embeddings.patch_embedding")).await?;
         let pos_name = format!("{prefix}.embeddings.position_embedding.weight");
-        let num_positions = loader.shape(&pos_name)?[0];
-        let side = (num_positions as f64).sqrt().round() as usize;
-        if side * side != num_positions {
-            return Err(ModelError::Weights(format!(
-                "{num_positions} position embeddings do not form a square grid"
-            )));
-        }
         let positions = loader
             .with_format(WeightFormat::F32)
             .weight(&pos_name)
@@ -391,12 +442,14 @@ impl<B: Backend> Idefics3<B> {
             },
         )
         .await?;
+        let side = position_grid(loader, &pos_name, tower.hidden())?;
         let projection = Linear::load(loader, "model.connector.modality_projection.proj").await?;
         let in_channels = patch.in_features();
-        let patch_size = ((in_channels / 3) as f64).sqrt().round() as usize;
-        if 3 * patch_size * patch_size != in_channels
+        let patch_size = (in_channels / 3).isqrt();
+        if patch_size == 0
+            || 3 * patch_size * patch_size != in_channels
             || patch.out_features() != tower.hidden()
-            || projection.in_features() != tower.hidden() * scale * scale
+            || projection.in_features() as u64 != product(&[tower.hidden(), scale, scale])
         {
             return Err(ModelError::Weights(format!(
                 "inconsistent Idefics3 shapes: patch embedding {}x{in_channels}, encoder width {}, projection input {}",
@@ -405,15 +458,11 @@ impl<B: Backend> Idefics3<B> {
                 projection.in_features()
             )));
         }
-        let image_size = get("image_size").map_or(side * patch_size, |v| v as usize);
-        let image_seq_len = (image_size / patch_size).pow(2) / (scale * scale);
-        let processor = Idefics3Processor::from_config(processor_config, video, image_seq_len);
-        if !processor.tile.is_multiple_of(patch_size * scale) {
-            return Err(ModelError::Weights(format!(
-                "tiles of {} pixels do not split into {patch_size}-pixel patches grouped by {scale}",
-                processor.tile
-            )));
-        }
+        let image_size = get("image_size").map_or(side * patch_size, clamped);
+        let image_side = image_size / patch_size;
+        let image_seq_len = clamped(product(&[image_side, image_side]) / (scale * scale) as u64);
+        let processor = Idefics3Processor::from_config(processor_config, video, image_seq_len)?;
+        check_tiles(&processor, patch_size, scale)?;
         Ok(Self {
             patch,
             positions,
@@ -442,7 +491,7 @@ impl<B: Backend> Idefics3<B> {
     }
 
     /// The processor with `options` applied.
-    fn processor_for(&self, options: &MediaOptions) -> Idefics3Processor {
+    fn processor_for(&self, options: &MediaOptions) -> Result<Idefics3Processor> {
         let mut p = if options.overrides.is_empty() {
             self.processor.clone()
         } else {
@@ -450,16 +499,18 @@ impl<B: Backend> Idefics3<B> {
                 .video_base
                 .as_ref()
                 .map(|v| v.with_overrides(&options.overrides));
-            Idefics3Processor::from_config(
+            let p = Idefics3Processor::from_config(
                 &self.base.with_overrides(&options.overrides),
                 video.as_ref(),
                 self.image_seq_len,
-            )
+            )?;
+            check_tiles(&p, self.patch_size, self.scale)?;
+            p
         };
         if let Some(edge) = options.longest_edge {
-            p.longest_edge = edge.max(1);
+            p.longest_edge = edge.clamp(1, MAX_EDGE);
         }
-        p
+        Ok(p)
     }
 
     /// Patches of one tile in pixel-shuffle block order, flattened in the
@@ -502,7 +553,7 @@ impl<B: Backend> Idefics3<B> {
 
     /// Preprocesses an image: its tiles and prompt.
     pub(crate) fn prepare_image(&self, image: &Image, options: &MediaOptions) -> Result<Prepared> {
-        let p = self.processor_for(options);
+        let p = self.processor_for(options)?;
         let (tiles, rows, cols) = p.tiles(image)?;
         Ok(Prepared {
             prompt: p.image_prompt(rows, cols),
@@ -515,7 +566,7 @@ impl<B: Backend> Idefics3<B> {
     /// Preprocesses video frames (sampled to the configured rate and
     /// count): one tile per frame.
     pub(crate) fn prepare_video(&self, video: &Video, options: &MediaOptions) -> Result<Prepared> {
-        let p = self.processor_for(options);
+        let p = self.processor_for(options)?;
         let max_frames = options.max_frames.unwrap_or(p.video_max_frames).max(1);
         let video = sample_frames(video, options.fps.unwrap_or(p.video_fps), max_frames);
         let t = p.tile;

@@ -15,14 +15,21 @@
 //! As for Idefics3, the encoder sees the patches in the order of the
 //! unshuffle blocks, so the unshuffle is a reshape of its output.
 
+use webslm_core::size::{clamped, product};
 use webslm_core::vision::{Image, Resample, resize};
 use webslm_core::{ModelConfig, ProcessorConfig, WeightSource};
 use webslm_ops::{Backend, Gelu};
 
 use super::tower::{SIGLIP_NAMES, TowerConfig, VisionTower};
-use super::{EncoderInput, MediaOptions, Norm, Prepared};
+use super::{
+    EncoderInput, GROUPS, MAX_IMAGE_TOKENS, MediaOptions, Norm, PATCHES, Prepared, check_norm,
+    check_setting, position_grid,
+};
 use crate::blocks::{LayerNorm, Linear, Loader};
 use crate::error::{ModelError, Result, backend};
+
+/// Most tiles of one image (the released checkpoints ask for 10).
+const MAX_TILES: usize = 128;
 
 /// The processor's settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,14 +61,14 @@ fn round_by_factor(number: usize, factor: usize) -> usize {
 type Tiles = (Vec<Image>, usize, usize, (usize, usize));
 
 impl Lfm2VlProcessor {
-    pub(crate) fn from_config(config: &ProcessorConfig, model: &ModelConfig) -> Self {
+    pub(crate) fn from_config(config: &ProcessorConfig, model: &ModelConfig) -> Result<Self> {
         // The model config repeats most settings; the processor's win.
         let get = |key: &str| {
             config.usize(key).or_else(|| {
                 model
                     .get(key)
                     .and_then(serde_json::Value::as_u64)
-                    .map(|v| v as usize)
+                    .map(clamped)
             })
         };
         let flag = |key: &str, default: bool| {
@@ -76,7 +83,7 @@ impl Lfm2VlProcessor {
                 })
         };
         let (mean, std) = config.normalization([0.5; 3], [0.5; 3]);
-        Self {
+        let processor = Self {
             downsample: get("downsample_factor").unwrap_or(2),
             patch: get("encoder_patch_size").unwrap_or(16),
             tile: get("tile_size").unwrap_or(512),
@@ -99,7 +106,35 @@ impl Lfm2VlProcessor {
             rescale: config.rescale(),
             mean,
             std,
-        }
+        };
+        processor.check()?;
+        Ok(processor)
+    }
+
+    /// Refuses settings no image can be prepared with.
+    fn check(&self) -> Result<()> {
+        check_setting("downsample_factor", self.downsample, GROUPS)?;
+        check_setting("encoder_patch_size", self.patch, PATCHES)?;
+        check_setting("tile_size", self.tile, self.patch * self.downsample..=8192)?;
+        check_setting("min_tiles", self.min_tiles, 0..=MAX_TILES)?;
+        check_setting("max_tiles", self.max_tiles, 1..=MAX_TILES)?;
+        check_setting(
+            "min_image_tokens",
+            self.min_image_tokens,
+            0..=MAX_IMAGE_TOKENS,
+        )?;
+        check_setting(
+            "max_image_tokens",
+            self.max_image_tokens,
+            1..=MAX_IMAGE_TOKENS,
+        )?;
+        check_norm(&self.norm())
+    }
+
+    /// Pixels of an image of `tokens` tokens.
+    fn pixels(&self, tokens: usize) -> u64 {
+        let f = self.patch * self.downsample;
+        product(&[tokens, f, f])
     }
 
     fn norm(&self) -> Norm {
@@ -114,29 +149,26 @@ impl Lfm2VlProcessor {
         let f = self.patch * self.downsample;
         let h = round_by_factor(height, f).max(self.patch);
         let w = round_by_factor(width, f).max(self.patch);
-        (h * w) as f64
-            > (self.max_image_tokens * self.patch * self.patch * self.downsample * self.downsample)
-                as f64
-                * self.max_pixels_tolerance
+        product(&[h, w]) as f64
+            > self.pixels(self.max_image_tokens) as f64 * self.max_pixels_tolerance
     }
 
     /// `(height, width)` with sides multiple of `patch * downsample` and
     /// a token count within bounds (`smart_resize`).
     pub(crate) fn smart_size(&self, height: usize, width: usize) -> (usize, usize) {
         let f = self.patch * self.downsample;
-        let per_token = self.patch * self.patch * self.downsample * self.downsample;
         let (min_pixels, max_pixels) = (
-            self.min_image_tokens * per_token,
-            self.max_image_tokens * per_token,
+            self.pixels(self.min_image_tokens),
+            self.pixels(self.max_image_tokens),
         );
         let mut h = round_by_factor(height, f).max(f);
         let mut w = round_by_factor(width, f).max(f);
         let (hf, wf) = (height as f64, width as f64);
-        if h * w > max_pixels {
+        if product(&[h, w]) > max_pixels {
             let beta = (hf * wf / max_pixels as f64).sqrt();
             h = ((hf / beta / f as f64).floor() as usize * f).max(f);
             w = ((wf / beta / f as f64).floor() as usize * f).max(f);
-        } else if h * w < min_pixels {
+        } else if product(&[h, w]) < min_pixels {
             let beta = (min_pixels as f64 / (hf * wf)).sqrt();
             h = (hf * beta / f as f64).ceil() as usize * f;
             w = (wf * beta / f as f64).ceil() as usize * f;
@@ -160,7 +192,7 @@ impl Lfm2VlProcessor {
         }
         ratios.sort_by_key(|&(w, h)| w * h);
         let aspect = width as f64 / height as f64;
-        let area = (width * height) as f64;
+        let area = product(&[width, height]) as f64;
         let mut best = (1, 1);
         let mut best_diff = f64::INFINITY;
         for (w, h) in ratios {
@@ -169,7 +201,7 @@ impl Lfm2VlProcessor {
                 best_diff = diff;
                 best = (w, h);
             } else if diff == best_diff {
-                let target = (self.tile * self.tile * w * h) as f64;
+                let target = product(&[self.tile, self.tile, w, h]) as f64;
                 if area > 0.5 * target {
                     best = (w, h);
                 }
@@ -197,7 +229,13 @@ impl Lfm2VlProcessor {
             if self.use_thumbnail && rows * cols != 1 {
                 tiles.push(resize(image, new_w as u32, new_h as u32, self.resample)?);
             }
-            return Ok((tiles, rows, cols, (new_h, new_w)));
+            // A single tile stands for the image: its tokens are the tile's.
+            let whole = if rows * cols == 1 {
+                (t, t)
+            } else {
+                (new_h, new_w)
+            };
+            return Ok((tiles, rows, cols, whole));
         }
         let single = resize(image, new_w as u32, new_h as u32, self.resample)?;
         Ok((vec![single], 1, 1, (new_h, new_w)))
@@ -307,7 +345,7 @@ impl<B: Backend> Lfm2Vl<B> {
         let heads = vision
             .get("num_attention_heads")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(12) as usize;
+            .map_or(12, clamped);
         let eps = vision
             .get("layer_norm_eps")
             .and_then(serde_json::Value::as_f64)
@@ -330,8 +368,6 @@ impl<B: Backend> Lfm2Vl<B> {
             Linear::load_flattened(loader, &format!("{prefix}.embeddings.patch_embedding")).await?;
         let pos_name = format!("{prefix}.embeddings.position_embedding.weight");
         let positions = loader.checkpoint.read_f32(&pos_name).await?;
-        let num_positions = loader.shape(&pos_name)?[0];
-        let grid = (num_positions as f64).sqrt().round() as usize;
         let tower = VisionTower::load(
             loader,
             &TowerConfig {
@@ -359,18 +395,17 @@ impl<B: Backend> Lfm2Vl<B> {
             .and_then(Gelu::from_hidden_act)
             .unwrap_or(Gelu::Erf);
         let base = processor.clone();
-        let processor = Lfm2VlProcessor::from_config(processor, config);
+        let processor = Lfm2VlProcessor::from_config(processor, config)?;
         let hidden = tower.hidden();
+        let grid = position_grid(loader, &pos_name, hidden)?;
         let f = processor.downsample;
-        if grid * grid != num_positions
-            || positions.len() != num_positions * hidden
-            || patch_embed.in_features() != 3 * processor.patch * processor.patch
+        if patch_embed.in_features() != 3 * processor.patch * processor.patch
             || patch_embed.out_features() != hidden
-            || linear_1.in_features() != hidden * f * f
+            || linear_1.in_features() as u64 != product(&[hidden, f, f])
             || linear_2.in_features() != linear_1.out_features()
         {
             return Err(ModelError::Weights(format!(
-                "inconsistent LFM2-VL shapes: {num_positions} positions, patch embedding {}x{}, encoder width {hidden}, projector {}x{}",
+                "inconsistent LFM2-VL shapes: patch embedding {}x{}, encoder width {hidden}, projector {}x{}",
                 patch_embed.out_features(),
                 patch_embed.in_features(),
                 linear_1.out_features(),
@@ -406,10 +441,22 @@ impl<B: Backend> Lfm2Vl<B> {
         let p = if options.overrides.is_empty() {
             self.processor.clone()
         } else {
-            Lfm2VlProcessor::from_config(
+            let p = Lfm2VlProcessor::from_config(
                 &self.base.with_overrides(&options.overrides),
                 &self.model_config,
-            )
+            )?;
+            // The weights fix these two.
+            check_setting(
+                "encoder_patch_size",
+                p.patch,
+                self.processor.patch..=self.processor.patch,
+            )?;
+            check_setting(
+                "downsample_factor",
+                p.downsample,
+                self.processor.downsample..=self.processor.downsample,
+            )?;
+            p
         };
         let (tiles, rows, cols, size) = p.tiles(image)?;
         let (prompt, runs) = p.prompt(rows, cols, size);
