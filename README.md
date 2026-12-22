@@ -1060,7 +1060,7 @@ The earlier development syntax, `--model <dir> --prompt <text> [--format q8]`, s
 ### CPU kernel checks
 
 ```sh
-cargo xtask test-wasm   # ops, CPU kernels and golden tests built for wasm32-wasip1 (SIMD128, relaxed SIMD), run under Node
+cargo xtask test-wasm   # core, ops, CPU kernels and golden tests built for wasm32-wasip1 (SIMD128, relaxed SIMD), run under Node
 cargo xtask parity      # deterministic logits of SmolLM2 (f32, q8, q8 with f32 activations, q4): every native kernel set and wasm build, bit for bit
 cargo xtask bench       # prefill and decode tokens/s natively (1 and 4 threads) and in wasm under Node
 cargo xtask bench --speculative off,auto,mtp --prefix-cache   # plus speculative decoding on fixed chat prompts and the prefix KV cache, cold and warm

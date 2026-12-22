@@ -129,10 +129,6 @@ impl WeightSource for LocalDirSource {
                 reason: format!("reversed range {}..{}", range.start, range.end),
             });
         }
-        let len = usize::try_from(range.end - range.start).map_err(|_| Error::Read {
-            file: file.to_owned(),
-            reason: "range does not fit in memory".to_owned(),
-        })?;
         let past_the_end = || Error::Read {
             file: file.to_owned(),
             reason: format!(
@@ -145,6 +141,10 @@ impl WeightSource for LocalDirSource {
         if range.end > handle.metadata().map_err(io_err)?.len() {
             return Err(past_the_end());
         }
+        let len = usize::try_from(range.end - range.start).map_err(|_| Error::Read {
+            file: file.to_owned(),
+            reason: "range does not fit in memory".to_owned(),
+        })?;
         handle.seek(SeekFrom::Start(range.start)).map_err(io_err)?;
         let mut buf = vec![0; len];
         handle.read_exact(&mut buf).map_err(|e| {
@@ -329,7 +329,17 @@ mod tests {
     use pollster::block_on;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("webslm-source-{tag}-{}", std::process::id()));
+        // `std::env::temp_dir` and `std::process::id` panic on WASI, where
+        // `cargo xtask test-wasm` runs these tests too.
+        let root = if cfg!(target_os = "wasi") {
+            std::env::var_os("TMPDIR").map_or_else(|| "/tmp".into(), PathBuf::from)
+        } else {
+            std::env::temp_dir()
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let dir = root.join(format!("webslm-source-{tag}-{}", now.as_nanos()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

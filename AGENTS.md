@@ -63,7 +63,7 @@ cargo test --release -p webslm-models --test diffusion   # text-to-image against
 cargo test -p webslm-models --test llama3_rope   # Llama 3 RoPE scaling against fixtures/golden/llama3_rope.json (no checkpoint; the GGUF case after make_gguf_fixtures.py)
 cargo test -p webslm-models --test train   # one training step against PyTorch (fixtures/golden/train.json, from make_train_fixtures.py; no checkpoint)
 cargo test --release -p webslm-cli --test serve       # OpenAI server against SmolLM2-135M (same fixtures)
-cargo xtask test-wasm                                  # ops, CPU kernels and golden tests in wasm32 under Node
+cargo xtask test-wasm                                  # core, ops, CPU kernels and golden tests in wasm32 under Node
 cargo xtask parity                                     # deterministic logits: native = wasm32, bit for bit
 cargo xtask build-wasm --release                       # the `threads` flavour installs a pinned nightly on first use
 cargo xtask build-native --release                     # the Node addon into target/native/<platform>/webslm.node (the native engine tests then run in pnpm test; WEBSLM_NATIVE_PATH loads it anywhere)
