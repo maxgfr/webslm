@@ -262,10 +262,24 @@ impl SafetensorsHeader {
             tensors.insert(name, info);
         }
         validate_layout(&tensors)?;
+        // Every range computed from the header fits: `absolute_range` cannot
+        // overflow.
+        let data_start = HEADER_LEN_PREFIX as u64 + header_len;
+        for info in tensors.values() {
+            if data_start.checked_add(info.data_offsets[1]).is_none() {
+                return Err(Error::InvalidTensor {
+                    name: info.name.clone(),
+                    reason: format!(
+                        "data_offsets {:?} end past the largest file size",
+                        info.data_offsets
+                    ),
+                });
+            }
+        }
 
         Ok(Self {
             header_len,
-            data_start: HEADER_LEN_PREFIX as u64 + header_len,
+            data_start,
             tensors,
             metadata,
         })
@@ -394,6 +408,20 @@ mod tests {
         assert_eq!(header.tensor("lm_head.weight").unwrap().dtype, Dtype::F16);
         assert_eq!(header.tensor("position_ids").unwrap().dtype, Dtype::I64);
         assert_eq!(header.tensor("scale").unwrap().num_elements(), 1);
+    }
+
+    #[test]
+    fn offsets_past_the_largest_file_are_refused() {
+        // The offsets fit in 64 bits, their place in the file does not.
+        let end = u64::MAX - 31;
+        let header = format!(
+            r#"{{"a": {{"dtype": "U8", "shape": [{end}], "data_offsets": [0, {end}]}},
+                "b": {{"dtype": "U8", "shape": [16], "data_offsets": [{end}, {}]}}}}"#,
+            end + 16
+        );
+        let parsed = SafetensorsHeader::parse(&file(&header, 0));
+        // Where `usize` has 32 bits, the shape is refused before.
+        assert!(parsed.is_err(), "{parsed:?}");
     }
 
     #[test]
