@@ -32,6 +32,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use webslm_core::size::product;
 use webslm_ops::{
     AttentionParams, KV_GROUP, KvCacheOptions, KvDtype, KvInt4Snapshot, KvInt8Snapshot, KvSnapshot,
     kv_int4_channel_group, kv_rotation_block, reference,
@@ -39,7 +40,9 @@ use webslm_ops::{
 
 use crate::runtime::Kind::{ArenaRead, Read, Uniform, Write};
 use crate::runtime::{Bind, PooledBuffer, ReadFuture, size_class};
-use crate::{GpuBackend, GpuError, GpuTensor, f32_bytes, shape_error, to_u32, u32s};
+use crate::{
+    GpuBackend, GpuError, GpuTensor, f32_bytes, f32_size, shape_error, to_u32, u32s, window_u32,
+};
 
 /// Positions of the first quantized page, which grows by doubling up to
 /// the largest page the device binds.
@@ -261,7 +264,8 @@ fn rows_within(row_bytes: u64, limit: u64, step: usize) -> usize {
 /// Bytes per position of an int8 page: key and value codes, key scales
 /// (a pair per channel and 32 positions), value scales (a pair per head).
 fn int8_row_bytes(width: usize, kv_heads: usize) -> u64 {
-    (2 * width + width / 4 + 8 * kv_heads) as u64
+    let (width, kv_heads) = (width as u64, kv_heads as u64);
+    2 * width + width / 4 + 8 * kv_heads
 }
 
 /// Bytes per position of an int4 page (see `kv_quantize4.wgsl`): key and
@@ -269,7 +273,8 @@ fn int8_row_bytes(width: usize, kv_heads: usize) -> u64 {
 /// scales (a word per head and group of channels).
 fn int4_row_bytes(width: usize, kv_heads: usize, head_dim: usize) -> u64 {
     let groups = head_dim / kv_int4_channel_group(head_dim);
-    (width + width / 8 + 4 * kv_heads * groups) as u64
+    let (width, scales) = (width as u64, product(&[kv_heads, groups]));
+    width + width / 8 + 4 * scales
 }
 
 /// The byte offsets and lengths of the sections of a quantized page of
@@ -364,7 +369,7 @@ impl GpuBackend {
     /// Allocates the residual ring of `q`, once.
     fn quant_ring(&self, q: &mut QuantKv, width: usize) {
         if q.ring.is_none() {
-            let bytes = (q.slots() * width * 4) as u64;
+            let bytes = f32_size(&[q.slots(), width]);
             q.ring = Some(KvPage {
                 rows: q.slots(),
                 keys: self.rt.alloc(bytes),
@@ -389,7 +394,7 @@ impl GpuBackend {
         let page_rows = if slots > 0 {
             slots
         } else {
-            rows_within((width * 4) as u64, limit, 32).min(capacity.max(1))
+            rows_within(f32_size(&[width]), limit, 32).min(capacity.max(1))
         };
         let quant = match options.dtype {
             KvDtype::F32 => None,
@@ -455,7 +460,7 @@ impl GpuBackend {
                 .max(needed.min(start + limit) - start)
                 .max(64)
                 .min(limit);
-            let bytes = (rows * cache.width * 4) as u64;
+            let bytes = f32_size(&[rows, cache.width]);
             let page = KvPage {
                 rows,
                 keys: self.rt.alloc(bytes),
@@ -520,7 +525,7 @@ impl GpuBackend {
                 ));
             }
             if let Some(page) = q.ring.as_ref().filter(|_| len > quantized) {
-                let bytes = (slots * w * 4) as u64;
+                let bytes = f32_size(&[slots, w]);
                 ring = Some((
                     self.rt.read_bytes(page.keys.buffer(), 0, bytes),
                     self.rt.read_bytes(page.values.buffer(), 0, bytes),
@@ -639,7 +644,7 @@ impl GpuBackend {
         if slots > 0 {
             if let Some(page) = cache.pages.first() {
                 let rows = len.min(slots);
-                let bytes = (rows.max(1) * w * 4) as u64;
+                let bytes = f32_size(&[rows.max(1), w]);
                 reads.push((
                     rows,
                     self.rt.read_bytes(page.keys.buffer(), 0, bytes),
@@ -653,7 +658,7 @@ impl GpuBackend {
                     break;
                 }
                 let rows = (len - pos).min(cache.page_rows);
-                let bytes = (rows * w * 4) as u64;
+                let bytes = f32_size(&[rows, w]);
                 reads.push((
                     rows,
                     self.rt.read_bytes(page.keys.buffer(), 0, bytes),
@@ -1259,7 +1264,7 @@ impl GpuBackend {
         if splits == 0 {
             return Ok(y);
         }
-        let partial = self.rt.alloc((m * h * splits * (d + 2) * 4) as u64);
+        let partial = self.rt.alloc(f32_size(&[m, h, splits, d + 2]));
         let kernel = self.kernel(
             "kv_attention",
             concat!(
@@ -1277,7 +1282,7 @@ impl GpuBackend {
                 kvh as u32,
                 d as u32,
                 to_u32("attention", p.start_pos)?,
-                to_u32("attention", p.sliding_window.unwrap_or(0))?,
+                window_u32(p.sliding_window),
                 splits as u32,
                 to_u32("attention", per_split)?,
                 p.scale.to_bits(),

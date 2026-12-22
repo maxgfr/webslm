@@ -39,6 +39,7 @@
 use std::future::Future;
 use std::rc::Rc;
 
+use webslm_core::size::product;
 use webslm_core::{HostWeight, WeightFormat};
 use webslm_ops::{
     AttentionParams, Backend, Conv2dParams, DeltaNetParams, EncoderAttentionParams, Gelu,
@@ -277,8 +278,20 @@ fn u32s(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+/// Bytes of `dims` f32 values. In 64 bits: a `usize` byte count wraps on
+/// wasm32 from 4 GiB on, and the buffer made of it is too small.
+fn f32_size(dims: &[usize]) -> u64 {
+    product(dims).saturating_mul(4)
+}
+
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// A sliding window as the shaders read it: 0 for none. One too large for
+/// 32 bits is capped above every position, where a cast would shrink it.
+fn window_u32(window: Option<usize>) -> u32 {
+    window.map_or(0, |w| w.min(1 << 30) as u32)
 }
 
 fn to_u32(op: &'static str, v: usize) -> Result<u32, GpuError> {
@@ -396,7 +409,7 @@ impl GpuBackend {
     fn output(&self, shape: Shape) -> GpuTensor {
         GpuTensor {
             shape,
-            buf: Rc::new(self.rt.alloc((shape[0] * shape[1] * 4) as u64)),
+            buf: Rc::new(self.rt.alloc(f32_size(&shape))),
             offset: 0,
             spare: None,
         }
@@ -604,7 +617,7 @@ impl GpuBackend {
         // Words per row: candidates (index, value) of every workgroup, and
         // the k winners.
         let (candidate_words, out_words) = (2 * groups * k, 2 * k);
-        let candidates = self.rt.alloc((rows * candidate_words * 4) as u64);
+        let candidates = self.rt.alloc(f32_size(&[rows, candidate_words]));
         let p = self.params(&[
             n as u32,
             chunk as u32,
@@ -620,7 +633,7 @@ impl GpuBackend {
             &[x.bind(), Bind::Buffer(candidates.buffer()), Bind::Arena(p)],
             [groups as u32, rows as u32, 1],
         );
-        let out = self.rt.alloc((rows * out_words * 4) as u64);
+        let out = self.rt.alloc(f32_size(&[rows, out_words]));
         let total = groups * k;
         let p = self.params(&[
             total as u32,
@@ -643,7 +656,7 @@ impl GpuBackend {
         );
         Some(
             self.rt
-                .read_bytes(out.buffer(), 0, (rows * out_words * 4) as u64),
+                .read_bytes(out.buffer(), 0, f32_size(&[rows, out_words])),
         )
     }
 
@@ -797,7 +810,7 @@ impl GpuBackend {
             kvh as u32,
             d as u32,
             pos as u32,
-            p.sliding_window.unwrap_or(0) as u32,
+            window_u32(p.sliding_window),
             cache.slots as u32,
             p.scale.to_bits(),
             row as u32,
@@ -1107,7 +1120,7 @@ impl Backend for GpuBackend {
     }
 
     fn tensor(&self, data: &[f32], shape: Shape) -> Result<GpuTensor, GpuError> {
-        if data.len() != shape[0] * shape[1] {
+        if data.len() as u64 != product(&shape) {
             return Err(shape_error(
                 "tensor",
                 format!("{} values for shape {shape:?}", data.len()),
@@ -1129,7 +1142,7 @@ impl Backend for GpuBackend {
         let len = tensor.len();
         let pending = (len > 0).then(|| {
             self.rt
-                .read_bytes(tensor.buffer(), tensor.offset, (len * 4) as u64)
+                .read_bytes(tensor.buffer(), tensor.offset, f32_size(&[len]))
         });
         async move {
             let Some(pending) = pending else {
@@ -1932,7 +1945,7 @@ impl Backend for GpuBackend {
                 kvh as u32,
                 d as u32,
                 p.start_pos as u32,
-                p.sliding_window.unwrap_or(0) as u32,
+                window_u32(p.sliding_window),
                 cache.slots as u32,
                 p.scale.to_bits(),
                 0,
@@ -1964,7 +1977,7 @@ impl Backend for GpuBackend {
         let partial = if direct {
             y.buf.clone()
         } else {
-            Rc::new(self.rt.alloc((m * h * splits * (d + 2) * 4) as u64))
+            Rc::new(self.rt.alloc(f32_size(&[m, h, splits, d + 2])))
         };
         let kernel = self.kernel(
             "attention",
@@ -1977,7 +1990,7 @@ impl Backend for GpuBackend {
             kvh as u32,
             d as u32,
             p.start_pos as u32,
-            p.sliding_window.unwrap_or(0) as u32,
+            window_u32(p.sliding_window),
             splits as u32,
             keys_per_split as u32,
             p.scale.to_bits(),
@@ -2033,7 +2046,7 @@ impl Backend for GpuBackend {
     }
 
     fn conv_copy(&self, state: &GpuConvState) -> Option<Result<GpuConvState, GpuError>> {
-        let bytes = ((state.kernel - 1) * state.channels * 4) as u64;
+        let bytes = f32_size(&[state.kernel - 1, state.channels]);
         let history = self.rt.alloc(bytes.max(4));
         self.rt
             .copy_buffer(state.history.buffer(), history.buffer(), bytes);
@@ -2052,7 +2065,7 @@ impl Backend for GpuBackend {
         let n = (state.kernel - 1) * state.channels;
         let pending = self
             .rt
-            .read_bytes(state.history.buffer(), 0, (n.max(1) * 4) as u64);
+            .read_bytes(state.history.buffer(), 0, f32_size(&[n.max(1)]));
         async move {
             Some(pending.await.map(|bytes| {
                 bytes
@@ -2139,7 +2152,7 @@ impl Backend for GpuBackend {
             col += width;
             end = (end + rows * width).next_multiple_of(align);
         }
-        let buf = Rc::new(self.rt.alloc((end.max(1) * 4) as u64));
+        let buf = Rc::new(self.rt.alloc(f32_size(&[end.max(1)])));
         let kernel = self.kernel(
             "split",
             include_str!("shaders/split.wgsl"),
@@ -2240,7 +2253,7 @@ impl Backend for GpuBackend {
     }
 
     fn reshape(&self, x: &GpuTensor, shape: Shape) -> Result<GpuTensor, GpuError> {
-        if shape[0] * shape[1] != x.len() {
+        if product(&shape) != x.len() as u64 {
             return Err(shape_error(
                 "reshape",
                 format!("{:?} into {shape:?}", x.shape),
@@ -2712,7 +2725,7 @@ impl Backend for GpuBackend {
         if groups > max_groups {
             return Err(GpuError::Unsupported(format!("{groups} groups")));
         }
-        let stats = self.rt.alloc((groups * splits * 3 * 4) as u64);
+        let stats = self.rt.alloc(f32_size(&[groups, splits, 3]));
         let kernel = self.kernel(
             "group_norm_stats",
             include_str!("shaders/group_norm_stats.wgsl"),
@@ -2734,7 +2747,7 @@ impl Backend for GpuBackend {
             &[x.bind(), Bind::Buffer(stats.buffer()), Bind::Arena(p)],
             [splits as u32, groups as u32, 1],
         );
-        let norm = self.rt.alloc((groups * 2 * 4) as u64);
+        let norm = self.rt.alloc(f32_size(&[groups, 2]));
         let kernel = self.kernel(
             "group_norm_merge",
             include_str!("shaders/group_norm_merge.wgsl"),
@@ -2950,7 +2963,7 @@ impl GpuBackend {
         // holds it (no snapshot): a layer's state alternates between two
         // buffers, and warm steps reuse their bind groups.
         let shape = p.state_shape();
-        let bytes = (shape[0] * shape[1] * 4) as u64;
+        let bytes = f32_size(&shape);
         let mut new_state = match &state.spare {
             Some(spare) if Rc::strong_count(spare) == 1 && spare.buffer().size() >= bytes => {
                 GpuTensor {

@@ -33,6 +33,7 @@
 //! with [`ModelError::InsufficientMemory`] before uploading anything.
 
 use webslm_core::hub::format_bytes;
+use webslm_core::size::product;
 use webslm_core::{Checkpoint, LayerType, ModelConfig, TextConfig, WeightFormat, WeightSource};
 use webslm_ops::{KvCacheOptions, KvDtype, MemoryLimits};
 
@@ -167,10 +168,9 @@ pub struct KvBreakdown {
 impl KvBreakdown {
     /// Bytes of every layer together.
     pub fn total(&self) -> u64 {
-        self.full_attention.bytes
-            + self.sliding_attention.bytes
-            + self.conv.bytes
-            + self.linear_attention.bytes
+        [self.sliding_attention, self.conv, self.linear_attention]
+            .iter()
+            .fold(self.full_attention.bytes, |n, l| n.saturating_add(l.bytes))
     }
 }
 
@@ -188,7 +188,7 @@ pub fn kv_cache_with(
     eviction: Option<&KvEviction>,
 ) -> KvBreakdown {
     let (kv_heads, head_dim) = (text.num_key_value_heads, text.head_dim());
-    let kv_width = (kv_heads * head_dim) as u64;
+    let kv_width = product(&[kv_heads, head_dim]);
     let hidden = text.hidden_size as u64;
     let f32_per_token = 2 * kv_width * 4;
     let held = eviction.map_or(context, |policy| context.min(policy.budget as u64));
@@ -207,7 +207,8 @@ pub fn kv_cache_with(
                 let window = text.sliding_window.map_or(context, |w| w as u64);
                 (
                     &mut kv.sliding_attention,
-                    f32_per_token * window.saturating_mul(2).saturating_sub(1).min(context),
+                    f32_per_token
+                        .saturating_mul(window.saturating_mul(2).saturating_sub(1).min(context)),
                 )
             }
             LayerType::Conv => (
@@ -230,7 +231,7 @@ pub fn kv_cache_with(
             }
         };
         slot.layers += 1;
-        slot.bytes += bytes;
+        slot.bytes = slot.bytes.saturating_add(bytes);
     }
     kv
 }
@@ -238,7 +239,9 @@ pub fn kv_cache_with(
 impl MemoryEstimate {
     /// Weights, one sequence's caches and activations.
     pub fn total(&self) -> u64 {
-        self.weights + self.kv_cache + self.activations
+        self.weights
+            .saturating_add(self.kv_cache)
+            .saturating_add(self.activations)
     }
 
     /// One-line summary, e.g. `"1.2 GB (weights 900 MB, KV cache 112 MB for
@@ -331,12 +334,12 @@ fn is_vision(name: &str) -> bool {
 /// (convolution filters flattened to `[out, in]`) in `format`, position
 /// tables, norms and biases in f32.
 fn vision_tensor_bytes(name: &str, shape: &[usize], format: WeightFormat) -> u64 {
-    let elements = shape.iter().product::<usize>() as u64;
+    let elements = product(shape);
     match shape {
         [rows, rest @ ..]
             if !rest.is_empty() && *rows > 1 && !name.contains("norm") && !name.contains("pos") =>
         {
-            let cols = rest.iter().product::<usize>() as u64;
+            let cols = product(rest);
             if cols >= 16 {
                 matrix_bytes(*rows as u64, cols, format)
             } else {
@@ -410,7 +413,7 @@ pub fn estimate_from_shapes<'a>(
         if tied && name.starts_with("lm_head") {
             continue;
         }
-        let elements = shape.iter().product::<usize>() as u64;
+        let elements = product(shape);
         weights += match *shape {
             [rows, cols] if name.contains("embed_tokens") || name.starts_with("lm_head") => {
                 let bytes = matrix_bytes(rows as u64, cols as u64, embedding);
@@ -450,7 +453,7 @@ pub fn estimate_from_shapes<'a>(
         );
     }
     let mtp_per_token = if mtp {
-        2 * (text.num_key_value_heads * text.head_dim()) as u64 * 4
+        2 * product(&[text.num_key_value_heads, text.head_dim()]) * 4
     } else {
         0
     };
@@ -460,11 +463,11 @@ pub fn estimate_from_shapes<'a>(
     let rows = PREFILL_ROWS.min(context.max(1));
     let activations = rows * (6 * hidden + 3 * intermediate) * 4 + vocab * 4;
     let largest_buffer = (rows * 2 * intermediate * 4).max(rows * widest_matrix.max(hidden) * 4);
-    let mtp_kv = mtp_per_token * context;
-    let kv_cache = kv.total() + mtp_kv;
+    let mtp_kv = mtp_per_token.saturating_mul(context);
+    let kv_cache = kv.total().saturating_add(mtp_kv);
     // The full-attention caches at half the context, on average.
-    let decode_bytes =
-        weights - input_embedding + kv_cache - kv.full_attention.bytes / 2 - mtp_kv / 2;
+    let decode_bytes = (weights - input_embedding)
+        .saturating_add(kv_cache - kv.full_attention.bytes / 2 - mtp_kv / 2);
     Ok(MemoryEstimate {
         weights: weights + vision_weights,
         kv_cache,
@@ -483,6 +486,26 @@ mod tests {
 
     use super::*;
     use crate::tests::llama_checkpoint;
+
+    /// A context no memory holds is refused, not wrapped to a small size.
+    #[test]
+    fn a_context_beyond_64_bits_does_not_fit() {
+        let config = ModelConfig::from_slice(&llama_checkpoint().0["config.json"]).unwrap();
+        for context in [usize::MAX / 2, usize::MAX] {
+            let options = LoadOptions {
+                context_length: Some(context),
+                ..LoadOptions::default()
+            };
+            let estimate = estimate_from_shapes(&config, [], &options).unwrap();
+            assert!(estimate.total() >= 1 << 39, "{context}");
+            assert!(estimate.decode_bytes >= 1 << 38, "{context}");
+            let limits = MemoryLimits {
+                budget: Some(1 << 36),
+                ..MemoryLimits::default()
+            };
+            assert!(estimate.check(&limits, "cpu").is_err(), "{context}");
+        }
+    }
 
     #[test]
     fn matrix_sizes_follow_the_format() {

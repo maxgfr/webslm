@@ -28,6 +28,7 @@ use half::f16;
 use crate::error::{Error, Result};
 use crate::quant::{BlockQ8_0, QK};
 use crate::safetensors::{Dtype, SafetensorsHeader};
+use crate::size::product;
 
 /// `__metadata__` key naming the layout.
 pub const QUANT_KEY: &str = "webslm.quant";
@@ -135,8 +136,8 @@ pub struct PlannedTensor {
 }
 
 impl PlannedTensor {
-    fn byte_len(&self) -> usize {
-        self.shape.iter().product::<usize>() * self.dtype.size_in_bytes()
+    fn byte_len(&self) -> u64 {
+        product(&self.shape) * self.dtype.size_in_bytes() as u64
     }
 }
 
@@ -193,7 +194,7 @@ impl Q8Writer {
             "__metadata__".to_owned(),
             serde_json::to_value(&self.metadata).unwrap_or_default(),
         );
-        let mut offset = 0;
+        let mut offset = 0u64;
         for t in &self.planned {
             let end = offset + t.byte_len();
             map.insert(
@@ -217,7 +218,7 @@ impl Q8Writer {
             + self
                 .planned
                 .iter()
-                .map(|t| t.byte_len() as u64)
+                .map(PlannedTensor::byte_len)
                 .sum::<u64>()
     }
 }

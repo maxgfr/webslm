@@ -27,6 +27,7 @@ use super::{GgmlType, GgufFile, GgufTensor, GgufValue};
 use crate::config::MAX_LAYERS;
 use crate::error::{Error, Result};
 use crate::quant::{bf16_to_f32, f16_to_f32};
+use crate::size::clamped;
 
 /// The `config.json` `model_type` of a GGUF architecture webslm maps to
 /// Hugging Face names, `None` for others.
@@ -311,7 +312,7 @@ pub fn map_tensors(file: &GgufFile) -> Result<Vec<MappedTensor>> {
             let head = file
                 .arch_value("decision.block_count")
                 .and_then(GgufValue::as_u64)
-                .unwrap_or(0) as usize;
+                .map_or(0, clamped);
             modernbert_name(&tensor.name, layers.saturating_sub(head))
         } else {
             hf_name(lfm2, &tensor.name)
@@ -328,7 +329,7 @@ pub fn map_tensors(file: &GgufFile) -> Result<Vec<MappedTensor>> {
             let n_head = |counts: &Option<Vec<u64>>| {
                 layer
                     .and_then(|l| counts.as_ref()?.get(l).copied())
-                    .map(|n| n as usize)
+                    .map(clamped)
             };
             let module = tensor.name.rsplit('.').nth(1);
             let n_head = match module {
@@ -943,7 +944,9 @@ mod tests {
 
     #[test]
     fn hostile_query_projections_are_refused() {
-        for shape in [&[][..], &[1 << 59, 0], &[1 << 59, 1]] {
+        // 2^59 rows, or 2^27 in 32 bits.
+        let rows = usize::MAX / 32 + 1;
+        for shape in [&[][..], &[rows, 0], &[rows, 1]] {
             let file = projection_file("blk.0.attn_q.weight", shape, GgufValue::U32(1));
             assert!(
                 matches!(map_tensors(&file), Err(Error::InvalidTensor { .. })),

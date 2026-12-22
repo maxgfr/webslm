@@ -40,6 +40,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::safetensors::Dtype;
+use crate::size::addressable;
 use crate::source::WeightSource;
 
 pub use source::GgufSource;
@@ -485,11 +486,7 @@ impl GgufFile {
                 ))
                 .into());
             }
-            if dims
-                .iter()
-                .try_fold(1u64, |acc, &d| acc.checked_mul(d))
-                .is_none()
-            {
+            if !addressable(&dims) {
                 return Err(invalid(format!("tensor `{name}`: dims {dims:?} overflow")).into());
             }
             let tensor = GgufTensor {

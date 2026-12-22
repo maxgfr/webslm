@@ -47,6 +47,8 @@
 
 use std::future::Future;
 
+use webslm_core::size::product;
+
 pub mod conformance;
 pub mod reference;
 pub mod train;
@@ -230,7 +232,9 @@ impl EncoderAttentionParams {
     /// The key rows `lo..hi` query row `row` sees among `keys` rows.
     pub fn key_range(&self, row: usize, keys: usize) -> std::ops::Range<usize> {
         match self.window {
-            Some(w) => row.saturating_sub(w).min(keys)..row.saturating_add(w + 1).min(keys),
+            Some(w) => {
+                row.saturating_sub(w).min(keys)..row.saturating_add(w.saturating_add(1)).min(keys)
+            }
             None => 0..keys,
         }
     }
@@ -603,7 +607,7 @@ impl KvCacheOptions {
     /// position, or of one f32 position, for `num_kv_heads` heads of
     /// `head_dim` (a group's key scales spread over its positions).
     pub fn bytes_per_position(&self, num_kv_heads: usize, head_dim: usize) -> f64 {
-        let width = (num_kv_heads * head_dim) as f64;
+        let width = product(&[num_kv_heads, head_dim]) as f64;
         match self.dtype {
             KvDtype::F32 => 2.0 * width * 4.0,
             // Two bytes per channel; per channel and group a key minimum
@@ -624,14 +628,17 @@ impl KvCacheOptions {
     /// Bytes of a cache holding `positions` positions: the quantized ones
     /// and the f32 residual (a ring of `residual + KV_GROUP` positions).
     pub fn bytes(&self, num_kv_heads: usize, head_dim: usize, positions: usize) -> u64 {
-        let f32_position = 2 * num_kv_heads * head_dim * 4;
+        // In 64 bits: the bytes of a long context do not fit in the `usize`
+        // of wasm32.
+        let f32_bytes =
+            |positions: usize| product(&[positions, num_kv_heads, head_dim]).saturating_mul(2 * 4);
         match self.dtype {
-            KvDtype::F32 => (positions * f32_position) as u64,
+            KvDtype::F32 => f32_bytes(positions),
             KvDtype::Int8 | KvDtype::Int4 => {
                 let quantized = self.quantized_len(positions);
                 let ring = (self.residual_positions() + KV_GROUP).min(positions);
                 (self.bytes_per_position(num_kv_heads, head_dim) * quantized as f64).ceil() as u64
-                    + (ring * f32_position) as u64
+                    + f32_bytes(ring)
             }
         }
     }
@@ -1570,5 +1577,24 @@ pub trait Backend {
             start += width;
         }
         Ok(parts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `cargo xtask test-wasm` runs this on wasm32, where these sizes wrap
+    /// in `usize`.
+    #[test]
+    fn cache_sizes_do_not_wrap() {
+        let f32 = KvCacheOptions::default();
+        assert_eq!(f32.bytes(8, 128, 1 << 20), 1 << 33);
+        assert_eq!(f32.bytes(8, 128, 3), 3 * 8 * 128 * 8);
+        let int8 = KvCacheOptions {
+            dtype: KvDtype::Int8,
+            ..KvCacheOptions::default()
+        };
+        assert!(int8.bytes(8, 128, 1 << 21) > 1 << 32);
     }
 }

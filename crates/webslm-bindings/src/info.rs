@@ -2,6 +2,7 @@
 //! serializable structs with camelCase keys.
 
 use serde::Serialize;
+use webslm_core::size::product;
 use webslm_models::{
     AdapterReport, EncoderModel, KvDtype, LanguageModel, MemoryReport, SpeechModel,
 };
@@ -123,7 +124,7 @@ impl MemoryInfo {
         let linears = model.linears();
         let matrix_values: u64 = linears
             .iter()
-            .map(|l| (l.out_features() * l.in_features()) as u64)
+            .map(|l| product(&[l.out_features(), l.in_features()]))
             .sum();
         let weights = linears
             .iter()
@@ -137,7 +138,7 @@ impl MemoryInfo {
             .sum::<u64>()
             + model.num_parameters().saturating_sub(matrix_values) * 4;
         let context_length = model.max_length().unwrap_or(0);
-        let scratch = (context_length * model.hidden_size() * 4 * 8) as u64;
+        let scratch = product(&[context_length, model.hidden_size(), 4 * 8]);
         Self {
             weights,
             kv_cache: 0,
@@ -146,7 +147,7 @@ impl MemoryInfo {
             kv_residual: None,
             kv_budget: None,
             scratch,
-            total: weights + scratch,
+            total: weights.saturating_add(scratch),
             context_length,
             device_budget: None,
             max_buffer: None,
@@ -163,7 +164,7 @@ impl MemoryInfo {
         let linears = model.linears();
         let matrix_values: u64 = linears
             .iter()
-            .map(|l| (l.out_features() * l.in_features()) as u64)
+            .map(|l| product(&[l.out_features(), l.in_features()]))
             .sum();
         let weights = linears
             .iter()

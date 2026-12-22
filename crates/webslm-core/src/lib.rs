@@ -15,6 +15,7 @@
 //! - [`sampling`]: next-token selection and log-probabilities;
 //! - [`grammar`]: constrained decoding (JSON output, a JSON Schema subset);
 //! - [`quant`]: weight formats and load-time quantization;
+//! - [`size`]: products of untrusted dimensions, alike on every target;
 //! - [`transform`]: hooks that edit weights in f32 before quantization;
 //! - [`lora`]: PEFT LoRA adapters and their merge into the weights;
 //! - [`audio`]: mono PCM, WAV decoding, resampling and Whisper's log-mel
@@ -43,6 +44,7 @@ pub mod quant;
 pub mod recommended;
 pub mod safetensors;
 pub mod sampling;
+pub mod size;
 pub mod source;
 pub mod tokenizer;
 pub mod transform;

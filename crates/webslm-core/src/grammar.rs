@@ -11,7 +11,7 @@
 //! # Supported JSON Schema subset
 //!
 //! - `type`: `object`, `array`, `string`, `number`, `integer`, `boolean`,
-//!   `null`, or a list of them;
+//!   `null`, or a list of them without repetition;
 //! - objects: `properties`, `required`, `additionalProperties` (`false`,
 //!   `true` or a schema). Properties may come in any order, each at most
 //!   once; an object with `properties` and no `additionalProperties` only
@@ -38,6 +38,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
+use crate::size::clamped;
 
 /// Longest run of whitespace accepted between two JSON tokens.
 pub const MAX_WHITESPACE: usize = 24;
@@ -327,7 +328,7 @@ fn count(map: &serde_json::Map<String, Value>, key: &str) -> Result<Option<usize
         None => Ok(None),
         Some(v) => v
             .as_u64()
-            .map(|n| Some(n as usize))
+            .map(|n| Some(clamped(n)))
             .ok_or_else(|| Error::Schema(format!("`{key}` must be a non-negative integer"))),
     }
 }
@@ -1091,6 +1092,16 @@ mod tests {
         // Prefixes of valid documents are accepted but not complete.
         assert!(prefix(&g, "{\"a\": [1, 2"));
         assert!(!matches(&g, "{\"a\": [1, 2"));
+    }
+
+    /// On wasm32 the low 32 bits of these counts are 0 and 1.
+    #[test]
+    fn item_counts_above_32_bits_do_not_wrap() {
+        let g = |key: &str, count: u64| {
+            JsonGrammar::from_schema(&json!({"type": "array", key: count})).unwrap()
+        };
+        assert!(matches(&g("maxItems", 1 << 32), "[1, 2]"));
+        assert!(!matches(&g("minItems", (1 << 32) + 1), "[1, 2]"));
     }
 
     #[test]

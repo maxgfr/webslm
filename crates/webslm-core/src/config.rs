@@ -15,10 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
+use crate::size::product;
 
-/// Most decoder layers a model may have: far more than any model has, few
+/// Most layers a model may have: far more than any model has, few
 /// enough that a corrupt count cannot exhaust memory.
-pub(crate) const MAX_LAYERS: usize = 4096;
+pub const MAX_LAYERS: usize = 4096;
 
 /// Widest layer a model may have, all heads together. Real models stay far
 /// below; under it, sizes derived from the configuration cannot overflow.
@@ -605,14 +606,16 @@ fn text_config(map: &Map<String, Value>) -> Result<TextConfig> {
         ));
     }
     let head_dim = config.head_dim();
-    let linear_width =
-        config.linear_num_key_heads.unwrap_or(0) * config.linear_key_head_dim.unwrap_or(0);
-    for (field, width) in [
-        ("num_attention_heads", num_attention_heads * head_dim),
-        ("num_key_value_heads", num_key_value_heads * head_dim),
-        ("linear_num_key_heads", linear_width),
+    let linear_heads = config.linear_num_key_heads.unwrap_or(0);
+    let linear_dim = config.linear_key_head_dim.unwrap_or(0);
+    for (field, heads, dim) in [
+        ("num_attention_heads", num_attention_heads, head_dim),
+        ("num_key_value_heads", num_key_value_heads, head_dim),
+        ("linear_num_key_heads", linear_heads, linear_dim),
     ] {
-        if width > MAX_WIDTH {
+        // Not a `usize` product: it wraps to 0 on wasm32.
+        let width = product(&[heads, dim]);
+        if width > MAX_WIDTH as u64 {
             return Err(field_error(
                 field,
                 format!("heads of {width} dimensions together (at most {MAX_WIDTH} is supported)"),
@@ -1045,13 +1048,27 @@ mod tests {
                 "{field}"
             );
         }
-        // Each size is fine alone, not their product.
-        let config = ModelConfig::from_json(
-            r#"{"model_type": "x", "hidden_size": 8, "num_hidden_layers": 1,
-                "num_attention_heads": 65536, "head_dim": 65536}"#,
-        )
-        .unwrap();
-        assert!(matches!(config.text(), Err(Error::ConfigField { .. })));
+        // Each size is fine alone, not their product (which wraps to 0 in
+        // 32 bits: `cargo xtask test-wasm` runs this test on wasm32).
+        for (heads, dim) in [
+            ("num_attention_heads", "head_dim"),
+            ("num_key_value_heads", "head_dim"),
+            ("linear_num_key_heads", "linear_key_head_dim"),
+        ] {
+            for size in [1 << 16, 1 << 20] {
+                let mut config = serde_json::json!({
+                    "model_type": "x", "hidden_size": 8, "num_attention_heads": 1,
+                    "num_hidden_layers": 1
+                });
+                config[heads] = size.into();
+                config[dim] = size.into();
+                let config = ModelConfig::from_json(&config.to_string()).unwrap();
+                match config.text() {
+                    Err(Error::ConfigField { field, .. }) => assert_eq!(field, heads),
+                    other => panic!("{heads} of {size}: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]

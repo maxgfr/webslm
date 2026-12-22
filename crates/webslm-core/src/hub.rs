@@ -319,7 +319,7 @@ impl ModelInfo {
             .and_then(|s| s.get("total"))
             .and_then(Value::as_u64)
             .or_else(|| {
-                (!parameters_by_dtype.is_empty()).then(|| parameters_by_dtype.values().sum())
+                (!parameters_by_dtype.is_empty()).then(|| total_count(&parameters_by_dtype))
             })
             .or_else(|| gguf.as_ref().and_then(|g| g.parameters));
         let files = object
@@ -398,8 +398,8 @@ impl ModelInfo {
         Some(
             self.parameters_by_dtype
                 .iter()
-                .map(|(dtype, &n)| n * dtype_bytes(dtype))
-                .sum(),
+                .map(|(dtype, &n)| n.saturating_mul(dtype_bytes(dtype)))
+                .fold(0, u64::saturating_add),
         )
     }
 
@@ -420,6 +420,14 @@ impl ModelInfo {
 }
 
 /// Bytes per value of a safetensors dtype name (unknown names count 2).
+/// The parameters of every dtype together. The counts come from the Hub's
+/// answer: absurd ones add up to a huge number, not to a small one.
+fn total_count(by_dtype: &BTreeMap<String, u64>) -> u64 {
+    by_dtype
+        .values()
+        .fold(0, |n, &count| n.saturating_add(count))
+}
+
 fn dtype_bytes(dtype: &str) -> u64 {
     match serde_json::from_value::<Dtype>(Value::String(dtype.to_owned())) {
         Ok(Dtype::Bool | Dtype::U8 | Dtype::I8 | Dtype::F8E5M2 | Dtype::F8E4M3) => 1,
@@ -561,7 +569,7 @@ pub fn check_compatibility(
     // A few integer buffers (position ids) are fine, and so are the `I8`
     // values of webslm's own `Q8_0` checkpoints (tagged `webslm`, see
     // `crate::prequant`).
-    let total: u64 = info.parameters_by_dtype.values().sum();
+    let total = total_count(&info.parameters_by_dtype);
     let webslm_q8 = info.tags.iter().any(|t| t == PREQUANT_TAG);
     let packed: Vec<&str> = info
         .parameters_by_dtype
@@ -569,7 +577,7 @@ pub fn check_compatibility(
         .filter(|(dtype, n)| {
             !matches!(dtype.as_str(), "F32" | "F16" | "BF16" | "F64")
                 && !(webslm_q8 && dtype.as_str() == "I8")
-                && **n * 100 > total
+                && n.saturating_mul(100) > total
         })
         .map(|(dtype, _)| dtype.as_str())
         .collect();
@@ -999,6 +1007,20 @@ mod tests {
         encoders: &["bert", "modernbert"],
         speech: &["whisper"],
     };
+
+    #[test]
+    fn absurd_parameter_counts_do_not_wrap() {
+        let info = ModelInfo::from_json(&json!({
+            "id": "a/b",
+            "config": {"model_type": "llama"},
+            "pipeline_tag": "text-generation",
+            "safetensors": {"parameters": {"F32": 1u64 << 62, "F16": u64::MAX}},
+        }))
+        .unwrap();
+        assert_eq!(info.parameters, Some(u64::MAX));
+        assert_eq!(info.weights_bytes(), Some(u64::MAX));
+        assert!(!check_compatibility(&info, SUPPORTED, Some(1_000_000_000)).is_supported());
+    }
 
     #[test]
     fn embedding_models_are_not_for_generation() {

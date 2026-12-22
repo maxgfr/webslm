@@ -39,6 +39,7 @@ use std::future::{Future, ready};
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
+use webslm_core::size::product;
 use webslm_core::{HostWeight, WeightFormat};
 pub use webslm_ops::Activations;
 use webslm_ops::{
@@ -885,7 +886,7 @@ impl Backend for CpuBackend {
     }
 
     fn tensor(&self, data: &[f32], shape: Shape) -> Result<CpuTensor, CpuError> {
-        if data.len() != shape[0] * shape[1] {
+        if data.len() as u64 != product(&shape) {
             return Err(shape_error(
                 "tensor",
                 format!("{} values for shape {shape:?}", data.len()),
@@ -1648,7 +1649,7 @@ impl Backend for CpuBackend {
     }
 
     fn reshape(&self, x: &CpuTensor, shape: Shape) -> Result<CpuTensor, CpuError> {
-        if shape[0] * shape[1] != x.data.len() {
+        if product(&shape) != x.data.len() as u64 {
             return Err(shape_error(
                 "reshape",
                 format!("{:?} into {shape:?}", x.shape),
@@ -1757,7 +1758,9 @@ impl Backend for CpuBackend {
                 .collect()
         };
         let (keys, values) = (per_head(k), per_head(v));
-        let seen = p.window.map_or(n, |w| n.min(2 * w + 1));
+        let seen = p
+            .window
+            .map_or(n, |w| n.min(w.saturating_mul(2).saturating_add(1)));
         parallel::for_each_chunk(&mut out, d, 2 * seen * d, |first, chunk| {
             let mut scores = vec![0f32; n];
             for (t, orow) in (first..).zip(chunk.chunks_exact_mut(d)) {

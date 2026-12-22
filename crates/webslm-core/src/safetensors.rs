@@ -25,6 +25,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::size::addressable;
 
 /// Size of the little-endian `u64` header length prefix.
 pub const HEADER_LEN_PREFIX: usize = 8;
@@ -304,12 +305,15 @@ fn validate_tensor(info: &TensorInfo) -> Result<()> {
             "data_offsets [{begin}, {end}] are reversed"
         )));
     }
-    let expected = info
-        .shape
-        .iter()
-        .try_fold(info.dtype.size_in_bytes(), |acc, &dim| acc.checked_mul(dim))
-        .and_then(|n| u64::try_from(n).ok())
-        .ok_or_else(|| invalid(format!("shape {:?} overflows", info.shape)))?;
+    let overflows = || invalid(format!("shape {:?} overflows", info.shape));
+    let dims: Vec<u64> = info.shape.iter().map(|&d| d as u64).collect();
+    if !addressable(&dims) {
+        return Err(overflows());
+    }
+    let elements: u64 = dims.iter().product();
+    let expected = elements
+        .checked_mul(info.dtype.size_in_bytes() as u64)
+        .ok_or_else(overflows)?;
     if expected != end - begin {
         return Err(invalid(format!(
             "shape {:?} with dtype {:?} needs {expected} bytes but data_offsets span {}",
@@ -463,6 +467,22 @@ mod tests {
         let header = r#"{"t": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}}"#;
         let err = SafetensorsHeader::parse(&file(header, 4)).unwrap_err();
         assert!(matches!(err, Error::InvalidTensor { ref name, .. } if name == "t"));
+    }
+
+    #[test]
+    fn rejects_dimensions_hidden_by_an_empty_one() {
+        // No byte of data, but `4294967296 * 4294967296` columns.
+        for shape in ["[0,4294967296,4294967296]", "[4294967296,0,4294967296]"] {
+            let json = format!(r#"{{"t":{{"dtype":"F32","shape":{shape},"data_offsets":[0,0]}}}}"#);
+            let err = SafetensorsHeader::parse(&file(&json, 0)).unwrap_err();
+            // On wasm32, the dimensions alone do not fit in a `usize`.
+            assert!(
+                matches!(err, Error::InvalidTensor { .. } | Error::InvalidHeader(_)),
+                "{shape}: {err}"
+            );
+        }
+        let json = r#"{"t":{"dtype":"F32","shape":[0,4],"data_offsets":[0,0]}}"#;
+        assert!(SafetensorsHeader::parse(&file(json, 0)).is_ok());
     }
 
     #[test]
