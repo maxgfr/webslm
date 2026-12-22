@@ -104,6 +104,18 @@ fn templates_match_transformers() {
             checked += 1;
             transformers_differ += usize::from(case.transformers_ids.is_some());
         }
+        // Far from the limit on a template's work, whatever the model.
+        let long: Vec<ChatMessage> = (0..2_000)
+            .map(|i| {
+                let text = format!("message {i}: {}", "0123456789abcde ".repeat(32));
+                match i % 2 {
+                    0 => ChatMessage::user(text),
+                    _ => ChatMessage::assistant(text),
+                }
+            })
+            .collect();
+        let text = template.render(&long, &RenderOptions::default()).unwrap();
+        assert!(text.contains("message 0:") && text.contains("message 1999:"));
         eprintln!("{model}: {} cases identical", cases.cases.len());
     }
     eprintln!(

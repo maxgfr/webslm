@@ -29,6 +29,7 @@ half = { version = "2.7.1", default-features = false }
 tokenizers = { version = "0.23.2", default-features = false, features = ["unstable_wasm"] }
 minijinja = { version = "3.1.0", default-features = false, features = [
   "builtins",
+  "fuel",
   "macros",
   "loop_controls",
   "serde",
