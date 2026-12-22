@@ -126,13 +126,15 @@ impl Audio {
             return Err(audio_error("not a WAV file (no RIFF/WAVE header)"));
         }
         let mut format: Option<WavFormat> = None;
-        let mut at = 12;
-        while at + 8 <= bytes.len() {
-            let id = &bytes[at..at + 4];
-            let size =
-                u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]])
-                    as usize;
-            let body = at + 8;
+        let mut at = 12usize;
+        // A chunk may declare a size up to the end of a 32-bit address space
+        // (`usize` on wasm32): `at` saturates there, `at + 8` may not exist.
+        while let Some((body, header)) = at
+            .checked_add(8)
+            .and_then(|body| Some((body, bytes.get(at..body)?)))
+        {
+            let id = &header[..4];
+            let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
             if id == b"fmt " {
                 let chunk = bytes
                     .get(body..body.saturating_add(size))
@@ -784,6 +786,20 @@ mod tests {
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(data);
         out
+    }
+
+    /// On wasm32 a chunk may end past the address space: an error, not a
+    /// trap (this fails on 32-bit targets only, see `cargo xtask test-wasm`).
+    #[test]
+    fn huge_wav_chunks_are_an_error() {
+        for size in (0xFFFF_FFD0u32..=u32::MAX).chain([0, 1, 7, 0x7FFF_FFFF, 0x8000_0000]) {
+            for id in [b"JUNK", b"LIST"] {
+                let mut bytes = b"RIFF\0\0\0\0WAVE".to_vec();
+                bytes.extend(id);
+                bytes.extend(size.to_le_bytes());
+                assert!(Audio::decode_wav(&bytes).is_err(), "{size:#x}");
+            }
+        }
     }
 
     #[test]
