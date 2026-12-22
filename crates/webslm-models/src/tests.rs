@@ -907,6 +907,54 @@ fn generation_stops_when_the_context_is_full() {
     assert_eq!(generation.finish_reason(), Some(FinishReason::ContextFull));
 }
 
+#[test]
+fn text_held_back_is_not_lost_when_the_context_is_full() {
+    let options = LoadOptions {
+        weight_format: WeightFormat::F32,
+        context_length: Some(8),
+        ..LoadOptions::default()
+    };
+    let model = load_lm(&llama_checkpoint(), options);
+    let run = |stop: &str, text: &str| {
+        let mut session = Session::new(Rc::clone(&model)).unwrap();
+        let options = GenerateOptions {
+            max_new_tokens: 100,
+            ignore_stop_tokens: true,
+            stop: vec![stop.to_owned()],
+            ..GenerateOptions::default()
+        };
+        let mut generation = session.tokens(vec![1, 2, 3, 4, 5], options).unwrap();
+        generation.force_text(text).unwrap();
+        let mut out = String::new();
+        while let Some(step) = block_on(generation.next()).unwrap() {
+            out.push_str(&step.text);
+        }
+        (out, generation.finish_reason())
+    };
+    // The fourth token is the last one that fits: its text may start a stop
+    // string, which can no longer come.
+    assert_eq!(
+        run("d!", "abcd"),
+        ("abcd".to_owned(), Some(FinishReason::ContextFull))
+    );
+    // One that completes a stop string still ends with it.
+    assert_eq!(
+        run("cd", "abcd"),
+        ("ab".to_owned(), Some(FinishReason::StopString))
+    );
+}
+
+#[test]
+fn prefill_takes_any_piece_size() {
+    let model = load_lm(&llama_checkpoint(), LoadOptions::default());
+    let mut session = Session::new(model).unwrap();
+    let mut generation = session
+        .tokens(vec![1, 2, 3, 4, 5], GenerateOptions::default())
+        .unwrap();
+    assert_eq!(block_on(generation.prefill(2)).unwrap(), (2, 5));
+    assert_eq!(block_on(generation.prefill(usize::MAX)).unwrap(), (4, 5));
+}
+
 pub(crate) fn load_lm(source: &FilesSource, options: LoadOptions) -> Rc<LanguageModel<CpuBackend>> {
     Rc::new(block_on(LanguageModel::load(source, CpuBackend, &options)).unwrap())
 }
