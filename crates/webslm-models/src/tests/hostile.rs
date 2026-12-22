@@ -497,6 +497,38 @@ fn lfm2_prompts_hold_the_tokens_of_the_encoder() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Settings that are each in range but multiply to gigabytes are refused
+/// before anything is allocated.
+#[test]
+fn oversized_vision_settings_are_refused() {
+    let refused = |source: &FilesSource, options: &MediaOptions| {
+        let model = load_vision(source).unwrap();
+        let prepared = model.prepare(&Media::Image(picture(40, 40)), options);
+        let Err(error) = prepared else {
+            panic!("prepared");
+        };
+        let message = error.to_string();
+        assert!(message.contains("processor settings resize"), "{message}");
+    };
+    let lfm2 = lfm2_vl();
+    // 2-pixel patches: 262,144 in a tile of 1,024 pixels.
+    refused(&lfm2, &overrides([("tile_size", json!(1024))]));
+    refused(
+        &lfm2,
+        &overrides([
+            ("min_image_tokens", json!(20_000)),
+            ("max_image_tokens", json!(20_000)),
+        ]),
+    );
+    refused(
+        &qwen3_5(),
+        &overrides([(
+            "size",
+            json!({"shortest_edge": 1 << 20, "longest_edge": 1 << 24}),
+        )]),
+    );
+}
+
 /// Whisper: 2 mel bins, windows of 10 frames, one layer on each side.
 fn whisper() -> FilesSource {
     let mut b = Builder::new();

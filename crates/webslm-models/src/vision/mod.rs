@@ -27,6 +27,7 @@ mod tower;
 use std::ops::RangeInclusive;
 
 use serde_json::{Map, Value};
+use webslm_core::size::product;
 use webslm_core::vision::{Image, Media};
 use webslm_core::{ModelConfig, ProcessorConfig, WeightSource};
 use webslm_ops::Backend;
@@ -75,6 +76,28 @@ const PATCHES: RangeInclusive<usize> = 1..=1024;
 const GROUPS: RangeInclusive<usize> = 1..=64;
 /// Most tokens an image, or one of its tiles, may take.
 const MAX_IMAGE_TOKENS: usize = 1 << 16;
+
+/// Most patches the encoder may take at once: attention grows with their
+/// square. Qwen's default pixel budget makes exactly this many.
+const MAX_PATCHES: u64 = 1 << 16;
+/// Most pixels an image may be resized to, all its tiles together: each takes
+/// up to 30 bytes until it is encoded.
+const MAX_PIXELS: u64 = 1 << 25;
+
+/// Refuses to resize an image to `tiles` tiles of `height x width` pixels,
+/// each encoded in patches of `patch` pixels, when that would exhaust memory:
+/// settings that are plausible one by one multiply.
+fn check_size(tiles: usize, height: usize, width: usize, patch: usize) -> Result<()> {
+    let patches = product(&[height / patch, width / patch]);
+    if patches <= MAX_PATCHES && product(&[tiles, height, width]) <= MAX_PIXELS {
+        return Ok(());
+    }
+    Err(webslm_core::Error::Media(format!(
+        "the processor settings resize an image to {tiles} x {width}x{height} pixels \
+         ({patches} patches each; at most {MAX_PATCHES}, and {MAX_PIXELS} pixels in all)"
+    ))
+    .into())
+}
 
 /// Refuses a processor setting outside `range`: sizes are divided by some
 /// of them and multiplied by others, so a corrupt value would divide by
@@ -488,6 +511,25 @@ pub fn media_runs(ids: &[u32], media_ids: &[u32]) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounds_the_size_of_resized_images() {
+        // SmolVLM's 65 tiles, Qwen's largest image.
+        for (tiles, side) in [(65, 512), (1, 4096)] {
+            assert!(check_size(tiles, side, side, 16).is_ok(), "{tiles} {side}");
+        }
+        // Too many patches at once, too many pixels in all, and products that
+        // wrap in 64 bits.
+        for (tiles, height, width, patch) in [
+            (1, 4112, 4096, 16),
+            (10, 4096, 4096, 16),
+            (1, 8192, 8192, 1024),
+            (usize::MAX, usize::MAX, usize::MAX, 1),
+        ] {
+            let checked = check_size(tiles, height, width, patch);
+            assert!(checked.is_err(), "{tiles} x {width}x{height}");
+        }
+    }
 
     #[test]
     fn finds_runs_of_media_tokens() {

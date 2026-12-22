@@ -21,7 +21,7 @@ use webslm_ops::{Backend, Gelu, Rope};
 use super::tower::{QWEN_NAMES, TowerConfig, VisionTower};
 use super::{
     EncoderInput, GROUPS, MediaOptions, Norm, PATCHES, Prepared, check_norm, check_setting,
-    position_grid,
+    check_size, position_grid,
 };
 use crate::blocks::{LayerNorm, Linear, Loader};
 use crate::error::{ModelError, Result, backend};
@@ -142,7 +142,9 @@ impl QwenProcessor {
             h = (hf * beta / f as f64).ceil() as usize * f;
             w = (wf * beta / f as f64).ceil() as usize * f;
         }
-        Ok((h.max(f), w.max(f)))
+        let (h, w) = (h.max(f), w.max(f));
+        check_size(1, h, w, self.patch)?;
+        Ok((h, w))
     }
 
     /// Frame size of a video of `frames` frames: `smart_resize` over the
@@ -186,7 +188,9 @@ impl QwenProcessor {
             h = (hf * beta / f as f64).ceil() as usize * f;
             w = (wf * beta / f as f64).ceil() as usize * f;
         }
-        Ok((h.max(f), w.max(f)))
+        let (h, w) = (h.max(f), w.max(f));
+        check_size(1, h, w, self.patch)?;
+        Ok((h, w))
     }
 
     /// Patches of `frames` (already resized, all the same size; padded to

@@ -23,7 +23,7 @@ use webslm_ops::{Backend, Gelu};
 use super::tower::{SIGLIP_NAMES, TowerConfig, VisionTower};
 use super::{
     EncoderInput, GROUPS, MAX_IMAGE_TOKENS, MediaOptions, Norm, PATCHES, Prepared, check_norm,
-    check_setting, position_grid,
+    check_setting, check_size, position_grid,
 };
 use crate::blocks::{LayerNorm, Linear, Loader};
 use crate::error::{ModelError, Result, backend};
@@ -219,6 +219,7 @@ impl Lfm2VlProcessor {
         if splitting && self.is_too_large(height, width) {
             let (cols, rows) = self.grid(height, width);
             let t = self.tile;
+            check_size(rows * cols, t, t, self.patch)?;
             let resized = resize(image, (t * cols) as u32, (t * rows) as u32, self.resample)?;
             let mut tiles = Vec::with_capacity(rows * cols + 1);
             for r in 0..rows {
@@ -227,6 +228,7 @@ impl Lfm2VlProcessor {
                 }
             }
             if self.use_thumbnail && rows * cols != 1 {
+                check_size(1, new_h, new_w, self.patch)?;
                 tiles.push(resize(image, new_w as u32, new_h as u32, self.resample)?);
             }
             // A single tile stands for the image: its tokens are the tile's.
@@ -237,6 +239,7 @@ impl Lfm2VlProcessor {
             };
             return Ok((tiles, rows, cols, whole));
         }
+        check_size(1, new_h, new_w, self.patch)?;
         let single = resize(image, new_w as u32, new_h as u32, self.resample)?;
         Ok((vec![single], 1, 1, (new_h, new_w)))
     }

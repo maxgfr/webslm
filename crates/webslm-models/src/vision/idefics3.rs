@@ -24,7 +24,7 @@ use webslm_ops::{Backend, Gelu};
 use super::tower::{SIGLIP_NAMES, TowerConfig, VisionTower};
 use super::{
     EncoderInput, GROUPS, MAX_IMAGE_TOKENS, MediaOptions, Norm, Prepared, check_norm,
-    check_setting, position_grid,
+    check_setting, check_size, position_grid,
 };
 use crate::blocks::{Linear, Loader};
 use crate::error::{ModelError, Result, backend};
@@ -363,6 +363,7 @@ fn check_tiles(processor: &Idefics3Processor, patch: usize, scale: usize) -> Res
             "tiles of {tile} pixels do not split into {patch}-pixel patches grouped by {scale}"
         )));
     }
+    check_size(1, tile, tile, patch)?;
     let tokens = (tile / group).pow(2);
     if tokens != processor.image_seq_len {
         return Err(ModelError::Weights(format!(
