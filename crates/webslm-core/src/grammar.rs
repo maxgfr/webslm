@@ -221,7 +221,12 @@ impl JsonGrammar {
             Some(other) => return Err(Error::Schema(format!("invalid `type`: {other}"))),
         };
         let mut branches = Vec::with_capacity(types.len());
-        for t in types {
+        for (i, &t) in types.iter().enumerate() {
+            // Also what keeps nested schemas from compiling to a number of
+            // nodes exponential in their depth.
+            if types[..i].contains(&t) {
+                return Err(Error::Schema(format!("`type` lists `{t}` twice")));
+            }
             let node = match t {
                 "object" => self.compile_object(map, depth)?,
                 "array" => {
@@ -733,7 +738,9 @@ fn step(nodes: &[Node], top: &mut Frame, parent: Option<&Frame>, b: u8) -> Actio
             state,
             len,
         } => match state.next(b, *integer) {
-            Some(next) if *len < MAX_NUMBER_LENGTH => {
+            // The last byte must complete the number (not `.` or `e`), or
+            // nothing could follow it.
+            Some(next) if *len + usize::from(!next.is_complete()) < MAX_NUMBER_LENGTH => {
                 *state = next;
                 *len += 1;
                 Action::Consumed
@@ -1243,5 +1250,92 @@ mod tests {
         assert!(m.is_accepting() && m.is_finished());
         assert!(allowed_ids(&m).is_empty());
         assert!(!m.clone().accept_token(&table, 10));
+    }
+
+    #[test]
+    fn long_numbers_never_dead_end() {
+        let grammar = Arc::new(JsonGrammar::from_schema(&json!({"type": "number"})).unwrap());
+        // Every way to reach the length limit inside a number: the byte
+        // after it must complete the number or not be accepted at all.
+        for filler in 1..MAX_NUMBER_LENGTH {
+            for tail in [".", "e", "E+", ".5e-", "e-"] {
+                let mut m = JsonMatcher::new(Arc::clone(&grammar));
+                let text = format!("{}{tail}", "1".repeat(filler));
+                if m.accept_bytes(text.as_bytes()) {
+                    assert!(
+                        m.is_accepting() || (0..=255).any(|b| m.clone().accept(b)),
+                        "nothing can follow {text}"
+                    );
+                }
+            }
+        }
+        assert!(prefix(&grammar, &"1".repeat(MAX_NUMBER_LENGTH)));
+        assert!(!prefix(&grammar, &"1".repeat(MAX_NUMBER_LENGTH + 1)));
+        let longest = format!("{}.5", "1".repeat(MAX_NUMBER_LENGTH - 2));
+        assert!(matches(&grammar, &longest));
+    }
+
+    #[test]
+    fn random_documents_never_dead_end() {
+        let schemas = [
+            json!(true),
+            json!({"type": "object"}),
+            json!({
+                "properties": {
+                    "n": {"type": ["number", "null"]},
+                    "list": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 3},
+                    "kind": {"enum": ["a", "ab", 1.5e10, [1, "x"]]},
+                    "any": true
+                },
+                "required": ["n", "list"]
+            }),
+        ];
+        // Brackets and number characters are frequent, so that the limits
+        // on nesting and on numbers are reached.
+        let bytes = b"[[[[{{\"\"::,,]}0123456789..eE+-- \\untrueflsab";
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for schema in &schemas {
+            let grammar = Arc::new(JsonGrammar::from_schema(schema).unwrap());
+            for run in 0..60 {
+                let mut m = JsonMatcher::new(Arc::clone(&grammar));
+                let mut text = Vec::new();
+                for _ in 0..400 {
+                    let allowed: Vec<u8> = bytes
+                        .iter()
+                        .copied()
+                        .filter(|&b| m.clone().accept(b))
+                        .collect();
+                    if allowed.is_empty() {
+                        let open = (0..=255).any(|b| m.clone().accept(b));
+                        assert!(
+                            open || m.is_accepting(),
+                            "{schema}, run {run}: nothing can follow {}",
+                            String::from_utf8_lossy(&text)
+                        );
+                        break;
+                    }
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let b = allowed[(state % allowed.len() as u64) as usize];
+                    assert!(m.accept(b));
+                    text.push(b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_types_are_rejected() {
+        // Each level would compile its items twice: 2^40 nodes.
+        let mut schema = json!({"type": "string"});
+        for _ in 0..40 {
+            schema = json!({"type": ["array", "array"], "items": schema});
+        }
+        assert!(matches!(
+            JsonGrammar::from_schema(&schema),
+            Err(Error::Schema(_))
+        ));
+        assert!(JsonGrammar::from_schema(&json!({"type": ["array", "null"]})).is_ok());
     }
 }
