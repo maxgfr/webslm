@@ -145,14 +145,22 @@ export class NodeFsStore implements CacheStore {
     const size = (await this.size(path)) ?? 0;
     if (offset > size) throw new RangeError(`cannot write "${path}" from ${offset}: it is shorter`);
     const handle = await this.#fs.open(file, size === 0 ? "w" : "r+");
-    await handle.truncate(offset);
+    try {
+      await handle.truncate(offset);
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
     let position = offset;
     let closed = false;
     const finish = async () => {
       if (closed) return;
       closed = true;
-      await handle.sync();
-      await handle.close();
+      try {
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
     };
     return {
       write: async (chunk) => {

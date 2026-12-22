@@ -25,7 +25,7 @@ import {
   type CacheManifest,
   type CachedFileInfo,
 } from "./cache/models.js";
-import type { CacheStore } from "./cache/store.js";
+import type { CacheStore, CacheWriter } from "./cache/store.js";
 import { WebslmError, abortError, isAborted, toWebslmError } from "./errors.js";
 import {
   SAFETENSORS_INDEX,
@@ -305,7 +305,10 @@ async function withLock<T>(name: string, signal: AbortSignal | undefined, task: 
   }
 }
 
-/** Downloads `url` into `path`, resuming from the bytes already stored. */
+/**
+ * Downloads `url` into `path`, resuming from the bytes already stored. A
+ * dropped connection is retried; a cache that fails is not (`"CACHE"`).
+ */
 export async function downloadFile(
   url: string,
   path: string,
@@ -319,8 +322,11 @@ export async function downloadFile(
   if (expected.size !== undefined && have > expected.size) have = 0;
 
   if (expected.size === 0) {
-    const writer = await store.openWriter(path, 0);
-    await writer.close();
+    try {
+      await (await store.openWriter(path, 0)).close();
+    } catch (error) {
+      throw toWebslmError(error, "CACHE");
+    }
     onBytes(0);
     const hasher = options.createHasher?.();
     return hasher === undefined ? { size: 0 } : { size: 0, sha256: hasher.finish() };
@@ -355,31 +361,65 @@ export async function downloadFile(
       have = 0;
       if (hasher !== undefined) hasher.finish();
     }
-    const writer = await store.openWriter(path, have);
+    let writer: CacheWriter;
+    try {
+      writer = await store.openWriter(path, have);
+    } catch (error) {
+      void response.body?.cancel().catch(() => {});
+      throw toWebslmError(error, "CACHE");
+    }
     let failure: unknown;
+    // Set when the store fails, not the connection.
+    let storeFailed = false;
+    // Set when the bytes stored may not be the ones written.
+    let unsynced = false;
+    const append = async (bytes: Uint8Array) => {
+      try {
+        await writer.write(bytes);
+      } catch (error) {
+        storeFailed = true;
+        throw error;
+      }
+      hasher?.update(bytes);
+      have += bytes.length;
+      onBytes(have);
+    };
     try {
       const body = response.body;
       if (body === null) {
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        await writer.write(bytes);
-        hasher?.update(bytes);
-        have += bytes.length;
-        onBytes(have);
+        await append(new Uint8Array(await response.arrayBuffer()));
       } else {
         const chunks = body.getReader();
-        for (;;) {
-          const { done, value } = await chunks.read();
-          if (done) break;
-          await writer.write(value);
-          hasher?.update(value);
-          have += value.length;
-          onBytes(have);
+        try {
+          for (;;) {
+            const { done, value } = await chunks.read();
+            if (done) break;
+            await append(value);
+          }
+        } catch (error) {
+          void chunks.cancel().catch(() => {});
+          throw error;
         }
       }
-      await writer.close();
+      try {
+        await writer.close();
+      } catch (error) {
+        storeFailed = unsynced = true;
+        throw error;
+      }
     } catch (error) {
       failure = error;
-      await writer.abort().catch(() => {});
+      try {
+        await writer.abort();
+      } catch (aborted) {
+        if (!storeFailed) failure = aborted;
+        storeFailed = unsynced = true;
+      }
+      if (unsynced) await store.remove(path).catch(() => {});
+      if (storeFailed) {
+        if (isAborted(signal)) throw abortError(signal);
+        throw toWebslmError(failure, "CACHE");
+      }
       if (!store.resumable) {
         have = 0;
         if (hasher !== undefined) hasher.finish();
