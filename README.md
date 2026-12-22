@@ -300,7 +300,7 @@ webslm transcribe openai/whisper-base interview.mp3 --language fr --json
 webslm transcribe openai/whisper-base talk.ogg --task translate         # into English
 ```
 
-WAV files (8- to 32-bit integer and float PCM, any channel count and rate) are decoded natively; other formats go through `ffmpeg` when it is installed. `--json` prints `model`, `text`, `language`, `duration` and `segments` (`start`, `end`, `text`, `tokens`); the real-time factor goes to stderr. Speech models load in f32 under `--quant auto`; `--quant q8` stores the linear layers in Q8_0 (about a quarter of their f32 size; whisper-base gives the same text on the test clip).
+WAV files (8- to 32-bit integer and float PCM, any channel count, sample rates from 4,000 to 768,000 Hz) are decoded natively; other formats go through `ffmpeg` when it is installed. `--json` prints `model`, `text`, `language`, `duration` and `segments` (`start`, `end`, `text`, `tokens`); the real-time factor goes to stderr. Speech models load in f32 under `--quant auto`; `--quant q8` stores the linear layers in Q8_0 (about a quarter of their f32 size; whisper-base gives the same text on the test clip).
 
 Against `transformers` 5.24.1 in float32 (`scripts/fixtures/make_audio_fixtures.py` on a 5.9 s LibriSpeech clip, `cargo test --release -p webslm-models --test speech`), the log-mel features differ by at most 6.7e-6 (80 bins) and 8.3e-6 (128 bins), and the greedy token ids are the reference's exactly, on the CPU and on the GPU, for every case: the language given or detected, translation, and a 36 s input in two windows. Samples of the encoder's last hidden states, relative to each row's largest value:
 
