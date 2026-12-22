@@ -18,7 +18,7 @@ interface Stats {
   isDirectory(): boolean;
 }
 interface FileHandle {
-  write(buffer: Uint8Array, offset: number, length: number, position: number): Promise<unknown>;
+  write(buffer: Uint8Array, offset: number, length: number, position: number): Promise<{ bytesWritten: number }>;
   read(buffer: Uint8Array, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
   truncate(length: number): Promise<void>;
   sync(): Promise<void>;
@@ -156,8 +156,14 @@ export class NodeFsStore implements CacheStore {
     };
     return {
       write: async (chunk) => {
-        await handle.write(chunk, 0, chunk.length, position);
-        position += chunk.length;
+        // A write may take only part of the bytes (a disk almost full).
+        let done = 0;
+        while (done < chunk.length) {
+          const { bytesWritten } = await handle.write(chunk, done, chunk.length - done, position);
+          if (bytesWritten === 0) throw new Error(`cannot write "${path}": no byte was written`);
+          done += bytesWritten;
+          position += bytesWritten;
+        }
       },
       close: finish,
       abort: finish,

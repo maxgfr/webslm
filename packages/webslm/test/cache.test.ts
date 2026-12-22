@@ -1,8 +1,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
 
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { CacheApiStore, type CacheLike } from "../src/cache/cache-api.js";
 import { MemoryStore } from "../src/cache/memory.js";
@@ -125,6 +126,43 @@ describe.each(stores)("%s store", (_name, open) => {
     expect(await readText(store, "e/c")).toBe("new");
     expect((await store.list("")).map((e) => e.path)).toEqual(["e/c"]);
     await expect(store.rename("d/missing", "d/b")).rejects.toThrow();
+  });
+});
+
+describe("NodeFsStore", () => {
+  it("finishes writes the system cuts short", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "webslm-short-"));
+    try {
+      const store = await NodeFsStore.open(dir);
+      const probe = await open(join(dir, "probe"), "w");
+      const prototype = Object.getPrototypeOf(probe) as typeof probe;
+      await probe.close();
+      const write = prototype.write;
+      const lengths: number[] = [];
+      const spy = vi.spyOn(prototype, "write").mockImplementation(function (
+        this: typeof probe,
+        bytes: unknown,
+        offset?: unknown,
+        length?: unknown,
+        position?: unknown,
+      ) {
+        const part = Math.min(3, length as number);
+        lengths.push(part);
+        return Reflect.apply(write, this, [bytes, offset, part, position]);
+      } as typeof write);
+      try {
+        const writer = await store.openWriter("a/b", 0);
+        await writer.write(new TextEncoder().encode("0123456789"));
+        await writer.write(new TextEncoder().encode("ab"));
+        await writer.close();
+      } finally {
+        spy.mockRestore();
+      }
+      expect(lengths).toEqual([3, 3, 3, 1, 2]);
+      expect(await readText(store, "a/b")).toBe("0123456789ab");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

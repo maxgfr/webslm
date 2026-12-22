@@ -112,7 +112,7 @@ export async function prepareHubCheckpoint(
   const hubFiles = new Map(revisionInfo.files.map((f) => [f.name, f]));
   const names = revisionInfo.files.map((f) => f.name);
 
-  return withLock(`webslm:${repo}@${sha}`, async () => {
+  return withLock(`webslm:${repo}@${sha}`, options.signal, async () => {
     const previous = await readManifest(store, repo, sha);
     // Files the command-line tool pulled count as downloaded.
     const pulled = await readCliManifest(store, repo, sha);
@@ -276,14 +276,33 @@ function reader(store: CacheStore, manifest: CacheManifest, fromCache: boolean):
   };
 }
 
-/** Runs `task` under a Web Lock when the platform has them (one download per file across tabs). */
-async function withLock<T>(name: string, task: () => Promise<T>): Promise<T> {
+/**
+ * Runs `task` under a Web Lock when the platform has them (one download per
+ * file across tabs). `signal` also stops the wait for the lock: another tab
+ * may hold it for as long as its download takes.
+ */
+async function withLock<T>(name: string, signal: AbortSignal | undefined, task: () => Promise<T>): Promise<T> {
   const locks = (
     globalThis as {
-      navigator?: { locks?: { request(name: string, cb: () => Promise<T>): Promise<T> } };
+      navigator?: {
+        locks?: { request(name: string, options: { signal?: AbortSignal }, cb: () => Promise<T>): Promise<T> };
+      };
     }
   ).navigator?.locks;
-  return locks === undefined ? task() : locks.request(name, task);
+  if (locks === undefined) return task();
+  let granted = false;
+  try {
+    return await locks.request(name, signal === undefined ? {} : { signal }, () => {
+      granted = true;
+      return task();
+    });
+  } catch (error) {
+    if (isAborted(signal)) throw abortError(signal);
+    // Documents without storage access (sandboxed frames) have no locks,
+    // and share no store with another tab.
+    if (!granted && (error as { name?: unknown } | null)?.name === "SecurityError") return task();
+    throw error;
+  }
 }
 
 /** Downloads `url` into `path`, resuming from the bytes already stored. */

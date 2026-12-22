@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { flavourState, packProblems, writePlaceholders } from "../scripts/wasm-flavours.mjs";
 import { WebslmError } from "../src/errors.js";
@@ -112,6 +112,52 @@ describe("missing flavours", () => {
     await expect(resolveFlavour("relaxed", false, loader(["relaxed", "simd"]))).rejects.toMatchObject({
       code: "UNSUPPORTED_DEVICE",
     });
+  });
+});
+
+describe("builds that do not start", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    // A cross-origin isolated browser page: the choice is `threads`.
+    vi.stubGlobal("process", Object.create(process, { versions: { value: {} } }));
+    vi.stubGlobal("crossOriginIsolated", true);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  /** Builds where the `broken` ones fail as they are instantiated. */
+  const builds = (broken: readonly WasmFlavour[]) => ({
+    load: async (flavour: WasmFlavour) =>
+      ({
+        flavour,
+        default: async () => {
+          if (broken.includes(flavour)) throw new RangeError("WebAssembly.Memory(): could not allocate memory");
+        },
+        startThreadPool: async () => {},
+      }) as unknown as FlavourBindings,
+    read: async () => new Uint8Array(),
+  });
+
+  it("falls back when the shared memory of the threads build is refused", async () => {
+    const { initEngineWasm } = await import("../src/engine.js");
+    const engine = await initEngineWasm({ threads: 4 }, builds(["threads"]));
+    expect(engine).toMatchObject({ flavour: "relaxed", threads: 1, bindings: { flavour: "relaxed" } });
+    expect(engine.note).toBe(
+      'the "threads" build failed to load (WebAssembly.Memory(): could not allocate memory); running the "relaxed" build',
+    );
+  });
+
+  it("starts the pool of the threads build when it works", async () => {
+    const { initEngineWasm } = await import("../src/engine.js");
+    const engine = await initEngineWasm({ threads: 4 }, builds([]));
+    expect(engine).toMatchObject({ flavour: "threads", threads: 4 });
+    expect(engine.note).toBeUndefined();
+  });
+
+  it("reports the failure of a build that was asked for, then can try again", async () => {
+    const { initEngineWasm } = await import("../src/engine.js");
+    await expect(initEngineWasm({ flavour: "threads" }, builds(["threads"]))).rejects.toThrow("could not allocate");
+    await expect(initEngineWasm({}, builds([]))).resolves.toMatchObject({ flavour: "threads" });
   });
 });
 

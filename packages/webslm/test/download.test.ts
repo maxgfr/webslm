@@ -72,6 +72,65 @@ describe("prepareHubCheckpoint", () => {
     expect(bySha.fromCache).toBe(true);
   });
 
+  describe("with Web Locks", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    /** `navigator.locks` with the lock held by another tab until `release`. */
+    function heldLocks() {
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const request = async (_name: string, options: { signal?: AbortSignal }, task: () => Promise<unknown>) => {
+        await new Promise<void>((resolve, reject) => {
+          void held.then(resolve);
+          options.signal?.addEventListener("abort", () => reject(options.signal?.reason));
+        });
+        return task();
+      };
+      vi.stubGlobal("navigator", { locks: { request } });
+      return () => release();
+    }
+
+    it("stops waiting for the download of another tab when aborted", async () => {
+      heldLocks();
+      const hub = fakeHub({ repo: REPO, sha: SHA, files: repoFiles() });
+      const controller = new AbortController();
+      const load = prepareHubCheckpoint(REPO, undefined, {
+        store: new MemoryStore(),
+        fetch: hub.fetch,
+        signal: controller.signal,
+      });
+      const settled = vi.fn();
+      load.catch(settled);
+      await vi.waitFor(() => expect(hub.requests.length).toBe(1));
+      controller.abort(new Error("stop"));
+      await vi.waitFor(() => expect(settled).toHaveBeenCalled());
+      await expect(load).rejects.toMatchObject({ code: "ABORTED", message: "stop" });
+    });
+
+    it("downloads once the lock is free", async () => {
+      const release = heldLocks();
+      const hub = fakeHub({ repo: REPO, sha: SHA, files: repoFiles() });
+      const load = prepareHubCheckpoint(REPO, undefined, { store: new MemoryStore(), fetch: hub.fetch });
+      await vi.waitFor(() => expect(hub.requests.length).toBe(1));
+      release();
+      expect((await load).sha).toBe(SHA);
+    });
+
+    it("downloads without a lock in documents that cannot have one", async () => {
+      const request = async () => {
+        throw new DOMException("Access to the Locks API is denied in this context.", "SecurityError");
+      };
+      vi.stubGlobal("navigator", { locks: { request } });
+      const hub = fakeHub({ repo: REPO, sha: SHA, files: repoFiles() });
+      const checkpoint = await prepareHubCheckpoint(REPO, undefined, { store: new MemoryStore(), fetch: hub.fetch });
+      expect(checkpoint.sha).toBe(SHA);
+    });
+  });
+
   describe("offline mode (WEBSLM_OFFLINE)", () => {
     afterEach(() => {
       vi.unstubAllEnvs();

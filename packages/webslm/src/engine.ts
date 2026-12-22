@@ -83,6 +83,7 @@ import type {
 import {
   defaultThreadCount,
   type FlavourBindings,
+  importFlavour,
   readFlavourModule,
   resolveFlavour,
   selectWasmFlavour,
@@ -209,12 +210,23 @@ export interface EngineWasmOptions {
 
 let wasmReady: Promise<EngineWasm> | undefined;
 
+/** Where {@link initEngineWasm} gets the builds from (tests pass their own). */
+interface FlavourFiles {
+  readonly load: (flavour: WasmFlavour) => Promise<FlavourBindings>;
+  readonly read: (flavour: WasmFlavour) => Promise<BufferSource>;
+}
+
 /**
  * Instantiates the WebAssembly module once per realm (later calls share it,
  * whatever their options), and for the `threads` flavour starts its pool of
- * workers.
+ * workers. Unless `flavour` asks for a build, one that cannot start (the
+ * `threads` build reserves up to 4 GiB of shared memory, which a device may
+ * refuse) falls back to the next simpler one.
  */
-export function initEngineWasm(options: EngineWasmOptions = {}): Promise<EngineWasm> {
+export function initEngineWasm(
+  options: EngineWasmOptions = {},
+  files: FlavourFiles = { load: importFlavour, read: readFlavourModule },
+): Promise<EngineWasm> {
   wasmReady ??= (async () => {
     let preferred = options.flavour ?? selectWasmFlavour();
     if (isNode() && preferred === "threads") {
@@ -231,17 +243,22 @@ export function initEngineWasm(options: EngineWasmOptions = {}): Promise<EngineW
         await installNodeWebWorker();
       }
     }
-    const { flavour, bindings, note } = await resolveFlavour(preferred, options.flavour !== undefined);
-    let source = options.source;
-    // Node's fetch cannot read file: URLs.
-    if (source === undefined && isNode()) source = await readFlavourModule(flavour);
-    await bindings.default(source === undefined ? undefined : { module_or_path: source });
     let threads = 1;
-    if (flavour === "threads" && bindings.startThreadPool !== undefined) {
-      threads = options.threads ?? (await defaultThreadCount());
-      installPoolWorkerFactory();
-      await bindings.startThreadPool(threads);
-    }
+    const start = async (flavour: WasmFlavour): Promise<FlavourBindings> => {
+      const bindings = await files.load(flavour);
+      let source = flavour === preferred ? options.source : undefined;
+      // Node's fetch cannot read file: URLs.
+      if (source === undefined && isNode()) source = await files.read(flavour);
+      await bindings.default(source === undefined ? undefined : { module_or_path: source });
+      if (flavour === "threads" && bindings.startThreadPool !== undefined) {
+        const count = options.threads ?? (await defaultThreadCount());
+        installPoolWorkerFactory();
+        await bindings.startThreadPool(count);
+        threads = count;
+      }
+      return bindings;
+    };
+    const { flavour, bindings, note } = await resolveFlavour(preferred, options.flavour !== undefined, start);
     return { bindings, flavour, threads, ...(note === undefined ? {} : { note }) };
   })();
   wasmReady.catch(() => {
