@@ -141,6 +141,44 @@ fn serve(listener: TcpListener, files: Arc<Files>, log: Arc<Mutex<Log>>) {
                 &[("content-length", body.len().to_string())],
                 body,
             );
+        } else if path == "/api/models/Org/Evil/revision/main?blobs=true"
+            || path == "/api/models/Org/EvilSha/revision/main?blobs=true"
+        {
+            // A repository that tries to write outside the cache: a shard
+            // name with `..`, or a commit that is a path.
+            let sha = if path.contains("EvilSha") {
+                "../../../escaped"
+            } else {
+                SHA
+            };
+            let json = serde_json::json!({
+                "id": "Org/Evil",
+                "sha": sha,
+                "siblings": [
+                    {"rfilename": "config.json"},
+                    {"rfilename": "tokenizer.json"},
+                    {"rfilename": "model.safetensors.index.json"}
+                ]
+            });
+            let body = json.to_string();
+            respond(
+                &mut stream,
+                "200 OK",
+                &[("content-length", body.len().to_string())],
+                body.as_bytes(),
+            );
+        } else if path.starts_with("/Org/Evil/") || path.starts_with("/Org/EvilSha/") {
+            let body: &[u8] = if path.ends_with("index.json") {
+                br#"{"weight_map": {"a": "../../../../escaped/evil.safetensors"}}"#
+            } else {
+                b"{}"
+            };
+            respond(
+                &mut stream,
+                "200 OK",
+                &[("content-length", body.len().to_string())],
+                body,
+            );
         } else if path == "/api/models/Org/Missing/revision/main?blobs=true" {
             respond(
                 &mut stream,
@@ -460,4 +498,22 @@ fn pulls_one_gguf_file_at_a_time() {
         Err(HubError::Core(_))
     ));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn hostile_repositories_cannot_write_outside_the_cache() {
+    let hub = mock_hub(false);
+    let parent = temp_cache("hostile");
+    let cache = Cache::new(parent.join("cache"));
+    let client = HubClient::new(&hub.url, None);
+    for repo in ["Org/Evil", "Org/EvilSha"] {
+        let reference: RepoRef = repo.parse().unwrap();
+        let result = pull(&client, &cache, &reference, &mut |_| {});
+        assert!(!parent.join("escaped").exists(), "{repo} left the cache");
+        assert!(
+            matches!(result, Err(HubError::Core(_))),
+            "{repo}: {result:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&parent);
 }

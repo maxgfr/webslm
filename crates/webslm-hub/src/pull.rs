@@ -8,7 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use webslm_core::checkpoint::INDEX_FILE;
-use webslm_core::hub::{RepoFile, RepoRef, WeightFiles, needed_files_for, shards_from_index};
+use webslm_core::hub::{
+    RepoFile, RepoRef, WeightFiles, is_commit_sha, is_safe_file_name, needed_files_for,
+    shards_from_index,
+};
 
 use crate::cache::{Cache, Manifest, PARTIAL_SUFFIX, Snapshot};
 use crate::client::{FileHeaders, HubClient};
@@ -112,6 +115,15 @@ fn verify(path: &Path, expected: &RepoFile, headers: &FileHeaders) -> Result<Rep
     })
 }
 
+/// The error of Hub metadata that would write outside the cache.
+fn bad_metadata(reason: String) -> HubError {
+    webslm_core::Error::InvalidFile {
+        file: "Hub API response".to_owned(),
+        reason,
+    }
+    .into()
+}
+
 /// Downloads one file into `dir` (resuming a partial download, retrying
 /// dropped connections) and verifies it.
 fn fetch_file(
@@ -122,6 +134,9 @@ fn fetch_file(
     file: &RepoFile,
     on_event: &mut dyn FnMut(PullEvent<'_>),
 ) -> Result<RepoFile> {
+    if !is_safe_file_name(&file.name) {
+        return Err(bad_metadata(format!("unsafe file name `{}`", file.name)));
+    }
     let target = dir.join(&file.name);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
@@ -268,6 +283,10 @@ pub fn pull_file(
         .sha
         .clone()
         .ok_or_else(|| HubError::RepoNotFound(reference.to_string()))?;
+    // It names the snapshot's directory.
+    if !is_commit_sha(&sha) {
+        return Err(bad_metadata(format!("commit `{sha}` is not a sha")));
+    }
     let listed = info.files.clone().unwrap_or_default();
     let names: Vec<String> = listed.iter().map(|f| f.name.clone()).collect();
     let (mut wanted, weights) = needed_files_for(&names, gguf)?;

@@ -776,7 +776,24 @@ pub fn shards_from_index(index: &[u8]) -> Result<Vec<String>> {
             reason: "weight_map is empty".to_owned(),
         });
     }
+    if let Some(bad) = files.iter().find(|f| !is_safe_file_name(f)) {
+        return Err(Error::InvalidFile {
+            file: INDEX_FILE.to_owned(),
+            reason: format!("weight_map names `{bad}`, not a file of the repository"),
+        });
+    }
     Ok(files.into_iter().collect())
+}
+
+/// Whether `name`, a file name chosen by a repository, names a file inside
+/// the directory it is joined to, on every platform: a relative path of
+/// normal components separated by `/`, without backslashes or colons
+/// (Windows separators and drives).
+pub fn is_safe_file_name(name: &str) -> bool {
+    !name.contains(['\\', ':', '\0'])
+        && name
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..")
 }
 
 /// What to download from a repository revision.
@@ -1508,5 +1525,34 @@ mod tests {
         // 1B parameters in Q8_0: 1.0625 GB of weights plus overheads.
         let q8 = estimate_memory(n, WeightFormat::Q8_0);
         assert_eq!(q8, 1_062_500_000 + 106_250_000 + (64 << 20));
+    }
+
+    #[test]
+    fn shard_names_stay_inside_the_snapshot() {
+        let index = |file: &str| {
+            serde_json::to_vec(&serde_json::json!({"weight_map": {"a": file}})).unwrap()
+        };
+        for name in [
+            "../../../../evil.safetensors",
+            "/etc/evil.safetensors",
+            "a/../../evil.safetensors",
+            "..\\evil.safetensors",
+            "C:\\evil.safetensors",
+            "C:evil.safetensors",
+            "./a.safetensors",
+            "a//b.safetensors",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    shards_from_index(&index(name)),
+                    Err(Error::InvalidFile { .. })
+                ),
+                "{name}"
+            );
+        }
+        for name in ["model-00001-of-00002.safetensors", "sub/a..b.safetensors"] {
+            assert_eq!(shards_from_index(&index(name)).unwrap(), [name]);
+        }
     }
 }
