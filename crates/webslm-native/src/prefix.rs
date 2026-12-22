@@ -48,9 +48,36 @@ pub struct DiskStore {
     max_bytes: u64,
 }
 
-/// Keys are lowercase hex: never a path.
+/// Keys are SHA-256 digests in lowercase hex
+/// (`webslm_models::prefix_cache`): never a path.
 fn valid(key: &str) -> bool {
-    !key.is_empty() && key.len() <= 128 && key.bytes().all(|b| b.is_ascii_hexdigit())
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// What a file of the directory is, by its name. The directory may be one the
+/// user chose (`--prefix-cache-dir`): anything else in it is theirs, and is
+/// neither counted nor removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnFile {
+    /// `<key>.kv`.
+    Entry,
+    /// `<key>.<process>.<time>.tmp`, or `<key>.<time>-<random>.tmp` of the
+    /// npm package, which shares the directory.
+    Temporary,
+}
+
+fn own_file(name: &str) -> Option<OwnFile> {
+    let (key, rest) = name.split_once('.')?;
+    if !valid(key) {
+        return None;
+    }
+    if rest == "kv" {
+        return Some(OwnFile::Entry);
+    }
+    let writer = rest.strip_suffix(TEMP_SUFFIX)?;
+    let (first, second) = writer.split_once(['.', '-'])?;
+    let named = |s: &str, base: u32| !s.is_empty() && s.chars().all(|c| c.is_digit(base));
+    (named(first, 10) && named(second, 36)).then_some(OwnFile::Temporary)
 }
 
 impl DiskStore {
@@ -88,15 +115,17 @@ impl DiskStore {
                 continue;
             };
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            if name.ends_with(TEMP_SUFFIX) {
-                let age = now.duration_since(modified).unwrap_or_default();
-                if age > Duration::from_secs(3600) {
-                    let _ = fs::remove_file(&path);
+            match own_file(name) {
+                Some(OwnFile::Temporary) => {
+                    let age = now.duration_since(modified).unwrap_or_default();
+                    if age > Duration::from_secs(3600) {
+                        let _ = fs::remove_file(&path);
+                    }
                 }
-                continue;
-            }
-            if name.ends_with(SUFFIX) && meta.is_file() {
-                entries.push((path, meta.len(), modified));
+                Some(OwnFile::Entry) if meta.is_file() => {
+                    entries.push((path, meta.len(), modified));
+                }
+                _ => {}
             }
         }
         entries.sort_by_key(|(_, _, modified)| *modified);
@@ -378,37 +407,91 @@ mod tests {
         dir
     }
 
+    /// A key as `prefix_cache` makes them: 64 hexadecimal digits.
+    fn key(digit: char) -> String {
+        digit.to_string().repeat(64)
+    }
+
+    fn set_age(path: &Path, age: Duration) {
+        fs::File::options()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
+
     #[test]
     fn entries_are_stored_read_and_evicted_oldest_first() {
         let dir = temp_dir("evict");
         let store = DiskStore::new(&dir, 250);
-        assert!(!store.has("aa"));
-        store.write("aa", &[1; 100]);
-        store.write("bb", &[2; 100]);
-        assert_eq!(store.read("aa").unwrap(), vec![1; 100]);
+        let [a, b, c, d] = ['a', 'b', 'c', 'd'].map(key);
+        assert!(!store.has(&a));
+        store.write(&a, &[1; 100]);
+        store.write(&b, &[2; 100]);
+        assert_eq!(store.read(&a).unwrap(), vec![1; 100]);
         // Order by modification time, which has a coarse resolution on
-        // some file systems: make "bb" clearly the oldest.
-        let old = SystemTime::now() - Duration::from_secs(60);
-        fs::File::options()
-            .append(true)
-            .open(dir.join("bb.kv"))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        store.write("cc", &[3; 100]);
-        assert!(store.has("aa") && !store.has("bb") && store.has("cc"));
+        // some file systems: make `b` clearly the oldest.
+        set_age(&dir.join(format!("{b}.kv")), Duration::from_secs(60));
+        store.write(&c, &[3; 100]);
+        assert!(store.has(&a) && !store.has(&b) && store.has(&c));
         assert_eq!(store.stats().entries, 2);
         assert_eq!(store.stats().bytes, 200);
         // Too large for the limit: not kept.
-        store.write("dd", &[4; 300]);
-        assert!(!store.has("dd"));
+        store.write(&d, &[4; 300]);
+        assert!(!store.has(&d));
         // Keys are never paths.
         store.write("../x", &[5]);
         assert!(!store.has("../x") && store.read("../x").is_none());
-        store.delete("aa");
-        assert!(!store.has("aa"));
+        store.delete(&a);
+        assert!(!store.has(&a));
         assert_eq!(store.purge().entries, 1);
         assert_eq!(store.stats().entries, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_of_others_are_neither_counted_nor_removed() {
+        let dir = temp_dir("others");
+        fs::create_dir_all(&dir).unwrap();
+        let k = key('a');
+        let theirs = [
+            "notes.tmp".to_owned(),
+            "export.123.456.tmp".to_owned(),
+            "table.kv".to_owned(),
+            "abc.kv".to_owned(),
+            ".kv".to_owned(),
+            // Not `A`: some file systems ignore the case of names.
+            format!("{}.kv", "C".repeat(64)),
+            format!("{k}0.kv"),
+            format!("{k}.kv.tmp"),
+            format!("{k}.draft.tmp"),
+            format!("{k}.tmp"),
+            format!("{k}.txt"),
+        ];
+        let own_temporaries = [format!("{k}.12.3456.tmp"), format!("{k}.1766-0fz9.tmp")];
+        for name in theirs.iter().chain(&own_temporaries) {
+            fs::write(dir.join(name), [0; 100]).unwrap();
+            set_age(&dir.join(name), Duration::from_secs(7200));
+        }
+        let recent = format!("{k}.12.7890.tmp");
+        fs::write(dir.join(&recent), [0; 100]).unwrap();
+
+        let store = DiskStore::new(&dir, 150);
+        store.write(&k, &[1; 100]);
+        store.write(&key('b'), &[2; 100]);
+        assert!(!store.has(&k) && store.has(&key('b')));
+        assert_eq!((store.stats().entries, store.stats().bytes), (1, 100));
+        assert_eq!(store.purge().entries, 1);
+        let mut left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut expected = theirs.to_vec();
+        expected.push(recent);
+        expected.sort();
+        assert_eq!(left, expected);
         let _ = fs::remove_dir_all(&dir);
     }
 

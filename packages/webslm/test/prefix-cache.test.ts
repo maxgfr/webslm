@@ -387,6 +387,42 @@ describe("prefix cache directory in Node", () => {
   });
 });
 
+describe("files of others in the prefix cache directory", () => {
+  it("are neither counted, swept nor removed", async () => {
+    const dir = await tempDir();
+    const files = join(dir, PREFIX_CACHE_DIR);
+    await mkdir(join(files, "drafts"), { recursive: true });
+    const old = Date.now() / 1000 - 2 * 3600;
+    const theirs = [
+      "notes.tmp",
+      "export.123-abc.tmp",
+      "table.kv",
+      `${key(1)}.draft.tmp`,
+      `${key(1)}.kv.bak`,
+      "index.json.tmp",
+      join("drafts", `${key(1)}.kv`),
+    ];
+    for (const name of theirs) {
+      await writeFile(join(files, name), "mine");
+      await utimes(join(files, name), old, old);
+    }
+    const left = async () =>
+      (await (await NodeFsStore.open(files)).list("")).map((e) => e.path).sort();
+    const expected = theirs.map((name) => name.split("\\").join("/")).sort();
+
+    const store = new PrefixKvStore(await NodeFsStore.open(dir), 10);
+    await store.put(key(2), bytes(8, 2));
+    await store.put(key(3), bytes(8, 3));
+    expect(await store.usage()).toEqual({ entries: 1, bytes: 8 });
+    await store.clear();
+    expect(await left()).toEqual(expected);
+    await store.put(key(2), bytes(8, 2));
+    await store.close();
+    await clearPrefixCache({ cacheDir: dir });
+    expect(await left()).toEqual(expected);
+  });
+});
+
 describe("clearPrefixCache", () => {
   it("reports and removes the entries of the cache directory, and nothing else", async () => {
     const cacheDir = await tempDir();

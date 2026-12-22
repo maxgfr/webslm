@@ -59,8 +59,12 @@ const TEMP_SUFFIX = ".tmp";
 const PENDING_SUFFIX = ".pending";
 const ENTRY_NAME = /^([0-9a-f]{64})\.kv$/;
 const PENDING_NAME = /^([0-9a-f]{64})\.pending$/;
-/** Temporary files of this package carry their creation time: `<key>.<ms>-<random>.tmp`. */
-const TEMP_TIME = /\.(\d+)-[0-9a-z]+\.tmp$/;
+/**
+ * Temporary files: `<key>.<ms>-<random>.tmp` (or `index.`...) of this package,
+ * which carry their creation time, and `<key>.<process>.<time>.tmp` of the
+ * native engine.
+ */
+const TEMP_NAME = /^(?:[0-9a-f]{64}|index)\.(?:(\d+)-[0-9a-z]+|\d+\.\d+)\.tmp$/;
 const INDEX_VERSION = 1;
 const DEFAULT_FLUSH_DELAY_MS = 2_000;
 
@@ -124,6 +128,19 @@ function childName(path: string): string | undefined {
   if (!path.startsWith(prefix)) return undefined;
   const name = path.slice(prefix.length);
   return name.includes("/") ? undefined : name;
+}
+
+/**
+ * Removes the entries, and the index, markers and temporary files of their
+ * writers. Anything else in the directory is not ours, and stays.
+ */
+export async function clearPrefixEntries(store: CacheStore): Promise<void> {
+  for (const { path } of await store.list(PREFIX_CACHE_DIR)) {
+    const name = childName(path);
+    if (name === undefined) continue;
+    const own = name === PREFIX_INDEX_FILE || [ENTRY_NAME, PENDING_NAME, TEMP_NAME].some((r) => r.test(name));
+    if (own) await store.remove(path);
+  }
 }
 
 function keyOf(path: string): string | undefined {
@@ -259,7 +276,7 @@ export class PrefixKvStore {
   async clear(): Promise<void> {
     this.#used.clear();
     this.#dirty = false;
-    await this.#store.remove(PREFIX_CACHE_DIR);
+    await clearPrefixEntries(this.#store);
     this.#post({ v: 1, cleared: true });
   }
 
@@ -425,8 +442,8 @@ export class PrefixKvStore {
   async #age(file: CacheEntry, now: number): Promise<number | undefined> {
     if (file.modified !== undefined) return now - file.modified;
     const name = childName(file.path) ?? "";
-    const temp = TEMP_TIME.exec(name);
-    if (temp !== null) return now - Number(temp[1]);
+    const created = TEMP_NAME.exec(name)?.[1];
+    if (created !== undefined) return now - Number(created);
     const pending = PENDING_NAME.exec(name);
     if (pending !== null) return now - ((await this.#pendingSince(pending[1]!)) ?? now);
     return undefined;
@@ -440,7 +457,7 @@ export class PrefixKvStore {
       const name = childName(file.path);
       if (name === undefined) continue;
       const pending = PENDING_NAME.exec(name);
-      if (!name.endsWith(TEMP_SUFFIX) && pending === null) continue;
+      if (!TEMP_NAME.test(name) && pending === null) continue;
       const age = await this.#age(file, now);
       if (age === undefined || age <= PREFIX_STALE_MS) continue;
       if (pending !== null) {
