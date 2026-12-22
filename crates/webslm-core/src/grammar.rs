@@ -17,7 +17,9 @@
 //!   once; an object with `properties` and no `additionalProperties` only
 //!   accepts its listed properties (as OpenAI's structured outputs do);
 //! - arrays: `items`, `minItems`, `maxItems`;
-//! - `enum` and `const` (any JSON values, written compactly);
+//! - `enum` and `const` (any JSON values, written compactly). Values the
+//!   other keywords of the same schema refuse are left out; a schema that
+//!   refuses all of them is rejected;
 //! - `true` (any value). Annotations (`title`, `description`, `default`,
 //!   `examples`...) are ignored.
 //!
@@ -191,15 +193,8 @@ impl JsonGrammar {
                 "the `{keyword}` keyword is not supported by constrained decoding"
             )));
         }
-        if let Some(value) = map.get("const") {
-            return Ok(self.push(Node::Literals(vec![compact(value)])));
-        }
-        if let Some(values) = map.get("enum") {
-            let values = values
-                .as_array()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| Error::Schema("`enum` must be a non-empty array".to_owned()))?;
-            return Ok(self.push(Node::Literals(values.iter().map(compact).collect())));
+        if map.contains_key("const") || map.contains_key("enum") {
+            return self.compile_literals(map, depth);
         }
         let types: Vec<&str> = match map.get("type") {
             None if map.contains_key("properties")
@@ -208,7 +203,12 @@ impl JsonGrammar {
             {
                 vec!["object"]
             }
-            None if map.contains_key("items") => vec!["array"],
+            None if ["items", "minItems", "maxItems"]
+                .iter()
+                .any(|k| map.contains_key(*k)) =>
+            {
+                vec!["array"]
+            }
             None => return Ok(ANY),
             Some(Value::String(t)) => vec![t.as_str()],
             Some(Value::Array(list)) if !list.is_empty() => list
@@ -256,6 +256,58 @@ impl JsonGrammar {
         } else {
             self.push(Node::Union(branches))
         })
+    }
+
+    /// The values of `enum` (of `const`, or both) that the rest of the
+    /// schema accepts too.
+    fn compile_literals(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        depth: usize,
+    ) -> Result<NodeId> {
+        let mut values: Vec<&Value> = match map.get("enum") {
+            Some(values) => values
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| Error::Schema("`enum` must be a non-empty array".to_owned()))?
+                .iter()
+                .collect(),
+            None => Vec::new(),
+        };
+        if let Some(value) = map.get("const") {
+            if map.contains_key("enum") {
+                values.retain(|v| *v == value);
+            } else {
+                values.push(value);
+            }
+        }
+        let mut literals: Vec<Vec<u8>> = values.into_iter().map(compact).collect();
+
+        let mut rest = map.clone();
+        rest.remove("const");
+        rest.remove("enum");
+        let start = self.nodes.len();
+        let root = self.compile(&Value::Object(rest), depth)?;
+        if root != ANY {
+            let rest = Arc::new(Self {
+                nodes: std::mem::take(&mut self.nodes),
+                root,
+            });
+            literals.retain(|literal| {
+                let mut matcher = JsonMatcher::new(Arc::clone(&rest));
+                matcher.accept_bytes(literal) && matcher.is_accepting()
+            });
+            self.nodes = Arc::unwrap_or_clone(rest).nodes;
+        }
+        // Only the literals are matched against the output.
+        self.nodes.truncate(start);
+        if literals.is_empty() {
+            return Err(Error::Schema(
+                "no value of `enum` or `const` satisfies the other keywords of its schema"
+                    .to_owned(),
+            ));
+        }
+        Ok(self.push(Node::Literals(literals)))
     }
 
     fn compile_object(
@@ -1334,6 +1386,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn enum_and_const_keep_the_other_constraints() {
+        let accepts = |schema: Value, yes: &[&str], no: &[&str]| {
+            let g = JsonGrammar::from_schema(&schema).unwrap();
+            for text in yes {
+                assert!(matches(&g, text), "{schema} refuses {text}");
+            }
+            for text in no {
+                assert!(!matches(&g, text), "{schema} accepts {text}");
+            }
+        };
+        accepts(
+            json!({"type": "integer", "enum": [1, "wrong", 2.5, 12, null]}),
+            &["1", "12"],
+            &["\"wrong\"", "2.5", "null"],
+        );
+        accepts(
+            json!({"type": ["string", "null"], "enum": ["a", 1, null]}),
+            &["\"a\"", "null"],
+            &["1"],
+        );
+        accepts(
+            json!({"type": "array", "items": {"type": "integer"}, "maxItems": 2,
+                   "enum": [[1], [1, 2, 3], ["a"], []]}),
+            &["[1]", "[]"],
+            &["[1,2,3]", "[\"a\"]"],
+        );
+        accepts(
+            json!({"properties": {"a": {"type": "string", "enum": ["x", 1]}}, "required": ["a"],
+                   "enum": [{"a": "x"}, {"a": 1}, {}, {"b": 1}]}),
+            &["{\"a\":\"x\"}"],
+            &["{\"a\":1}", "{}", "{\"b\":1}"],
+        );
+        accepts(json!({"const": 1, "enum": [1, 2]}), &["1"], &["2"]);
+        accepts(json!({"type": "null", "const": null}), &["null"], &[]);
+        // Annotations constrain nothing.
+        accepts(
+            json!({"title": "t", "default": 3, "enum": [1, "a"]}),
+            &["1", "\"a\""],
+            &[],
+        );
+        for schema in [
+            json!({"type": "integer", "enum": ["wrong"]}),
+            json!({"type": "string", "const": 1}),
+            json!({"const": 3, "enum": [1, 2]}),
+            // Checked like the types of any schema.
+            json!({"type": ["string", "string"], "enum": ["a"]}),
+            json!({"type": "date", "const": "2026-01-01"}),
+        ] {
+            assert!(
+                matches!(JsonGrammar::from_schema(&schema), Err(Error::Schema(_))),
+                "{schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_counts_alone_describe_an_array() {
+        let g = JsonGrammar::from_schema(&json!({"minItems": 1, "maxItems": 2})).unwrap();
+        assert!(matches(&g, "[1, \"a\"]"));
+        assert!(!matches(&g, "[]"));
+        assert!(!prefix(&g, "[1, 2, "));
     }
 
     #[test]
