@@ -54,6 +54,11 @@ pub const DEFAULT_ALIGNMENT: u64 = 32;
 /// Largest header accepted (metadata and tensor infos), 256 MiB.
 pub const MAX_HEADER_LEN: u64 = 256 << 20;
 
+/// Most array elements in the metadata of one file, all arrays together: a
+/// byte of the file takes up to 32 in memory. The vocabularies, scores, token
+/// types and merges of the largest tokenizers make under 1.5 million.
+pub const MAX_ARRAY_ELEMENTS: u64 = 4_000_000;
+
 /// Bytes read first when fetching a header; doubled until it parses.
 const FIRST_READ: u64 = 1 << 20;
 
@@ -330,6 +335,8 @@ fn invalid(reason: impl Into<String>) -> Error {
 struct Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
+    /// Array elements of the metadata so far.
+    elements: u64,
 }
 
 impl<'a> Cursor<'a> {
@@ -380,10 +387,14 @@ impl<'a> Cursor<'a> {
                 }
                 let element = self.u32()?;
                 let count = self.u64()?;
-                // Every element takes at least one byte: a count beyond the
-                // header limit is a corrupt file, not a short read.
-                if count > MAX_HEADER_LEN {
-                    return Err(invalid(format!("array of {count} elements")).into());
+                // Checked before the elements are read: a corrupt file, not a
+                // short read.
+                self.elements = self.elements.saturating_add(count);
+                if self.elements > MAX_ARRAY_ELEMENTS {
+                    return Err(invalid(format!(
+                        "an array of {count} elements (at most {MAX_ARRAY_ELEMENTS} in the metadata)"
+                    ))
+                    .into());
                 }
                 let remaining = (self.bytes.len() - self.pos) as u64;
                 let mut items = Vec::with_capacity(count.min(remaining) as usize);
@@ -431,7 +442,11 @@ impl GgufFile {
     }
 
     fn parse_inner(bytes: &[u8]) -> Result<Self, ParseError> {
-        let mut c = Cursor { bytes, pos: 0 };
+        let mut c = Cursor {
+            bytes,
+            pos: 0,
+            elements: 0,
+        };
         if c.array::<4>()? != *MAGIC {
             return Err(invalid("not a GGUF file (bad magic)").into());
         }
@@ -850,6 +865,37 @@ pub(crate) mod tests {
             GgufFile::parse(&bad_kind),
             Err(Error::InvalidFile { .. })
         ));
+    }
+
+    #[test]
+    fn metadata_arrays_are_bounded() {
+        let header = |arrays: &[u64]| {
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend(3u32.to_le_bytes());
+            bytes.extend(0u64.to_le_bytes());
+            bytes.extend((arrays.len() as u64).to_le_bytes());
+            for (i, &count) in arrays.iter().enumerate() {
+                bytes.extend(1u64.to_le_bytes());
+                bytes.push(b'a' + i as u8);
+                bytes.extend(9u32.to_le_bytes());
+                // Bytes: the elements that grow most in memory.
+                bytes.extend(0u32.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                bytes.resize(bytes.len() + count.min(4_200_000) as usize, 0);
+            }
+            GgufFile::parse(&bytes)
+        };
+        // The largest tokenizers.
+        let file = header(&[262_144, 262_144, 262_144, 514_906]).unwrap();
+        assert_eq!(file.get_array("a").unwrap().len(), 262_144);
+        // One array too long, several together, a count that would wrap.
+        for arrays in [&[1 << 22][..], &[2_000_000, 2_000_001], &[1, u64::MAX]] {
+            let parsed = header(arrays);
+            assert!(
+                matches!(parsed, Err(Error::InvalidFile { .. })),
+                "{arrays:?}"
+            );
+        }
     }
 
     #[test]
