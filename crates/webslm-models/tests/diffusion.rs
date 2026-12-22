@@ -968,3 +968,87 @@ fn full_vae_decoder_matches_on_gpu() {
     eprintln!("full VAE decoder, webgpu vs cpu: error {err:.2e}");
     assert!(err < 1e-4, "webgpu vs cpu: {err:.2e}");
 }
+
+/// Loads the pipeline in `files` and generates one image.
+fn load_and_generate(files: &FilesSource, case: &Case) -> Result<usize, ModelError> {
+    let model = block_on(DiffusionModel::load(
+        files,
+        None::<&FilesSource>,
+        CpuBackend,
+        &DiffusionLoadOptions::with_format(WeightFormat::F32),
+    ))?;
+    let image = block_on(model.generate(&case.prompt, &options(case), &mut |_| true))?;
+    // Never pixels that do not match the announced size.
+    assert_eq!(image.rgba.len(), image.width * image.height * 4);
+    Ok(image.rgba.len())
+}
+
+/// Every setting of every component replaced by zeros, huge values,
+/// fractions and other types gives an error or an image, never a panic,
+/// which would stop the whole WebAssembly instance.
+#[test]
+fn hostile_configs_do_not_panic() {
+    fn paths(value: &Value, prefix: &[String], out: &mut Vec<Vec<String>>) {
+        for (key, value) in value.as_object().into_iter().flatten() {
+            let mut path = prefix.to_vec();
+            path.push(key.clone());
+            paths(value, &path, out);
+            out.push(path);
+        }
+    }
+    let long = Value::Array(vec![Value::from(8); 70]);
+    let values: Vec<Value> = [0, 1, 3, 1 << 31, 1 << 32, 1 << 40, 1 << 62, u64::MAX]
+        .map(Value::from)
+        .into_iter()
+        .chain([-1.0, 0.5, 1.5, 1e300].map(Value::from))
+        .chain(["x".into(), Value::Null, serde_json::json!([]), long])
+        .collect();
+    let mut failures = Vec::new();
+    for golden in [tiny(), golden_file("diffusion_sana_tiny.json")] {
+        for case in &golden.cases {
+            let files = source(&golden.shared_files, case);
+            assert!(load_and_generate(&files, case).is_ok(), "{}", case.name);
+            for (file, config) in case.files.iter().filter(|(_, v)| v.is_object()) {
+                let mut keys = Vec::new();
+                paths(config, &[], &mut keys);
+                for path in keys.iter().filter(|p| !p[0].starts_with('_')) {
+                    for value in &values {
+                        let what = format!("{}: {file}: {} = {value}", case.name, path.join("."));
+                        // Shown (with `--nocapture`) before a failed
+                        // allocation aborts.
+                        println!("{what}");
+                        let mut changed = config.clone();
+                        let mut at = &mut changed;
+                        for key in path {
+                            at = &mut at[key.as_str()];
+                        }
+                        *at = value.clone();
+                        let mut files = files.clone();
+                        files.insert(file.clone(), changed.to_string());
+                        let run = std::panic::AssertUnwindSafe(|| {
+                            let _ = load_and_generate(&files, case);
+                        });
+                        if std::panic::catch_unwind(run).is_err() {
+                            failures.push(what);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "panicked on:\n{}", failures.join("\n"));
+}
+
+/// A decoder that upsamples by another factor than its config's levels say
+/// is refused: the image would not have the size asked for.
+#[test]
+fn a_decoder_of_another_scale_is_refused() {
+    let golden = tiny();
+    let case = &golden.cases[0];
+    let mut files = source(&golden.shared_files, case);
+    let mut config = case.files["vae/config.json"].clone();
+    config["upsampling_scaling_factor"] = Value::from(3);
+    files.insert("vae/config.json", config.to_string());
+    let error = load_and_generate(&files, case).unwrap_err().to_string();
+    assert!(error.contains("upsamples by"), "{error}");
+}

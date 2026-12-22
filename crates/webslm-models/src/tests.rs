@@ -13,6 +13,7 @@ use super::*;
 use crate::blocks::{DecoderLayer, Mixer};
 
 mod controls;
+mod hostile;
 mod kv;
 mod prefix;
 
@@ -999,54 +1000,22 @@ fn hostile_configs_do_not_panic() {
     for (i, source) in all_checkpoints().into_iter().enumerate() {
         assert_eq!(load_and_run(&source, WeightFormat::F32), Ok(3), "{i}");
         let config: serde_json::Value = serde_json::from_slice(&source.0["config.json"]).unwrap();
-        let object = |c: &serde_json::Value| c.as_object().unwrap().clone();
-        // Keys of the document, and of its nested objects.
-        let mut paths: Vec<Vec<String>> = Vec::new();
-        for (key, value) in object(&config) {
-            if let Some(nested) = value.as_object() {
-                paths.extend(nested.keys().map(|k| vec![key.clone(), k.clone()]));
-            }
-            paths.push(vec![key]);
-        }
-        for extra in [
+        let extra = [
             "partial_rotary_factor",
             "sliding_window",
             "max_position_embeddings",
             "vocab_size",
             "head_dim",
             "conv_L_cache",
-        ] {
-            if config.get(extra).is_none() {
-                paths.push(vec![extra.to_owned()]);
-            }
-        }
-        for path in paths {
-            for value in [
-                json!(0),
-                json!(1),
-                json!(3),
-                json!(-1),
-                json!(0.5),
-                json!(1.5),
-                json!(1u64 << 31),
-                json!(1u64 << 40),
-                json!(1u64 << 62),
-                json!(u64::MAX),
-                json!(1e300),
-                json!("x"),
-                json!([]),
-                json!({}),
-                json!(null),
-            ] {
+        ];
+        for path in hostile::paths(&config, &extra) {
+            for value in hostile::hostile_values() {
                 let what = format!("checkpoint {i}: {} = {value}", path.join("."));
-                let mut changed = config.clone();
-                let mut at = &mut changed;
-                for key in &path {
-                    at = &mut at[key.as_str()];
-                }
-                *at = value;
                 let mut source = source.clone();
-                source.insert("config.json", changed.to_string());
+                source.insert(
+                    "config.json",
+                    hostile::with_value(&config, &path, value).to_string(),
+                );
                 failures.extend(panics(what, &source, WeightFormat::F32));
             }
         }
@@ -1058,53 +1027,16 @@ fn hostile_configs_do_not_panic() {
 fn hostile_tensor_shapes_do_not_panic() {
     let mut failures = Vec::new();
     for (i, source) in all_checkpoints().into_iter().enumerate() {
-        let file = &source.0["model.safetensors"];
-        let header = webslm_core::SafetensorsHeader::parse(file).unwrap();
-        let tensors: Vec<(String, Vec<usize>, Vec<f32>)> = header
-            .tensors
-            .iter()
-            .map(|(name, t)| {
-                let range = header.absolute_range(name).unwrap();
-                let bytes = &file[range.start as usize..range.end as usize];
-                let values = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect();
-                (name.clone(), t.shape.clone(), values)
-            })
-            .collect();
-        for t in 0..tensors.len() {
-            let shape = &tensors[t].1;
-            let (rows, cols) = (shape[0], *shape.last().unwrap());
-            for new in [
-                vec![],
-                vec![0],
-                vec![1],
-                vec![0, cols],
-                vec![rows, 0],
-                vec![0, 0],
-                vec![1, 1],
-                vec![1, cols],
-                vec![rows, 1],
-                vec![cols, rows],
-                vec![rows * cols],
-                vec![1, rows, cols],
-                vec![rows / 2, cols],
-            ] {
-                let mut changed = tensors.clone();
-                let n = new.iter().product();
-                let what = format!("checkpoint {i}: {} {shape:?} as {new:?}", tensors[t].0);
-                changed[t].1 = new;
-                changed[t].2.resize(n, 0.5);
-                let mut source = source.clone();
-                source.insert("model.safetensors", safetensors(&changed));
+        hostile::each_shape(
+            &source,
+            |_| true,
+            |what, source| {
                 for format in [WeightFormat::F32, WeightFormat::Q8_0] {
-                    failures.extend(panics(format!("{what}, {format}"), &source, format));
+                    let what = format!("checkpoint {i}: {what}, {format}");
+                    failures.extend(panics(what, source, format));
                 }
-            }
-        }
+            },
+        );
     }
     assert!(failures.is_empty(), "panicked on:\n{}", failures.join("\n"));
 }
