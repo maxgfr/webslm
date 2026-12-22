@@ -32,7 +32,7 @@ use webslm_core::{ModelConfig, ProcessorConfig, WeightSource};
 use webslm_ops::Backend;
 
 use crate::blocks::{Linear, Loader};
-use crate::error::{ModelError, Result};
+use crate::error::{ModelError, Result, backend};
 
 /// Options of [`VisionModel::prepare`].
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -385,6 +385,13 @@ impl<B: Backend> VisionModel<B> {
             Family::Idefics3(f) => f.encode(b, &media.inner.input)?,
             Family::Lfm2Vl(f) => f.encode(b, &media.inner.input)?,
             Family::Qwen(f) => f.encode(b, &media.inner.input)?,
+        };
+        // Without separators in the prompt, the tiles of an image are one run.
+        let out = match media.runs() {
+            [_] if out.len() > 1 => {
+                vec![b.concat_rows(&out).map_err(backend)?]
+            }
+            _ => out,
         };
         if out.len() != media.runs().len() {
             return Err(ModelError::State(format!(

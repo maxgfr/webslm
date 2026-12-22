@@ -419,23 +419,82 @@ fn hostile_processor_overrides_do_not_panic() {
     }
 }
 
-/// An image cut into a single tile takes the tokens of the tile.
-#[test]
-fn a_single_lfm2_tile_has_its_own_tokens() {
-    let model = load_vision(&lfm2_vl()).unwrap();
-    let options = MediaOptions {
-        // Below 4 tiles, 1x1 is the only square grid.
-        overrides: [("min_tiles", 1), ("max_tiles", 3)]
-            .map(|(key, value)| (key.to_owned(), json!(value)))
+/// Options of one call that replace these processor settings.
+fn overrides<const N: usize>(settings: [(&str, Value); N]) -> MediaOptions {
+    MediaOptions {
+        overrides: settings
+            .map(|(key, value)| (key.to_owned(), value))
             .into_iter()
             .collect(),
         ..MediaOptions::default()
-    };
-    // Square, and too large for one image of 6 tokens.
-    let media = Media::Image(picture(40, 40));
-    let prepared = model.prepare(&media, &options).unwrap();
-    assert_eq!(prepared.runs(), [4]);
-    assert_eq!(model.encode(&CpuBackend, &prepared).unwrap().len(), 1);
+    }
+}
+
+/// The prompt's image tokens, its runs and the embeddings, each counted.
+fn count_tokens(
+    model: &VisionModel<CpuBackend>,
+    image: Image,
+    options: &MediaOptions,
+) -> Result<[usize; 3]> {
+    let prepared = model.prepare(&Media::Image(image), options)?;
+    let encoded = model.encode(&CpuBackend, &prepared)?;
+    Ok([
+        prepared.prompt().matches("<image>").count(),
+        prepared.runs().iter().sum(),
+        encoded.iter().map(|t| CpuBackend.shape(t)[0]).sum(),
+    ])
+}
+
+/// An image cut into a single tile takes the tokens of the tile, not those
+/// of the size it would be resized to on its own.
+#[test]
+fn a_single_lfm2_tile_has_its_own_tokens() {
+    let model = load_vision(&lfm2_vl()).unwrap();
+    // Square, too large for one image, and below 4 tiles 1x1 is the only
+    // square grid. A tile of 10 pixels holds 5 patches a side, whose last row
+    // and column do not make a block of 2.
+    for (tile, max_tokens, tokens) in [(8, 6, 4), (8, 3, 4), (10, 6, 4), (10, 3, 4), (12, 3, 9)] {
+        let options = overrides([
+            ("min_tiles", json!(1)),
+            ("max_tiles", json!(3)),
+            ("tile_size", json!(tile)),
+            ("max_image_tokens", json!(max_tokens)),
+        ]);
+        let counts = count_tokens(&model, picture(40, 40), &options)
+            .unwrap_or_else(|e| panic!("tile {tile}, max {max_tokens}: {e}"));
+        assert_eq!(counts, [tokens; 3], "tile {tile}, max {max_tokens}");
+    }
+}
+
+/// The prompt asks for as many image tokens as the encoder makes, whatever
+/// the tile size, the grid, the thumbnail and the separators.
+#[test]
+fn lfm2_prompts_hold_the_tokens_of_the_encoder() {
+    let model = load_vision(&lfm2_vl()).unwrap();
+    let mut failures = Vec::new();
+    for tile in 4..=19 {
+        for (min_tiles, max_tiles) in [(1, 1), (1, 3), (2, 4)] {
+            for (thumbnail, special) in [(true, true), (false, true), (true, false)] {
+                let options = overrides([
+                    ("tile_size", json!(tile)),
+                    ("min_tiles", json!(min_tiles)),
+                    ("max_tiles", json!(max_tiles)),
+                    ("use_thumbnail", json!(thumbnail)),
+                    ("use_image_special_tokens", json!(special)),
+                ]);
+                for (w, h) in [(40, 40), (9, 9), (50, 11), (7, 61), (23, 30)] {
+                    let counts = count_tokens(&model, picture(w, h), &options);
+                    if !matches!(&counts, Ok([a, b, c]) if a == b && b == c && *a > 0) {
+                        failures.push(format!(
+                            "{w}x{h}, tile {tile}, {min_tiles} to {max_tiles} tiles, \
+                             thumbnail {thumbnail}, separators {special}: {counts:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Whisper: 2 mel bins, windows of 10 frames, one layer on each side.

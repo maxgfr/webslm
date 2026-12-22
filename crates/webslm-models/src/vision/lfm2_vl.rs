@@ -241,10 +241,10 @@ impl Lfm2VlProcessor {
         Ok((vec![single], 1, 1, (new_h, new_w)))
     }
 
-    /// Tokens of an image of `height x width` pixels.
+    /// Tokens the encoder makes of an image of `height x width` pixels: whole
+    /// unshuffle blocks only, as [`Lfm2Vl::patchify`] cuts them.
     fn tokens(&self, height: usize, width: usize) -> usize {
-        (height / self.patch).div_ceil(self.downsample)
-            * (width / self.patch).div_ceil(self.downsample)
+        (height / self.patch / self.downsample) * (width / self.patch / self.downsample)
     }
 
     /// The text replacing `<image>` and the tokens of each run.
