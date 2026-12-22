@@ -16,6 +16,14 @@ use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 
+/// Most decoder layers a model may have: far more than any model has, few
+/// enough that a corrupt count cannot exhaust memory.
+pub(crate) const MAX_LAYERS: usize = 4096;
+
+/// Widest layer a model may have, all heads together. Real models stay far
+/// below; under it, sizes derived from the configuration cannot overflow.
+const MAX_WIDTH: usize = 1 << 20;
+
 /// The parsed `config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
@@ -329,6 +337,22 @@ fn opt_usize(map: &Map<String, Value>, keys: &[&str]) -> Result<Option<usize>> {
         .transpose()
 }
 
+/// Like [`opt_usize`], for a width, a head count or a kernel size.
+fn opt_width(map: &Map<String, Value>, keys: &[&str]) -> Result<Option<usize>> {
+    let width = opt_usize(map, keys)?;
+    match width {
+        Some(n) if n > MAX_WIDTH => Err(field_error(
+            keys[0],
+            format!("{n} (at most {MAX_WIDTH} is supported)"),
+        )),
+        _ => Ok(width),
+    }
+}
+
+fn req_width(map: &Map<String, Value>, keys: &[&str]) -> Result<usize> {
+    opt_width(map, keys)?.ok_or_else(|| field_error(keys[0], "missing"))
+}
+
 fn req_usize(map: &Map<String, Value>, keys: &[&str]) -> Result<usize> {
     opt_usize(map, keys)?.ok_or_else(|| field_error(keys[0], "missing"))
 }
@@ -407,6 +431,12 @@ fn rope_params(map: &Map<String, Value>, params: &Map<String, Value>) -> Result<
     let partial_rotary_factor = opt_f64(map, &["partial_rotary_factor"])?
         .or(opt_f64(&params, &["partial_rotary_factor"])?)
         .unwrap_or(1.0);
+    if !(partial_rotary_factor > 0.0 && partial_rotary_factor <= 1.0) {
+        return Err(field_error(
+            "partial_rotary_factor",
+            format!("{partial_rotary_factor} is not in (0, 1]"),
+        ));
+    }
 
     let rope_type = lookup(&params, &["rope_type", "type"])
         .and_then(|(_, v)| v.as_str())
@@ -448,8 +478,9 @@ fn rope_params(map: &Map<String, Value>, params: &Map<String, Value>) -> Result<
             let sizes: Vec<usize> = items
                 .iter()
                 .map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                .map(|n| n.filter(|n| *n <= MAX_WIDTH))
                 .collect::<Option<_>>()
-                .ok_or_else(|| field_error("mrope_section", "expected integers"))?;
+                .ok_or_else(|| field_error("mrope_section", "expected small integers"))?;
             Some(
                 <[usize; 3]>::try_from(sizes)
                     .map_err(|_| field_error("mrope_section", "expected three sizes"))?,
@@ -474,9 +505,15 @@ fn rope_params(map: &Map<String, Value>, params: &Map<String, Value>) -> Result<
 
 fn text_config(map: &Map<String, Value>) -> Result<TextConfig> {
     let num_hidden_layers = req_usize(map, &["num_hidden_layers", "n_layer", "num_layers"])?;
-    let num_attention_heads = req_usize(map, &["num_attention_heads", "num_heads", "n_head"])?;
+    if num_hidden_layers > MAX_LAYERS {
+        return Err(field_error(
+            "num_hidden_layers",
+            format!("{num_hidden_layers} (at most {MAX_LAYERS} layers are supported)"),
+        ));
+    }
+    let num_attention_heads = req_width(map, &["num_attention_heads", "num_heads", "n_head"])?;
     let num_key_value_heads =
-        opt_usize(map, &["num_key_value_heads", "n_kv_heads"])?.unwrap_or(num_attention_heads);
+        opt_width(map, &["num_key_value_heads", "n_kv_heads"])?.unwrap_or(num_attention_heads);
 
     let layer_types = match lookup(map, &["layer_types"]) {
         Some((_, Value::Array(items))) => {
@@ -524,12 +561,12 @@ fn text_config(map: &Map<String, Value>) -> Result<TextConfig> {
     };
 
     let config = TextConfig {
-        hidden_size: req_usize(map, &["hidden_size", "n_embd", "d_model"])?,
+        hidden_size: req_width(map, &["hidden_size", "n_embd", "d_model"])?,
         num_hidden_layers,
         num_attention_heads,
         num_key_value_heads,
-        head_dim: opt_usize(map, &["head_dim"])?,
-        intermediate_size: opt_usize(map, &["intermediate_size", "block_ff_dim"])?,
+        head_dim: opt_width(map, &["head_dim"])?,
+        intermediate_size: opt_width(map, &["intermediate_size", "block_ff_dim"])?,
         vocab_size: opt_usize(map, &["vocab_size"])?,
         norm_eps: opt_f64(
             map,
@@ -545,7 +582,7 @@ fn text_config(map: &Map<String, Value>) -> Result<TextConfig> {
         max_position_embeddings: opt_usize(map, &["max_position_embeddings"])?,
         tie_word_embeddings: opt_bool(map, &["tie_word_embeddings", "tie_embedding"])?,
         layer_types,
-        conv_kernel: opt_usize(map, &["conv_L_cache", "conv_l_cache", "conv_kernel_size"])?,
+        conv_kernel: opt_width(map, &["conv_L_cache", "conv_l_cache", "conv_kernel_size"])?,
         conv_bias: opt_bool(map, &["conv_bias"])?.unwrap_or(false),
         sliding_window,
         sliding_rope: match per_layer_type_rope(map) {
@@ -553,13 +590,35 @@ fn text_config(map: &Map<String, Value>) -> Result<TextConfig> {
             None => None,
         },
         attention_gate: opt_bool(map, &["use_attention_gate"])?,
-        linear_key_head_dim: opt_usize(map, &["linear_key_head_dim"])?,
-        linear_num_key_heads: opt_usize(map, &["linear_num_key_heads"])?,
+        linear_key_head_dim: opt_width(map, &["linear_key_head_dim"])?,
+        linear_num_key_heads: opt_width(map, &["linear_num_key_heads"])?,
         bos_token_id: lookup(map, &["bos_token_id"]).and_then(|(_, v)| token_id(v)),
         eos_token_ids: token_ids(lookup(map, &["eos_token_id"]).map(|(_, v)| v)),
         pad_token_id: lookup(map, &["pad_token_id"]).and_then(|(_, v)| token_id(v)),
     };
+    if let Some(vocab) = config.vocab_size
+        && u32::try_from(vocab).is_err()
+    {
+        return Err(field_error(
+            "vocab_size",
+            format!("{vocab} (token ids are 32-bit)"),
+        ));
+    }
     let head_dim = config.head_dim();
+    let linear_width =
+        config.linear_num_key_heads.unwrap_or(0) * config.linear_key_head_dim.unwrap_or(0);
+    for (field, width) in [
+        ("num_attention_heads", num_attention_heads * head_dim),
+        ("num_key_value_heads", num_key_value_heads * head_dim),
+        ("linear_num_key_heads", linear_width),
+    ] {
+        if width > MAX_WIDTH {
+            return Err(field_error(
+                field,
+                format!("heads of {width} dimensions together (at most {MAX_WIDTH} is supported)"),
+            ));
+        }
+    }
     for rope in std::iter::once(&config.rope).chain(&config.sliding_rope) {
         if let RopeScaling::FreqFactors { factors } = &rope.scaling {
             let half = rope.rotary_dim(head_dim) / 2;
@@ -942,5 +1001,76 @@ mod tests {
         assert_eq!(gen_config.temperature, Some(0.6));
         assert_eq!(gen_config.top_k, Some(20));
         assert_eq!(gen_config.top_p, None);
+    }
+
+    #[test]
+    fn absurd_layer_counts_are_refused() {
+        for extra in ["", r#", "full_attn_idxs": [0]"#] {
+            let config = ModelConfig::from_json(&format!(
+                r#"{{"model_type": "x", "hidden_size": 8, "num_attention_heads": 2,
+                    "num_hidden_layers": 1152921504606846976{extra}}}"#
+            ))
+            .unwrap();
+            assert!(
+                matches!(config.text(), Err(Error::ConfigField { .. })),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn absurd_sizes_are_refused() {
+        let text = |field: &str, value: u64| {
+            let mut config = serde_json::json!({
+                "model_type": "x", "hidden_size": 8, "num_attention_heads": 2,
+                "num_hidden_layers": 1
+            });
+            config[field] = value.into();
+            ModelConfig::from_json(&config.to_string()).unwrap().text()
+        };
+        for field in [
+            "hidden_size",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "intermediate_size",
+            "conv_L_cache",
+            "linear_key_head_dim",
+            "linear_num_key_heads",
+            "vocab_size",
+        ] {
+            assert!(text(field, 1).is_ok(), "{field}");
+            assert!(
+                matches!(text(field, 1 << 40), Err(Error::ConfigField { .. })),
+                "{field}"
+            );
+        }
+        // Each size is fine alone, not their product.
+        let config = ModelConfig::from_json(
+            r#"{"model_type": "x", "hidden_size": 8, "num_hidden_layers": 1,
+                "num_attention_heads": 65536, "head_dim": 65536}"#,
+        )
+        .unwrap();
+        assert!(matches!(config.text(), Err(Error::ConfigField { .. })));
+    }
+
+    #[test]
+    fn rotary_factors_outside_the_head_are_refused() {
+        let text = |factor: &str| {
+            ModelConfig::from_json(&format!(
+                r#"{{"model_type": "x", "hidden_size": 8, "num_attention_heads": 2,
+                    "num_hidden_layers": 1, "partial_rotary_factor": {factor}}}"#
+            ))
+            .unwrap()
+            .text()
+        };
+        for factor in ["1.5", "1e18", "0", "-0.5"] {
+            assert!(
+                matches!(text(factor), Err(Error::ConfigField { .. })),
+                "{factor}"
+            );
+        }
+        assert_eq!(text("0.5").unwrap().rope.partial_rotary_factor, 0.5);
+        assert_eq!(text("1").unwrap().rope.partial_rotary_factor, 1.0);
     }
 }

@@ -935,7 +935,7 @@ impl<B: Backend> Attention<B> {
     /// batch of up to `window` new positions can be appended and attended
     /// at once (each of them sees the `window - 1` before it).
     pub fn ring_slots(&self) -> Option<usize> {
-        self.sliding_window.map(|w| 2 * w - 1)
+        self.sliding_window.map(|w| w.saturating_mul(2) - 1)
     }
 
     /// A fresh cache for this layer: a ring buffer for sliding-window

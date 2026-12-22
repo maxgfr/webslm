@@ -905,7 +905,7 @@ impl Backend for CpuBackend {
     fn embedding(&self, table: &CpuWeight, ids: &[u32]) -> Result<CpuTensor, CpuError> {
         let dim = table.cols();
         let mut out = vec![0f32; ids.len() * dim];
-        for (&id, row) in ids.iter().zip(out.chunks_exact_mut(dim)) {
+        for (&id, row) in ids.iter().zip(out.chunks_exact_mut(dim.max(1))) {
             if id as usize >= table.rows() {
                 return Err(shape_error(
                     "embedding",
@@ -2488,6 +2488,14 @@ mod tests {
     #[test]
     fn passes_the_conformance_suite() {
         pollster::block_on(webslm_ops::conformance::run(&CpuBackend)).unwrap();
+    }
+
+    #[test]
+    fn an_embedding_without_columns_gives_empty_rows() {
+        let host = HostWeight::from_f32(4, 0, &[], WeightFormat::F32).unwrap();
+        let table = CpuBackend.upload_weight(host).unwrap();
+        let y = CpuBackend.embedding(&table, &[1, 2]).unwrap();
+        assert_eq!((y.shape, y.data.len()), ([2, 0], 0));
     }
 
     #[test]

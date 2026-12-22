@@ -133,18 +133,23 @@ impl WeightSource for LocalDirSource {
             file: file.to_owned(),
             reason: "range does not fit in memory".to_owned(),
         })?;
+        let past_the_end = || Error::Read {
+            file: file.to_owned(),
+            reason: format!(
+                "range {}..{} ends past the end of the file",
+                range.start, range.end
+            ),
+        };
         let mut handle = File::open(&path).map_err(io_err)?;
+        // Checked before allocating: the range may come from a corrupt header.
+        if range.end > handle.metadata().map_err(io_err)?.len() {
+            return Err(past_the_end());
+        }
         handle.seek(SeekFrom::Start(range.start)).map_err(io_err)?;
         let mut buf = vec![0; len];
         handle.read_exact(&mut buf).map_err(|e| {
             if e.kind() == ErrorKind::UnexpectedEof {
-                Error::Read {
-                    file: file.to_owned(),
-                    reason: format!(
-                        "range {}..{} ends past the end of the file",
-                        range.start, range.end
-                    ),
-                }
+                past_the_end()
             } else {
                 io_err(e)
             }
@@ -338,6 +343,11 @@ mod tests {
         assert_eq!(block_on(source.read("a.bin", None)).unwrap(), b"0123456789");
         assert_eq!(block_on(source.read("a.bin", Some(2..5))).unwrap(), b"234");
         assert!(block_on(source.read("a.bin", Some(8..12))).is_err());
+        // A range from a corrupt header is refused, not allocated.
+        for range in [0..1 << 60, 1 << 62..(1 << 62) + 4, 4..u64::MAX] {
+            let err = block_on(source.read("a.bin", Some(range))).unwrap_err();
+            assert!(err.to_string().contains("ends past the end"), "{err}");
+        }
         assert!(
             block_on(source.read("missing.bin", None))
                 .unwrap_err()

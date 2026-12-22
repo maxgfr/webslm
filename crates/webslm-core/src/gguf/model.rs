@@ -24,6 +24,7 @@
 use serde_json::{Map, Value, json};
 
 use super::{GgmlType, GgufFile, GgufTensor, GgufValue};
+use crate::config::MAX_LAYERS;
 use crate::error::{Error, Result};
 use crate::quant::{bf16_to_f32, f16_to_f32};
 
@@ -176,6 +177,24 @@ pub fn unpermute_rows(rows: usize, n_head: usize) -> Option<Vec<usize>> {
     )
 }
 
+/// Most rows of a query or key projection whose order is computed: far more
+/// than any model has, few enough that a corrupt shape cannot exhaust memory.
+const MAX_PERMUTED_ROWS: usize = 1 << 24;
+
+/// The `block_count` of the file's architecture, at most [`MAX_LAYERS`].
+fn layer_count(file: &GgufFile) -> Result<Option<usize>> {
+    let Some(count) = file.arch_value("block_count").and_then(GgufValue::as_u64) else {
+        return Ok(None);
+    };
+    match usize::try_from(count) {
+        Ok(n) if n <= MAX_LAYERS => Ok(Some(n)),
+        _ => Err(Error::InvalidFile {
+            file: "GGUF metadata".to_owned(),
+            reason: format!("block_count {count} (at most {MAX_LAYERS} layers are supported)"),
+        }),
+    }
+}
+
 /// Head counts per layer: `{arch}.attention.head_count_kv` may be one
 /// number or one per layer (LFM2: 0 for convolution layers).
 fn per_layer(file: &GgufFile, key: &str, layers: usize) -> Option<Vec<u64>> {
@@ -270,10 +289,7 @@ pub fn map_tensors(file: &GgufFile) -> Result<Vec<MappedTensor>> {
     let architecture = file.architecture().unwrap_or_default();
     let mapped = hf_model_type(architecture).is_some();
     let lfm2 = architecture == "lfm2";
-    let layers = file
-        .arch_value("block_count")
-        .and_then(GgufValue::as_u64)
-        .unwrap_or(0) as usize;
+    let layers = layer_count(file)?.unwrap_or(0);
     let heads = per_layer(file, "attention.head_count", layers);
     let kv_heads = per_layer(file, "attention.head_count_kv", layers).or_else(|| heads.clone());
     let mut out = Vec::with_capacity(file.tensors.len());
@@ -322,12 +338,13 @@ pub fn map_tensors(file: &GgufFile) -> Result<Vec<MappedTensor>> {
             };
             match n_head {
                 Some(n) => {
-                    Some(
-                        unpermute_rows(shape[0], n).ok_or_else(|| Error::InvalidTensor {
+                    let count = shape.first().copied().filter(|&r| r <= MAX_PERMUTED_ROWS);
+                    Some(count.and_then(|r| unpermute_rows(r, n)).ok_or_else(|| {
+                        Error::InvalidTensor {
                             name: tensor.name.clone(),
-                            reason: format!("{} rows do not split into {n} heads", shape[0]),
-                        })?,
-                    )
+                            reason: format!("the rows of {shape:?} do not split into {n} heads"),
+                        }
+                    })?)
                 }
                 None => None,
             }
@@ -413,7 +430,7 @@ pub fn config_json_with_rope_freqs(
             config.insert(key.to_owned(), value);
         }
     };
-    let layers = num("block_count");
+    let layers = layer_count(file)?.map(|n| n as u64);
     set("hidden_size", num("embedding_length").map(Into::into));
     set("num_hidden_layers", layers.map(Into::into));
     set(
@@ -909,5 +926,38 @@ mod tests {
         let file = GgufFile::parse(&w.to_bytes()).unwrap();
         let err = map_tensors(&file).unwrap_err().to_string();
         assert!(err.contains("Q2_K"), "{err}");
+    }
+
+    /// A `llama` file with `block_count` layers and one tensor of `shape`.
+    fn projection_file(name: &str, shape: &[usize], layers: GgufValue) -> GgufFile {
+        let mut w = GgufWriter::new();
+        w.metadata(
+            "general.architecture",
+            GgufValue::String("llama".to_owned()),
+        )
+        .metadata("llama.block_count", layers)
+        .metadata("llama.attention.head_count", GgufValue::U32(2));
+        w.tensor(name, shape, GgmlType::F32, Vec::new());
+        GgufFile::parse(&w.to_bytes()).unwrap()
+    }
+
+    #[test]
+    fn hostile_query_projections_are_refused() {
+        for shape in [&[][..], &[1 << 59, 0], &[1 << 59, 1]] {
+            let file = projection_file("blk.0.attn_q.weight", shape, GgufValue::U32(1));
+            assert!(
+                matches!(map_tensors(&file), Err(Error::InvalidTensor { .. })),
+                "{shape:?}"
+            );
+        }
+        let file = projection_file("blk.0.attn_q.weight", &[8, 0], GgufValue::U32(1));
+        assert!(map_tensors(&file).is_ok());
+    }
+
+    #[test]
+    fn absurd_layer_counts_are_refused() {
+        let file = projection_file("x", &[1], GgufValue::U64(1 << 60));
+        assert!(matches!(map_tensors(&file), Err(Error::InvalidFile { .. })));
+        assert!(matches!(config_json(&file), Err(Error::InvalidFile { .. })));
     }
 }

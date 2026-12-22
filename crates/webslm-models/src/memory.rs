@@ -207,7 +207,7 @@ pub fn kv_cache_with(
                 let window = text.sliding_window.map_or(context, |w| w as u64);
                 (
                     &mut kv.sliding_attention,
-                    f32_per_token * (2 * window).saturating_sub(1).min(context),
+                    f32_per_token * window.saturating_mul(2).saturating_sub(1).min(context),
                 )
             }
             LayerType::Conv => (

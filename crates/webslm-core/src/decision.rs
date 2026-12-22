@@ -29,11 +29,14 @@ pub fn is_decision_listing(names: &[String]) -> bool {
         && has("tokenizer/tokenizer_config.json")
 }
 
+/// Parses a JSON object (the metadata files are, and get keys added).
 fn parse(file: &str, bytes: &[u8]) -> Result<Value> {
-    serde_json::from_slice(bytes).map_err(|e| Error::InvalidFile {
-        file: file.into(),
-        reason: e.to_string(),
-    })
+    serde_json::from_slice::<Map<String, Value>>(bytes)
+        .map(Value::Object)
+        .map_err(|e| Error::InvalidFile {
+            file: file.into(),
+            reason: e.to_string(),
+        })
 }
 
 fn invalid(reason: impl Into<String>) -> Error {
@@ -275,5 +278,35 @@ mod tests {
                 "[CLS]choice question: q[SEP][MASK] a[SEP]s[SEP]"
             );
         });
+    }
+
+    #[test]
+    fn metadata_that_is_not_an_object_is_refused() {
+        for bad in ["tokenizer/tokenizer_config.json", ENCODER_CONFIG] {
+            let mut source = FilesSource::new();
+            for (file, json) in [
+                (ENCODER_CONFIG, json!({"model_type": "modernbert"})),
+                (
+                    "rl_agent_config.json",
+                    json!({"head_layers": 1, "max_len": 64}),
+                ),
+                (
+                    "tokenizer/tokenizer_config.json",
+                    json!({"cls_token": "c", "sep_token": "s", "mask_token": "m"}),
+                ),
+                ("tokenizer/tokenizer.json", json!({})),
+            ] {
+                source.insert(file, serde_json::to_vec(&json).unwrap());
+            }
+            assert!(block_on(DecisionSource::open(source.clone())).is_ok());
+            source.insert(bad, b"[]".to_vec());
+            assert!(
+                matches!(
+                    block_on(DecisionSource::open(source)),
+                    Err(Error::InvalidFile { .. })
+                ),
+                "{bad}"
+            );
+        }
     }
 }

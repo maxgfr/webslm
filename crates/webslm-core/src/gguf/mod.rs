@@ -269,11 +269,16 @@ impl GgufTensor {
 
     /// Size of the data in bytes, when the type is known.
     pub fn byte_len(&self) -> Option<u64> {
+        self.checked_byte_len().flatten()
+    }
+
+    /// [`GgufTensor::byte_len`], `Some(None)` when the size overflows.
+    fn checked_byte_len(&self) -> Option<Option<u64>> {
         let dtype = self.ggml_type.dtype()?;
         let row = self.dims.first().copied().unwrap_or(1);
         let (block, bytes) = dtype.block();
         let block = block as u64;
-        (row % block == 0).then(|| self.num_elements() / block * bytes as u64)
+        (row % block == 0).then(|| (self.num_elements() / block).checked_mul(bytes as u64))
     }
 }
 
@@ -502,6 +507,20 @@ impl GgufFile {
             tensors.push(tensor);
         }
         let data_start = (c.pos as u64).div_ceil(alignment) * alignment;
+        // Every offset computed from the header fits: `byte_len`,
+        // `absolute_range` and `data_len` cannot overflow.
+        for tensor in &tensors {
+            tensor
+                .checked_byte_len()
+                .unwrap_or(Some(0))
+                .and_then(|len| data_start.checked_add(tensor.offset)?.checked_add(len))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "tensor `{}`: dims {:?} at offset {} end past the largest file size",
+                        tensor.name, tensor.dims, tensor.offset
+                    ))
+                })?;
+        }
         Ok(Self {
             version,
             metadata,
@@ -850,5 +869,62 @@ pub(crate) mod tests {
         );
         let source = FilesSource::from_iter([("bad.gguf", b"GGUF".to_vec())]);
         assert!(block_on(read_header(&source, "bad.gguf")).is_err());
+    }
+
+    /// Overwrites the data offset of the only tensor of `bytes` (the last
+    /// field of its header entry), or its dimensions.
+    fn patch(bytes: &[u8], from: u64, to: u64) -> Vec<u8> {
+        let (from, to) = (from.to_le_bytes(), to.to_le_bytes());
+        let at = bytes.windows(8).rposition(|w| w == from).unwrap();
+        let mut out = bytes.to_vec();
+        out[at..at + 8].copy_from_slice(&to);
+        out
+    }
+
+    #[test]
+    fn rejects_tensors_past_the_addressable_range() {
+        // A marker dimension, found again in the header to patch it.
+        let marker = 0x1234_5678u64;
+        let file = |ggml_type: GgmlType, dims: &[u64], offset: u64| {
+            let mut w = GgufWriter::new();
+            w.metadata("general.architecture", GgufValue::String("x".into()));
+            let shape = vec![marker as usize; dims.len()];
+            w.tensor("a", &shape, ggml_type, Vec::new());
+            let mut bytes = w.to_bytes();
+            // The offset follows the dimensions and the type.
+            let last = bytes
+                .windows(8)
+                .rposition(|v| v == marker.to_le_bytes())
+                .unwrap();
+            bytes[last + 12..last + 20].copy_from_slice(&offset.to_le_bytes());
+            // From the last dimension back, each patch removes a marker.
+            for &d in dims.iter().rev() {
+                bytes = patch(&bytes, marker, d);
+            }
+            GgufFile::parse(&bytes)
+        };
+        let ok = file(GgmlType::F32, &[4, 2], 32).unwrap();
+        let tensor = ok.tensor("a").unwrap();
+        assert_eq!(tensor.dims, [4, 2]);
+        let start = ok.data_start + 32;
+        assert_eq!(ok.absolute_range(tensor), Some(start..start + 32));
+        assert_eq!(ok.data_len(), 64);
+        for (what, result) in [
+            // The offset alone wraps past the end of the address space.
+            (
+                "offset",
+                file(GgmlType::F32, &[4], u64::MAX - u64::MAX % 32),
+            ),
+            // The number of values fits, their size does not.
+            ("size", file(GgmlType::F32, &[1 << 62], 0)),
+            ("dims", file(GgmlType::F16, &[1 << 32, 1 << 31], 0)),
+            // Each fits, their sum does not.
+            ("end", file(GgmlType::F16, &[1 << 62], 1 << 63)),
+        ] {
+            assert!(
+                matches!(result, Err(Error::InvalidFile { .. })),
+                "{what}: {result:?}"
+            );
+        }
     }
 }
