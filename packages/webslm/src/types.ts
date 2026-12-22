@@ -487,10 +487,10 @@ export interface GenerateOptions {
   readonly json?: boolean;
   /**
    * Answer with JSON following this JSON schema. Supported: `type` (or a
-   * list of types), `properties`, `required`, `additionalProperties`,
-   * `items`, `minItems`, `maxItems`, `enum`, `const`. Keywords it cannot
-   * enforce (`pattern`, `format`, `minimum`, `anyOf`, `$ref`...) are
-   * rejected with `INVALID_ARGUMENT`.
+   * list of types, each listed once), `properties`, `required`,
+   * `additionalProperties`, `items`, `minItems`, `maxItems`, `enum`,
+   * `const`. Keywords it cannot enforce (`pattern`, `format`, `minimum`,
+   * `anyOf`, `$ref`...) are rejected with `INVALID_ARGUMENT`.
    */
   readonly schema?: Readonly<Record<string, unknown>> | boolean;
   /**
@@ -777,7 +777,7 @@ export interface TranscribeOptions {
   readonly task?: "transcribe" | "translate";
   /** Largest number of tokens per 30 s window (default: the model's limit, 448 positions). */
   readonly maxNewTokens?: number;
-  /** Sample rate of PCM input (default 16000; other rates are resampled). Ignored for files. */
+  /** Sample rate of PCM input, 4000 to 768000 Hz (default 16000; other rates are resampled). Ignored for files. */
   readonly sampleRate?: number;
   /** Stops the transcription: the promise rejects with an `ABORTED` error. */
   readonly signal?: AbortSignal;
