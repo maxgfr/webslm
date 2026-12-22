@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use webslm_core::hub::RepoRef;
-use webslm_hub::{Cache, HubClient, HubError, PullEvent, pull, pull_file, resolve_offline};
+use webslm_hub::{
+    Cache, HubClient, HubError, PullEvent, find_cached, pull, pull_file, resolve_offline,
+};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const GGUF_Q8: &[u8] = b"GGUF q8 weights";
@@ -110,7 +112,9 @@ fn serve(listener: TcpListener, files: Arc<Files>, log: Arc<Mutex<Log>>) {
                 &[("content-length", body.len().to_string())],
                 body.as_bytes(),
             );
-        } else if path == "/api/models/Org/Gguf/revision/main?blobs=true" {
+        } else if path == "/api/models/Org/Gguf/revision/main?blobs=true"
+            || path == format!("/api/models/Org/Gguf/revision/{SHA}?blobs=true")
+        {
             // A repository of GGUF files only.
             let json = serde_json::json!({
                 "id": "Org/Gguf",
@@ -522,6 +526,57 @@ fn truncated_files_are_not_listed_and_are_pulled_again() {
     let third = pull(&client, &cache, &reference, &mut |_| {}).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), GGUF_Q8);
     assert_eq!(third.manifest.files.len(), 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The file a repository runs does not depend on the one pulled first.
+#[test]
+fn the_default_gguf_file_does_not_depend_on_the_cache() {
+    let hub = mock_hub(false);
+    let root = temp_cache("default");
+    let cache = Cache::new(&root);
+    let client = HubClient::new(&hub.url, None);
+    // Nothing listens there.
+    let offline = HubClient::new("http://127.0.0.1:9", None);
+    let reference: RepoRef = "Org/Gguf".parse().unwrap();
+    let (q4, q8) = ("m-Q4_K_M.gguf", "m-Q8_0.gguf");
+    assert!(find_cached(&client, &cache, &reference, None).is_none());
+    pull_file(&client, &cache, &reference, Some(q4), &mut |_| {}).unwrap();
+
+    // The named file runs from the cache, without a request.
+    let requests = || hub.log.lock().unwrap().requests.len();
+    let before = requests();
+    let named = find_cached(&client, &cache, &reference, Some(q4)).unwrap();
+    assert_eq!(named.note, None);
+    assert!(find_cached(&client, &cache, &reference, Some(q8)).is_none());
+    assert_eq!(requests(), before);
+
+    // Without a name the repository runs Q8_0, which has to be pulled...
+    assert!(find_cached(&client, &cache, &reference, None).is_none());
+    // ... and when it cannot be, the note names both files.
+    let choice = find_cached(&offline, &cache, &reference, None).unwrap();
+    assert_eq!(choice.snapshot.manifest.gguf().as_deref(), Some(q4));
+    let note = choice.note.unwrap();
+    assert!(note.contains(q4) && note.contains(q8), "{note}");
+
+    // A cache that never recorded the default asks once.
+    std::fs::remove_dir_all(cache.repo_dir("Org/Gguf").join("defaults")).unwrap();
+    let note = find_cached(&offline, &cache, &reference, None)
+        .unwrap()
+        .note;
+    let note = note.unwrap();
+    assert!(note.contains(q4) && !note.contains(q8), "{note}");
+    assert!(find_cached(&client, &cache, &reference, None).is_none());
+
+    let snapshot = pull(&client, &cache, &reference, &mut |_| {}).unwrap();
+    assert_eq!(snapshot.manifest.gguf().as_deref(), Some(q8));
+    let before = requests();
+    for client in [&client, &offline] {
+        let choice = find_cached(client, &cache, &reference, None).unwrap();
+        assert_eq!(choice.snapshot.manifest.gguf().as_deref(), Some(q8));
+        assert_eq!(choice.note, None);
+    }
+    assert_eq!(requests(), before);
     let _ = std::fs::remove_dir_all(&root);
 }
 

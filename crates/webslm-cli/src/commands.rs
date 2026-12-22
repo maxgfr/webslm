@@ -14,8 +14,8 @@ use webslm_ops::Backend;
 use crate::args::{Cli, Command, InfoArgs, PullArgs, Quant, RmArgs, SearchArgs};
 use crate::model::{
     AUTO_GPU_MIN_PARAMETERS, Device, LoadRequest, Located, checkpoint_parameters,
-    describe_quantized, load, locate_file, open_gpu, open_source, pull_with_progress,
-    resolve_local, split_gguf_arg,
+    describe_quantized, find_cached, load, locate_file, open_gpu, open_source, pull_with_progress,
+    resolve_local, split_gguf_arg, weights_path,
 };
 use crate::threads::ThreadChoice;
 use crate::{CliError, CliResult, bench, configure_threads, generate, serve};
@@ -201,10 +201,7 @@ fn pull(args: PullArgs) -> CliResult {
         Some(Quant::Format(format)) => format,
         _ => WeightFormat::Q8_0,
     };
-    let weights = match file {
-        Some(file) => snapshot.dir.join(file),
-        None => resolve_local(&snapshot.dir).unwrap_or_else(|| snapshot.dir.clone()),
-    };
+    let weights = weights_path(&snapshot, file);
     let parameters = checkpoint_parameters(&weights).ok();
     if let Some(n) = parameters {
         println!(
@@ -483,13 +480,8 @@ fn info(args: InfoArgs, threads: &ThreadChoice) -> CliResult {
         _ => {
             let reference: RepoRef = repo_part.parse()?;
             let cache = Cache::from_env()?;
-            cache.snapshot(&reference).and_then(|s| {
-                let dir = match file {
-                    Some(file) => Some(s.dir.join(file)).filter(|p| p.is_file())?,
-                    None => resolve_local(&s.dir).unwrap_or_else(|| s.dir.clone()),
-                };
-                Some((reference.repo.clone(), dir, Some(s)))
-            })
+            find_cached(&cache, &reference, file)
+                .map(|s| (reference.repo.clone(), weights_path(&s, file), Some(s)))
         }
     };
     if let Some((name, dir, snapshot)) = local_dir {

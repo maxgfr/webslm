@@ -161,6 +161,8 @@ interface OpenedSource {
   readonly repo?: string;
   readonly revision?: string;
   readonly fromCache: boolean;
+  /** Why another GGUF file than the repository's default is used ({@link ModelInfo.fileNote}). */
+  readonly fileNote?: string;
   /** The store a hub checkpoint was downloaded to. */
   readonly store?: CacheStore;
 }
@@ -690,6 +692,7 @@ export class Engine {
           repo: checkpoint.repo,
           revision: checkpoint.sha,
           fromCache: checkpoint.fromCache,
+          ...(checkpoint.fileNote === undefined ? {} : { fileNote: checkpoint.fileNote }),
           store,
         };
       }
@@ -974,11 +977,12 @@ export class Engine {
       ...(engine.note === undefined ? {} : { flavourNote: engine.note }),
     };
     const gpu = backend === "webgpu";
-    const { repo, revision } = opened;
+    const { repo, revision, fileNote } = opened;
     const info: ModelInfo = {
       ...rest,
       ...(repo === undefined ? {} : { repo }),
       ...(revision === undefined ? {} : { revision }),
+      ...(fileNote === undefined ? {} : { fileNote }),
       device: gpu ? "webgpu" : "cpu",
       runtime: "wasm",
       ...(native.note === undefined ? {} : { runtimeNote: native.note }),
@@ -1599,7 +1603,7 @@ const NATIVE_CACHE_STATUS: Readonly<Record<string, WeightCacheInfo["status"]>> =
 /** The {@link ModelInfo} of a model on the native engine. */
 export function nativeModelInfo(
   raw: NativeModelInfo,
-  opened: Pick<OpenedSource, "repo" | "revision" | "hashes" | "sizes" | "fromCache">,
+  opened: Pick<OpenedSource, "repo" | "revision" | "hashes" | "sizes" | "fromCache" | "fileNote">,
   adapter: Pick<OpenedSource, "repo" | "revision"> | undefined,
   loadTimeMs: number,
 ): ModelInfo {
@@ -1657,11 +1661,12 @@ export function nativeModelInfo(
   const gpu = device === "gpu";
   const cpu: CpuInfo = { flavour: "native", kernels, threads, deterministic };
   const status = NATIVE_CACHE_STATUS[weightCache.status] ?? "off";
-  const { repo, revision } = opened;
+  const { repo, revision, fileNote } = opened;
   return {
     ...rest,
     ...(repo === undefined ? {} : { repo }),
     ...(revision === undefined ? {} : { revision }),
+    ...(fileNote === undefined ? {} : { fileNote }),
     device: gpu ? "gpu" : "cpu",
     runtime: "native",
     backend: gpu

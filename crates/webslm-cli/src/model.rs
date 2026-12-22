@@ -179,18 +179,21 @@ fn locate_repo(arg: &str, file: Option<&str>) -> CliResult<Located> {
         }
     })?;
     let cache = Cache::from_env()?;
-    let holds = |snapshot: &Snapshot| match file {
-        Some(file) => snapshot.manifest.files.iter().any(|f| f.name == file),
-        None => true,
-    };
-    let snapshot = match cache.snapshot(&reference).filter(holds) {
+    let snapshot = match find_cached(&cache, &reference, file) {
         Some(snapshot) => snapshot,
-        None => pull_with_progress(&cache, &reference, file)?,
+        None => {
+            // Another file of a commit in the cache: not a newer commit.
+            let cached = cache.snapshot(&reference).filter(|_| file.is_none());
+            let pinned = RepoRef {
+                repo: reference.repo.clone(),
+                revision: cached
+                    .map(|s| s.manifest.sha)
+                    .or_else(|| reference.revision.clone()),
+            };
+            pull_with_progress(&cache, &pinned, file)?
+        }
     };
-    let dir = match file {
-        Some(file) => snapshot.dir.join(file),
-        None => resolve_local(&snapshot.dir).unwrap_or_else(|| snapshot.dir.clone()),
-    };
+    let dir = weights_path(&snapshot, file);
     Ok(Located {
         id: match file {
             Some(file) => format!("{}/{file}", reference.repo),
@@ -199,6 +202,24 @@ fn locate_repo(arg: &str, file: Option<&str>) -> CliResult<Located> {
         dir,
         snapshot: Some(snapshot),
     })
+}
+
+/// [`webslm_hub::find_cached`], with its note on stderr.
+pub fn find_cached(cache: &Cache, reference: &RepoRef, file: Option<&str>) -> Option<Snapshot> {
+    let found = webslm_hub::find_cached(&HubClient::from_env(), cache, reference, file)?;
+    if let Some(note) = &found.note {
+        eprintln!("warning: {note}");
+    }
+    Some(found.snapshot)
+}
+
+/// What to load from a snapshot ([`Located::dir`]): `file`, else the GGUF
+/// file it runs, else its directory.
+pub fn weights_path(snapshot: &Snapshot, file: Option<&str>) -> PathBuf {
+    match file.map(str::to_owned).or_else(|| snapshot.manifest.gguf()) {
+        Some(file) => snapshot.dir.join(file),
+        None => resolve_local(&snapshot.dir).unwrap_or_else(|| snapshot.dir.clone()),
+    }
 }
 
 fn bar_style() -> ProgressStyle {
@@ -386,6 +407,40 @@ mod tests {
         assert_eq!(other.resolve(None, &Map::new()).temperature, 0.6);
         let plain = CheckpointSampling::new(None, "llama", &none);
         assert!(plain.resolve(None, &Map::new()).is_greedy());
+    }
+
+    /// A snapshot runs a file its manifest lists, not a download in progress
+    /// that the directory also holds.
+    #[test]
+    fn snapshots_run_the_files_of_their_manifest() {
+        let dir = std::env::temp_dir().join(format!("webslm-cli-weights-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["m-Q8_0.gguf", "m-Q4_K_M.gguf"] {
+            std::fs::write(dir.join(name), b"GGUF").unwrap();
+        }
+        let file = webslm_core::hub::RepoFile {
+            name: "m-Q4_K_M.gguf".to_owned(),
+            size: Some(4),
+            sha256: None,
+            blob_id: None,
+        };
+        let snapshot = Snapshot {
+            dir: dir.clone(),
+            manifest: webslm_hub::Manifest {
+                repo: "org/m".to_owned(),
+                revision: "main".to_owned(),
+                sha: "0".repeat(40),
+                files: vec![file],
+                created_unix: 0,
+            },
+        };
+        assert_eq!(weights_path(&snapshot, None), dir.join("m-Q4_K_M.gguf"));
+        assert_eq!(
+            weights_path(&snapshot, Some("m-Q8_0.gguf")),
+            dir.join("m-Q8_0.gguf")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

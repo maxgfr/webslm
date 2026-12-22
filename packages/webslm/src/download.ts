@@ -6,7 +6,9 @@
  * checks the Hub's SHA-256 for LFS files. Later loads of the same revision
  * read from the cache without any network request: a revision given as a
  * commit sha, or a branch already resolved once (the cached ref is reused;
- * delete the cached model to pick up new commits).
+ * delete the cached model to pick up new commits). One exception: a snapshot
+ * that holds a GGUF file someone named does not say which one the repository
+ * runs by default, so a load without a name asks the Hub, once per commit.
  *
  * In a directory store (Node) a snapshot the command-line tool pulled is used
  * as is, and a completed download also writes the command-line tool's
@@ -16,9 +18,12 @@
 import {
   checkRepoId,
   filePath,
+  manifestFor,
   readCliManifest,
+  readDefault,
   readManifest,
   readRef,
+  recordDefault,
   writeCliManifest,
   writeManifest,
   writeRef,
@@ -36,6 +41,7 @@ import {
   isGgufFile,
   isImagePipelineListing,
   isDecisionListing,
+  pickGgufFile,
   selectCheckpointFiles,
   type HubOptions,
 } from "./hub.js";
@@ -72,6 +78,11 @@ export interface CachedCheckpoint {
   readonly info: Readonly<Record<string, CachedFileInfo>>;
   /** Whether nothing had to be downloaded. */
   readonly fromCache: boolean;
+  /**
+   * Set when the repository runs another GGUF file than the cached one that
+   * is used, or may: which one, and why (no network).
+   */
+  readonly fileNote?: string;
   /** Reads a file or a range of it; `null` for files the checkpoint does not have. */
   read(file: string, start?: number, end?: number): Promise<Uint8Array | null>;
 }
@@ -89,26 +100,46 @@ export async function prepareHubCheckpoint(
   const { store } = options;
   const emit = options.onProgress ?? (() => {});
 
+  const resolving = () =>
+    emit({ phase: "resolve", loadedBytes: 0, totalBytes: 0, overallLoadedBytes: 0, overallTotalBytes: 0 });
+
   // Offline path: a known sha whose files are all complete.
   const knownSha = SHA_PATTERN.test(rev) ? rev : await readRef(store, repo, rev);
+  let known: Awaited<ReturnType<typeof fetchRevision>> | undefined;
   if (knownSha !== undefined) {
-    const ours = await readManifest(store, repo, knownSha);
-    // A named GGUF file must be in the snapshot (another one may be).
-    const holds = (m: CacheManifest | undefined) => options.file === undefined || m?.files[options.file] !== undefined;
-    const manifest =
-      ours?.complete === true && holds(ours) && (await filesPresent(store, ours))
-        ? ours
-        : await readCliManifest(store, repo, knownSha);
-    if (manifest !== undefined && holds(manifest)) {
+    const manifests = await cachedManifests(store, repo, knownSha, options.file);
+    const use = async (manifest: CacheManifest, note?: string) => {
       await shareWithCli(store, manifest, rev);
       emitCachedProgress(manifest, emit);
-      return reader(store, manifest, true);
+      return reader(store, manifest, true, note);
+    };
+    // The snapshot that holds what a fresh cache would download.
+    const certain = async () => {
+      const recorded = await readDefault(store, repo, knownSha);
+      return manifests.find((m) => options.file !== undefined || runsDefault(m, recorded));
+    };
+    const manifest = await certain();
+    if (manifest !== undefined) return use(manifest);
+    const other = manifests[0];
+    if (other !== undefined) {
+      resolving();
+      try {
+        // Of the same commit: a newer one is not looked for.
+        known = await fetchRevision(repo, knownSha, options);
+      } catch (error) {
+        if (isAborted(options.signal)) throw abortError(options.signal);
+        return use(other, otherFileNote(other, await readDefault(store, repo, knownSha), error));
+      }
+      await recordListing(store, repo, knownSha, known.files);
+      const confirmed = await certain();
+      if (confirmed !== undefined) return use(confirmed);
     }
   }
 
-  emit({ phase: "resolve", loadedBytes: 0, totalBytes: 0, overallLoadedBytes: 0, overallTotalBytes: 0 });
-  const revisionInfo = await fetchRevision(repo, rev, options);
+  if (known === undefined) resolving();
+  const revisionInfo = known ?? (await fetchRevision(repo, rev, options));
   const { sha } = revisionInfo;
+  await recordListing(store, repo, sha, revisionInfo.files);
   const hubFiles = new Map(revisionInfo.files.map((f) => [f.name, f]));
   const names = revisionInfo.files.map((f) => f.name);
 
@@ -195,18 +226,84 @@ export async function prepareHubCheckpoint(
       finished += total;
     }
 
-    // Keep only the files of this checkpoint in the manifest.
+    // The files of this checkpoint, and those of the complete ones the
+    // snapshot already held (another GGUF file).
     const manifestFiles: Record<string, CachedFileInfo> = {};
     for (const file of files) {
       const info = done[file];
       if (info !== undefined) manifestFiles[file] = info;
     }
     const manifest = manifestOf(repo, sha, manifestFiles, true);
-    await writeManifest(store, manifest);
+    const held = { ...(previous?.complete === true ? previous.files : {}), ...pulled?.files };
+    const kept: Record<string, CachedFileInfo> = {};
+    for (const [file, info] of Object.entries(held)) {
+      if (info.complete && (await store.size(filePath(repo, sha, file))) === info.size) kept[file] = info;
+    }
+    await writeManifest(store, { ...manifest, files: { ...kept, ...manifestFiles } });
     if (rev !== sha) await writeRef(store, repo, rev, sha);
     await shareWithCli(store, manifest, rev);
     return reader(store, manifest, !downloaded);
   });
+}
+
+/**
+ * The files of `repo@sha` a load of `file` (or without a name) can read from
+ * the complete snapshots of the cache: the one of this package, and the
+ * command-line tool's.
+ */
+async function cachedManifests(
+  store: CacheStore,
+  repo: string,
+  sha: string,
+  file: string | undefined,
+): Promise<CacheManifest[]> {
+  const found: CacheManifest[] = [];
+  const ours = await readManifest(store, repo, sha);
+  const mine = ours?.complete === true ? manifestFor(ours, file) : undefined;
+  if (mine !== undefined && (await filesPresent(store, mine))) found.push(mine);
+  const pulled = await readCliManifest(store, repo, sha);
+  const theirs = pulled === undefined ? undefined : manifestFor(pulled, file);
+  if (theirs !== undefined) found.push(theirs);
+  return found;
+}
+
+/** The GGUF file a snapshot runs, `undefined` with safetensors weights. */
+function ggufOf(manifest: CacheManifest): string | undefined {
+  const names = Object.keys(manifest.files);
+  return names.some((n) => n.endsWith(".safetensors")) ? undefined : pickGgufFile(names);
+}
+
+/** Whether a snapshot runs what its repository does, `recorded` when it is a GGUF file. */
+function runsDefault(manifest: CacheManifest, recorded: string | undefined): boolean {
+  const gguf = ggufOf(manifest);
+  return gguf === undefined || gguf === recorded;
+}
+
+function otherFileNote(manifest: CacheManifest, recorded: string | undefined, error: unknown): string {
+  const instead =
+    recorded === undefined
+      ? "; its default may be another file"
+      : recorded === ""
+        ? ", not its default weights"
+        : `, not ${recorded}, its default`;
+  return (
+    `${manifest.repo} runs ${ggufOf(manifest)}, the GGUF file in the cache${instead} ` +
+    `(${toWebslmError(error, "NETWORK").message})`
+  );
+}
+
+/** {@link recordDefault}, best effort: a cache that cannot be written asks again next time. */
+async function recordListing(
+  store: CacheStore,
+  repo: string,
+  sha: string,
+  files: readonly { readonly name: string }[],
+): Promise<void> {
+  try {
+    await recordDefault(store, repo, sha, files.map((f) => f.name));
+  } catch {
+    // Downloading reports it, when it matters.
+  }
 }
 
 function manifestOf(
@@ -256,7 +353,12 @@ function emitCachedProgress(manifest: CacheManifest, emit: (p: LoadProgress) => 
   }
 }
 
-function reader(store: CacheStore, manifest: CacheManifest, fromCache: boolean): CachedCheckpoint {
+function reader(
+  store: CacheStore,
+  manifest: CacheManifest,
+  fromCache: boolean,
+  fileNote?: string,
+): CachedCheckpoint {
   const files = Object.keys(manifest.files);
   const known = new Set(files);
   return {
@@ -265,6 +367,7 @@ function reader(store: CacheStore, manifest: CacheManifest, fromCache: boolean):
     files,
     info: manifest.files,
     fromCache,
+    ...(fileNote === undefined ? {} : { fileNote }),
     read: async (file, start, end) => {
       if (!known.has(file)) return null;
       try {

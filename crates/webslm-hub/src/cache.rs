@@ -4,6 +4,7 @@
 //! <root>/
 //!   <org>/<name>/
 //!     refs/<revision>              commit sha the branch or tag resolved to
+//!     defaults/<sha>               GGUF file the commit runs when none is named
 //!     <sha>/                       one directory per commit
 //!       config.json, tokenizer.json, model.safetensors, ...
 //!       <file>.incomplete          a download in progress (resumable)
@@ -20,7 +21,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use webslm_core::hub::{RepoFile, RepoRef, is_commit_sha};
+use webslm_core::checkpoint::is_gguf_file;
+use webslm_core::hub::{
+    RepoFile, RepoRef, WeightFiles, is_commit_sha, needed_files_for, pick_gguf,
+};
 
 use crate::{HubError, Result, io_error};
 
@@ -54,6 +58,16 @@ impl Manifest {
     /// Whether `file` is one of the files.
     pub fn has(&self, file: &str) -> bool {
         self.files.iter().any(|f| f.name == file)
+    }
+
+    /// The GGUF file the snapshot runs when none is named: its preferred one
+    /// ([`pick_gguf`]), `None` with safetensors weights or no GGUF file.
+    pub fn gguf(&self) -> Option<String> {
+        let names: Vec<String> = self.files.iter().map(|f| f.name.clone()).collect();
+        if names.iter().any(|n| n.ends_with(".safetensors")) {
+            return None;
+        }
+        pick_gguf(&names)
     }
 }
 
@@ -214,6 +228,48 @@ impl Cache {
     pub(crate) fn recorded_manifest(&self, repo: &str, sha: &str) -> Option<Manifest> {
         let bytes = fs::read(self.snapshot_dir(repo, sha).join(MANIFEST_FILE)).ok()?;
         serde_json::from_slice(&bytes).ok()
+    }
+
+    fn default_path(&self, repo: &str, sha: &str) -> PathBuf {
+        self.repo_dir(repo).join("defaults").join(sha)
+    }
+
+    /// Records which GGUF file `repo@sha` runs when none is named, from the
+    /// repository's file `names` (nothing to record without GGUF files): a
+    /// snapshot holding another one does not say so.
+    pub fn record_default(&self, repo: &str, sha: &str, names: &[String]) -> Result<()> {
+        if !names.iter().any(|n| is_gguf_file(n)) {
+            return Ok(());
+        }
+        let default = match needed_files_for(names, None) {
+            Ok((_, WeightFiles::Files(files))) => files
+                .into_iter()
+                .find(|f| is_gguf_file(f))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let path = self.default_path(repo, sha);
+        if fs::read_to_string(&path).is_ok_and(|known| known == default) {
+            return Ok(());
+        }
+        write_atomic(&path, default.as_bytes())
+    }
+
+    /// The GGUF file [`Cache::record_default`] recorded for `repo@sha`,
+    /// empty when the commit runs other weights.
+    pub fn recorded_default(&self, repo: &str, sha: &str) -> Option<String> {
+        fs::read_to_string(self.default_path(repo, sha)).ok()
+    }
+
+    /// Whether the snapshot holds the weights its repository runs when no
+    /// file is named, rather than only a GGUF file someone named; `None` when
+    /// the cache does not know.
+    pub fn holds_default(&self, manifest: &Manifest) -> Option<bool> {
+        if manifest.gguf().is_none() {
+            return Some(true);
+        }
+        let default = self.recorded_default(&manifest.repo, &manifest.sha)?;
+        Some(manifest.has(&default))
     }
 
     pub(crate) fn write_manifest(&self, manifest: &Manifest) -> Result<()> {

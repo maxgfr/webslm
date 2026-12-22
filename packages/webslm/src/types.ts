@@ -851,6 +851,12 @@ export interface ModelInfo {
   readonly repo?: string;
   /** Commit sha of the hub revision, when loaded from the hub. */
   readonly revision?: string;
+  /**
+   * Set when a hub source that names no GGUF `file` runs one from the cache
+   * without network access, and the repository runs another one by default,
+   * or may: which file is used, and why.
+   */
+  readonly fileNote?: string;
   readonly modelType: string;
   readonly architecture: string;
   /**
