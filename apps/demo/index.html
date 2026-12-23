@@ -3,12 +3,22 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta
-      name="description"
-      content="webslm runs small language and vision-language models in the browser, straight from Hugging Face checkpoints, on WebGPU or the CPU."
-    />
     <meta name="color-scheme" content="light dark" />
-    <title>webslm</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <title>webslm: small language models in your browser</title>
+    <meta name="description" content="Chat with small language models that run in your browser tab, from their original Hugging Face weights, on WebGPU or the CPU. Your messages stay on your device." />
+    <link rel="canonical" href="https://webslm.maxgfr.fr/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="webslm" />
+    <meta property="og:title" content="webslm: small language models in your browser" />
+    <meta property="og:description" content="Chat with small language models that run in your browser tab, from their original Hugging Face weights, on WebGPU or the CPU. Your messages stay on your device." />
+    <meta property="og:url" content="https://webslm.maxgfr.fr/" />
+    <meta property="og:image" content="https://webslm.maxgfr.fr/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:locale" content="en_US" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"webslm","url":"https://webslm.maxgfr.fr/","description":"Chat with small language models that run in your browser tab, from their original Hugging Face weights, on WebGPU or the CPU. Your messages stay on your device.","image":"https://webslm.maxgfr.fr/og.png","applicationCategory":"DeveloperApplication","operatingSystem":"Any","inLanguage":["en"],"isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"EUR"},"sameAs":"https://github.com/maxgfr/webslm","author":{"@type":"Person","name":"Maxime Golfier","url":"https://maxgfr.fr/"}}</script>
     <!--
       GitHub Pages cannot send COOP/COEP headers. coi-serviceworker adds them
       (COEP require-corp) and reloads once, making the page cross-origin isolated.
@@ -20,6 +30,13 @@
   </head>
   <body>
     <div id="root"></div>
+    <noscript>
+      <h1>webslm: small language models in your browser</h1>
+      <p>
+        This page downloads a small language model from Hugging Face and runs it in the browser, on WebGPU or
+        the CPU. It needs JavaScript. <a href="/about/">Read how it works and what it needs</a>.
+      </p>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

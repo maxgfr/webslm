@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Run a language model in the browser with webslm</title>
+<meta name="description" content="How webslm runs small Hugging Face models inside a web page: what gets downloaded, what your device needs, what these models can do and where they fall short.">
+<link rel="canonical" href="https://webslm.maxgfr.fr/about/">
+<link rel="alternate" hreflang="en" href="https://webslm.maxgfr.fr/about/">
+<link rel="alternate" hreflang="fr" href="https://webslm.maxgfr.fr/about/fr/">
+<link rel="alternate" hreflang="x-default" href="https://webslm.maxgfr.fr/about/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="webslm">
+<meta property="og:title" content="Run a language model in the browser with webslm">
+<meta property="og:description" content="How webslm runs small Hugging Face models inside a web page: what gets downloaded, what your device needs, what these models can do and where they fall short.">
+<meta property="og:url" content="https://webslm.maxgfr.fr/about/">
+<meta property="og:image" content="https://webslm.maxgfr.fr/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:locale" content="en_US">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"webslm","url":"https://webslm.maxgfr.fr/","description":"How webslm runs small Hugging Face models inside a web page: what gets downloaded, what your device needs, what these models can do and where they fall short.","image":"https://webslm.maxgfr.fr/og.png","applicationCategory":"DeveloperApplication","operatingSystem":"Any","inLanguage":["en"],"isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"EUR"},"sameAs":"https://github.com/maxgfr/webslm","author":{"@type":"Person","name":"Maxime Golfier","url":"https://maxgfr.fr/"}}</script>
+<link rel="icon" href="../icon.svg">
+<style>
+:root{color-scheme:light dark;--accent:#0b5cad;--bg:#fff;--fg:#17181c;--soft:#5a5d66;--line:#e3e4e8}
+@media (prefers-color-scheme:dark){:root{--accent:color-mix(in oklab,#0b5cad 45%,#fff);--bg:#121317;--fg:#eceded;--soft:#a5a8b1;--line:#2b2d34}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:1.0625rem/1.6 system-ui,sans-serif}
+main,header,footer{max-width:42rem;margin:0 auto;padding:0 1.25rem}header{display:flex;align-items:center;gap:.75rem;padding-top:2rem}
+header img{width:2.5rem;height:2.5rem;border-radius:.5rem}header a.name{color:inherit;font-weight:600;text-decoration:none}header a.lang{margin-left:auto}
+h1{font-size:clamp(1.75rem,1.3rem + 2vw,2.5rem);line-height:1.15;letter-spacing:-.02em;margin:2.5rem 0 1rem;text-wrap:balance}
+h2{font-size:1.25rem;line-height:1.3;margin:2.5rem 0 .5rem}h3{font-size:1.0625rem;margin:1.25rem 0 .25rem}p{margin:.5rem 0;text-wrap:pretty}ul{padding-left:1.25rem}li{margin:.25rem 0}
+a{color:var(--accent);text-underline-offset:.2em}a:focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:.25rem}
+a.open{display:inline-block;margin:1.25rem 0;padding:.75rem 1.25rem;border-radius:.625rem;background:var(--accent);color:var(--bg);font-weight:600;text-decoration:none}
+footer{margin-top:3rem;padding-top:1.25rem;padding-bottom:3rem;border-top:1px solid var(--line);color:var(--soft)}
+</style>
+</head>
+<body>
+<header><img src="../icon.svg" alt="" width="40" height="40"><a class="name" href="../">webslm</a><a class="lang" hreflang="fr" lang="fr" href="fr/">En français</a></header>
+<main>
+<h1>Running a small language model in a browser tab</h1>
+<p>This site is the demo of webslm, an open source engine that runs small language models inside a web page. You pick a model, it downloads once, and the answers are then computed by your own graphics card or processor. There is no account and no API key.</p>
+<p>It is meant for developers who want to see what such a model is worth on a real device before putting one in an app, and for anyone curious to try a chat that does not send messages to a server.</p>
+<p><a class="open" href="../">Open webslm</a></p>
+<h2>Trying a model</h2>
+<p>The list starts at SmolLM2 135M, a download of about 270 MB, and goes up to LFM3 1.7B, about 3.5 GB. LFM2.5 350M, about 710 MB, follows a conversation well for its size. LFM2.5-VL 450M can also look at a picture you attach.</p>
+<p>You can search Hugging Face from the page for other models of the supported families: Llama, Mistral, Qwen2, Qwen3, Qwen3.5, LFM2 and LFM3, up to 2 billion parameters. Under each answer you see the speed in tokens per second and the time before the first word.</p>
+<p>A separate page draws images from a text description with small diffusion models. Its downloads are larger, from about 1.8 GB.</p>
+<h2>What your device needs</h2>
+<p>webslm uses WebGPU when the browser offers it. Without it, the model runs on the processor through WebAssembly, which is slower; the larger models in the list are better kept for WebGPU.</p>
+<p>You also need free memory and disk space for the weights. The 4-bit setting uses about half the memory of the 8-bit one, but its answers drift further from the original model, and the page marks it as experimental.</p>
+<h2>What stays on your device</h2>
+<p>Your messages, the pictures you attach and the answers are processed in the tab. The page does not store the conversation, so reloading it starts from scratch. Hugging Face receives the requests that download a model, and the words you type in its search box.</p>
+<p>Downloaded models are kept in the browser&#x27;s private storage for this site. A panel lists them with their size and lets you delete them one by one.</p>
+<h2>Limits to expect</h2>
+<p>Models this small make mistakes, invent facts and handle long reasoning poorly. The smallest ones lose track after a turn or two. Check anything that matters.</p>
+<p>webslm itself is in early development, so its interfaces may still change.</p>
+<h2>Using it in your own project</h2>
+<p>The engine is written in Rust and published on npm as webslm, with React hooks in webslm-react and a provider for the AI SDK. It reads the original safetensors files, and GGUF files too, with no conversion step. A command-line tool runs the same models in a terminal or serves them over an API compatible with OpenAI&#x27;s.</p>
+<h2>Questions</h2>
+<h3>Does it work offline?</h3>
+<p>Once a model is stored, loading it and chatting need no connection. The page itself is not saved for offline use, so open it while you are connected.</p>
+<h3>Can I use a gated or private model?</h3>
+<p>Not in this demo, which has no field for an access token. The npm package and the command-line tool accept one.</p>
+<h3>Can it do more than chat?</h3>
+<p>The library also computes embeddings, transcribes speech with Whisper, generates images and trains small adapters on the device. The demo covers chat, pictures and image generation.</p>
+<h3>Is it free?</h3>
+<p>Yes, the code is under the MIT licence. Each model has its own licence, shown on its Hugging Face page, so read it before you ship one.</p>
+</main>
+<footer>
+<p><a href="https://github.com/maxgfr/webslm">Source code on GitHub</a>. Made by <a href="https://maxgfr.fr/">Maxime Golfier</a>.</p>
+<p>Other apps: <a href="https://skycmd.maxgfr.fr/">skycmd</a>, <a href="https://csv-ai-analyzer.maxgfr.fr/">CSV AI Analyzer</a>, <a href="https://regressio.maxgfr.fr/">regressio</a>.</p>
+</footer>
+</body>
+</html>

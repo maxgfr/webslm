@@ -121,6 +121,9 @@ export function App() {
           <a className="topbar-link" href="./images.html">
             Image generation
           </a>
+          <a className="topbar-link" href="/about/">
+            About
+          </a>
           <a className="topbar-link" href="https://github.com/maxgfr/webslm">
             Source on GitHub
           </a>

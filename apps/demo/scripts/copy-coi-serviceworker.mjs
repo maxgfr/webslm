@@ -18,9 +18,11 @@ const publicDir = fileURLToPath(new URL("../public/", import.meta.url));
 // move.html talks to a window it opens at the site's old address. The headers would cut the link
 // between the two, so its requests stop here and go to the network as usual. The file also runs in
 // the page, where it registers itself: the listener is for the worker only.
+// The pages and files for search engines need no isolation either.
 const guard = `if (typeof window === "undefined") {
+  const network = ["/move.html", "/about/", "/about/fr/", "/robots.txt", "/sitemap.xml", "/og.png"];
   self.addEventListener("fetch", (event) => {
-    if (new URL(event.request.url).pathname === "/move.html") event.stopImmediatePropagation();
+    if (network.includes(new URL(event.request.url).pathname)) event.stopImmediatePropagation();
   });
 }
 `;

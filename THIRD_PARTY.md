@@ -235,7 +235,8 @@ Pillow. Its header says so.
 `coi-serviceworker.min.js` is copied from the npm package into the demo build
 (`apps/demo/public/`) so the GitHub Pages site can be cross-origin isolated.
 `apps/demo/scripts/copy-coi-serviceworker.mjs` adds a few lines before it, which
-keep it away from `move.html`; the rest is unmodified.
+keep it away from `move.html`, the about pages and the files for search
+engines; the rest is unmodified.
 
 ## maxgfr/sift
 
