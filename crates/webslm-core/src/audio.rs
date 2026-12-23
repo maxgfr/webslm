@@ -8,7 +8,7 @@
 //!   decoded by the host (`AudioContext` in browsers, `ffmpeg` for the
 //!   command-line tool).
 //! - [`resample`]: band-limited resampling (a Kaiser-windowed sinc), to
-//!   bring any rate to the 16 kHz speech models read.
+//!   bring any of the [`SAMPLE_RATES`] to the 16 kHz speech models read.
 //! - [`MelExtractor`]: the log-mel spectrogram of `transformers`'
 //!   `WhisperFeatureExtractor` (80 or 128 bins, a 400-point STFT every 160
 //!   samples over 30 s, Slaney mel filters, `log10` clamped to 8 below its
