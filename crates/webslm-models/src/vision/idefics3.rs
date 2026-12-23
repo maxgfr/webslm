@@ -182,17 +182,11 @@ impl Idefics3Processor {
             return Ok((vec![self.resize_to(&image, t, t)?], 0, 0));
         }
         let (h, w) = self.tiled_size(image.height() as usize, image.width() as usize);
-        let image = self.resize_to(&image, h, w)?;
         if h <= t && w <= t {
-            return Ok((vec![image], 0, 0));
+            return Ok((vec![self.resize_to(&image, h, w)?], 0, 0));
         }
-        let (rows, cols) = (h.div_ceil(t), w.div_ceil(t));
-        if product(&[rows, cols]) > MAX_TILES {
-            return Err(webslm_core::Error::Media(format!(
-                "a {w}x{h} image makes {rows}x{cols} tiles of {t} pixels (at most {MAX_TILES} in all)"
-            ))
-            .into());
-        }
+        let (rows, cols) = self.grid(h, w)?;
+        let image = self.resize_to(&image, h, w)?;
         let mut tiles = Vec::with_capacity(rows * cols + 1);
         for r in 0..rows {
             for c in 0..cols {
@@ -201,6 +195,22 @@ impl Idefics3Processor {
         }
         tiles.push(self.resize_to(&image, t, t)?);
         Ok((tiles, rows, cols))
+    }
+
+    /// The rows and columns of tiles of an image of `h x w` pixels, refused
+    /// when they are too many, or too large with the whole image after them.
+    fn grid(&self, h: usize, w: usize) -> Result<(usize, usize)> {
+        let t = self.tile;
+        let (rows, cols) = (h.div_ceil(t), w.div_ceil(t));
+        let tiles = product(&[rows, cols]);
+        if tiles > MAX_TILES {
+            return Err(webslm_core::Error::Media(format!(
+                "a {w}x{h} image makes {rows}x{cols} tiles of {t} pixels (at most {MAX_TILES} in all)"
+            ))
+            .into());
+        }
+        check_size(rows * cols + 1, t, t, t)?;
+        Ok((rows, cols))
     }
 
     /// The prompt of one tile: `image_seq_len` image tokens.
@@ -667,6 +677,13 @@ mod tests {
         // Portrait.
         assert_eq!(p.resized_size(640, 480), (2048, 1536));
         assert_eq!(p.tiled_size(2048, 1535), (2048, 1536));
+        // The largest image of the released checkpoints, and tiles just
+        // under its size: rounded up, twice as wide and as high.
+        assert_eq!(p.grid(4096, 4096).unwrap(), (8, 8));
+        let p = Idefics3Processor { tile: 4032, ..p };
+        assert_eq!(p.tiled_size(4096, 4096), (8064, 8064));
+        let refused = p.grid(8064, 8064).unwrap_err().to_string();
+        assert!(refused.contains("pixels in all"), "{refused}");
     }
 
     #[test]
