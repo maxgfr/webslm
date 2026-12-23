@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -225,12 +225,11 @@ fn resolve_offline_file(
     reference: &RepoRef,
     file: Option<&str>,
 ) -> Result<Snapshot> {
-    let snapshot = resolve_offline(cache, reference)?;
     match file {
-        Some(file) if !snapshot.manifest.has(file) => {
-            Err(HubError::NotCached(format!("{reference} ({file})")))
-        }
-        _ => Ok(snapshot),
+        Some(file) => cache
+            .snapshot_of_file(reference, file)
+            .ok_or_else(|| HubError::NotCached(format!("{reference} ({file})"))),
+        None => resolve_offline(cache, reference),
     }
 }
 
@@ -243,6 +242,10 @@ fn covers(manifest: &Manifest, wanted: &[String], weights: &WeightFiles) -> bool
             WeightFiles::FromIndex => has(INDEX_FILE),
         }
 }
+
+/// How long a run waits for the Hub to say which file is the default, when it
+/// has one in the cache.
+const DEFAULT_ANSWER: Duration = Duration::from_secs(10);
 
 /// The cached snapshot that runs what a fresh cache would, and why it may
 /// not.
@@ -266,6 +269,13 @@ pub fn find_cached(
     reference: &RepoRef,
     gguf: Option<&str>,
 ) -> Option<CachedChoice> {
+    if let Some(gguf) = gguf {
+        let snapshot = cache.snapshot_of_file(reference, gguf)?;
+        return Some(CachedChoice {
+            snapshot,
+            note: None,
+        });
+    }
     let snapshot = cache.snapshot(reference)?;
     let choice = |note| {
         Some(CachedChoice {
@@ -274,14 +284,11 @@ pub fn find_cached(
         })
     };
     let manifest = &snapshot.manifest;
-    if let Some(gguf) = gguf {
-        return manifest.has(gguf).then(|| choice(None))?;
-    }
     if cache.holds_default(manifest) == Some(true) {
         return choice(None);
     }
     let (repo, sha) = (reference.repo.as_str(), manifest.sha.as_str());
-    match client.model_info(repo, sha) {
+    match client.within(DEFAULT_ANSWER).model_info(repo, sha) {
         Ok(info) => {
             let names: Vec<String> = info.files.into_iter().flatten().map(|f| f.name).collect();
             // A cache that cannot be written asks again next time.

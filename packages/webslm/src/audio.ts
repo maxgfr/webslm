@@ -2,7 +2,7 @@
  * Audio for speech recognition, turned into what the engine reads: mono PCM
  * samples (`Float32Array`) or the bytes of a WAV file, which the engine
  * decodes itself (16-bit, 24-bit, 32-bit and float PCM, any channel count,
- * any rate).
+ * any rate from 4 to 768 kHz).
  *
  * Other formats (MP3, Ogg, WebM, M4A...) are decoded where the caller's
  * objects live with Web Audio (`OfflineAudioContext.decodeAudioData`, which

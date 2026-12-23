@@ -125,7 +125,7 @@ export async function prepareHubCheckpoint(
       resolving();
       try {
         // Of the same commit: a newer one is not looked for.
-        known = await fetchRevision(repo, knownSha, options);
+        known = await fetchRevisionSoon(repo, knownSha, options);
       } catch (error) {
         if (isAborted(options.signal)) throw abortError(options.signal);
         return use(other, otherFileNote(other, await readDefault(store, repo, knownSha), error));
@@ -244,6 +244,36 @@ export async function prepareHubCheckpoint(
     await shareWithCli(store, manifest, rev);
     return reader(store, manifest, !downloaded);
   });
+}
+
+/** How long a load waits for the Hub when the cache has a file to run, in ms. */
+const DEFAULT_ANSWER_MS = 10_000;
+
+/** {@link fetchRevision}, given up after {@link DEFAULT_ANSWER_MS}. */
+async function fetchRevisionSoon(
+  repo: string,
+  sha: string,
+  options: HubDownloadOptions,
+): ReturnType<typeof fetchRevision> {
+  const { signal } = options;
+  if (isAborted(signal)) throw abortError(signal);
+  const controller = new AbortController();
+  const stop = () => controller.abort(signal?.reason);
+  let late = false;
+  const timer = setTimeout(() => {
+    late = true;
+    controller.abort();
+  }, DEFAULT_ANSWER_MS);
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    return await fetchRevision(repo, sha, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (!late) throw error;
+    throw new WebslmError("NETWORK", `the Hub did not answer within ${DEFAULT_ANSWER_MS / 1000} s`, { cause: error });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+  }
 }
 
 /**

@@ -171,16 +171,26 @@ export class OpfsStore implements CacheStore {
         throw error;
       }
       let closed = false;
+      let failed = false;
       const finish = async () => {
         if (closed) return;
         closed = true;
         await stream.close();
       };
       return {
-        write: (chunk) => stream.write(chunk),
+        write: async (chunk) => {
+          try {
+            await stream.write(chunk);
+          } catch (error) {
+            failed = true;
+            throw error;
+          }
+        },
         close: finish,
         // Closing commits what was written, so a later download can resume.
-        abort: finish,
+        // After a failed write the stream commits nothing: the file is as it
+        // was, still the start of the download.
+        abort: () => (failed ? finish().catch(() => {}) : finish()),
       };
     }
     throw new Error("this browser cannot write to the Origin Private File System");

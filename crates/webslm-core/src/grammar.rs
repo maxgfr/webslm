@@ -293,9 +293,22 @@ impl JsonGrammar {
                 nodes: std::mem::take(&mut self.nodes),
                 root,
             });
-            literals.retain(|literal| {
+            let accepts = |literal: &[u8]| {
                 let mut matcher = JsonMatcher::new(Arc::clone(&rest));
                 matcher.accept_bytes(literal) && matcher.is_accepting()
+            };
+            literals.retain_mut(|literal| {
+                if accepts(literal) {
+                    return true;
+                }
+                // `1.0` is an integer in a schema, written `1` where only
+                // integers go.
+                let whole = literal.strip_suffix(b".0").map(<[u8]>::to_vec);
+                let Some(whole) = whole.filter(|whole| accepts(whole)) else {
+                    return false;
+                };
+                *literal = whole;
+                true
             });
             self.nodes = Arc::unwrap_or_clone(rest).nodes;
         }
@@ -1404,6 +1417,12 @@ mod tests {
             &["1", "12"],
             &["\"wrong\"", "2.5", "null"],
         );
+        accepts(
+            json!({"type": "integer", "enum": [1.0, -3.0, 2.5, "4.0"]}),
+            &["1", "-3"],
+            &["1.0", "2.5", "\"4.0\"", "4"],
+        );
+        accepts(json!({"type": "number", "const": 1.0}), &["1.0"], &[]);
         accepts(
             json!({"type": ["string", "null"], "enum": ["a", 1, null]}),
             &["\"a\"", "null"],
