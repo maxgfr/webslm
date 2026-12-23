@@ -9,7 +9,7 @@
     "url": "git+https://github.com/maxgfr/webslm.git",
     "directory": "packages/webslm-react"
   },
-  "homepage": "https://maxgfr.github.io/webslm/",
+  "homepage": "https://webslm.maxgfr.fr/",
   "bugs": "https://github.com/maxgfr/webslm/issues",
   "keywords": [
     "react",

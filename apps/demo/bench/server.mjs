@@ -1,5 +1,5 @@
-// The HTTP server of the browser benchmark: the built demo (`dist/`, under
-// `/webslm/`) and a stand-in for the Hugging Face Hub (under `/hub/`) that
+// The HTTP server of the browser benchmark: the built demo (`dist/`, at the
+// root) and a stand-in for the Hugging Face Hub (under `/hub/`) that
 // serves the checkpoints of `fixtures/cache/`, on one origin so that the
 // page needs no CORS. `isolated` sends the cross-origin isolation headers
 // (COOP/COEP): the page then runs the `threads` WebAssembly build; without
@@ -115,14 +115,9 @@ export function startServer({ port, isolated, dist, checkpoints }) {
       response.writeHead(200, headers).end("ok");
       return;
     }
-    if (path.startsWith("/webslm/")) {
-      const rel = path.slice("/webslm/".length) || "index.html";
-      const full = inside(dist, rel);
-      if (full === undefined) response.writeHead(403, headers).end();
-      else sendFile(request, response, full, headers);
-      return;
-    }
-    response.writeHead(404, headers).end();
+    const full = inside(dist, path.slice(1) || "index.html");
+    if (full === undefined) response.writeHead(403, headers).end();
+    else sendFile(request, response, full, headers);
   });
   return new Promise((resolve, reject) => {
     server.once("error", reject);

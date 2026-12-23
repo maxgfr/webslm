@@ -29,7 +29,7 @@ Conventions for everyone working on this repository, human or automated.
 | `fixtures/golden`        | Committed golden outputs; checkpoints go to the gitignored `fixtures/cache` |
 | `packages/webslm`        | npm package: TypeScript API around the wasm engine                      |
 | `packages/webslm-react`  | npm package: React hooks                                                |
-| `apps/demo`              | Vite + React demo deployed to GitHub Pages under `/webslm/`; `bench.html` and `bench/` are the browser benchmark (`pnpm bench:browser`: Playwright, WebGPU and the WebAssembly builds with and without cross-origin isolation, fixed prompts from `fixtures/bench/prompts.json`) |
+| `apps/demo`              | Vite + React demo deployed to GitHub Pages at https://webslm.maxgfr.fr/; `bench.html` and `bench/` are the browser benchmark (`pnpm bench:browser`: Playwright, WebGPU and the WebAssembly builds with and without cross-origin isolation, fixed prompts from `fixtures/bench/prompts.json`) |
 | `examples`               | Small real projects (Next.js, Express, Hono, the `openai` client, Bun, Deno, Vite, webpack, a CDN page), a pnpm workspace of their own installing the packed tarballs, each with an end-to-end test; `examples/custom-architecture` is a Rust workspace member (a custom architecture on the public API) |
 | `docs`                   | Integration guides, one per framework or runtime                         |
 

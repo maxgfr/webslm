@@ -138,7 +138,7 @@ test("the Hub stand-in serves revisions, ranges and the isolation headers", asyn
     const close = await startServer({ port, isolated: true, dist: join(root, "dist"), checkpoints: join(root, "cache") });
     try {
       const base = `http://127.0.0.1:${port}`;
-      const page = await fetch(`${base}/webslm/bench.html`);
+      const page = await fetch(`${base}/bench.html`);
       assert.equal(page.headers.get("cross-origin-embedder-policy"), "require-corp");
       assert.equal(await page.text(), "<!doctype html>");
       const info = await (await fetch(`${base}/hub/api/models/org/model/revision/main?blobs=true`)).json();

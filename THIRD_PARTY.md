@@ -232,9 +232,10 @@ Pillow. Its header says so.
 - License: MIT
 - Copyright: Guido Zuidhof and contributors
 
-`coi-serviceworker.min.js` is copied unmodified from the npm package into the
-demo build (`apps/demo/public/`) so the GitHub Pages site can be
-cross-origin isolated.
+`coi-serviceworker.min.js` is copied from the npm package into the demo build
+(`apps/demo/public/`) so the GitHub Pages site can be cross-origin isolated.
+`apps/demo/scripts/copy-coi-serviceworker.mjs` adds a few lines before it, which
+keep it away from `move.html`; the rest is unmodified.
 
 ## maxgfr/sift
 

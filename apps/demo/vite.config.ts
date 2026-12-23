@@ -10,8 +10,8 @@ const isolationHeaders = {
 };
 
 export default defineConfig({
-  // Served from https://maxgfr.github.io/webslm/.
-  base: "/webslm/",
+  // Served from https://webslm.maxgfr.fr/.
+  base: "/",
   plugins: [react()],
   server: { headers: isolationHeaders },
   preview: { headers: isolationHeaders },

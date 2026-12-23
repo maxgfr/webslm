@@ -12,7 +12,7 @@ const page = await browser.newPage();
 page.on("console", (message) => {
   if (message.type() === "error") console.error("console:", message.text());
 });
-await page.goto("http://127.0.0.1:4173/webslm/");
+await page.goto("http://127.0.0.1:4173/");
 await page.getByRole("radio", { name: new RegExp(name) }).check();
 const started = Date.now();
 await page.getByRole("button", { name: `Load ${name}` }).click();

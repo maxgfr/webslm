@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 
 import { chromium, expect, test, type BrowserContext, type Page } from "@playwright/test";
 
-const BASE = "http://127.0.0.1:4173/webslm/";
+const BASE = "http://127.0.0.1:4173/";
 
 const FIXTURE_SERVER = "http://127.0.0.1:4180";
 /** Any 40-hex revision: the fixture checkpoints are served under it. */

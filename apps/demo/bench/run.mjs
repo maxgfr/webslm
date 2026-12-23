@@ -136,7 +136,7 @@ async function openPage(isolated) {
     // coi-serviceworker fails on the plain origin, where service workers are blocked.
     if (!(error.stack ?? "").includes("coi-serviceworker")) console.log(`  [page error] ${error.message}`);
   });
-  await page.goto(`${origin(isolated)}/webslm/bench.html`);
+  await page.goto(`${origin(isolated)}/bench.html`);
   await page.waitForFunction(() => window.webslmBench !== undefined);
   return page;
 }

@@ -15,7 +15,7 @@ export default defineConfig({
   expect: { timeout: 30_000 },
   reporter: process.env.CI ? [["list"], ["github"]] : "list",
   use: {
-    baseURL: "http://127.0.0.1:4173/webslm/",
+    baseURL: "http://127.0.0.1:4173/",
     // The preview server sends COOP/COEP itself; the service worker would hide
     // requests from `route`.
     serviceWorkers: "block",
@@ -41,7 +41,7 @@ export default defineConfig({
   webServer: [
     {
       command: "pnpm exec vite preview --host 127.0.0.1 --port 4173 --strictPort",
-      url: "http://127.0.0.1:4173/webslm/",
+      url: "http://127.0.0.1:4173/",
       reuseExistingServer: !process.env.CI,
     },
     {
