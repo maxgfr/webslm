@@ -47,6 +47,16 @@ test("the release commit carries every file the bump changes", () => {
   assert.deepEqual([...git[1].assets].sort(), [...VERSIONED_FILES].sort());
 });
 
+test("the release is a draft until release.yml has attached every asset", () => {
+  const config = JSON.parse(read(ROOT, ".releaserc.json"));
+  const github = config.plugins.find((plugin) => Array.isArray(plugin) && plugin[0] === "@semantic-release/github");
+  assert.equal(github[1].draftRelease, true);
+  const workflow = read(ROOT, ".github/workflows/release.yml");
+  const upload = workflow.indexOf('gh release upload "$TAG"');
+  const publish = workflow.indexOf('gh release edit "$TAG" --draft=false');
+  assert.ok(upload > 0 && publish > upload, "release.yml publishes the draft after the upload");
+});
+
 test("every workspace crate inherits the workspace version", () => {
   const crates = workspaceCrates(ROOT);
   assert.equal(crates.length, workspaceCrateDirs().length);

@@ -9,11 +9,12 @@ name: Semantic release
 #    webslm-react's peer range and the pinned docs
 #    (scripts/release/bump-version.mjs), commits that as
 #    `chore(release): x.y.z [skip ci]`, tags `vx.y.z` and writes the GitHub
-#    Release notes;
+#    Release and its notes, as a draft;
 # 2. `binaries`: calls release.yml for the tag, which attaches the CLI
 #    binaries, the Node addon of every platform
 #    (`webslm-node-<version>-<platform>.node.gz`, built by native.yml) and
-#    SHA256SUMS to that release, and pushes the Docker images;
+#    SHA256SUMS to that release, publishes it as latest once every file is
+#    there, and pushes the Docker images;
 # 3. `npm`: once the assets are on the release, writes
 #    packages/webslm/native-manifest.json from the same artifacts (their
 #    SHA-256: webslm in Node downloads and checks the asset of its platform),
