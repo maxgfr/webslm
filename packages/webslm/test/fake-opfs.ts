@@ -23,6 +23,8 @@ export interface FakeOpfsOptions {
   readonly move?: boolean;
   /** Clock of the files' `lastModified`, default `Date.now`. */
   readonly clock?: () => number;
+  /** Largest file a writable stream can write, no limit by default. */
+  readonly quota?: number;
 }
 
 class FakeFile implements FileHandle {
@@ -103,9 +105,15 @@ class FakeFile implements FileHandle {
     // Writes go to a swap copy, committed on close (like browsers do).
     let swap = options?.keepExistingData === true ? this.data.slice() : new Uint8Array(0);
     let position = 0;
+    // A stream that failed stays so, and commits nothing.
+    let failure: Error | undefined;
     return {
       write: async (chunk) => {
         const needed = position + chunk.length;
+        if (needed > (this.options.quota ?? Number.POSITIVE_INFINITY)) {
+          failure = domError("QuotaExceededError", "no space left");
+        }
+        if (failure !== undefined) throw failure;
         if (needed > swap.length) {
           const grown = new Uint8Array(needed);
           grown.set(swap);
@@ -123,6 +131,7 @@ class FakeFile implements FileHandle {
         swap = next;
       },
       close: async () => {
+        if (failure !== undefined) throw failure;
         this.data = swap;
       },
     };

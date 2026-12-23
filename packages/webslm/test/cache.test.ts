@@ -66,6 +66,16 @@ const stores: [string, () => Promise<CacheStore>][] = [
   ],
 ];
 
+it("keeps the file of an OPFS writable stream whose write fails", async () => {
+  const store = new OpfsStore(new FakeDirectory("webslm", "writable", { quota: 6 }));
+  await writeText(store, "f", "0123");
+  const writer = await store.openWriter("f", 4);
+  await writer.write(text("45"));
+  await expect(writer.write(text("67"))).rejects.toMatchObject({ name: "QuotaExceededError" });
+  await writer.abort();
+  expect(await readText(store, "f")).toBe("0123");
+});
+
 describe.each(stores)("%s store", (_name, open) => {
   it("writes, reads ranges and reports sizes", async () => {
     const store = await open();
