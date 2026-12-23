@@ -94,6 +94,17 @@ test("downloads SmolLM2, chats, and loads it again from OPFS", async ({ context,
   expect(tokensPerSecond).toBeGreaterThan(0);
   console.log(`browser decode speed: ${tokensPerSecond} tokens/s`);
 
+  // The answer can be copied, and asked for again in its place.
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.getByRole("button", { name: "Copy", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Copied" })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain("Paris");
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.getByRole("button", { name: "Stop" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Try again" })).toBeVisible({ timeout: 120_000 });
+  await expect(page.locator(".turn-user")).toHaveCount(1);
+  await expect(page.locator(".turn-assistant .answer")).toHaveText([/Paris/]);
+
   await expect(page.getByRole("button", { name: `Delete ${REPO}` })).toBeVisible();
 
   // Second visit: everything comes from OPFS, no Hub request at all.

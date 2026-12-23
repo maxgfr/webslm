@@ -976,7 +976,7 @@ Cold: after `clearPrefixCache()`, the prompt is computed and its blocks stored i
 ## Architecture
 
 ```text
-apps/demo            Vite + React demo, deployed to GitHub Pages
+apps/demo            Vite + React demo (chat with copy and retry, model search, storage), deployed to GitHub Pages
 packages/webslm      npm package: engine in a Web Worker, typed TS API
 packages/webslm-react  npm package: React hooks
 crates/webslm-wasm   wasm-bindgen entry point, built into packages/webslm/wasm/

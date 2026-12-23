@@ -766,6 +766,17 @@ fieldset {
   color: var(--muted);
 }
 
+.turn-actions {
+  display: flex;
+  gap: 1rem;
+}
+
+@media (pointer: coarse) {
+  .turn-actions .link-button {
+    min-height: 44px;
+  }
+}
+
 .reasoning {
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);

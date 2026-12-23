@@ -559,6 +559,19 @@ function Chat({
   }
 
   const last = results.at(-1);
+
+  // The last question, answered or not: asked again in place of what followed it.
+  const asked = chat.messages.map((m) => m.role).lastIndexOf("user");
+  const canRetry = model !== undefined && !chat.isGenerating && asked >= 0;
+  function retry() {
+    const question = chat.messages[asked];
+    if (!canRetry || question === undefined) return;
+    const before = chat.messages.slice(0, asked);
+    setResults((r) => r.slice(0, before.filter((m) => m.role === "assistant").length));
+    chat.setMessages(before);
+    chat.send(question.content, question.media);
+  }
+
   return (
     <section className="chat" aria-label="Conversation">
       <div className="chat-head">
@@ -609,7 +622,14 @@ function Chat({
         ) : (
           <ol className="turns">
             {turns.map((turn, i) => (
-              <Message key={i} role={turn.role} content={turn.content} media={turn.media} result={turn.result} />
+              <Message
+                key={i}
+                role={turn.role}
+                content={turn.content}
+                media={turn.media}
+                result={turn.result}
+                onRetry={canRetry && i === turns.length - 1 ? retry : undefined}
+              />
             ))}
             {chat.isGenerating && (
               <Message role="assistant" content={chat.streamingText} opened={opensReasoning} streaming />
@@ -618,7 +638,12 @@ function Chat({
         )}
         {chat.error !== undefined && (
           <p className="error-text" role="alert">
-            {chat.error.message}
+            {chat.error.message}{" "}
+            {canRetry && turns.at(-1)?.role === "user" && (
+              <button type="button" className="link-button" onClick={retry}>
+                Try again
+              </button>
+            )}
           </p>
         )}
       </div>
@@ -824,6 +849,7 @@ function Message({
   result,
   opened,
   streaming = false,
+  onRetry,
 }: {
   readonly role: string;
   readonly content: string;
@@ -832,7 +858,15 @@ function Message({
   /** The prompt opened the reasoning block (inferred when left out). */
   readonly opened?: boolean;
   readonly streaming?: boolean;
+  /** Asks for another answer to the same question. */
+  readonly onRetry?: (() => void) | undefined;
 }) {
+  const [copied, setCopied] = useState<"yes" | "failed" | undefined>();
+  useEffect(() => {
+    if (copied === undefined) return;
+    const timer = setTimeout(() => setCopied(undefined), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
   if (role === "user") {
     return (
       <li className="turn turn-user">
@@ -870,6 +904,27 @@ function Message({
           {result.finishReason === "aborted" ? " · stopped" : ""}
           {result.finishReason === "length" ? " · hit the length limit" : ""}
         </p>
+      )}
+      {!streaming && (
+        <div className="turn-actions">
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => {
+              navigator.clipboard.writeText(text.trim()).then(
+                () => setCopied("yes"),
+                () => setCopied("failed"),
+              );
+            }}
+          >
+            {copied === undefined ? "Copy" : copied === "yes" ? "Copied" : "Could not copy"}
+          </button>
+          {onRetry !== undefined && (
+            <button type="button" className="link-button" onClick={onRetry}>
+              Try again
+            </button>
+          )}
+        </div>
       )}
     </li>
   );
