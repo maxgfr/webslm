@@ -294,9 +294,13 @@ impl Sampler {
         if candidates.is_empty() {
             return 0;
         }
-        // Every token masked out (constrained decoding gone wrong): there is
-        // no distribution to draw from.
-        if candidates.iter().all(|c| c.1 == f32::NEG_INFINITY) {
+        // No distribution to draw from: every token is masked out
+        // (constrained decoding gone wrong), or dividing by a tiny
+        // temperature overflowed, whose limit is greedy decoding.
+        let max = candidates
+            .iter()
+            .fold(f32::NEG_INFINITY, |max, c| max.max(c.1));
+        if !max.is_finite() {
             return argmax(logits);
         }
         // Ties go to the smaller id, so the order (and thus every draw) is
@@ -350,6 +354,10 @@ impl Sampler {
             .iter()
             .map(|&(id, v)| (id, v / p.temperature))
             .collect();
+        // As in `sample_with_history`.
+        if !candidates[0].1.is_finite() {
+            return candidates[0].0;
+        }
         self.draw(&candidates)
     }
 
@@ -581,5 +589,31 @@ mod tests {
         let mut rng = Rng::new(3);
         let mean: f64 = (0..10_000).map(|_| rng.next_f64()).sum::<f64>() / 10_000.0;
         assert!((mean - 0.5).abs() < 0.02, "{mean}");
+    }
+
+    #[test]
+    fn overflowing_temperatures_pick_the_most_likely_token() {
+        // Dividing by a tiny temperature overflows to an infinity, in both
+        // directions, as do infinite logits: the limit is greedy decoding.
+        let tiny = f32::from_bits(1);
+        for logits in [
+            [1.0, 5.0, 3.0, 5.0],
+            [-9.0, -2.0, -7.0, -2.0],
+            [0.0, f32::INFINITY, 3.0, f32::INFINITY],
+        ] {
+            for (temperature, top_k) in [(tiny, 0), (tiny, 3), (1e-40, 2)] {
+                let mut sampler = Sampler::new(SamplingParams {
+                    temperature,
+                    top_k,
+                    seed: Some(7),
+                    ..SamplingParams::greedy()
+                });
+                let what = format!("{logits:?} at {temperature:e}, top-k {top_k}");
+                assert_eq!(sampler.sample(&mut logits.clone(), &[]), 1, "{what}");
+                let mut top: Vec<(u32, f32)> = (0..).zip(logits).collect();
+                top.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                assert_eq!(sampler.sample_candidates(&top), 1, "{what} (candidates)");
+            }
+        }
     }
 }

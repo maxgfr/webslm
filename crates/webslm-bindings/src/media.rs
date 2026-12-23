@@ -20,6 +20,7 @@
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use webslm_core::size::product;
 use webslm_core::{Image, Media, Video};
 use webslm_models::MediaOptions;
 
@@ -99,6 +100,12 @@ fn decode_file(bytes: &[u8]) -> Result<Image, BindingError> {
     }
 }
 
+/// The sum of `lengths`, in 64 bits: in the `usize` of wasm32, lengths that
+/// wrap would add up to the size of the data.
+fn sum(lengths: impl Iterator<Item = usize>) -> u64 {
+    lengths.fold(0, |n: u64, len| n.saturating_add(len as u64))
+}
+
 fn rgba(width: u32, height: u32, bytes: &[u8]) -> Result<Image, BindingError> {
     Image::from_rgba(width, height, bytes)
         .map_err(|e| BindingError::invalid_argument(e.to_string()))
@@ -108,8 +115,8 @@ fn rgba(width: u32, height: u32, bytes: &[u8]) -> Result<Image, BindingError> {
 pub fn parse_media(meta_json: &str, data: &[u8]) -> Result<Vec<Media>, BindingError> {
     let entries: Vec<MediaEntry> = serde_json::from_str(meta_json)
         .map_err(|e| BindingError::invalid_argument(format!("invalid media: {e}")))?;
-    let total: usize = entries.iter().map(|e| e.byte_length).sum();
-    if total != data.len() {
+    let total = sum(entries.iter().map(|e| e.byte_length));
+    if total != data.len() as u64 {
         return Err(BindingError::invalid_argument(format!(
             "the media describe {total} bytes, {} were passed",
             data.len()
@@ -131,8 +138,8 @@ pub fn parse_media(meta_json: &str, data: &[u8]) -> Result<Vec<Media>, BindingEr
                     ));
                 }
                 let frames = if encoding == "rgba" {
-                    let frame = (entry.width as usize) * (entry.height as usize) * 4;
-                    if frame == 0 || bytes.len() != frame * n {
+                    let (w, h) = (entry.width as usize, entry.height as usize);
+                    if bytes.is_empty() || bytes.len() as u64 != product(&[w, h, 4, n]) {
                         return Err(BindingError::invalid_argument(format!(
                             "{} bytes for {n} frames of {}x{}",
                             bytes.len(),
@@ -141,12 +148,12 @@ pub fn parse_media(meta_json: &str, data: &[u8]) -> Result<Vec<Media>, BindingEr
                         )));
                     }
                     bytes
-                        .chunks_exact(frame)
+                        .chunks_exact(bytes.len() / n)
                         .map(|f| rgba(entry.width, entry.height, f))
                         .collect::<Result<Vec<_>, _>>()?
                 } else {
                     if entry.frame_byte_lengths.len() != n
-                        || entry.frame_byte_lengths.iter().sum::<usize>() != bytes.len()
+                        || sum(entry.frame_byte_lengths.iter().copied()) != bytes.len() as u64
                     {
                         return Err(BindingError::invalid_argument(
                             "frameByteLengths must hold one length per timestamp, summing to byteLength",
@@ -209,6 +216,26 @@ mod tests {
             .is_err()
         );
         assert!(parse_media("[]", &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn lengths_that_wrap_are_refused() {
+        // The two lengths add up to 2^64: 0 in a 64-bit `usize`.
+        let half = 1u64 << 63;
+        for meta in [
+            format!(
+                r#"[{{"kind": "image", "encoding": "rgba", "width": 1, "height": 1, "byteLength": {half}}},
+                    {{"kind": "image", "encoding": "rgba", "width": 1, "height": 1, "byteLength": {half}}}]"#
+            ),
+            // 65536 x 65536 pixels of 4 bytes are 0 bytes in 32 bits.
+            r#"[{"kind": "image", "encoding": "rgba", "width": 65536, "height": 65536, "byteLength": 0}]"#.to_owned(),
+            r#"[{"kind": "video", "encoding": "rgba", "width": 65536, "height": 65536,
+                "timestamps": [0], "byteLength": 0}]"#.to_owned(),
+            r#"[{"kind": "video", "encoding": "rgba", "width": 4294967295, "height": 4294967295,
+                "timestamps": [0], "byteLength": 0}]"#.to_owned(),
+        ] {
+            assert!(parse_media(&meta, &[]).is_err(), "{meta}");
+        }
     }
 
     #[test]

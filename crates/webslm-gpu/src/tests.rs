@@ -28,6 +28,17 @@ fn selects_backends_for_target() {
 }
 
 #[test]
+fn sizes_and_windows_do_not_wrap() {
+    // Both products are 0 in 32 bits.
+    assert_eq!(f32_size(&[1 << 15, 1 << 15]), 1 << 32);
+    assert_eq!(f32_size(&[1 << 16, 1 << 16]), 1 << 34);
+    assert_eq!(f32_size(&[usize::MAX, usize::MAX]), u64::MAX);
+    assert_eq!(window_u32(None), 0);
+    assert_eq!(window_u32(Some(4096)), 4096);
+    assert_eq!(window_u32(Some(usize::MAX)), 1 << 30);
+}
+
+#[test]
 fn size_classes_bound_the_waste() {
     for bytes in [
         1u64,

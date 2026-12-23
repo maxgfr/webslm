@@ -14,9 +14,11 @@
 // modeling_gemma2.py), licensed under Apache-2.0. See THIRD_PARTY.md.
 
 use serde_json::Value;
+use webslm_core::size::clamped;
 use webslm_core::{RopeConfig, RopeScaling, WeightSource};
 use webslm_ops::{Backend, Gelu, Rope, SequenceAttentionParams};
 
+use super::size_field;
 use crate::blocks::{Linear, Loader, RmsNorm};
 use crate::error::{ModelError, Result, backend};
 
@@ -59,10 +61,6 @@ fn config_f64(config: &Value, key: &str) -> Option<f64> {
     config.get(key).and_then(Value::as_f64)
 }
 
-fn config_usize(config: &Value, key: &str) -> Option<usize> {
-    config.get(key).and_then(Value::as_u64).map(|v| v as usize)
-}
-
 impl<B: Backend> GemmaTextEncoder<B> {
     /// Loads `embed_tokens`, `layers.*` and `norm` (the tensor names of
     /// `Gemma2Model`; a `model.` prefix is accepted too). Sizes come from
@@ -84,7 +82,7 @@ impl<B: Backend> GemmaTextEncoder<B> {
             )));
         };
         let eps = config_f64(config, "rms_norm_eps").unwrap_or(1e-6);
-        let head_dim = config_usize(config, "head_dim").unwrap_or(256);
+        let head_dim = size_field(config, "head_dim")?.unwrap_or(256);
         let theta = config_f64(config, "rope_theta")
             .or_else(|| {
                 config
@@ -97,7 +95,15 @@ impl<B: Backend> GemmaTextEncoder<B> {
         let softcap = config_f64(config, "attn_logit_softcapping")
             .filter(|&c| c > 0.0)
             .map(|c| c as f32);
-        let max_tokens = config_usize(config, "sliding_window").unwrap_or(usize::MAX);
+        let max_tokens = config
+            .get("sliding_window")
+            .and_then(Value::as_u64)
+            .map_or(usize::MAX, clamped);
+        if !(query_scalar.is_finite() && query_scalar > 0.0) {
+            return Err(ModelError::Weights(format!(
+                "Gemma 2: query_pre_attn_scalar = {query_scalar}"
+            )));
+        }
         let mut layers = Vec::new();
         while loader.has(&p(&format!(
             "layers.{}.input_layernorm.weight",
@@ -188,6 +194,7 @@ impl<B: Backend> GemmaTextEncoder<B> {
             return Err(ModelError::Weights(format!("{layer}: expected q, k and v")));
         };
         let heads_ok = head_dim > 0
+            && head_dim.is_multiple_of(2)
             && q.is_multiple_of(head_dim)
             && k.is_multiple_of(head_dim)
             && k == v

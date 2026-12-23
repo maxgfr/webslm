@@ -8,9 +8,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use webslm_core::checkpoint::INDEX_FILE;
-use webslm_core::hub::{RepoFile, RepoRef, WeightFiles, needed_files_for, shards_from_index};
+use webslm_core::hub::{
+    RepoFile, RepoRef, WeightFiles, is_commit_sha, is_safe_file_name, needed_files_for,
+    shards_from_index,
+};
 
-use crate::cache::{Cache, Manifest, PARTIAL_SUFFIX, Snapshot};
+use crate::cache::{Cache, Manifest, PARTIAL_SUFFIX, Snapshot, is_intact};
 use crate::client::{FileHeaders, HubClient};
 use crate::{HubError, Result, io_error, offline_mode};
 
@@ -112,6 +115,15 @@ fn verify(path: &Path, expected: &RepoFile, headers: &FileHeaders) -> Result<Rep
     })
 }
 
+/// The error of Hub metadata that would write outside the cache.
+fn bad_metadata(reason: String) -> HubError {
+    webslm_core::Error::InvalidFile {
+        file: "Hub API response".to_owned(),
+        reason,
+    }
+    .into()
+}
+
 /// Downloads one file into `dir` (resuming a partial download, retrying
 /// dropped connections) and verifies it.
 fn fetch_file(
@@ -122,6 +134,9 @@ fn fetch_file(
     file: &RepoFile,
     on_event: &mut dyn FnMut(PullEvent<'_>),
 ) -> Result<RepoFile> {
+    if !is_safe_file_name(&file.name) {
+        return Err(bad_metadata(format!("unsafe file name `{}`", file.name)));
+    }
     let target = dir.join(&file.name);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
@@ -212,7 +227,7 @@ fn resolve_offline_file(
 ) -> Result<Snapshot> {
     let snapshot = resolve_offline(cache, reference)?;
     match file {
-        Some(file) if !snapshot.manifest.files.iter().any(|f| f.name == file) => {
+        Some(file) if !snapshot.manifest.has(file) => {
             Err(HubError::NotCached(format!("{reference} ({file})")))
         }
         _ => Ok(snapshot),
@@ -221,12 +236,74 @@ fn resolve_offline_file(
 
 /// Whether a snapshot already holds what a pull wants.
 fn covers(manifest: &Manifest, wanted: &[String], weights: &WeightFiles) -> bool {
-    let has = |name: &str| manifest.files.iter().any(|f| f.name == name);
+    let has = |name: &str| manifest.has(name);
     wanted.iter().all(|f| has(f))
         && match weights {
             WeightFiles::Files(files) => files.iter().all(|f| has(f)),
             WeightFiles::FromIndex => has(INDEX_FILE),
         }
+}
+
+/// The cached snapshot that runs what a fresh cache would, and why it may
+/// not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedChoice {
+    /// The snapshot.
+    pub snapshot: Snapshot,
+    /// Set when the repository runs another GGUF file, or may: which one is
+    /// used instead, and why.
+    pub note: Option<String>,
+}
+
+/// The cached snapshot that runs `reference`, or its GGUF file `gguf`;
+/// `None` when a pull is needed. Without a name, a snapshot that holds only
+/// GGUF files is used if it has the one the repository runs by default: when
+/// the cache does not know, the Hub is asked (once per commit, no download).
+/// If it cannot answer, the file of the cache is used, and the note says so.
+pub fn find_cached(
+    client: &HubClient,
+    cache: &Cache,
+    reference: &RepoRef,
+    gguf: Option<&str>,
+) -> Option<CachedChoice> {
+    let snapshot = cache.snapshot(reference)?;
+    let choice = |note| {
+        Some(CachedChoice {
+            snapshot: snapshot.clone(),
+            note,
+        })
+    };
+    let manifest = &snapshot.manifest;
+    if let Some(gguf) = gguf {
+        return manifest.has(gguf).then(|| choice(None))?;
+    }
+    if cache.holds_default(manifest) == Some(true) {
+        return choice(None);
+    }
+    let (repo, sha) = (reference.repo.as_str(), manifest.sha.as_str());
+    match client.model_info(repo, sha) {
+        Ok(info) => {
+            let names: Vec<String> = info.files.into_iter().flatten().map(|f| f.name).collect();
+            // A cache that cannot be written asks again next time.
+            let _ = cache.record_default(repo, sha, &names);
+            let default = match needed_files_for(&names, None) {
+                Ok((_, WeightFiles::Files(files))) => files.iter().all(|f| manifest.has(f)),
+                _ => false,
+            };
+            default.then(|| choice(None))?
+        }
+        Err(error) => {
+            let used = manifest.gguf().unwrap_or_default();
+            let instead = match cache.recorded_default(repo, sha) {
+                Some(file) if !file.is_empty() => format!(", not {file}, its default"),
+                Some(_) => ", not its default weights".to_owned(),
+                None => "; its default may be another file".to_owned(),
+            };
+            choice(Some(format!(
+                "{repo} runs {used}, the GGUF file in the cache{instead} ({error})"
+            )))
+        }
+    }
 }
 
 /// Resolves `reference` on the Hub and downloads the files the model needs
@@ -268,9 +345,14 @@ pub fn pull_file(
         .sha
         .clone()
         .ok_or_else(|| HubError::RepoNotFound(reference.to_string()))?;
+    // It names the snapshot's directory.
+    if !is_commit_sha(&sha) {
+        return Err(bad_metadata(format!("commit `{sha}` is not a sha")));
+    }
     let listed = info.files.clone().unwrap_or_default();
     let names: Vec<String> = listed.iter().map(|f| f.name.clone()).collect();
     let (mut wanted, weights) = needed_files_for(&names, gguf)?;
+    cache.record_default(repo, &sha, &names)?;
     if let Some(manifest) = cache.manifest(repo, &sha)
         && covers(&manifest, &wanted, &weights)
     {
@@ -344,9 +426,9 @@ pub fn pull_file(
     }
 
     // Files of an earlier pull of this commit (another GGUF file) stay.
-    if let Some(existing) = existing {
+    if let Some(existing) = cache.recorded_manifest(repo, &sha) {
         for file in existing.files {
-            if !files.iter().any(|f| f.name == file.name) {
+            if is_intact(&dir, &file) && !files.iter().any(|f| f.name == file.name) {
                 files.push(file);
             }
         }

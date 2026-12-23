@@ -15,10 +15,12 @@
 
 use serde_json::Value;
 use webslm_core::WeightSource;
+use webslm_core::size::{clamped, product};
 use webslm_ops::{Backend, Unary};
 
 use super::dc_ae::DcDecoder;
 use super::layers::{Attention, Conv2d, GroupNorm, Image, ResnetBlock};
+use super::size_field;
 use crate::blocks::{Linear, Loader};
 use crate::error::{ModelError, Result, backend};
 
@@ -47,7 +49,7 @@ fn usize_list(config: &Value, key: &str) -> Option<Vec<usize>> {
         .get(key)?
         .as_array()?
         .iter()
-        .map(|v| v.as_u64().map(|v| v as usize))
+        .map(|v| v.as_u64().map(clamped))
         .collect()
 }
 
@@ -56,10 +58,7 @@ impl<B: Backend> TinyDecoder<B> {
     /// `upsampling_scaling_factor`) describes.
     pub async fn load<S: WeightSource>(loader: &Loader<'_, S, B>, config: &Value) -> Result<Self> {
         let blocks = usize_list(config, "num_decoder_blocks").unwrap_or_else(|| vec![3, 3, 3, 1]);
-        let factor = config
-            .get("upsampling_scaling_factor")
-            .and_then(Value::as_u64)
-            .map_or(2, |v| v as usize);
+        let factor = size_field(config, "upsampling_scaling_factor")?.unwrap_or(2);
         let act = config
             .get("act_fn")
             .and_then(Value::as_str)
@@ -166,10 +165,7 @@ pub struct KlDecoder<B: Backend> {
 impl<B: Backend> KlDecoder<B> {
     /// Loads `post_quant_conv` and `decoder.*`.
     pub async fn load<S: WeightSource>(loader: &Loader<'_, S, B>, config: &Value) -> Result<Self> {
-        let groups = config
-            .get("norm_num_groups")
-            .and_then(Value::as_u64)
-            .map_or(32, |v| v as usize);
+        let groups = size_field(config, "norm_num_groups")?.unwrap_or(32);
         let eps = 1e-6;
         let post_quant_conv = if loader.has("post_quant_conv.weight") {
             Some(Linear::load_flattened(loader, "post_quant_conv").await?)
@@ -302,6 +298,27 @@ impl<B: Backend> Decoder<B> {
         }
     }
 
+    /// Output pixels per latent along each axis, `None` when it does not
+    /// fit.
+    pub(crate) fn upsampling(&self) -> Option<usize> {
+        let power = |factor: usize, levels: usize| factor.checked_pow(u32::try_from(levels).ok()?);
+        match self {
+            Self::Tiny(d) => d
+                .layers
+                .iter()
+                .filter_map(|l| match l {
+                    TinyLayer::Upsample(factor) => Some(*factor),
+                    _ => None,
+                })
+                .try_fold(1usize, usize::checked_mul),
+            Self::Kl(d) => power(
+                2,
+                d.up.iter().filter(|(_, sampler)| sampler.is_some()).count(),
+            ),
+            Self::Dc(d) => Some(d.scale),
+        }
+    }
+
     /// Decodes final latents (channels last, host values) into an `[H *
     /// W, 3]` image in `[-1, 1]` on the backend, then reads it back.
     pub async fn decode(
@@ -333,6 +350,14 @@ impl<B: Backend> Decoder<B> {
             Self::Dc(d) => d.forward(b, &image)?,
         };
         let mut values = b.read(&out.data).await.map_err(backend)?;
+        let scale = self.upsampling().unwrap_or(0);
+        let expected = product(&[height, scale, width, scale, 3]);
+        if values.len() as u64 != expected {
+            return Err(ModelError::Weights(format!(
+                "the image decoder made {} values, expected {expected}",
+                values.len()
+            )));
+        }
         if let Self::Tiny(_) = self {
             // `DecoderTiny` ends with `x · 2 - 1`.
             for v in &mut values {

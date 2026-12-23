@@ -790,7 +790,7 @@ pub struct ExportArgs {
     #[arg(long, default_value = "q8", value_parser = parse_format)]
     pub quant: WeightFormat,
     /// Output directory (model.safetensors, config.json, tokenizer files,
-    /// README.md).
+    /// README.md): a new one, or that of an earlier export.
     #[arg(short, long, value_name = "DIR")]
     pub output: std::path::PathBuf,
     /// The GGUF file of the repository or directory to export.

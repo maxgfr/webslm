@@ -165,6 +165,11 @@ impl<B: Backend> WhisperEncoder<B> {
         self.max_positions
     }
 
+    /// Number of output states of `frames` mel frames.
+    pub(crate) fn output_len(&self, frames: usize) -> usize {
+        self.conv2.output_len(self.conv1.output_len(frames))
+    }
+
     /// Number of layers.
     pub fn num_layers(&self) -> usize {
         self.layers.len()
@@ -233,7 +238,11 @@ fn check_heads<B: Backend>(
     let Some(attention) = attention else {
         return Err(ModelError::Weights("no Whisper layer found".to_owned()));
     };
-    if heads == 0 || !hidden.is_multiple_of(heads) || attention.qkv.out_features() != 3 * hidden {
+    if heads == 0
+        || hidden == 0
+        || !hidden.is_multiple_of(heads)
+        || attention.qkv.out_features() != 3 * hidden
+    {
         return Err(ModelError::Weights(format!(
             "{heads} heads for a width of {hidden}"
         )));

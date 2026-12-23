@@ -127,7 +127,8 @@ impl From<Transcription> for TranscriptionJs {
 
 /// Transcribes `audio` with the options of `options_json`; `on_text` sees
 /// the text as it is generated (awaited, so that a host can yield to its
-/// event loop) and stops by returning `false`.
+/// event loop) and stops by returning `false`; an empty text only asks
+/// whether to go on (see [`SpeechModel::transcribe`]).
 pub async fn transcribe<B: Backend>(
     model: &SpeechModel<B>,
     audio: &Audio,

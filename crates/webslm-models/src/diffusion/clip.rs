@@ -12,6 +12,7 @@ use serde_json::Value;
 use webslm_core::WeightSource;
 use webslm_ops::{AttentionParams, Backend, Gelu};
 
+use super::size_field;
 use crate::blocks::{LayerNorm, Linear, Loader};
 use crate::error::{ModelError, Result, backend};
 
@@ -47,8 +48,7 @@ impl<B: Backend> ClipTextEncoder<B> {
     /// encoder's `config.json`).
     pub async fn load<S: WeightSource>(loader: &Loader<'_, S, B>, config: &Value) -> Result<Self> {
         let b = loader.backend;
-        let get = |k: &str| config.get(k).and_then(Value::as_u64).map(|v| v as usize);
-        let heads = get("num_attention_heads").unwrap_or(12);
+        let heads = size_field(config, "num_attention_heads")?.unwrap_or(12);
         let eps = config
             .get("layer_norm_eps")
             .and_then(Value::as_f64)
@@ -111,7 +111,11 @@ impl<B: Backend> ClipTextEncoder<B> {
                 "text encoder without layers".to_owned(),
             ));
         };
-        if heads == 0 || !hidden.is_multiple_of(heads) || first.qkv.out_features() != 3 * hidden {
+        if heads == 0
+            || hidden == 0
+            || !hidden.is_multiple_of(heads)
+            || first.qkv.out_features() != 3 * hidden
+        {
             return Err(ModelError::Weights(format!(
                 "text encoder: {heads} heads for a width of {hidden}"
             )));

@@ -11,9 +11,15 @@
 /** A file being written, appended to from the offset it was opened at. */
 export interface CacheWriter {
   write(chunk: Uint8Array): Promise<void>;
-  /** Flushes and commits the file. */
+  /**
+   * Flushes and commits the file. When it rejects, the writer is closed all
+   * the same and the bytes stored cannot be trusted.
+   */
   close(): Promise<void>;
-  /** Discards a writer that will not be closed (the bytes written so far may stay). */
+  /**
+   * Discards a writer that will not be closed (the bytes written so far may
+   * stay, unless it rejects: see {@link CacheWriter.close}).
+   */
   abort(): Promise<void>;
 }
 
@@ -88,7 +94,8 @@ export async function writeText(store: CacheStore, path: string, text: string): 
     await writer.write(new TextEncoder().encode(text));
     await writer.close();
   } catch (error) {
-    await writer.abort();
+    // The first failure is the one to report.
+    await writer.abort().catch(() => {});
     throw error;
   }
 }

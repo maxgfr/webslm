@@ -97,9 +97,15 @@ fn tokenizer_error(e: impl std::fmt::Display) -> Error {
 }
 
 impl Tokenizer {
-    /// Loads a tokenizer from the bytes of a `tokenizer.json` file.
+    /// Loads a tokenizer from the bytes of a `tokenizer.json` file. Its
+    /// `truncation` and `padding` settings are ignored, as `transformers`
+    /// does unless a call asks for them ([`Tokenizer::with_truncation`] cuts
+    /// encodings): they are left over from training, and a corrupt one
+    /// (a stride not below the length) panics in the `tokenizers` crate.
     pub fn from_bytes(json: &[u8]) -> Result<Self> {
-        let inner = tokenizers::Tokenizer::from_bytes(json).map_err(tokenizer_error)?;
+        let mut inner = tokenizers::Tokenizer::from_bytes(json).map_err(tokenizer_error)?;
+        inner.with_padding(None);
+        inner.with_truncation(None).map_err(tokenizer_error)?;
         Ok(Self {
             inner,
             pieces: PieceEncoding::detect(json),
@@ -118,12 +124,10 @@ impl Tokenizer {
         Ok(encoding.get_ids().to_vec())
     }
 
-    /// The same tokenizer with the padding and truncation settings of
-    /// `tokenizer.json` replaced: no padding, and encodings cut to
-    /// `max_length` tokens, special tokens included (`None`: never cut).
-    /// This is what `transformers` tokenizers do with `truncation=True,
-    /// max_length=...` and what encoders (sentence embeddings) need:
-    /// their `tokenizer.json` often pads every text to a fixed length.
+    /// The same tokenizer with encodings cut to `max_length` tokens, special
+    /// tokens included (`None`: never cut), and no padding. This is what
+    /// `transformers` tokenizers do with `truncation=True, max_length=...`
+    /// and what encoders (sentence embeddings) need.
     pub fn with_truncation(&self, max_length: Option<usize>) -> Result<Self> {
         let mut inner = self.inner.clone();
         inner.with_padding(None);
@@ -354,10 +358,11 @@ mod tests {
                 "vocab": {"[PAD]": 0, "[CLS]": 1, "[SEP]": 2, "[UNK]": 3, "a": 4, "b": 5}}
         });
         let tokenizer = Tokenizer::from_bytes(json.to_string().as_bytes()).unwrap();
-        // As written in the file: padded to 8.
+        // Neither padded to 8 nor cut at 8, as `transformers` calls it.
+        assert_eq!(tokenizer.encode("a b", true).unwrap(), [1, 4, 5, 2]);
         assert_eq!(
-            tokenizer.encode("a b", true).unwrap(),
-            [1, 4, 5, 2, 0, 0, 0, 0]
+            tokenizer.encode("a b a b a b a b a b", true).unwrap().len(),
+            12
         );
         let free = tokenizer.with_truncation(None).unwrap();
         assert_eq!(free.encode("a b", true).unwrap(), [1, 4, 5, 2]);
@@ -366,6 +371,34 @@ mod tests {
         let cut = tokenizer.with_truncation(Some(5)).unwrap();
         assert_eq!(cut.encode("a b a b a b", true).unwrap(), [1, 4, 5, 4, 2]);
         assert_eq!(cut.encode("a", true).unwrap(), [1, 4, 2]);
+    }
+
+    #[test]
+    fn corrupt_truncation_and_padding_settings_are_ignored() {
+        let file = |truncation: Value, padding: Value| {
+            serde_json::json!({
+                "version": "1.0", "truncation": truncation, "padding": padding,
+                "added_tokens": [], "normalizer": null,
+                "pre_tokenizer": {"type": "WhitespaceSplit"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "WordLevel", "unk_token": "[UNK]",
+                    "vocab": {"[UNK]": 0, "a": 1, "b": 2}}
+            })
+            .to_string()
+        };
+        // A stride of the length or more panics in `tokenizers`.
+        for (max_length, stride) in [(2, 5), (2, 2), (0, 0), (1, 1)] {
+            let truncation = serde_json::json!({"direction": "Right", "max_length": max_length,
+                "strategy": "LongestFirst", "stride": stride});
+            let tokenizer =
+                Tokenizer::from_bytes(file(truncation, Value::Null).as_bytes()).unwrap();
+            assert_eq!(tokenizer.encode("a b a b", true).unwrap(), [1, 2, 1, 2]);
+        }
+        // This many ids would be allocated for every text.
+        let padding = serde_json::json!({"strategy": {"Fixed": 2_000_000}, "direction": "Right",
+            "pad_to_multiple_of": null, "pad_id": 0, "pad_type_id": 0, "pad_token": "[PAD]"});
+        let tokenizer = Tokenizer::from_bytes(file(Value::Null, padding).as_bytes()).unwrap();
+        assert_eq!(tokenizer.encode("a", true).unwrap(), [1]);
     }
 
     #[test]

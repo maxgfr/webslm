@@ -61,7 +61,7 @@ pub fn run(args: TranscribeArgs) -> CliResult {
     let mut first = true;
     let result = with_speech!(&loaded.engine, model => {
         pollster::block_on(model.transcribe(&audio, &options, |text| {
-            if stream {
+            if stream && !text.is_empty() {
                 // The first piece starts with Whisper's leading space.
                 let text = if first { text.trim_start() } else { text };
                 first = false;

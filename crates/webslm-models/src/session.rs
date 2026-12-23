@@ -1469,7 +1469,8 @@ impl<B: Backend> Generation<'_, B> {
         let Some(prompt) = &self.prompt else {
             return Ok((done, done));
         };
-        let (end, len) = ((done + max_tokens).min(prompt.len() - 1), prompt.len());
+        let end = done.saturating_add(max_tokens).min(prompt.len() - 1);
+        let len = prompt.len();
         if end > done {
             self.run_prompt(done, end).await?;
             self.prefilled = Some(end);
@@ -1647,10 +1648,7 @@ impl<B: Backend> Generation<'_, B> {
             if len >= self.session.state.capacity() {
                 // `token` was already returned; make room for it, or stop.
                 let keep = self.shift_keep.min(len);
-                if self.options.context_shift.is_none()
-                    || keep + 1 >= len
-                    || !self.session.state.media().is_empty()
-                {
+                if !self.can_shift() {
                     self.finish = Some(FinishReason::ContextFull);
                     return Ok(None);
                 }
@@ -1675,6 +1673,22 @@ impl<B: Backend> Generation<'_, B> {
             }
         };
         self.emit(&model, picked)
+    }
+
+    /// Whether dropping old tokens can make room in a full context.
+    fn can_shift(&self) -> bool {
+        let len = self.session.state.len();
+        self.options.context_shift.is_some()
+            && self.shift_keep.min(len) + 1 < len
+            && self.session.state.media().is_empty()
+    }
+
+    /// Whether the token just picked is the last one: it cannot be fed, and
+    /// no token confirmed ahead is left to hand out.
+    fn context_full(&self) -> bool {
+        self.session.state.len() >= self.session.state.capacity()
+            && self.spec.as_ref().is_none_or(|s| s.queue.is_empty())
+            && !self.can_shift()
     }
 
     /// Hands out a picked token: updates the generation (text, stop
@@ -1757,7 +1771,9 @@ impl<B: Backend> Generation<'_, B> {
             } else if self.stats.generated_tokens >= self.options.max_new_tokens {
                 self.finish = Some(FinishReason::MaxTokens);
             }
-            if self.finish.is_some() {
+            // Nothing follows the last token that fits either, though it is
+            // the next call that stops on the full context.
+            if self.finish.is_some() || self.context_full() {
                 step.text.push_str(&self.flush()?);
             }
         }

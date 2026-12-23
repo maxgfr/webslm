@@ -24,13 +24,16 @@ mod lfm2_vl;
 mod qwen;
 mod tower;
 
+use std::ops::RangeInclusive;
+
 use serde_json::{Map, Value};
+use webslm_core::size::product;
 use webslm_core::vision::{Image, Media};
 use webslm_core::{ModelConfig, ProcessorConfig, WeightSource};
 use webslm_ops::Backend;
 
 use crate::blocks::{Linear, Loader};
-use crate::error::{ModelError, Result};
+use crate::error::{ModelError, Result, backend};
 
 /// Options of [`VisionModel::prepare`].
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -65,6 +68,80 @@ impl Norm {
     pub(crate) fn apply(&self, image: &Image) -> Vec<f32> {
         webslm_core::vision::normalize(image, self.rescale, self.mean, self.std)
     }
+}
+
+/// Values of a patch size, in pixels.
+const PATCHES: RangeInclusive<usize> = 1..=1024;
+/// Values of the factor by which patches are grouped into one token.
+const GROUPS: RangeInclusive<usize> = 1..=64;
+/// Most tokens an image, or one of its tiles, may take.
+const MAX_IMAGE_TOKENS: usize = 1 << 16;
+
+/// Most patches the encoder may take at once: attention grows with their
+/// square. Qwen's default pixel budget makes exactly this many.
+const MAX_PATCHES: u64 = 1 << 16;
+/// Most pixels an image may be resized to, all its tiles together: each takes
+/// up to 30 bytes until it is encoded.
+const MAX_PIXELS: u64 = 1 << 25;
+
+/// Refuses to resize an image to `tiles` tiles of `height x width` pixels,
+/// each encoded in patches of `patch` pixels, when that would exhaust memory:
+/// settings that are plausible one by one multiply.
+fn check_size(tiles: usize, height: usize, width: usize, patch: usize) -> Result<()> {
+    let patches = product(&[height / patch, width / patch]);
+    if patches <= MAX_PATCHES && product(&[tiles, height, width]) <= MAX_PIXELS {
+        return Ok(());
+    }
+    Err(webslm_core::Error::Media(format!(
+        "the processor settings resize an image to {tiles} x {width}x{height} pixels \
+         ({patches} patches each; at most {MAX_PATCHES}, and {MAX_PIXELS} pixels in all)"
+    ))
+    .into())
+}
+
+/// Refuses a processor setting outside `range`: sizes are divided by some
+/// of them and multiplied by others, so a corrupt value would divide by
+/// zero, wrap in 32 bits or exhaust memory.
+fn check_setting(name: &str, value: usize, range: RangeInclusive<usize>) -> Result<()> {
+    if range.contains(&value) {
+        return Ok(());
+    }
+    Err(webslm_core::Error::Media(format!(
+        "processor setting {name} = {value} (expected {} to {})",
+        range.start(),
+        range.end()
+    ))
+    .into())
+}
+
+/// Refuses a normalization that yields no number (a zero deviation).
+fn check_norm(norm: &Norm) -> Result<()> {
+    let finite = |v: &[f32; 3]| v.iter().all(|v| v.is_finite());
+    if norm.rescale.is_finite()
+        && finite(&norm.mean)
+        && finite(&norm.std)
+        && norm.std.iter().all(|&v| v != 0.0)
+    {
+        return Ok(());
+    }
+    Err(webslm_core::Error::Media(format!("processor normalization {norm:?}")).into())
+}
+
+/// The side of the square grid whose position embeddings tensor `name`
+/// holds (`[side * side, hidden]`).
+fn position_grid<S: WeightSource, B: Backend>(
+    loader: &Loader<'_, S, B>,
+    name: &str,
+    hidden: usize,
+) -> Result<usize> {
+    let shape = loader.shape(name)?;
+    let side = shape.first().map_or(0, |&n| n.isqrt());
+    if side == 0 || shape[..] != [side * side, hidden] {
+        return Err(ModelError::Weights(format!(
+            "`{name}` has shape {shape:?}, expected a square grid of positions of width {hidden}"
+        )));
+    }
+    Ok(side)
 }
 
 /// Whether a medium is an image or a video.
@@ -332,12 +409,27 @@ impl<B: Backend> VisionModel<B> {
             Family::Lfm2Vl(f) => f.encode(b, &media.inner.input)?,
             Family::Qwen(f) => f.encode(b, &media.inner.input)?,
         };
+        // Without separators in the prompt, the tiles of an image are one run.
+        let out = match media.runs() {
+            [_] if out.len() > 1 => {
+                vec![b.concat_rows(&out).map_err(backend)?]
+            }
+            _ => out,
+        };
         if out.len() != media.runs().len() {
             return Err(ModelError::State(format!(
                 "the encoder returned {} runs, the prompt has {}",
                 out.len(),
                 media.runs().len()
             )));
+        }
+        for (tensor, &tokens) in out.iter().zip(media.runs()) {
+            let rows = b.shape(tensor)[0];
+            if rows != tokens {
+                return Err(ModelError::State(format!(
+                    "the encoder returned {rows} embeddings for {tokens} image tokens"
+                )));
+            }
         }
         Ok(out)
     }
@@ -419,6 +511,25 @@ pub fn media_runs(ids: &[u32], media_ids: &[u32]) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounds_the_size_of_resized_images() {
+        // SmolVLM's 65 tiles, Qwen's largest image.
+        for (tiles, side) in [(65, 512), (1, 4096)] {
+            assert!(check_size(tiles, side, side, 16).is_ok(), "{tiles} {side}");
+        }
+        // Too many patches at once, too many pixels in all, and products that
+        // wrap in 64 bits.
+        for (tiles, height, width, patch) in [
+            (1, 4112, 4096, 16),
+            (10, 4096, 4096, 16),
+            (1, 8192, 8192, 1024),
+            (usize::MAX, usize::MAX, usize::MAX, 1),
+        ] {
+            let checked = check_size(tiles, height, width, patch);
+            assert!(checked.is_err(), "{tiles} x {width}x{height}");
+        }
+    }
 
     #[test]
     fn finds_runs_of_media_tokens() {

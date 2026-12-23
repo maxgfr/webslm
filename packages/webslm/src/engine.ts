@@ -83,6 +83,7 @@ import type {
 import {
   defaultThreadCount,
   type FlavourBindings,
+  importFlavour,
   readFlavourModule,
   resolveFlavour,
   selectWasmFlavour,
@@ -160,6 +161,8 @@ interface OpenedSource {
   readonly repo?: string;
   readonly revision?: string;
   readonly fromCache: boolean;
+  /** Why another GGUF file than the repository's default is used ({@link ModelInfo.fileNote}). */
+  readonly fileNote?: string;
   /** The store a hub checkpoint was downloaded to. */
   readonly store?: CacheStore;
 }
@@ -209,12 +212,23 @@ export interface EngineWasmOptions {
 
 let wasmReady: Promise<EngineWasm> | undefined;
 
+/** Where {@link initEngineWasm} gets the builds from (tests pass their own). */
+interface FlavourFiles {
+  readonly load: (flavour: WasmFlavour) => Promise<FlavourBindings>;
+  readonly read: (flavour: WasmFlavour) => Promise<BufferSource>;
+}
+
 /**
  * Instantiates the WebAssembly module once per realm (later calls share it,
  * whatever their options), and for the `threads` flavour starts its pool of
- * workers.
+ * workers. Unless `flavour` asks for a build, one that cannot start (the
+ * `threads` build reserves up to 4 GiB of shared memory, which a device may
+ * refuse) falls back to the next simpler one.
  */
-export function initEngineWasm(options: EngineWasmOptions = {}): Promise<EngineWasm> {
+export function initEngineWasm(
+  options: EngineWasmOptions = {},
+  files: FlavourFiles = { load: importFlavour, read: readFlavourModule },
+): Promise<EngineWasm> {
   wasmReady ??= (async () => {
     let preferred = options.flavour ?? selectWasmFlavour();
     if (isNode() && preferred === "threads") {
@@ -231,17 +245,22 @@ export function initEngineWasm(options: EngineWasmOptions = {}): Promise<EngineW
         await installNodeWebWorker();
       }
     }
-    const { flavour, bindings, note } = await resolveFlavour(preferred, options.flavour !== undefined);
-    let source = options.source;
-    // Node's fetch cannot read file: URLs.
-    if (source === undefined && isNode()) source = await readFlavourModule(flavour);
-    await bindings.default(source === undefined ? undefined : { module_or_path: source });
     let threads = 1;
-    if (flavour === "threads" && bindings.startThreadPool !== undefined) {
-      threads = options.threads ?? (await defaultThreadCount());
-      installPoolWorkerFactory();
-      await bindings.startThreadPool(threads);
-    }
+    const start = async (flavour: WasmFlavour): Promise<FlavourBindings> => {
+      const bindings = await files.load(flavour);
+      let source = flavour === preferred ? options.source : undefined;
+      // Node's fetch cannot read file: URLs.
+      if (source === undefined && isNode()) source = await files.read(flavour);
+      await bindings.default(source === undefined ? undefined : { module_or_path: source });
+      if (flavour === "threads" && bindings.startThreadPool !== undefined) {
+        const count = options.threads ?? (await defaultThreadCount());
+        installPoolWorkerFactory();
+        await bindings.startThreadPool(count);
+        threads = count;
+      }
+      return bindings;
+    };
+    const { flavour, bindings, note } = await resolveFlavour(preferred, options.flavour !== undefined, start);
     return { bindings, flavour, threads, ...(note === undefined ? {} : { note }) };
   })();
   wasmReady.catch(() => {
@@ -521,7 +540,8 @@ export class Engine {
     const post = (text: string) => this.#host.post({ type: "delta", id: request.id, text, token: -1 });
     if (handle.runtime === "wasm") {
       const onText = async (text: string): Promise<boolean> => {
-        post(text);
+        // An empty text only asks whether to go on (between two windows).
+        if (text !== "") post(text);
         // Let `abort` messages in before the next token.
         await yieldToEventLoop();
         return !signal.aborted;
@@ -672,6 +692,7 @@ export class Engine {
           repo: checkpoint.repo,
           revision: checkpoint.sha,
           fromCache: checkpoint.fromCache,
+          ...(checkpoint.fileNote === undefined ? {} : { fileNote: checkpoint.fileNote }),
           store,
         };
       }
@@ -956,11 +977,12 @@ export class Engine {
       ...(engine.note === undefined ? {} : { flavourNote: engine.note }),
     };
     const gpu = backend === "webgpu";
-    const { repo, revision } = opened;
+    const { repo, revision, fileNote } = opened;
     const info: ModelInfo = {
       ...rest,
       ...(repo === undefined ? {} : { repo }),
       ...(revision === undefined ? {} : { revision }),
+      ...(fileNote === undefined ? {} : { fileNote }),
       device: gpu ? "webgpu" : "cpu",
       runtime: "wasm",
       ...(native.note === undefined ? {} : { runtimeNote: native.note }),
@@ -1581,7 +1603,7 @@ const NATIVE_CACHE_STATUS: Readonly<Record<string, WeightCacheInfo["status"]>> =
 /** The {@link ModelInfo} of a model on the native engine. */
 export function nativeModelInfo(
   raw: NativeModelInfo,
-  opened: Pick<OpenedSource, "repo" | "revision" | "hashes" | "sizes" | "fromCache">,
+  opened: Pick<OpenedSource, "repo" | "revision" | "hashes" | "sizes" | "fromCache" | "fileNote">,
   adapter: Pick<OpenedSource, "repo" | "revision"> | undefined,
   loadTimeMs: number,
 ): ModelInfo {
@@ -1639,11 +1661,12 @@ export function nativeModelInfo(
   const gpu = device === "gpu";
   const cpu: CpuInfo = { flavour: "native", kernels, threads, deterministic };
   const status = NATIVE_CACHE_STATUS[weightCache.status] ?? "off";
-  const { repo, revision } = opened;
+  const { repo, revision, fileNote } = opened;
   return {
     ...rest,
     ...(repo === undefined ? {} : { repo }),
     ...(revision === undefined ? {} : { revision }),
+    ...(fileNote === undefined ? {} : { fileNote }),
     device: gpu ? "gpu" : "cpu",
     runtime: "native",
     backend: gpu

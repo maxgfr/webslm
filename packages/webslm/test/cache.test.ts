@@ -1,8 +1,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
 
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { CacheApiStore, type CacheLike } from "../src/cache/cache-api.js";
 import { MemoryStore } from "../src/cache/memory.js";
@@ -21,9 +22,10 @@ import {
 } from "../src/cache/models.js";
 import { NodeFsStore, resolveCacheDir, type CacheDirEnvironment } from "../src/cache/node-fs.js";
 import { OpfsStore } from "../src/cache/opfs.js";
+import { prepareHubCheckpoint } from "../src/download.js";
 import { pathSegments, readText, writeText, type CacheStore } from "../src/cache/store.js";
 import { FakeDirectory } from "./fake-opfs.js";
-import { text } from "./helpers.js";
+import { fakeHub, text } from "./helpers.js";
 
 /** A Cache API double backed by a map. */
 class FakeCache implements CacheLike {
@@ -128,6 +130,127 @@ describe.each(stores)("%s store", (_name, open) => {
   });
 });
 
+describe("NodeFsStore", () => {
+  it("finishes writes the system cuts short", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "webslm-short-"));
+    try {
+      const store = await NodeFsStore.open(dir);
+      const probe = await open(join(dir, "probe"), "w");
+      const prototype = Object.getPrototypeOf(probe) as typeof probe;
+      await probe.close();
+      const write = prototype.write;
+      const lengths: number[] = [];
+      const spy = vi.spyOn(prototype, "write").mockImplementation(function (
+        this: typeof probe,
+        bytes: unknown,
+        offset?: unknown,
+        length?: unknown,
+        position?: unknown,
+      ) {
+        const part = Math.min(3, length as number);
+        lengths.push(part);
+        return Reflect.apply(write, this, [bytes, offset, part, position]);
+      } as typeof write);
+      try {
+        const writer = await store.openWriter("a/b", 0);
+        await writer.write(new TextEncoder().encode("0123456789"));
+        await writer.write(new TextEncoder().encode("ab"));
+        await writer.close();
+      } finally {
+        spy.mockRestore();
+      }
+      expect(lengths).toEqual([3, 3, 3, 1, 2]);
+      expect(await readText(store, "a/b")).toBe("0123456789ab");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a cache that cannot sync", () => {
+  /** Runs `task` with `FileHandle.sync` failing, and checks that each handle was closed. */
+  async function withFailingSync(task: (dir: string) => Promise<void>): Promise<void> {
+    const dir = mkdtempSync(join(tmpdir(), "webslm-sync-"));
+    const probe = await open(join(dir, "probe"), "w");
+    const prototype = Object.getPrototypeOf(probe) as typeof probe;
+    await probe.close();
+    const handles: (typeof probe)[] = [];
+    const sync = vi.spyOn(prototype, "sync").mockImplementation(async function (this: typeof probe) {
+      handles.push(this);
+      throw Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
+    });
+    try {
+      await task(dir);
+      expect(handles.length).toBeGreaterThan(0);
+      expect(handles.map((handle) => handle.fd)).toEqual(handles.map(() => -1));
+    } finally {
+      sync.mockRestore();
+      for (const handle of handles) await handle.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("fails the write and closes the file", async () => {
+    await withFailingSync(async (dir) => {
+      const store = await NodeFsStore.open(dir);
+      for (const end of ["close", "abort"] as const) {
+        const writer = await store.openWriter("a", 0);
+        await writer.write(text("abcd"));
+        await expect(writer[end]()).rejects.toThrow("EIO");
+      }
+      await expect(writeText(store, "b", "text")).rejects.toThrow("EIO");
+    });
+  });
+
+  it("fails a download, which is not listed", async () => {
+    for (const [name, content] of [["m-Q8_0.gguf", text("GGUF")], ["empty.gguf", text("")]] as const) {
+      await withFailingSync(async (dir) => {
+        const store = await NodeFsStore.open(dir);
+        const hub = fakeHub({ repo: "org/m", sha: "a".repeat(40), files: { [name]: content } });
+        const load = prepareHubCheckpoint("org/m", undefined, { store, fetch: hub.fetch, retries: 2 });
+        await expect(load).rejects.toMatchObject({ code: "CACHE", message: expect.stringContaining("EIO") });
+        // One attempt: the connection is not the problem.
+        expect(hub.requests.filter((r) => r.url.includes("/resolve/")).length).toBe(content.length === 0 ? 0 : 1);
+        expect((await listCachedModelsIn(store)).filter((m) => m.revisions.some((r) => r.complete))).toEqual([]);
+      });
+    }
+  });
+
+  it("does not keep bytes that may not be on disk", async () => {
+    await withFailingSync(async (dir) => {
+      const store = await NodeFsStore.open(dir);
+      const hub = fakeHub({
+        repo: "org/m",
+        sha: "a".repeat(40),
+        files: { "m.gguf": text("GGUF 0123456789") },
+        dropAfter: { file: "m.gguf", bytes: 7 },
+      });
+      const load = prepareHubCheckpoint("org/m", undefined, { store, fetch: hub.fetch, retries: 2 });
+      await expect(load).rejects.toMatchObject({ code: "CACHE" });
+      expect(await store.size(`org/m/${"a".repeat(40)}/m.gguf`)).toBeUndefined();
+    });
+  });
+
+  it("closes the file in OPFS too", async () => {
+    let closed = 0;
+    const access = {
+      getSize: () => 0,
+      truncate: () => {},
+      write: (bytes: Uint8Array) => bytes.length,
+      flush: () => {
+        throw new Error("flush failed");
+      },
+      close: () => {
+        closed += 1;
+      },
+    };
+    const root = { getFileHandle: async () => ({ kind: "file", createSyncAccessHandle: async () => access }) };
+    const store = new OpfsStore(root as unknown as ConstructorParameters<typeof OpfsStore>[0]);
+    await expect((await store.openWriter("a", 0)).close()).rejects.toThrow("flush failed");
+    expect(closed).toBe(1);
+  });
+});
+
 describe("cache paths", () => {
   it("refuses paths escaping the root", () => {
     expect(() => pathSegments("a/../b")).toThrow();
@@ -191,6 +314,67 @@ describe("cached models", () => {
     await deleteCachedModelIn(store, "org/model");
     expect(await listCachedModelsIn(store)).toEqual([]);
     expect((await store.list("")).map((e) => e.path)).toEqual(["other/thing/x"]);
+  });
+});
+
+describe("one repository among others", () => {
+  const sha = "a".repeat(40);
+
+  /** A complete snapshot of `repo` with a ref and converted weights. */
+  async function addModel(store: CacheStore, repo: string): Promise<void> {
+    await writeText(store, `${repo}/${sha}/config.json`, "{}");
+    await writeText(store, `${repo}/${sha}/quantized/q8_0/weights.webslmq`, "q");
+    await writeManifest(store, {
+      version: 1,
+      repo,
+      sha,
+      files: { "config.json": { size: 2, complete: true } },
+      complete: true,
+      updatedAt: new Date(0).toISOString(),
+    });
+    await writeRef(store, repo, "main", sha);
+  }
+
+  const repos = async (store: CacheStore) => (await listCachedModelsIn(store)).map((m) => m.repo);
+
+  it("is removed alone: a name is not the owner of the same name", async () => {
+    for (const [, open] of stores) {
+      const store = await open();
+      for (const repo of ["group/a", "group/b", "other/x"]) await addModel(store, repo);
+      const before = (await store.list("")).map((e) => e.path);
+      await deleteCachedModelIn(store, "group");
+      expect((await store.list("")).map((e) => e.path)).toEqual(before);
+
+      // A repository without an owner, next to those of the owner of that name.
+      await addModel(store, "group");
+      await deleteCachedModelIn(store, "group");
+      expect(await repos(store)).toEqual(["group/a", "group/b", "other/x"]);
+      expect((await store.list("")).map((e) => e.path)).toEqual(before);
+      await addModel(store, "group");
+      await deleteCachedModelIn(store, "group/a");
+      await deleteCachedModelIn(store, "/group/b/");
+      expect(await repos(store)).toEqual(["group", "other/x"]);
+      await deleteCachedModelIn(store, "group");
+      expect((await store.list("group")).length).toBe(0);
+      expect(await repos(store)).toEqual(["other/x"]);
+    }
+  });
+
+  it("is complete only while its files are", async () => {
+    const complete = async (store: CacheStore) => (await listCachedModelsIn(store))[0]?.revisions[0]?.complete;
+    for (const [, open] of stores) {
+      const store = await open();
+      await addModel(store, "org/m");
+      const manifest = (await readManifest(store, "org/m", sha))!;
+      await writeCliManifest(store, manifest, "main");
+      expect(await complete(store)).toBe(true);
+      await writeText(store, `org/m/${sha}/config.json`, "{");
+      expect(await complete(store)).toBe(false);
+      await store.remove(`org/m/${sha}/config.json`);
+      expect(await complete(store)).toBe(false);
+      await writeText(store, `org/m/${sha}/config.json`, "{}");
+      expect(await complete(store)).toBe(true);
+    }
   });
 });
 

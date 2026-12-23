@@ -40,6 +40,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::safetensors::Dtype;
+use crate::size::addressable;
 use crate::source::WeightSource;
 
 pub use source::GgufSource;
@@ -52,6 +53,11 @@ pub const DEFAULT_ALIGNMENT: u64 = 32;
 
 /// Largest header accepted (metadata and tensor infos), 256 MiB.
 pub const MAX_HEADER_LEN: u64 = 256 << 20;
+
+/// Most array elements in the metadata of one file, all arrays together: a
+/// byte of the file takes up to 32 in memory. The vocabularies, scores, token
+/// types and merges of the largest tokenizers make under 1.5 million.
+pub const MAX_ARRAY_ELEMENTS: u64 = 4_000_000;
 
 /// Bytes read first when fetching a header; doubled until it parses.
 const FIRST_READ: u64 = 1 << 20;
@@ -269,11 +275,16 @@ impl GgufTensor {
 
     /// Size of the data in bytes, when the type is known.
     pub fn byte_len(&self) -> Option<u64> {
+        self.checked_byte_len().flatten()
+    }
+
+    /// [`GgufTensor::byte_len`], `Some(None)` when the size overflows.
+    fn checked_byte_len(&self) -> Option<Option<u64>> {
         let dtype = self.ggml_type.dtype()?;
         let row = self.dims.first().copied().unwrap_or(1);
         let (block, bytes) = dtype.block();
         let block = block as u64;
-        (row % block == 0).then(|| self.num_elements() / block * bytes as u64)
+        (row % block == 0).then(|| (self.num_elements() / block).checked_mul(bytes as u64))
     }
 }
 
@@ -324,6 +335,8 @@ fn invalid(reason: impl Into<String>) -> Error {
 struct Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
+    /// Array elements of the metadata so far.
+    elements: u64,
 }
 
 impl<'a> Cursor<'a> {
@@ -374,10 +387,14 @@ impl<'a> Cursor<'a> {
                 }
                 let element = self.u32()?;
                 let count = self.u64()?;
-                // Every element takes at least one byte: a count beyond the
-                // header limit is a corrupt file, not a short read.
-                if count > MAX_HEADER_LEN {
-                    return Err(invalid(format!("array of {count} elements")).into());
+                // Checked before the elements are read: a corrupt file, not a
+                // short read.
+                self.elements = self.elements.saturating_add(count);
+                if self.elements > MAX_ARRAY_ELEMENTS {
+                    return Err(invalid(format!(
+                        "an array of {count} elements (at most {MAX_ARRAY_ELEMENTS} in the metadata)"
+                    ))
+                    .into());
                 }
                 let remaining = (self.bytes.len() - self.pos) as u64;
                 let mut items = Vec::with_capacity(count.min(remaining) as usize);
@@ -425,7 +442,11 @@ impl GgufFile {
     }
 
     fn parse_inner(bytes: &[u8]) -> Result<Self, ParseError> {
-        let mut c = Cursor { bytes, pos: 0 };
+        let mut c = Cursor {
+            bytes,
+            pos: 0,
+            elements: 0,
+        };
         if c.array::<4>()? != *MAGIC {
             return Err(invalid("not a GGUF file (bad magic)").into());
         }
@@ -480,11 +501,7 @@ impl GgufFile {
                 ))
                 .into());
             }
-            if dims
-                .iter()
-                .try_fold(1u64, |acc, &d| acc.checked_mul(d))
-                .is_none()
-            {
+            if !addressable(&dims) {
                 return Err(invalid(format!("tensor `{name}`: dims {dims:?} overflow")).into());
             }
             let tensor = GgufTensor {
@@ -502,6 +519,20 @@ impl GgufFile {
             tensors.push(tensor);
         }
         let data_start = (c.pos as u64).div_ceil(alignment) * alignment;
+        // Every offset computed from the header fits: `byte_len`,
+        // `absolute_range` and `data_len` cannot overflow.
+        for tensor in &tensors {
+            tensor
+                .checked_byte_len()
+                .unwrap_or(Some(0))
+                .and_then(|len| data_start.checked_add(tensor.offset)?.checked_add(len))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "tensor `{}`: dims {:?} at offset {} end past the largest file size",
+                        tensor.name, tensor.dims, tensor.offset
+                    ))
+                })?;
+        }
         Ok(Self {
             version,
             metadata,
@@ -837,6 +868,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn metadata_arrays_are_bounded() {
+        let header = |arrays: &[u64]| {
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend(3u32.to_le_bytes());
+            bytes.extend(0u64.to_le_bytes());
+            bytes.extend((arrays.len() as u64).to_le_bytes());
+            for (i, &count) in arrays.iter().enumerate() {
+                bytes.extend(1u64.to_le_bytes());
+                bytes.push(b'a' + i as u8);
+                bytes.extend(9u32.to_le_bytes());
+                // Bytes: the elements that grow most in memory.
+                bytes.extend(0u32.to_le_bytes());
+                bytes.extend(count.to_le_bytes());
+                bytes.resize(bytes.len() + count.min(4_200_000) as usize, 0);
+            }
+            GgufFile::parse(&bytes)
+        };
+        // The largest tokenizers.
+        let file = header(&[262_144, 262_144, 262_144, 514_906]).unwrap();
+        assert_eq!(file.get_array("a").unwrap().len(), 262_144);
+        // One array too long, several together, a count that would wrap.
+        for arrays in [&[1 << 22][..], &[2_000_000, 2_000_001], &[1, u64::MAX]] {
+            let parsed = header(arrays);
+            assert!(
+                matches!(parsed, Err(Error::InvalidFile { .. })),
+                "{arrays:?}"
+            );
+        }
+    }
+
+    #[test]
     fn reads_headers_through_a_source() {
         let bytes = sample();
         let source = FilesSource::from_iter([("m.gguf", bytes.clone())]);
@@ -850,5 +912,62 @@ pub(crate) mod tests {
         );
         let source = FilesSource::from_iter([("bad.gguf", b"GGUF".to_vec())]);
         assert!(block_on(read_header(&source, "bad.gguf")).is_err());
+    }
+
+    /// Overwrites the data offset of the only tensor of `bytes` (the last
+    /// field of its header entry), or its dimensions.
+    fn patch(bytes: &[u8], from: u64, to: u64) -> Vec<u8> {
+        let (from, to) = (from.to_le_bytes(), to.to_le_bytes());
+        let at = bytes.windows(8).rposition(|w| w == from).unwrap();
+        let mut out = bytes.to_vec();
+        out[at..at + 8].copy_from_slice(&to);
+        out
+    }
+
+    #[test]
+    fn rejects_tensors_past_the_addressable_range() {
+        // A marker dimension, found again in the header to patch it.
+        let marker = 0x1234_5678u64;
+        let file = |ggml_type: GgmlType, dims: &[u64], offset: u64| {
+            let mut w = GgufWriter::new();
+            w.metadata("general.architecture", GgufValue::String("x".into()));
+            let shape = vec![marker as usize; dims.len()];
+            w.tensor("a", &shape, ggml_type, Vec::new());
+            let mut bytes = w.to_bytes();
+            // The offset follows the dimensions and the type.
+            let last = bytes
+                .windows(8)
+                .rposition(|v| v == marker.to_le_bytes())
+                .unwrap();
+            bytes[last + 12..last + 20].copy_from_slice(&offset.to_le_bytes());
+            // From the last dimension back, each patch removes a marker.
+            for &d in dims.iter().rev() {
+                bytes = patch(&bytes, marker, d);
+            }
+            GgufFile::parse(&bytes)
+        };
+        let ok = file(GgmlType::F32, &[4, 2], 32).unwrap();
+        let tensor = ok.tensor("a").unwrap();
+        assert_eq!(tensor.dims, [4, 2]);
+        let start = ok.data_start + 32;
+        assert_eq!(ok.absolute_range(tensor), Some(start..start + 32));
+        assert_eq!(ok.data_len(), 64);
+        for (what, result) in [
+            // The offset alone wraps past the end of the address space.
+            (
+                "offset",
+                file(GgmlType::F32, &[4], u64::MAX - u64::MAX % 32),
+            ),
+            // The number of values fits, their size does not.
+            ("size", file(GgmlType::F32, &[1 << 62], 0)),
+            ("dims", file(GgmlType::F16, &[1 << 32, 1 << 31], 0)),
+            // Each fits, their sum does not.
+            ("end", file(GgmlType::F16, &[1 << 62], 1 << 63)),
+        ] {
+            assert!(
+                matches!(result, Err(Error::InvalidFile { .. })),
+                "{what}: {result:?}"
+            );
+        }
     }
 }

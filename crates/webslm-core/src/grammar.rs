@@ -11,13 +11,15 @@
 //! # Supported JSON Schema subset
 //!
 //! - `type`: `object`, `array`, `string`, `number`, `integer`, `boolean`,
-//!   `null`, or a list of them;
+//!   `null`, or a list of them without repetition;
 //! - objects: `properties`, `required`, `additionalProperties` (`false`,
 //!   `true` or a schema). Properties may come in any order, each at most
 //!   once; an object with `properties` and no `additionalProperties` only
 //!   accepts its listed properties (as OpenAI's structured outputs do);
 //! - arrays: `items`, `minItems`, `maxItems`;
-//! - `enum` and `const` (any JSON values, written compactly);
+//! - `enum` and `const` (any JSON values, written compactly). Values the
+//!   other keywords of the same schema refuse are left out; a schema that
+//!   refuses all of them is rejected;
 //! - `true` (any value). Annotations (`title`, `description`, `default`,
 //!   `examples`...) are ignored.
 //!
@@ -38,6 +40,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
+use crate::size::clamped;
 
 /// Longest run of whitespace accepted between two JSON tokens.
 pub const MAX_WHITESPACE: usize = 24;
@@ -190,15 +193,8 @@ impl JsonGrammar {
                 "the `{keyword}` keyword is not supported by constrained decoding"
             )));
         }
-        if let Some(value) = map.get("const") {
-            return Ok(self.push(Node::Literals(vec![compact(value)])));
-        }
-        if let Some(values) = map.get("enum") {
-            let values = values
-                .as_array()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| Error::Schema("`enum` must be a non-empty array".to_owned()))?;
-            return Ok(self.push(Node::Literals(values.iter().map(compact).collect())));
+        if map.contains_key("const") || map.contains_key("enum") {
+            return self.compile_literals(map, depth);
         }
         let types: Vec<&str> = match map.get("type") {
             None if map.contains_key("properties")
@@ -207,7 +203,12 @@ impl JsonGrammar {
             {
                 vec!["object"]
             }
-            None if map.contains_key("items") => vec!["array"],
+            None if ["items", "minItems", "maxItems"]
+                .iter()
+                .any(|k| map.contains_key(*k)) =>
+            {
+                vec!["array"]
+            }
             None => return Ok(ANY),
             Some(Value::String(t)) => vec![t.as_str()],
             Some(Value::Array(list)) if !list.is_empty() => list
@@ -221,7 +222,12 @@ impl JsonGrammar {
             Some(other) => return Err(Error::Schema(format!("invalid `type`: {other}"))),
         };
         let mut branches = Vec::with_capacity(types.len());
-        for t in types {
+        for (i, &t) in types.iter().enumerate() {
+            // Also what keeps nested schemas from compiling to a number of
+            // nodes exponential in their depth.
+            if types[..i].contains(&t) {
+                return Err(Error::Schema(format!("`type` lists `{t}` twice")));
+            }
             let node = match t {
                 "object" => self.compile_object(map, depth)?,
                 "array" => {
@@ -250,6 +256,58 @@ impl JsonGrammar {
         } else {
             self.push(Node::Union(branches))
         })
+    }
+
+    /// The values of `enum` (of `const`, or both) that the rest of the
+    /// schema accepts too.
+    fn compile_literals(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        depth: usize,
+    ) -> Result<NodeId> {
+        let mut values: Vec<&Value> = match map.get("enum") {
+            Some(values) => values
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| Error::Schema("`enum` must be a non-empty array".to_owned()))?
+                .iter()
+                .collect(),
+            None => Vec::new(),
+        };
+        if let Some(value) = map.get("const") {
+            if map.contains_key("enum") {
+                values.retain(|v| *v == value);
+            } else {
+                values.push(value);
+            }
+        }
+        let mut literals: Vec<Vec<u8>> = values.into_iter().map(compact).collect();
+
+        let mut rest = map.clone();
+        rest.remove("const");
+        rest.remove("enum");
+        let start = self.nodes.len();
+        let root = self.compile(&Value::Object(rest), depth)?;
+        if root != ANY {
+            let rest = Arc::new(Self {
+                nodes: std::mem::take(&mut self.nodes),
+                root,
+            });
+            literals.retain(|literal| {
+                let mut matcher = JsonMatcher::new(Arc::clone(&rest));
+                matcher.accept_bytes(literal) && matcher.is_accepting()
+            });
+            self.nodes = Arc::unwrap_or_clone(rest).nodes;
+        }
+        // Only the literals are matched against the output.
+        self.nodes.truncate(start);
+        if literals.is_empty() {
+            return Err(Error::Schema(
+                "no value of `enum` or `const` satisfies the other keywords of its schema"
+                    .to_owned(),
+            ));
+        }
+        Ok(self.push(Node::Literals(literals)))
     }
 
     fn compile_object(
@@ -322,7 +380,7 @@ fn count(map: &serde_json::Map<String, Value>, key: &str) -> Result<Option<usize
         None => Ok(None),
         Some(v) => v
             .as_u64()
-            .map(|n| Some(n as usize))
+            .map(|n| Some(clamped(n)))
             .ok_or_else(|| Error::Schema(format!("`{key}` must be a non-negative integer"))),
     }
 }
@@ -733,7 +791,9 @@ fn step(nodes: &[Node], top: &mut Frame, parent: Option<&Frame>, b: u8) -> Actio
             state,
             len,
         } => match state.next(b, *integer) {
-            Some(next) if *len < MAX_NUMBER_LENGTH => {
+            // The last byte must complete the number (not `.` or `e`), or
+            // nothing could follow it.
+            Some(next) if *len + usize::from(!next.is_complete()) < MAX_NUMBER_LENGTH => {
                 *state = next;
                 *len += 1;
                 Action::Consumed
@@ -1086,6 +1146,16 @@ mod tests {
         assert!(!matches(&g, "{\"a\": [1, 2"));
     }
 
+    /// On wasm32 the low 32 bits of these counts are 0 and 1.
+    #[test]
+    fn item_counts_above_32_bits_do_not_wrap() {
+        let g = |key: &str, count: u64| {
+            JsonGrammar::from_schema(&json!({"type": "array", key: count})).unwrap()
+        };
+        assert!(matches(&g("maxItems", 1 << 32), "[1, 2]"));
+        assert!(!matches(&g("minItems", (1 << 32) + 1), "[1, 2]"));
+    }
+
     #[test]
     fn json_object_mode_needs_an_object() {
         let g = JsonGrammar::any_object();
@@ -1243,5 +1313,156 @@ mod tests {
         assert!(m.is_accepting() && m.is_finished());
         assert!(allowed_ids(&m).is_empty());
         assert!(!m.clone().accept_token(&table, 10));
+    }
+
+    #[test]
+    fn long_numbers_never_dead_end() {
+        let grammar = Arc::new(JsonGrammar::from_schema(&json!({"type": "number"})).unwrap());
+        // Every way to reach the length limit inside a number: the byte
+        // after it must complete the number or not be accepted at all.
+        for filler in 1..MAX_NUMBER_LENGTH {
+            for tail in [".", "e", "E+", ".5e-", "e-"] {
+                let mut m = JsonMatcher::new(Arc::clone(&grammar));
+                let text = format!("{}{tail}", "1".repeat(filler));
+                if m.accept_bytes(text.as_bytes()) {
+                    assert!(
+                        m.is_accepting() || (0..=255).any(|b| m.clone().accept(b)),
+                        "nothing can follow {text}"
+                    );
+                }
+            }
+        }
+        assert!(prefix(&grammar, &"1".repeat(MAX_NUMBER_LENGTH)));
+        assert!(!prefix(&grammar, &"1".repeat(MAX_NUMBER_LENGTH + 1)));
+        let longest = format!("{}.5", "1".repeat(MAX_NUMBER_LENGTH - 2));
+        assert!(matches(&grammar, &longest));
+    }
+
+    #[test]
+    fn random_documents_never_dead_end() {
+        let schemas = [
+            json!(true),
+            json!({"type": "object"}),
+            json!({
+                "properties": {
+                    "n": {"type": ["number", "null"]},
+                    "list": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 3},
+                    "kind": {"enum": ["a", "ab", 1.5e10, [1, "x"]]},
+                    "any": true
+                },
+                "required": ["n", "list"]
+            }),
+        ];
+        // Brackets and number characters are frequent, so that the limits
+        // on nesting and on numbers are reached.
+        let bytes = b"[[[[{{\"\"::,,]}0123456789..eE+-- \\untrueflsab";
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for schema in &schemas {
+            let grammar = Arc::new(JsonGrammar::from_schema(schema).unwrap());
+            for run in 0..60 {
+                let mut m = JsonMatcher::new(Arc::clone(&grammar));
+                let mut text = Vec::new();
+                for _ in 0..400 {
+                    let allowed: Vec<u8> = bytes
+                        .iter()
+                        .copied()
+                        .filter(|&b| m.clone().accept(b))
+                        .collect();
+                    if allowed.is_empty() {
+                        let open = (0..=255).any(|b| m.clone().accept(b));
+                        assert!(
+                            open || m.is_accepting(),
+                            "{schema}, run {run}: nothing can follow {}",
+                            String::from_utf8_lossy(&text)
+                        );
+                        break;
+                    }
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let b = allowed[(state % allowed.len() as u64) as usize];
+                    assert!(m.accept(b));
+                    text.push(b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enum_and_const_keep_the_other_constraints() {
+        let accepts = |schema: Value, yes: &[&str], no: &[&str]| {
+            let g = JsonGrammar::from_schema(&schema).unwrap();
+            for text in yes {
+                assert!(matches(&g, text), "{schema} refuses {text}");
+            }
+            for text in no {
+                assert!(!matches(&g, text), "{schema} accepts {text}");
+            }
+        };
+        accepts(
+            json!({"type": "integer", "enum": [1, "wrong", 2.5, 12, null]}),
+            &["1", "12"],
+            &["\"wrong\"", "2.5", "null"],
+        );
+        accepts(
+            json!({"type": ["string", "null"], "enum": ["a", 1, null]}),
+            &["\"a\"", "null"],
+            &["1"],
+        );
+        accepts(
+            json!({"type": "array", "items": {"type": "integer"}, "maxItems": 2,
+                   "enum": [[1], [1, 2, 3], ["a"], []]}),
+            &["[1]", "[]"],
+            &["[1,2,3]", "[\"a\"]"],
+        );
+        accepts(
+            json!({"properties": {"a": {"type": "string", "enum": ["x", 1]}}, "required": ["a"],
+                   "enum": [{"a": "x"}, {"a": 1}, {}, {"b": 1}]}),
+            &["{\"a\":\"x\"}"],
+            &["{\"a\":1}", "{}", "{\"b\":1}"],
+        );
+        accepts(json!({"const": 1, "enum": [1, 2]}), &["1"], &["2"]);
+        accepts(json!({"type": "null", "const": null}), &["null"], &[]);
+        // Annotations constrain nothing.
+        accepts(
+            json!({"title": "t", "default": 3, "enum": [1, "a"]}),
+            &["1", "\"a\""],
+            &[],
+        );
+        for schema in [
+            json!({"type": "integer", "enum": ["wrong"]}),
+            json!({"type": "string", "const": 1}),
+            json!({"const": 3, "enum": [1, 2]}),
+            // Checked like the types of any schema.
+            json!({"type": ["string", "string"], "enum": ["a"]}),
+            json!({"type": "date", "const": "2026-01-01"}),
+        ] {
+            assert!(
+                matches!(JsonGrammar::from_schema(&schema), Err(Error::Schema(_))),
+                "{schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_counts_alone_describe_an_array() {
+        let g = JsonGrammar::from_schema(&json!({"minItems": 1, "maxItems": 2})).unwrap();
+        assert!(matches(&g, "[1, \"a\"]"));
+        assert!(!matches(&g, "[]"));
+        assert!(!prefix(&g, "[1, 2, "));
+    }
+
+    #[test]
+    fn repeated_types_are_rejected() {
+        // Each level would compile its items twice: 2^40 nodes.
+        let mut schema = json!({"type": "string"});
+        for _ in 0..40 {
+            schema = json!({"type": ["array", "array"], "items": schema});
+        }
+        assert!(matches!(
+            JsonGrammar::from_schema(&schema),
+            Err(Error::Schema(_))
+        ));
+        assert!(JsonGrammar::from_schema(&json!({"type": ["array", "null"]})).is_ok());
     }
 }

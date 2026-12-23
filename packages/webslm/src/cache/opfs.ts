@@ -138,8 +138,11 @@ export class OpfsStore implements CacheStore {
       const finish = async () => {
         if (closed) return;
         closed = true;
-        access.flush();
-        access.close();
+        try {
+          access.flush();
+        } finally {
+          access.close();
+        }
       };
       return {
         write: async (chunk) => {
@@ -160,8 +163,13 @@ export class OpfsStore implements CacheStore {
         throw new RangeError(`cannot write "${path}" from ${offset}: it is shorter`);
       }
       const stream = await handle.createWritable({ keepExistingData: true });
-      await stream.truncate(offset);
-      await stream.seek(offset);
+      try {
+        await stream.truncate(offset);
+        await stream.seek(offset);
+      } catch (error) {
+        await stream.close().catch(() => {});
+        throw error;
+      }
       let closed = false;
       const finish = async () => {
         if (closed) return;

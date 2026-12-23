@@ -300,7 +300,7 @@ webslm transcribe openai/whisper-base interview.mp3 --language fr --json
 webslm transcribe openai/whisper-base talk.ogg --task translate         # into English
 ```
 
-WAV files (8- to 32-bit integer and float PCM, any channel count and rate) are decoded natively; other formats go through `ffmpeg` when it is installed. `--json` prints `model`, `text`, `language`, `duration` and `segments` (`start`, `end`, `text`, `tokens`); the real-time factor goes to stderr. Speech models load in f32 under `--quant auto`; `--quant q8` stores the linear layers in Q8_0 (about a quarter of their f32 size; whisper-base gives the same text on the test clip).
+WAV files (8- to 32-bit integer and float PCM, any channel count, sample rates from 4,000 to 768,000 Hz) are decoded natively; other formats go through `ffmpeg` when it is installed. `--json` prints `model`, `text`, `language`, `duration` and `segments` (`start`, `end`, `text`, `tokens`); the real-time factor goes to stderr. Speech models load in f32 under `--quant auto`; `--quant q8` stores the linear layers in Q8_0 (about a quarter of their f32 size; whisper-base gives the same text on the test clip).
 
 Against `transformers` 5.24.1 in float32 (`scripts/fixtures/make_audio_fixtures.py` on a 5.9 s LibriSpeech clip, `cargo test --release -p webslm-models --test speech`), the log-mel features differ by at most 6.7e-6 (80 bins) and 8.3e-6 (128 bins), and the greedy token ids are the reference's exactly, on the CPU and on the GPU, for every case: the language given or detected, translation, and a 36 s input in two windows. Samples of the encoder's last hidden states, relative to each row's largest value:
 
@@ -367,6 +367,7 @@ Models are stored in `$WEBSLM_CACHE_DIR`, else `~/Library/Caches/webslm` on macO
 <cache>/<org>/<name>/<commit sha>/      config.json, tokenizer files, chat template, *.safetensors
 <cache>/<org>/<name>/<commit sha>/quantized/<format>/weights.webslmq   converted weights
 <cache>/<org>/<name>/refs/<revision>    the commit a branch or tag resolved to at the last pull
+<cache>/<org>/<name>/defaults/<sha>     the GGUF file a commit runs when none is named
 <cache>/prefix-kv/<sha-256>.kv          prefix KV cache entries (see prefix KV cache)
 ```
 
@@ -378,7 +379,7 @@ Only the files a model needs are downloaded (configs, tokenizer, chat template, 
 
 ### GGUF and pre-quantized checkpoints
 
-webslm reads llama.cpp's GGUF files (versions 2 and 3) next to safetensors, by HTTP Range requests like safetensors headers: from the Hub (`webslm run org/name --file x.gguf`, `org/name/x.gguf`, or a repository holding only GGUF files, which runs its Q8_0 file, else Q4_K_M, Q4_0, F16...), from a local file or directory, and in the npm package from `{ hub, file }`, `{ files }` or `{ fetch, file }` sources.
+webslm reads llama.cpp's GGUF files (versions 2 and 3) next to safetensors, by HTTP Range requests like safetensors headers: from the Hub (`webslm run org/name --file x.gguf`, `org/name/x.gguf`, or a repository holding only GGUF files, which runs its Q8_0 file, else Q4_K_M, Q4_0, F16..., whichever files are in the cache; offline, it runs the cached one and says so), from a local file or directory, and in the npm package from `{ hub, file }`, `{ files }` or `{ fetch, file }` sources.
 
 - **Tensors**: `F32`, `F16`, `BF16`, and the block types webslm computes with, `Q8_0`, `Q4_0`, `Q4_1` and `Q4_K`, whose ggml layouts are webslm's own: a `Q8_0` file loaded as `Q8_0` keeps its blocks bit for bit, no requantization. `Q5_0`, `Q5_1`, `Q5_K` and `Q6_K` (the tensors llama.cpp's `Q4_K_M` and `Q5_K_M` files mix in) are dequantized and converted to the load format. Without `--quant` (or with `--quant auto`, `quant: "auto"` in the npm package), a pre-quantized file loads in the format most of its matrices are stored in. `Q2_K`, `Q3_K`, the `IQ` and ternary types are refused, naming the tensor.
 - **Architectures**: `llama` (Llama, Mistral, SmolLM2 files), `qwen2`, `qwen3`, `lfm2` and `modern-bert` (including decision heads). Tensor names are mapped back to the Hugging Face ones, and the query and key rows of `llama` files, which llama.cpp's converter reorders for its interleaved RoPE, are put back in the order of `transformers` (whole rows move, so quantized blocks stay as they are). The configuration comes from the metadata (`llama.embedding_length`, `llama.attention.head_count_kv`, LFM2's per-layer head counts...). Files of other architectures keep their names and metadata for [custom architectures](#custom-architectures). Llama 3.1/3.2 files carry their RoPE scaling as frequency factors (`rope_freqs.weight`, which llama.cpp's converter computes from `rope_scaling` with `rope_type: llama3`): each rotated frequency is divided by its factor, on the CPU and the GPU, as `transformers` does from the safetensors `config.json` (`factor`, `low_freq_factor`, `high_freq_factor`, `original_max_position_embeddings`).
@@ -386,7 +387,7 @@ webslm reads llama.cpp's GGUF files (versions 2 and 3) next to safetensors, by H
 
 SmolLM2-135M-Instruct converted by llama.cpp's own `convert_hf_to_gguf.py` (pinned commit, `scripts/fixtures/make_gguf_fixtures.py`) loads with the same tensors, the same tokens for every test string, the same rendered chat prompt and the same logits, bit for bit, as the safetensors checkpoint: the F16 file against the checkpoint loaded in F16, the Q8_0 file against the checkpoint quantized to Q8_0 by webslm (llama.cpp's quantizer and webslm's produce the same blocks; `cargo test --release -p webslm-models --test gguf`). A tiny Llama 3-style model (`scripts/fixtures/make_llama3_fixtures.py`, `rope_type: llama3`) gives the logits of `transformers` from its safetensors checkpoint and from its GGUF conversion (`--test llama3_rope`).
 
-**Q8_0 checkpoints (safetensors).** `webslm export <repo|dir|file.gguf> --quant q8 -o dir/` writes a checkpoint that downloads at Q8_0 size and loads without being quantized again: each weight matrix `W` is stored as an `I8` tensor `W` (the values of its Q8_0 blocks) and an `F16` tensor `W_scale` (one scale per 32 values), and `__metadata__` has `"webslm.quant": "q8_0"`; norms, biases and other tensors keep their dtype, and `config.json`, the tokenizer files and a `README.md` tagged `webslm` are written next to it. It is plain safetensors: any reader opens it, and webslm reads the pair as one Q8_0 matrix (in another format, it dequantizes first). Exporting a GGUF file writes Hugging Face names and a `config.json`. SmolLM2-135M-Instruct: 134.5M parameters, `model.safetensors` of 269 MB in BF16 (538 MB in F32), 143 MB exported in Q8_0, the same Q8_0 blocks (and logits) as quantizing the BF16 checkpoint at load.
+**Q8_0 checkpoints (safetensors).** `webslm export <repo|dir|file.gguf> --quant q8 -o dir/` writes a checkpoint that downloads at Q8_0 size and loads without being quantized again: each weight matrix `W` is stored as an `I8` tensor `W` (the values of its Q8_0 blocks) and an `F16` tensor `W_scale` (one scale per 32 values), and `__metadata__` has `"webslm.quant": "q8_0"`; norms, biases and other tensors keep their dtype, and `config.json`, the tokenizer files and a `README.md` tagged `webslm` are written next to it. The directory may hold an earlier export, which is replaced: an export refuses to write over its source or over checkpoint files it did not write, and keeps a `README.md` of yours. It is plain safetensors: any reader opens it, and webslm reads the pair as one Q8_0 matrix (in another format, it dequantizes first). Exporting a GGUF file writes Hugging Face names and a `config.json`. SmolLM2-135M-Instruct: 134.5M parameters, `model.safetensors` of 269 MB in BF16 (538 MB in F32), 143 MB exported in Q8_0, the same Q8_0 blocks (and logits) as quantizing the BF16 checkpoint at load.
 
 ### Custom architectures
 
@@ -1060,7 +1061,7 @@ The earlier development syntax, `--model <dir> --prompt <text> [--format q8]`, s
 ### CPU kernel checks
 
 ```sh
-cargo xtask test-wasm   # ops, CPU kernels and golden tests built for wasm32-wasip1 (SIMD128, relaxed SIMD), run under Node
+cargo xtask test-wasm   # core, ops, CPU kernels and golden tests built for wasm32-wasip1 (SIMD128, relaxed SIMD), run under Node
 cargo xtask parity      # deterministic logits of SmolLM2 (f32, q8, q8 with f32 activations, q4): every native kernel set and wasm build, bit for bit
 cargo xtask bench       # prefill and decode tokens/s natively (1 and 4 threads) and in wasm under Node
 cargo xtask bench --speculative off,auto,mtp --prefix-cache   # plus speculative decoding on fixed chat prompts and the prefix KV cache, cold and warm

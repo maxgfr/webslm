@@ -13,6 +13,7 @@ use super::*;
 use crate::blocks::{DecoderLayer, Mixer};
 
 mod controls;
+mod hostile;
 mod kv;
 mod prefix;
 
@@ -905,6 +906,139 @@ fn generation_stops_when_the_context_is_full() {
     let mut generation = session.tokens(vec![1; 9], options).unwrap();
     assert!(block_on(generation.next()).unwrap().is_none());
     assert_eq!(generation.finish_reason(), Some(FinishReason::ContextFull));
+}
+
+#[test]
+fn text_held_back_is_not_lost_when_the_context_is_full() {
+    let options = LoadOptions {
+        weight_format: WeightFormat::F32,
+        context_length: Some(8),
+        ..LoadOptions::default()
+    };
+    let model = load_lm(&llama_checkpoint(), options);
+    let run = |stop: &str, text: &str| {
+        let mut session = Session::new(Rc::clone(&model)).unwrap();
+        let options = GenerateOptions {
+            max_new_tokens: 100,
+            ignore_stop_tokens: true,
+            stop: vec![stop.to_owned()],
+            ..GenerateOptions::default()
+        };
+        let mut generation = session.tokens(vec![1, 2, 3, 4, 5], options).unwrap();
+        generation.force_text(text).unwrap();
+        let mut out = String::new();
+        while let Some(step) = block_on(generation.next()).unwrap() {
+            out.push_str(&step.text);
+        }
+        (out, generation.finish_reason())
+    };
+    // The fourth token is the last one that fits: its text may start a stop
+    // string, which can no longer come.
+    assert_eq!(
+        run("d!", "abcd"),
+        ("abcd".to_owned(), Some(FinishReason::ContextFull))
+    );
+    // One that completes a stop string still ends with it.
+    assert_eq!(
+        run("cd", "abcd"),
+        ("ab".to_owned(), Some(FinishReason::StopString))
+    );
+}
+
+#[test]
+fn prefill_takes_any_piece_size() {
+    let model = load_lm(&llama_checkpoint(), LoadOptions::default());
+    let mut session = Session::new(model).unwrap();
+    let mut generation = session
+        .tokens(vec![1, 2, 3, 4, 5], GenerateOptions::default())
+        .unwrap();
+    assert_eq!(block_on(generation.prefill(2)).unwrap(), (2, 5));
+    assert_eq!(block_on(generation.prefill(usize::MAX)).unwrap(), (4, 5));
+}
+
+/// Loads `source` and runs a few tokens when it loads: a hostile
+/// checkpoint must give an error, never a panic (which stops the whole
+/// WebAssembly instance).
+fn load_and_run(source: &FilesSource, format: WeightFormat) -> Result<usize, String> {
+    let options = LoadOptions {
+        weight_format: format,
+        context_length: Some(32),
+        ..LoadOptions::default()
+    };
+    let model = block_on(LanguageModel::load(source, CpuBackend, &options))
+        .map_err(|e| format!("load: {e}"))?;
+    let mut session = Session::new(Rc::new(model)).map_err(|e| format!("session: {e}"))?;
+    let options = GenerateOptions {
+        max_new_tokens: 3,
+        ignore_stop_tokens: true,
+        ..GenerateOptions::default()
+    };
+    let mut generation = session
+        .tokens(vec![1, 2, 3], options)
+        .map_err(|e| format!("start: {e}"))?;
+    let mut tokens = 0;
+    while block_on(generation.next())
+        .map_err(|e| format!("run: {e}"))?
+        .is_some()
+    {
+        tokens += 1;
+    }
+    Ok(tokens)
+}
+
+/// Runs `case` on `source`, returning its description if it panics.
+fn panics(what: String, source: &FilesSource, format: WeightFormat) -> Option<String> {
+    // Shown (with `--nocapture`) before a failed allocation aborts.
+    println!("{what}");
+    let run = std::panic::AssertUnwindSafe(|| load_and_run(source, format));
+    std::panic::catch_unwind(run).err().map(|_| what)
+}
+
+#[test]
+fn hostile_configs_do_not_panic() {
+    let mut failures = Vec::new();
+    for (i, source) in all_checkpoints().into_iter().enumerate() {
+        assert_eq!(load_and_run(&source, WeightFormat::F32), Ok(3), "{i}");
+        let config: serde_json::Value = serde_json::from_slice(&source.0["config.json"]).unwrap();
+        let extra = [
+            "partial_rotary_factor",
+            "sliding_window",
+            "max_position_embeddings",
+            "vocab_size",
+            "head_dim",
+            "conv_L_cache",
+        ];
+        for path in hostile::paths(&config, &extra) {
+            for value in hostile::hostile_values() {
+                let what = format!("checkpoint {i}: {} = {value}", path.join("."));
+                let mut source = source.clone();
+                source.insert(
+                    "config.json",
+                    hostile::with_value(&config, &path, value).to_string(),
+                );
+                failures.extend(panics(what, &source, WeightFormat::F32));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "panicked on:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn hostile_tensor_shapes_do_not_panic() {
+    let mut failures = Vec::new();
+    for (i, source) in all_checkpoints().into_iter().enumerate() {
+        hostile::each_shape(
+            &source,
+            |_| true,
+            |what, source| {
+                for format in [WeightFormat::F32, WeightFormat::Q8_0] {
+                    let what = format!("checkpoint {i}: {what}, {format}");
+                    failures.extend(panics(what, source, format));
+                }
+            },
+        );
+    }
+    assert!(failures.is_empty(), "panicked on:\n{}", failures.join("\n"));
 }
 
 pub(crate) fn load_lm(source: &FilesSource, options: LoadOptions) -> Rc<LanguageModel<CpuBackend>> {

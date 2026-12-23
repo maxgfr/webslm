@@ -34,6 +34,7 @@ use serde_json::Value;
 
 use crate::checkpoint::Checkpoint;
 use crate::error::{Error, Result};
+use crate::size::clamped;
 use crate::source::WeightSource;
 use crate::transform::TensorTransform;
 
@@ -209,7 +210,7 @@ fn positive_rank(value: &Value, field: &str) -> Result<usize> {
     value
         .as_u64()
         .filter(|&r| r > 0)
-        .map(|r| r as usize)
+        .map(clamped)
         .ok_or_else(|| config_error(format!("`{field}` must be a positive integer")))
 }
 
@@ -432,7 +433,7 @@ impl LoraConfig {
 fn positive_or_zero(value: &Value) -> Result<usize> {
     value
         .as_u64()
-        .map(|v| v as usize)
+        .map(clamped)
         .ok_or_else(|| config_error("`layers_to_transform` must hold layer indices"))
 }
 

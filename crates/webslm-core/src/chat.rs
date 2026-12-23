@@ -226,6 +226,13 @@ impl std::fmt::Debug for ChatTemplate {
     }
 }
 
+/// Work one rendering may do, in minijinja's fuel: one unit per instruction
+/// and per 64 bytes of text produced or read by a filter. A template is code
+/// from the checkpoint: nested loops would otherwise not end, and repeated
+/// text would exhaust memory. A megabyte of conversation in 2,000 messages
+/// takes a few percent of it.
+const MAX_FUEL: u64 = 10_000_000;
+
 fn template_error(e: &minijinja::Error) -> Error {
     // The alternate form includes the template line that failed.
     Error::Template(format!("{e:#}"))
@@ -241,6 +248,7 @@ impl ChatTemplate {
             .build()
             .map_err(|e| template_error(&e))?;
         env.set_syntax(syntax);
+        env.set_fuel(Some(MAX_FUEL));
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_function("raise_exception", raise_exception);
         env.add_filter("tojson", tojson);
@@ -801,6 +809,73 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(template.special_tokens().eos_token.as_deref(), Some("</s>"));
+    }
+
+    /// A reasoning model's template: reads the conversation backwards, splits
+    /// and trims every message, and serializes it.
+    const REASONING: &str = "\
+{%- set ns = namespace(last=messages|length - 1, found=false) %}
+{%- for message in messages[::-1] %}
+{%- set index = (messages|length - 1) - loop.index0 %}
+{%- if not ns.found and message.role == 'user' and not (message.content.startswith('<tool_response>') and message.content.endswith('</tool_response>')) %}
+{%- set ns.found = true %}{%- set ns.last = index %}
+{%- endif %}
+{%- endfor %}
+{%- for message in messages %}
+{%- set content = message.content if message.content is string else '' %}
+{%- set reasoning = '' %}
+{%- if message.role == 'assistant' and '</think>' in content %}
+{%- set reasoning = content.split('</think>')[0].rstrip('\\n').split('<think>')[-1].lstrip('\\n') %}
+{%- set content = content.split('</think>')[-1].lstrip('\\n') %}
+{%- endif %}
+{%- if message.role == 'assistant' and loop.index0 > ns.last %}
+{{- '<|im_start|>' + message.role + '\\n<think>\\n' + reasoning.strip('\\n') + '\\n</think>\\n\\n' + content.lstrip('\\n') }}
+{%- else %}
+{{- '<|im_start|>' + message.role + '\\n' + content | trim }}
+{%- endif %}
+{%- if message.role == 'tool' %}{{ message | tojson }}{% endif %}
+{{- '<|im_end|>\\n' }}
+{%- endfor %}";
+
+    #[test]
+    fn long_conversations_take_a_fraction_of_the_work_limit() {
+        let text = "0123456789abcde\n".repeat(32);
+        let messages: Vec<ChatMessage> = (0..2_000)
+            .map(|i| match i % 4 {
+                0 => ChatMessage::user(text.clone()),
+                2 => ChatMessage::new("tool", text.clone()),
+                _ => ChatMessage::assistant(format!("<think>\n{text}</think>\n\n{text}")),
+            })
+            .collect();
+        for source in [CHATML, REASONING] {
+            let mut template = ChatTemplate::new(source, SpecialTokens::default()).unwrap();
+            template.env.set_fuel(Some(MAX_FUEL / 20));
+            let out = template
+                .render(&messages, &RenderOptions::default())
+                .unwrap();
+            assert!(out.len() > 1_000_000);
+            assert_eq!(out.matches("<|im_end|>").count(), 2_000);
+        }
+    }
+
+    /// Without a limit the loops run for days and the texts take gigabytes.
+    #[test]
+    fn endless_templates_are_errors() {
+        let nested = "{% for a in range(100000) %}".repeat(3) + &"{% endfor %}".repeat(3);
+        let doubling = "{% set ns = namespace(s='xxxxxxxxxxxxxxxx') %}{% for _ in range(40) %}\
+                        {% set ns.s = ns.s + ns.s %}{% endfor %}{{ ns.s | length }}";
+        let recursive = "{% macro f(n) %}{% if n %}{{ f(n - 1) }}{{ f(n - 1) }}{% endif %}\
+                         {% endmacro %}{{ f(60) }}";
+        for source in [
+            nested.as_str(),
+            "{{ 'aaaaaaaaaaaaaaaa' * 1000000000 }}",
+            doubling,
+            recursive,
+        ] {
+            let template = ChatTemplate::new(source, SpecialTokens::default()).unwrap();
+            let rendered = template.render(&[], &RenderOptions::default());
+            assert!(matches!(rendered, Err(Error::Template(_))), "{source}");
+        }
     }
 
     #[test]

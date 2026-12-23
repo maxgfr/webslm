@@ -25,6 +25,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::size::addressable;
 
 /// Size of the little-endian `u64` header length prefix.
 pub const HEADER_LEN_PREFIX: usize = 8;
@@ -261,10 +262,24 @@ impl SafetensorsHeader {
             tensors.insert(name, info);
         }
         validate_layout(&tensors)?;
+        // Every range computed from the header fits: `absolute_range` cannot
+        // overflow.
+        let data_start = HEADER_LEN_PREFIX as u64 + header_len;
+        for info in tensors.values() {
+            if data_start.checked_add(info.data_offsets[1]).is_none() {
+                return Err(Error::InvalidTensor {
+                    name: info.name.clone(),
+                    reason: format!(
+                        "data_offsets {:?} end past the largest file size",
+                        info.data_offsets
+                    ),
+                });
+            }
+        }
 
         Ok(Self {
             header_len,
-            data_start: HEADER_LEN_PREFIX as u64 + header_len,
+            data_start,
             tensors,
             metadata,
         })
@@ -304,12 +319,15 @@ fn validate_tensor(info: &TensorInfo) -> Result<()> {
             "data_offsets [{begin}, {end}] are reversed"
         )));
     }
-    let expected = info
-        .shape
-        .iter()
-        .try_fold(info.dtype.size_in_bytes(), |acc, &dim| acc.checked_mul(dim))
-        .and_then(|n| u64::try_from(n).ok())
-        .ok_or_else(|| invalid(format!("shape {:?} overflows", info.shape)))?;
+    let overflows = || invalid(format!("shape {:?} overflows", info.shape));
+    let dims: Vec<u64> = info.shape.iter().map(|&d| d as u64).collect();
+    if !addressable(&dims) {
+        return Err(overflows());
+    }
+    let elements: u64 = dims.iter().product();
+    let expected = elements
+        .checked_mul(info.dtype.size_in_bytes() as u64)
+        .ok_or_else(overflows)?;
     if expected != end - begin {
         return Err(invalid(format!(
             "shape {:?} with dtype {:?} needs {expected} bytes but data_offsets span {}",
@@ -393,6 +411,20 @@ mod tests {
     }
 
     #[test]
+    fn offsets_past_the_largest_file_are_refused() {
+        // The offsets fit in 64 bits, their place in the file does not.
+        let end = u64::MAX - 31;
+        let header = format!(
+            r#"{{"a": {{"dtype": "U8", "shape": [{end}], "data_offsets": [0, {end}]}},
+                "b": {{"dtype": "U8", "shape": [16], "data_offsets": [{end}, {}]}}}}"#,
+            end + 16
+        );
+        let parsed = SafetensorsHeader::parse(&file(&header, 0));
+        // Where `usize` has 32 bits, the shape is refused before.
+        assert!(parsed.is_err(), "{parsed:?}");
+    }
+
+    #[test]
     fn absolute_range_is_offset_by_data_start() {
         let bytes = file(HEADER, 80);
         let header = SafetensorsHeader::parse(&bytes).unwrap();
@@ -463,6 +495,22 @@ mod tests {
         let header = r#"{"t": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}}"#;
         let err = SafetensorsHeader::parse(&file(header, 4)).unwrap_err();
         assert!(matches!(err, Error::InvalidTensor { ref name, .. } if name == "t"));
+    }
+
+    #[test]
+    fn rejects_dimensions_hidden_by_an_empty_one() {
+        // No byte of data, but `4294967296 * 4294967296` columns.
+        for shape in ["[0,4294967296,4294967296]", "[4294967296,0,4294967296]"] {
+            let json = format!(r#"{{"t":{{"dtype":"F32","shape":{shape},"data_offsets":[0,0]}}}}"#);
+            let err = SafetensorsHeader::parse(&file(&json, 0)).unwrap_err();
+            // On wasm32, the dimensions alone do not fit in a `usize`.
+            assert!(
+                matches!(err, Error::InvalidTensor { .. } | Error::InvalidHeader(_)),
+                "{shape}: {err}"
+            );
+        }
+        let json = r#"{"t":{"dtype":"F32","shape":[0,4],"data_offsets":[0,0]}}"#;
+        assert!(SafetensorsHeader::parse(&file(json, 0)).is_ok());
     }
 
     #[test]

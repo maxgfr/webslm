@@ -3,6 +3,7 @@
  *
  * ```text
  * {repo}/refs/{revision}               commit sha a revision resolved to
+ * {repo}/defaults/{sha}                GGUF file the commit runs when none is named
  * {repo}/{sha}/.webslm.json            manifest: files, sizes, hashes, completeness
  * {repo}/{sha}/.webslm-manifest.json   the command-line tool's manifest (complete snapshots)
  * {repo}/{sha}/{file}                  checkpoint files
@@ -16,6 +17,7 @@
  * the command-line tool's manifest too.
  */
 
+import { isGgufFile, pickGgufFile, selectCheckpointFiles } from "../hub.js";
 import { joinPath, readText, writeText, type CacheStore } from "./store.js";
 
 /** Manifest of one cached revision. */
@@ -148,6 +150,48 @@ export async function writeRef(
   await writeText(store, refPath(repo, revision), sha);
 }
 
+function defaultPath(repo: string, sha: string): string {
+  return joinPath(repo, "defaults", sha);
+}
+
+/**
+ * Records which GGUF file `repo@sha` runs when none is named, from the
+ * repository's file `names` (nothing to record without GGUF files): a
+ * snapshot holding another one does not say so.
+ */
+export async function recordDefault(
+  store: CacheStore,
+  repo: string,
+  sha: string,
+  names: readonly string[],
+): Promise<void> {
+  if (!names.some(isGgufFile)) return;
+  const file = selectCheckpointFiles(names).weights.find(isGgufFile) ?? "";
+  if ((await readDefault(store, repo, sha)) !== file) await writeText(store, defaultPath(repo, sha), file);
+}
+
+/** What {@link recordDefault} recorded: `""` when the commit runs other weights. */
+export async function readDefault(store: CacheStore, repo: string, sha: string): Promise<string | undefined> {
+  return readText(store, defaultPath(repo, sha));
+}
+
+/**
+ * The files of `manifest` a load reads: those of the GGUF file `file`, else
+ * of the weights the snapshot runs (a snapshot may hold several GGUF files).
+ * `undefined` when it does not hold `file`.
+ */
+export function manifestFor(manifest: CacheManifest, file: string | undefined): CacheManifest | undefined {
+  const names = Object.keys(manifest.files);
+  if (file !== undefined && !names.includes(file)) return undefined;
+  const safetensors = names.some((n) => n.endsWith(".safetensors"));
+  const gguf = file ?? (safetensors ? undefined : pickGgufFile(names));
+  const reads = (name: string) =>
+    gguf === undefined
+      ? !(safetensors && isGgufFile(name))
+      : name === gguf || !/\.(gguf|safetensors|safetensors\.index\.json)$/i.test(name);
+  return { ...manifest, files: Object.fromEntries(Object.entries(manifest.files).filter(([name]) => reads(name))) };
+}
+
 export async function readManifest(
   store: CacheStore,
   repo: string,
@@ -260,11 +304,16 @@ export async function listCachedModelsIn(store: CacheStore): Promise<CachedModel
     const repo = parts.slice(0, -1).join("/");
     if (sha === undefined || repo === "") continue;
     const manifest = await readManifest(store, repo, sha);
-    const complete = manifest?.complete === true || (await readCliManifest(store, repo, sha)) !== undefined;
     const dir = `${revisionDir(repo, sha)}/`;
     const files = entries
       .filter((e) => e.path.startsWith(dir) && !isManifest(e.path))
       .map((e) => ({ name: e.path.slice(dir.length), sizeBytes: e.size }));
+    // What a manifest says of files that were cut short or removed since does not count.
+    const sizes = new Map(files.map((f) => [f.name, f.sizeBytes]));
+    const complete =
+      manifest?.complete === true
+        ? Object.entries(manifest.files).every(([name, info]) => info.complete && sizes.get(name) === info.size)
+        : (await readCliManifest(store, repo, sha)) !== undefined;
     const refs: string[] = [];
     const refDir = `${repo}/refs/`;
     for (const ref of entries.filter((e) => e.path.startsWith(refDir))) {
@@ -291,12 +340,35 @@ export async function listCachedModelsIn(store: CacheStore): Promise<CachedModel
     .sort((a, b) => a.repo.localeCompare(b.repo));
 }
 
-/** Removes a cached repository (every revision) from `store`. */
+/**
+ * Removes a cached repository (every revision) from `store`, and only that
+ * one: the directory of a repository without an owner (`gpt2`) is also the
+ * one of the repositories of the owner of that name.
+ */
 export async function deleteCachedModelIn(store: CacheStore, repo: string): Promise<void> {
-  await store.remove(checkRepoId(repo));
+  const id = checkRepoId(repo);
+  const [owner = id, name] = id.split("/");
+  if (name !== undefined) await store.remove(id);
+  else {
+    for (const child of ownChildren(id, await store.list(id))) await store.remove(joinPath(id, child));
+  }
   // Drop the owner directory when it became empty.
-  const owner = repo.includes("/") ? repo.split("/")[0] : undefined;
-  if (owner !== undefined && (await store.list(owner)).length === 0) await store.remove(owner);
+  if ((await store.list(owner)).length === 0) await store.remove(owner);
+}
+
+/** The directories of the repository `id` (without an owner) in a listing of its directory. */
+function ownChildren(id: string, entries: readonly { readonly path: string }[]): string[] {
+  const isManifest = (file: string | undefined) => file === MANIFEST_FILE || file === CLI_MANIFEST_FILE;
+  const own = new Set<string>();
+  const repositories = new Set<string>();
+  for (const { path } of entries) {
+    const [child, file, inner] = path.slice(id.length + 1).split("/");
+    if (child === undefined || file === undefined) continue;
+    // `{id}/{sha}/...`, against `{id}/{name}/{sha}/...`.
+    if (isManifest(file) || /^[0-9a-f]{40}$/.test(child) || child === "refs" || child === "defaults") own.add(child);
+    if (isManifest(inner)) repositories.add(child);
+  }
+  return [...own].filter((child) => !repositories.has(child));
 }
 
 /** Bytes used by `store`. */

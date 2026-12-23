@@ -24,6 +24,7 @@
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
+use crate::size::product;
 
 /// An 8-bit RGB image, row-major, three bytes per pixel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,8 +41,8 @@ fn media_error(reason: impl Into<String>) -> Error {
 impl Image {
     /// An image from `width * height * 3` RGB bytes.
     pub fn from_rgb(width: u32, height: u32, rgb: Vec<u8>) -> Result<Self> {
-        let expected = (width as usize) * (height as usize) * 3;
-        if width == 0 || height == 0 || rgb.len() != expected {
+        let expected = product(&[width as usize, height as usize, 3]);
+        if width == 0 || height == 0 || rgb.len() as u64 != expected {
             return Err(media_error(format!(
                 "{} RGB bytes for a {width}x{height} image (expected {expected})",
                 rgb.len()
@@ -55,8 +56,8 @@ impl Image {
     /// are composited on white, like the processors' `convert_to_rgb`
     /// (Pillow's `alpha_composite`, to the same rounding).
     pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Self> {
-        let expected = (width as usize) * (height as usize) * 4;
-        if rgba.len() != expected {
+        let expected = product(&[width as usize, height as usize, 4]);
+        if rgba.len() as u64 != expected {
             return Err(media_error(format!(
                 "{} RGBA bytes for a {width}x{height} image (expected {expected})",
                 rgba.len()
@@ -134,7 +135,9 @@ impl Image {
 
     /// The `width x height` region whose top-left corner is `(x, y)`.
     pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Result<Self> {
-        if x + width > self.width || y + height > self.height {
+        let inside =
+            |start: u32, len: u32, size: u32| start.checked_add(len).is_some_and(|end| end <= size);
+        if !inside(x, width, self.width) || !inside(y, height, self.height) {
             return Err(media_error(format!(
                 "crop {width}x{height} at ({x}, {y}) of a {}x{} image",
                 self.width, self.height
@@ -476,16 +479,34 @@ fn clip8(value: i32) -> u8 {
     (value >> PRECISION_BITS).clamp(0, 255) as u8
 }
 
+/// Most pixels of a resized image (8192 x 8192): far more than a processor
+/// asks for, few enough that corrupt settings cannot exhaust memory.
+pub const MAX_RESIZED_PIXELS: u64 = 1 << 26;
+
 /// Resizes like Pillow's `Image.resize((width, height), filter)` on an RGB
 /// image: a horizontal pass, then a vertical one, each on 8-bit values with
 /// fixed-point coefficients (bit-exact for the convolution filters).
-/// Resizing to the same size returns a copy, as Pillow does.
+/// Resizing to the same size returns a copy, as Pillow does. More than
+/// [`MAX_RESIZED_PIXELS`] are refused.
 pub fn resize(image: &Image, width: u32, height: u32, filter: Resample) -> Result<Image> {
     if width == 0 || height == 0 {
         return Err(media_error(format!("resize to {width}x{height}")));
     }
     if (width, height) == (image.width, image.height) {
         return Ok(image.clone());
+    }
+    if u64::from(width) * u64::from(height) > MAX_RESIZED_PIXELS {
+        return Err(media_error(format!(
+            "resize to {width}x{height}: at most {MAX_RESIZED_PIXELS} pixels"
+        )));
+    }
+    // The image after the horizontal pass, before the vertical one.
+    let between = u64::from(image.height) * u64::from(width);
+    if between > 4 * MAX_RESIZED_PIXELS {
+        return Err(media_error(format!(
+            "a {}x{} image is too tall to be resized to {width}x{height}",
+            image.width, image.height
+        )));
     }
     if filter == Resample::Nearest {
         return Ok(resize_nearest(image, width, height));
@@ -736,6 +757,31 @@ mod tests {
         assert_eq!((crop.width(), crop.height()), (3, 2));
         assert_eq!(&crop.rgb()[..3], &gradient(8, 6).rgb()[(8 + 2) * 3..][..3]);
         assert!(gradient(8, 6).crop(6, 0, 3, 1).is_err());
+    }
+
+    #[test]
+    fn sizes_that_wrap_are_refused() {
+        let img = gradient(8, 6);
+        // Sizes whose product, or whose sum with a corner, wraps to a small
+        // number in 32 bits.
+        assert!(Image::from_rgb(65536, 65536, Vec::new()).is_err());
+        assert!(Image::from_rgba(65536, 65536, &[]).is_err());
+        assert!(Image::from_rgba(u32::MAX, u32::MAX, &[]).is_err());
+        assert!(img.crop(1, 0, u32::MAX, 1).is_err());
+        assert!(img.crop(0, 1, 1, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn absurd_resizes_are_refused() {
+        let img = Image::from_rgb(1, 1, vec![1, 2, 3]).unwrap();
+        for filter in [Resample::Nearest, Resample::Bicubic] {
+            assert!(resize(&img, u32::MAX, u32::MAX, filter).is_err());
+            assert!(resize(&img, 65536, 65536, filter).is_err());
+            assert!(resize(&img, 64, 1, filter).is_ok());
+        }
+        // A small result, but 2^31 pixels between the two passes.
+        let tall = Image::from_rgb(1, 1 << 21, vec![7; 3 << 21]).unwrap();
+        assert!(resize(&tall, 1024, 1, Resample::Bicubic).is_err());
     }
 
     #[test]

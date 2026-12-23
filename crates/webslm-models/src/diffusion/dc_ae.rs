@@ -16,10 +16,12 @@
 // itself after mit-han-lab/efficientvit (Apache-2.0). See THIRD_PARTY.md.
 
 use serde_json::Value;
+use webslm_core::size::product;
 use webslm_core::{HostWeight, WeightFormat, WeightSource};
 use webslm_ops::{Backend, Conv2dParams, LinearAttentionParams, Unary};
 
 use super::layers::{Conv2d, Image};
+use super::{MAX_LEVELS, size_field};
 use crate::blocks::{Linear, Loader};
 use crate::error::{ModelError, Result, backend};
 
@@ -146,6 +148,10 @@ struct MultiscaleAttention<B: Backend> {
     head_dim: usize,
 }
 
+/// Most values of a grouped convolution stored as a dense matrix (8192
+/// channels; DC-AE's widest has 3072).
+const MAX_DENSE: u64 = 1 << 26;
+
 /// A grouped 1x1 convolution (`[out, in / groups, 1, 1]`, `groups` groups)
 /// as a dense block-diagonal matrix.
 async fn grouped_pointwise<S: WeightSource, B: Backend>(
@@ -163,6 +169,11 @@ async fn grouped_pointwise<S: WeightSource, B: Backend>(
     if per_group != group_size || !out.is_multiple_of(group_size) {
         return Err(ModelError::Weights(format!(
             "`{name}`: groups of {per_group} inputs, expected {group_size}"
+        )));
+    }
+    if product(&[out, out]) > MAX_DENSE {
+        return Err(ModelError::Weights(format!(
+            "`{name}`: a grouped convolution of {out} channels is too large"
         )));
     }
     let values = loader.checkpoint.read_f32(&name).await?;
@@ -404,10 +415,10 @@ impl<B: Backend> DcDecoder<B> {
             .get("decoder_block_out_channels")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        if levels_count == 0 {
-            return Err(ModelError::Weights(
-                "AutoencoderDC without decoder_block_out_channels".to_owned(),
-            ));
+        if levels_count == 0 || levels_count > MAX_LEVELS {
+            return Err(ModelError::Weights(format!(
+                "AutoencoderDC with {levels_count} levels in decoder_block_out_channels"
+            )));
         }
         let type_of = |i: usize| -> &str {
             match types.len() {
@@ -439,10 +450,7 @@ impl<B: Backend> DcDecoder<B> {
                 "AutoencoderDC with `{upsample_type}` upsampling"
             )));
         }
-        let head_dim = config
-            .get("attention_head_dim")
-            .and_then(Value::as_u64)
-            .map_or(32, |v| v as usize);
+        let head_dim = size_field(config, "attention_head_dim")?.unwrap_or(32);
         let conv_in = Conv2d::load_same(loader, "decoder.conv_in").await?;
         let latent_channels = conv_in.in_channels;
         let in_shortcut = config

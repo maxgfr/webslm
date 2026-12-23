@@ -43,7 +43,7 @@ Commands:
                            Build the Node-API addon into target/native/<platform>/webslm.node
   fixtures [--models a,b] [--download-only]
                            Download reference checkpoints and regenerate golden outputs (needs uv)
-  test-wasm                Run the op, CPU and model tests for wasm32 (SIMD128 and relaxed SIMD) under Node
+  test-wasm                Run the core, op, CPU and model tests for wasm32 (SIMD128 and relaxed SIMD) under Node
   parity [--model smollm2] Check that deterministic logits are bit-identical natively and in wasm32
   bench [--models a,b] [--formats f32,q8,q4] [--threads 1,4] [--no-wasm]
         [--speculative off,auto,mtp] [--prefix-cache]

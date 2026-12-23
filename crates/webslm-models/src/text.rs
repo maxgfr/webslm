@@ -602,7 +602,7 @@ impl<B: Backend> TextModel<B> {
 
         let embed_name: &str = &layout.embed_tokens;
         let embed_shape = loader.shape(embed_name)?;
-        let [vocab_size, hidden_size] = embed_shape[..] else {
+        let [vocab_size @ 1..=usize::MAX, hidden_size @ 1..=usize::MAX] = embed_shape[..] else {
             return Err(ModelError::Weights(format!(
                 "`{embed_name}` has shape {embed_shape:?}"
             )));

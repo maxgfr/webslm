@@ -25,6 +25,7 @@ use crate::quant::{HostWeight, WeightFormat, bytes_to_f32};
 use crate::safetensors::{
     Dtype, HEADER_LEN_PREFIX, SafetensorsHeader, TensorInfo, read_header_len,
 };
+use crate::size::buffer_len;
 use crate::source::{WeightSource, read_optional};
 use crate::transform::TensorTransform;
 
@@ -358,6 +359,12 @@ impl<S: WeightSource> Checkpoint<S> {
     pub async fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
         let info = self.require(name)?;
         let dtype = info.dtype;
+        if buffer_len(&info.shape).is_none() {
+            return Err(Error::InvalidTensor {
+                name: name.to_owned(),
+                reason: format!("{:?} is too large to read as f32", info.shape),
+            });
+        }
         bytes_to_f32(dtype, &self.read_bytes(name).await?)
     }
 

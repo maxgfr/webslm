@@ -28,7 +28,7 @@ pub use cache::{
 };
 pub use client::{DEFAULT_ENDPOINT, HubClient, MAX_RANGE_BYTES, Token, read_token};
 pub use media::{fetch_public_url, is_public_address};
-pub use pull::{PullEvent, pull, pull_file, resolve_offline};
+pub use pull::{CachedChoice, PullEvent, find_cached, pull, pull_file, resolve_offline};
 pub use quantized::{QUANTIZED_FILE, QuantizedOutcome, QuantizedWeights};
 
 /// Convenience alias for results produced by `webslm-hub`.

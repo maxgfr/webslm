@@ -17,11 +17,13 @@
 use serde_json::Value;
 use webslm_core::WeightSource;
 use webslm_core::diffusion::timestep_embedding;
+use webslm_core::size::product;
 use webslm_ops::{
     Backend, Conv2dParams, EncoderAttentionParams, Gelu, LinearAttentionParams, Unary,
 };
 
 use super::layers::Image;
+use super::size_field;
 use crate::blocks::{Linear, Loader, RmsNorm};
 use crate::error::{ModelError, Result, backend};
 
@@ -108,10 +110,6 @@ pub struct SanaTransformer<B: Backend> {
     norm_eps: f32,
 }
 
-fn usize_of(config: &Value, key: &str) -> Option<usize> {
-    config.get(key).and_then(Value::as_u64).map(|v| v as usize)
-}
-
 async fn table<S: WeightSource, B: Backend>(
     loader: &Loader<'_, S, B>,
     name: &str,
@@ -119,7 +117,7 @@ async fn table<S: WeightSource, B: Backend>(
     dim: usize,
 ) -> Result<Vec<f32>> {
     let values = loader.checkpoint.read_f32(name).await?;
-    if values.len() != rows * dim {
+    if values.len() as u64 != product(&[rows, dim]) {
         return Err(ModelError::Weights(format!(
             "`{name}` has {} values, expected {rows}x{dim}",
             values.len()
@@ -134,7 +132,7 @@ impl<B: Backend> SanaTransformer<B> {
     /// `num_cross_attention_heads`, `cross_attention_head_dim`), every
     /// other size from the weights.
     pub async fn load<S: WeightSource>(loader: &Loader<'_, S, B>, config: &Value) -> Result<Self> {
-        let patch = usize_of(config, "patch_size").unwrap_or(1);
+        let patch = size_field(config, "patch_size")?.unwrap_or(1);
         if patch != 1 {
             return Err(ModelError::UnsupportedArchitecture(format!(
                 "Sana transformer with patches of {patch}"
@@ -142,11 +140,14 @@ impl<B: Backend> SanaTransformer<B> {
         }
         let patch_embed = Linear::load_flattened(loader, "patch_embed.proj").await?;
         let (dim, in_channels) = (patch_embed.out_features(), patch_embed.in_features());
-        let heads = usize_of(config, "num_attention_heads").unwrap_or(0);
-        let head_dim = usize_of(config, "attention_head_dim").unwrap_or(0);
-        let cross_heads = usize_of(config, "num_cross_attention_heads").unwrap_or(0);
-        let cross_head_dim = usize_of(config, "cross_attention_head_dim").unwrap_or(0);
-        if heads * head_dim != dim || cross_heads * cross_head_dim != dim {
+        let heads = size_field(config, "num_attention_heads")?.unwrap_or(0);
+        let head_dim = size_field(config, "attention_head_dim")?.unwrap_or(0);
+        let cross_heads = size_field(config, "num_cross_attention_heads")?.unwrap_or(0);
+        let cross_head_dim = size_field(config, "cross_attention_head_dim")?.unwrap_or(0);
+        if dim == 0
+            || product(&[heads, head_dim]) != dim as u64
+            || product(&[cross_heads, cross_head_dim]) != dim as u64
+        {
             return Err(ModelError::Weights(format!(
                 "Sana transformer of width {dim}: {heads} heads of {head_dim}, {cross_heads} cross-attention heads of {cross_head_dim}"
             )));

@@ -3,8 +3,8 @@
 //! size and loads without being quantized again.
 
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 use webslm_core::checkpoint::Checkpoint;
 use webslm_core::hub::format_bytes;
@@ -16,6 +16,12 @@ use webslm_core::{Dtype, LocalDirSource, WeightFormat, WeightSource};
 use crate::CliResult;
 use crate::args::ExportArgs;
 use crate::model::{locate_file, open_source};
+
+/// The weights of an export.
+const WEIGHTS: &str = "model.safetensors";
+
+/// The description written next to them.
+const README: &str = "README.md";
 
 /// Files copied next to the weights when the source has them (for a GGUF
 /// file, `config.json`, `tokenizer.json` and `tokenizer_config.json` are
@@ -45,7 +51,97 @@ pub struct ExportReport {
     pub parameters: u64,
 }
 
-/// Exports the checkpoint of `source` to `out` in the `Q8_0` layout.
+/// Refuses to export the checkpoint at `source` (a directory or a GGUF file)
+/// to `out` when that would replace one of its own files, under whatever
+/// path or link.
+fn check_not_source(source: &Path, out: &Path) -> CliResult {
+    let mut files: Vec<PathBuf> = if source.is_dir() {
+        fs::read_dir(source)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<io::Result<_>>()?
+    } else {
+        Vec::new()
+    };
+    files.push(source.to_owned());
+    let written = [WEIGHTS, README].iter().chain(SIDE_FILES);
+    // Paths that do not exist yet cannot be the source.
+    let targets: Vec<PathBuf> = written
+        .map(|name| out.join(name))
+        .chain([out.to_owned()])
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .collect();
+    for file in files {
+        let real = fs::canonicalize(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if targets.contains(&real) {
+            return Err(format!(
+                "exporting to {} would overwrite the source, {}: choose another directory",
+                out.display(),
+                source.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to write over files that an earlier export did not write.
+fn check_output(out: &Path) -> CliResult {
+    let index = "model.safetensors.index.json";
+    let Some(found) = [WEIGHTS, index]
+        .into_iter()
+        .chain(SIDE_FILES.iter().copied())
+        .find(|name| fs::symlink_metadata(out.join(name)).is_ok())
+    else {
+        return Ok(());
+    };
+    let exported = fs::symlink_metadata(out.join(index)).is_err()
+        && pollster::block_on(Checkpoint::open(LocalDirSource::new(out)))
+            .is_ok_and(|c| c.prequantized_format() == Some(WeightFormat::Q8_0));
+    if exported {
+        return Ok(());
+    }
+    Err(format!(
+        "{} already holds {found}, which webslm export did not write: choose another directory",
+        out.display()
+    )
+    .into())
+}
+
+/// Whether the `README.md` of `out` may be written: there is none, or it is
+/// the one an earlier export wrote.
+fn owns_readme(out: &Path) -> bool {
+    let path = out.join(README);
+    if fs::symlink_metadata(&path).is_err() {
+        return true;
+    }
+    fs::read_to_string(&path).is_ok_and(|text| {
+        text.lines()
+            .find_map(|line| line.strip_prefix("base_model: "))
+            .is_some_and(|base| text == readme(base))
+    })
+}
+
+/// Writes `out/name` through a new file renamed into place: an interrupted
+/// export leaves no half-written file, and a link is replaced, not followed.
+fn write_file(
+    out: &Path,
+    name: &str,
+    write: impl FnOnce(&mut BufWriter<File>) -> CliResult,
+) -> CliResult {
+    let partial = out.join(format!("{name}.{}.partial", std::process::id()));
+    let created = File::create_new(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
+    let mut file = BufWriter::new(created);
+    let written = write(&mut file)
+        .and_then(|()| Ok(file.flush()?))
+        .and_then(|()| Ok(fs::rename(&partial, out.join(name))?));
+    if written.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    written
+}
+
+/// Exports the checkpoint of `source` to `out` in the `Q8_0` layout. Files
+/// already in `out` are replaced only when an earlier export wrote them.
 pub fn export<S: WeightSource>(source: S, out: &Path, base: &str) -> CliResult<ExportReport> {
     let checkpoint = pollster::block_on(Checkpoint::open(&source))?;
     let mut names: Vec<&str> = checkpoint.tensor_names().collect();
@@ -63,39 +159,44 @@ pub fn export<S: WeightSource>(source: S, out: &Path, base: &str) -> CliResult<E
             writer.plain(name, info.dtype, &info.shape);
         }
     }
+    check_output(out)?;
     fs::create_dir_all(out)?;
-    let path = out.join("model.safetensors");
-    let partial = out.join("model.safetensors.partial");
-    let mut file = BufWriter::new(File::create(&partial)?);
-    file.write_all(&writer.header())?;
-    for name in &names {
-        let info = checkpoint.require(name)?;
-        if prequant::is_quantized_matrix(name, &info.shape) {
-            let weight = pollster::block_on(checkpoint.read_weight(name, WeightFormat::Q8_0))?;
-            let WeightData::Q8_0(blocks) = &weight.data else {
-                return Err(format!("{name} did not convert to Q8_0").into());
-            };
-            let (values, scales) = prequant::split_q8_0(blocks);
-            file.write_all(&values)?;
-            file.write_all(&scales)?;
-        } else if info.dtype.is_block_quantized() {
-            let values = pollster::block_on(checkpoint.read_f32(name))?;
-            for v in values {
-                file.write_all(&v.to_le_bytes())?;
+    let path = out.join(WEIGHTS);
+    write_file(out, WEIGHTS, |file| {
+        file.write_all(&writer.header())?;
+        for name in &names {
+            let info = checkpoint.require(name)?;
+            if prequant::is_quantized_matrix(name, &info.shape) {
+                let weight = pollster::block_on(checkpoint.read_weight(name, WeightFormat::Q8_0))?;
+                let WeightData::Q8_0(blocks) = &weight.data else {
+                    return Err(format!("{name} did not convert to Q8_0").into());
+                };
+                let (values, scales) = prequant::split_q8_0(blocks);
+                file.write_all(&values)?;
+                file.write_all(&scales)?;
+            } else if info.dtype.is_block_quantized() {
+                let values = pollster::block_on(checkpoint.read_f32(name))?;
+                for v in values {
+                    file.write_all(&v.to_le_bytes())?;
+                }
+            } else {
+                file.write_all(&pollster::block_on(checkpoint.read_bytes(name))?)?;
             }
-        } else {
-            file.write_all(&pollster::block_on(checkpoint.read_bytes(name))?)?;
         }
-    }
-    file.flush()?;
-    drop(file);
-    fs::rename(&partial, &path)?;
+        Ok(())
+    })?;
     for side in SIDE_FILES {
         if let Some(bytes) = pollster::block_on(read_optional(&source, side))? {
-            fs::write(out.join(side), bytes)?;
+            write_file(out, side, |file| Ok(file.write_all(&bytes)?))?;
         }
     }
-    fs::write(out.join("README.md"), readme(base))?;
+    if owns_readme(out) {
+        write_file(out, README, |file| {
+            Ok(file.write_all(readme(base).as_bytes())?)
+        })?;
+    } else {
+        eprintln!("kept the README.md of {}", out.display());
+    }
     let bytes = fs::metadata(&path)?.len();
     if bytes != writer.file_len() {
         return Err(format!("wrote {bytes} bytes, planned {}", writer.file_len()).into());
@@ -139,12 +240,13 @@ pub fn run(args: ExportArgs) -> CliResult {
         .into());
     }
     let located = locate_file(&args.repo, args.file.as_deref())?;
+    check_not_source(&located.dir, &args.output)?;
     let source = open_source(&located.dir)?;
     eprintln!("exporting {} to {}", located.id, args.output.display());
     let report = export(source, &args.output, &located.id)?;
     println!(
         "{}: {} matrices in Q8_0, {} other tensors kept; {} ({} as stored before, {} in f32)",
-        args.output.join("model.safetensors").display(),
+        args.output.join(WEIGHTS).display(),
         report.quantized,
         report.kept,
         format_bytes(report.bytes),
@@ -175,6 +277,135 @@ mod tests {
         file.extend(json);
         file.extend(data);
         file
+    }
+
+    /// A checkpoint of one 4x64 matrix.
+    fn one_matrix() -> Vec<u8> {
+        let w: Vec<f32> = (0..4 * 64).map(|i| i as f32).collect();
+        safetensors(&[("model.layers.0.mlp.up_proj.weight", &[4, 64], &w)])
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("webslm-export-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_export(source: &Path, output: &Path) -> CliResult {
+        run(ExportArgs {
+            repo: source.display().to_string(),
+            quant: WeightFormat::Q8_0,
+            output: output.to_owned(),
+            file: None,
+        })
+    }
+
+    /// Every file under `dir` with its contents.
+    fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .map(|p| (p.clone(), fs::read(p).unwrap()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn an_export_never_overwrites_its_source() {
+        let root = temp_dir("source");
+        let source = root.join("model");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("model.safetensors"), one_matrix()).unwrap();
+        fs::write(source.join("config.json"), "{\"model_type\": \"llama\"}").unwrap();
+        fs::write(source.join("README.md"), "mine").unwrap();
+        let before = contents(&source);
+        let mut same = vec![
+            source.clone(),
+            source.join("."),
+            source.join("sub").join(".."),
+        ];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&source, root.join("link")).unwrap();
+            same.push(root.join("link"));
+        }
+        // Where file names ignore case.
+        if root.join("MODEL").exists() {
+            same.push(root.join("MODEL"));
+        }
+        for output in same {
+            let result = run_export(&source, &output);
+            assert_eq!(contents(&source), before, "{}", output.display());
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("overwrite the source"), "{message}");
+        }
+        // An export is not exported onto itself either.
+        let out = root.join("out");
+        run_export(&source, &out).unwrap();
+        let before = contents(&out);
+        assert!(run_export(&out, &out).is_err());
+        assert_eq!(contents(&out), before);
+        // Weights that are a link into the output directory.
+        #[cfg(unix)]
+        {
+            let linked = root.join("linked");
+            fs::create_dir_all(&linked).unwrap();
+            std::os::unix::fs::symlink(
+                out.join("model.safetensors"),
+                linked.join("model.safetensors"),
+            )
+            .unwrap();
+            fs::write(linked.join("config.json"), "{\"other\": 1}").unwrap();
+            assert!(run_export(&linked, &out).is_err());
+            assert_eq!(contents(&out), before);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_export_replaces_only_an_earlier_export() {
+        let root = temp_dir("output");
+        let source = root.join("model");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("model.safetensors"), one_matrix()).unwrap();
+        fs::write(source.join("config.json"), "{\"model_type\": \"llama\"}").unwrap();
+        // Files of someone else.
+        for name in [
+            "model.safetensors",
+            "config.json",
+            "tokenizer.json",
+            "model.safetensors.index.json",
+        ] {
+            let out = root.join(format!("other-{name}"));
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join(name), "mine").unwrap();
+            let result = run_export(&source, &out);
+            assert_eq!(contents(&out), [(out.join(name), b"mine".to_vec())]);
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains(name), "{message}");
+        }
+        // Unrelated files stay, a README.md too; an export runs again.
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        for name in ["README.md", "notes.txt", "model.safetensors.partial"] {
+            fs::write(out.join(name), "mine").unwrap();
+        }
+        for _ in 0..2 {
+            run_export(&source, &out).unwrap();
+            for name in ["README.md", "notes.txt", "model.safetensors.partial"] {
+                assert_eq!(fs::read(out.join(name)).unwrap(), b"mine", "{name}");
+            }
+        }
+        assert_eq!(contents(&out).len(), 5);
+        // The README.md of an earlier export is its own.
+        fs::write(out.join("README.md"), readme("org/older")).unwrap();
+        run_export(&source, &out).unwrap();
+        let text = fs::read_to_string(out.join("README.md")).unwrap();
+        assert!(text.contains("base_model: model"), "{text}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

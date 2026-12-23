@@ -72,6 +72,65 @@ describe("prepareHubCheckpoint", () => {
     expect(bySha.fromCache).toBe(true);
   });
 
+  describe("with Web Locks", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    /** `navigator.locks` with the lock held by another tab until `release`. */
+    function heldLocks() {
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const request = async (_name: string, options: { signal?: AbortSignal }, task: () => Promise<unknown>) => {
+        await new Promise<void>((resolve, reject) => {
+          void held.then(resolve);
+          options.signal?.addEventListener("abort", () => reject(options.signal?.reason));
+        });
+        return task();
+      };
+      vi.stubGlobal("navigator", { locks: { request } });
+      return () => release();
+    }
+
+    it("stops waiting for the download of another tab when aborted", async () => {
+      heldLocks();
+      const hub = fakeHub({ repo: REPO, sha: SHA, files: repoFiles() });
+      const controller = new AbortController();
+      const load = prepareHubCheckpoint(REPO, undefined, {
+        store: new MemoryStore(),
+        fetch: hub.fetch,
+        signal: controller.signal,
+      });
+      const settled = vi.fn();
+      load.catch(settled);
+      await vi.waitFor(() => expect(hub.requests.length).toBe(1));
+      controller.abort(new Error("stop"));
+      await vi.waitFor(() => expect(settled).toHaveBeenCalled());
+      await expect(load).rejects.toMatchObject({ code: "ABORTED", message: "stop" });
+    });
+
+    it("downloads once the lock is free", async () => {
+      const release = heldLocks();
+      const hub = fakeHub({ repo: REPO, sha: SHA, files: repoFiles() });
+      const load = prepareHubCheckpoint(REPO, undefined, { store: new MemoryStore(), fetch: hub.fetch });
+      await vi.waitFor(() => expect(hub.requests.length).toBe(1));
+      release();
+      expect((await load).sha).toBe(SHA);
+    });
+
+    it("downloads without a lock in documents that cannot have one", async () => {
+      const request = async () => {
+        throw new DOMException("Access to the Locks API is denied in this context.", "SecurityError");
+      };
+      vi.stubGlobal("navigator", { locks: { request } });
+      const hub = fakeHub({ repo: REPO, sha: SHA, files: repoFiles() });
+      const checkpoint = await prepareHubCheckpoint(REPO, undefined, { store: new MemoryStore(), fetch: hub.fetch });
+      expect(checkpoint.sha).toBe(SHA);
+    });
+  });
+
   describe("offline mode (WEBSLM_OFFLINE)", () => {
     afterEach(() => {
       vi.unstubAllEnvs();
@@ -281,6 +340,115 @@ describe("prepareHubCheckpoint", () => {
     await expect(
       prepareHubCheckpoint(REPO, SHA, { store, fetch: hub.fetch, file: "missing.gguf" }),
     ).rejects.toMatchObject({ code: "UNSUPPORTED_MODEL" });
+  });
+});
+
+describe("the GGUF file of a repository when none is named", () => {
+  const files = { "m-Q4_K_M.gguf": text("GGUF q4"), "m-Q8_0.gguf": text("GGUF q8") };
+  const failingFetch = (async () => {
+    throw new TypeError("offline");
+  }) as typeof fetch;
+  const dirs: string[] = [];
+  afterAll(() => {
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  });
+  const stores = {
+    memory: async () => new MemoryStore(),
+    fs: async () => {
+      dirs.push(mkdtempSync(join(tmpdir(), "webslm-default-")));
+      return NodeFsStore.open(dirs.at(-1));
+    },
+  };
+
+  for (const [kind, open] of Object.entries(stores)) {
+    it(`does not depend on the ones downloaded before (${kind})`, async () => {
+      const store = await open();
+      const hub = fakeHub({ repo: REPO, sha: SHA, files });
+      const load = (file?: string, fetch: typeof globalThis.fetch = hub.fetch) =>
+        prepareHubCheckpoint(REPO, undefined, { store, fetch, ...(file === undefined ? {} : { file }) });
+      expect([...(await load("m-Q4_K_M.gguf")).files]).toEqual(["m-Q4_K_M.gguf"]);
+      // Offline: the cached file, and what is known of the other one.
+      const offline = await load(undefined, failingFetch);
+      expect([...offline.files]).toEqual(["m-Q4_K_M.gguf"]);
+      expect(offline.fromCache).toBe(true);
+      expect(offline.fileNote).toMatch(/runs m-Q4_K_M\.gguf, .*not m-Q8_0\.gguf, its default .*offline/);
+
+      const picked = await load();
+      expect([...picked.files]).toEqual(["m-Q8_0.gguf"]);
+      expect(picked.fileNote).toBeUndefined();
+      // Both are there now, whichever was last, without a request.
+      const before = hub.requests.length;
+      for (const file of [undefined, "m-Q4_K_M.gguf", undefined, "m-Q8_0.gguf", undefined]) {
+        for (const fetch of [hub.fetch, failingFetch]) {
+          const loaded = await load(file, fetch);
+          expect([...loaded.files]).toEqual([file ?? "m-Q8_0.gguf"]);
+          expect(loaded.fromCache).toBe(true);
+          expect(loaded.fileNote).toBeUndefined();
+        }
+      }
+      expect(hub.requests.length).toBe(before);
+    });
+  }
+
+  it("is asked once to the Hub, for the commit in the cache", async () => {
+    const store = new MemoryStore();
+    const hub = fakeHub({ repo: REPO, sha: SHA, files: { "m-Q4_K_M.gguf": files["m-Q4_K_M.gguf"] } });
+    await prepareHubCheckpoint(REPO, undefined, { store, fetch: hub.fetch, file: "m-Q4_K_M.gguf" });
+    // A cache from before the default was recorded.
+    await store.remove(`${REPO}/defaults`);
+    const offline = await prepareHubCheckpoint(REPO, undefined, { store, fetch: failingFetch });
+    expect(offline.fileNote).toMatch(/runs m-Q4_K_M\.gguf, .*may be another file/);
+    const before = hub.requests.length;
+    for (let i = 0; i < 2; i++) {
+      const loaded = await prepareHubCheckpoint(REPO, undefined, { store, fetch: hub.fetch });
+      expect(loaded.fromCache).toBe(true);
+      expect(loaded.fileNote).toBeUndefined();
+    }
+    expect(hub.requests.slice(before).map((r) => new URL(r.url).pathname)).toEqual([
+      `/api/models/${REPO}/revision/${SHA}`,
+    ]);
+  });
+
+  it("is not used by a repository that also has safetensors", async () => {
+    const store = new MemoryStore();
+    const all = { ...repoFiles(), "m-Q4_K_M.gguf": files["m-Q4_K_M.gguf"] };
+    const hub = fakeHub({ repo: REPO, sha: SHA, files: all });
+    const load = (file?: string) =>
+      prepareHubCheckpoint(REPO, undefined, { store, fetch: hub.fetch, ...(file === undefined ? {} : { file }) });
+    expect((await load("m-Q4_K_M.gguf")).files).toContain("m-Q4_K_M.gguf");
+    for (let i = 0; i < 2; i++) {
+      const loaded = await load();
+      expect(loaded.files).toContain("model.safetensors");
+      expect(loaded.files).not.toContain("m-Q4_K_M.gguf");
+    }
+    const named = await load("m-Q4_K_M.gguf");
+    expect(named.fromCache).toBe(true);
+    expect(named.files).toContain("config.json");
+    expect(named.files).not.toContain("model.safetensors");
+  });
+
+  it("is the one whole file when another download was interrupted", async () => {
+    const store = new MemoryStore();
+    const sharded = {
+      "config.json": text("{}"),
+      "tokenizer.json": text("{}"),
+      "model.safetensors": text("weights of 27 bytes or more"),
+      "m-Q8_0.gguf": files["m-Q8_0.gguf"],
+    };
+    const hub = fakeHub({
+      repo: REPO,
+      sha: SHA,
+      files: sharded,
+      dropAfter: { file: "model.safetensors", bytes: 7 },
+      lfs: () => false,
+    });
+    const options = { store, fetch: hub.fetch, retries: 1 };
+    await expect(prepareHubCheckpoint(REPO, undefined, options)).rejects.toMatchObject({ code: "NETWORK" });
+    await prepareHubCheckpoint(REPO, undefined, { ...options, file: "m-Q8_0.gguf" });
+    const manifest = await readManifest(store, REPO, SHA);
+    expect(Object.keys(manifest!.files)).not.toContain("model.safetensors");
+    const loaded = await prepareHubCheckpoint(REPO, undefined, options);
+    expect(await loaded.read("model.safetensors")).toEqual(sharded["model.safetensors"]);
   });
 });
 

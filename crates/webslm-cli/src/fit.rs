@@ -22,7 +22,9 @@ pub use webslm_native::fit::*;
 
 use crate::CliResult;
 use crate::args::FitArgs;
-use crate::model::{open_gpu, open_source, resolve_local, split_gguf_arg};
+use crate::model::{
+    find_cached, open_gpu, open_source, resolve_local, split_gguf_arg, weights_path,
+};
 
 /// Reads a Hub repository's files at one commit, with range requests for
 /// the safetensors headers.
@@ -374,16 +376,10 @@ fn estimate_repo(
     let (repo, named) = split_gguf_arg(repo);
     let file = file.or(named);
     let reference: RepoRef = repo.parse()?;
-    if let Some(snapshot) = Cache::from_env()?.snapshot(&reference) {
-        let dir = match file {
-            Some(file) => Some(snapshot.dir.join(file)).filter(|p| p.is_file()),
-            None => resolve_local(&snapshot.dir),
-        };
-        if let Some(dir) = dir {
-            let estimates =
-                pollster::block_on(estimates_with(open_source(&dir)?, &FIT_FORMATS, base))?;
-            return Ok((reference.repo.clone(), estimates));
-        }
+    if let Some(snapshot) = find_cached(&Cache::from_env()?, &reference, file) {
+        let source = open_source(&weights_path(&snapshot, file))?;
+        let estimates = pollster::block_on(estimates_with(source, &FIT_FORMATS, base))?;
+        return Ok((reference.repo.clone(), estimates));
     }
     let client = HubClient::from_env();
     let info = client.model_info(&reference.repo, reference.revision())?;

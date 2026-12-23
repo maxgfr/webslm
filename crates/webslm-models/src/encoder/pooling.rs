@@ -3,7 +3,7 @@
 //! normalization of token vectors into one embedding.
 
 use serde_json::Value;
-use webslm_core::{WeightSource, source::read_optional};
+use webslm_core::{WeightSource, size::clamped, source::read_optional};
 
 use crate::error::{ModelError, Result};
 
@@ -206,7 +206,7 @@ impl SentenceConfig {
             .as_ref()
             .and_then(|c| c.get("max_seq_length"))
         {
-            config.max_seq_length = n.as_u64().map(|n| n as usize);
+            config.max_seq_length = n.as_u64().map(clamped);
         }
         let Some(modules) = read_json(source, "modules.json").await? else {
             return Ok(config);

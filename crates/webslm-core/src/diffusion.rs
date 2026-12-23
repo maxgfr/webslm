@@ -277,6 +277,10 @@ fn default_timestep_scaling() -> f64 {
     10.0
 }
 
+/// Most training timesteps of a scheduler (models have 1000), so that a
+/// corrupt count cannot exhaust memory.
+const MAX_TRAIN_TIMESTEPS: usize = 1 << 20;
+
 /// `scheduler/scheduler_config.json` (the fields the schedulers read).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct SchedulerConfig {
@@ -335,8 +339,16 @@ impl SchedulerConfig {
     /// `ᾱ_t`, the cumulative product of `1 - β`, in f32 like `diffusers`.
     pub fn alphas_cumprod(&self) -> Result<Vec<f32>> {
         let n = self.num_train_timesteps;
-        if n < 2 {
+        if !(2..=MAX_TRAIN_TIMESTEPS).contains(&n) {
             return Err(Error::Unsupported(format!("{n} training timesteps")));
+        }
+        for beta in [self.beta_start, self.beta_end] {
+            if !(beta > 0.0 && beta < 1.0) {
+                return Err(Error::Unsupported(format!(
+                    "a noise schedule from beta {} to {}",
+                    self.beta_start, self.beta_end
+                )));
+            }
         }
         let betas: Vec<f32> = match self.beta_schedule.as_str() {
             // torch.linspace(start ** 0.5, end ** 0.5, n, dtype=float32) ** 2
@@ -446,6 +458,12 @@ impl Scheduler {
                 "{steps} steps (1 to {n} are possible)"
             )));
         }
+        if config.steps_offset > n {
+            return Err(Error::Unsupported(format!(
+                "a steps_offset of {} for {n} training timesteps",
+                config.steps_offset
+            )));
+        }
         if config.use_karras_sigmas {
             return Err(Error::Unsupported("Karras sigmas".to_owned()));
         }
@@ -552,6 +570,13 @@ impl Scheduler {
             })
             .collect();
         if deis {
+            // The multistep updates divide by the differences between the
+            // logarithms of consecutive σ.
+            if sigmas.windows(2).any(|w| w[0] <= w[1]) {
+                return Err(Error::Unsupported(format!(
+                    "{steps} DEIS steps over {n} training timesteps: some fall on the same one"
+                )));
+            }
             // The last σ is the one of training timestep 0, and the latents
             // start as unit noise (variance-preserving inputs).
             sigmas.push(train_sigmas[0]);
@@ -1198,6 +1223,47 @@ mod tests {
         assert!((x[0] - expected).abs() < 1e-5, "{} {expected}", x[0]);
         c.solver_order = 4;
         assert!(Scheduler::new(&c, 2).is_err());
+    }
+
+    #[test]
+    fn deis_steps_on_the_same_timestep_are_refused() {
+        for spacing in ["linspace", "leading"] {
+            let mut c = config(r#"{"_class_name": "DEISMultistepScheduler"}"#);
+            c.timestep_spacing = spacing.to_owned();
+            for steps in [1, 15, 499, 1000] {
+                let Ok(mut schedule) = Scheduler::new(&c, steps) else {
+                    assert_eq!(steps, 1000, "{spacing}");
+                    continue;
+                };
+                let mut x = [0.5, -0.25];
+                for step in 0..steps {
+                    schedule.step(step, &[0.1, 0.2], &mut x, None).unwrap();
+                }
+                assert!(x.iter().all(|v| v.is_finite()), "{spacing} {steps}: {x:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn absurd_schedules_are_refused() {
+        for (field, value) in [
+            ("num_train_timesteps", serde_json::json!(1u64 << 31)),
+            ("num_train_timesteps", serde_json::json!(1)),
+            ("steps_offset", serde_json::json!(u32::MAX)),
+            ("beta_start", serde_json::json!(-1.0)),
+            ("beta_start", serde_json::json!(0.0)),
+            ("beta_end", serde_json::json!(2.0)),
+        ] {
+            let json = serde_json::json!({ field: value }).to_string();
+            assert!(
+                matches!(
+                    Scheduler::new(&config(&json), 1),
+                    Err(Error::Unsupported(_))
+                ),
+                "{json}"
+            );
+        }
+        assert!(Scheduler::new(&config("{}"), 1).is_ok());
     }
 
     #[test]

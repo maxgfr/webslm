@@ -31,6 +31,7 @@ use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 
 use webslm_core::checkpoint::Checkpoint;
+use webslm_core::size::product;
 use webslm_core::{
     HostWeight, RopeConfig, TensorTransform, WeightCache, WeightFormat, WeightSource,
 };
@@ -149,7 +150,7 @@ impl<'a, S: WeightSource, B: Backend> Loader<'a, S, B> {
         shift: f32,
     ) -> Result<B::Tensor> {
         let mut values = self.checkpoint.read_f32(name).await?;
-        if values.len() != rows * cols {
+        if values.len() as u64 != product(&[rows, cols]) {
             return Err(ModelError::Weights(format!(
                 "`{name}` has {} values, expected {rows}x{cols}",
                 values.len()
@@ -935,7 +936,7 @@ impl<B: Backend> Attention<B> {
     /// batch of up to `window` new positions can be appended and attended
     /// at once (each of them sees the `window - 1` before it).
     pub fn ring_slots(&self) -> Option<usize> {
-        self.sliding_window.map(|w| 2 * w - 1)
+        self.sliding_window.map(|w| w.saturating_mul(2) - 1)
     }
 
     /// A fresh cache for this layer: a ring buffer for sliding-window
@@ -1292,7 +1293,7 @@ impl<B: Backend> Conv1d<B> {
         stride: usize,
         padding: usize,
     ) -> Result<Self> {
-        if weight.len() != out * input * kernel || stride == 0 || kernel == 0 {
+        if weight.len() as u64 != product(&[out, input, kernel]) || stride == 0 || kernel == 0 {
             return Err(ModelError::Weights(format!(
                 "a convolution kernel of {} values for [{out}, {input}, {kernel}], stride {stride}",
                 weight.len()

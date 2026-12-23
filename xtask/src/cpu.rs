@@ -69,9 +69,10 @@ fn node_runner(root: &Path) -> String {
     format!("node --no-warnings {}", root.join(WASI_RUNNER).display())
 }
 
-/// `cargo xtask test-wasm`: the op, CPU kernel and model tests (golden
+/// `cargo xtask test-wasm`: the core, op, CPU kernel and model tests (golden
 /// tests included when checkpoints are present) and the synthetic custom architecture's
-/// parity test of every wasm flavour, under Node, in release mode.
+/// parity test of every wasm flavour, under Node, in release mode; then the
+/// core and model unit tests with overflow checks.
 pub fn test_wasm(args: &[String]) -> Result {
     if let Some(arg) = args.first() {
         return Err(format!("unexpected argument `{arg}` for test-wasm"));
@@ -82,6 +83,8 @@ pub fn test_wasm(args: &[String]) -> Result {
         let mut test = cargo(&root);
         test.args(["test", "--release", "--target", WASI_TARGET])
             .args([
+                "-p",
+                "webslm-core",
                 "-p",
                 "webslm-ops",
                 "-p",
@@ -96,7 +99,17 @@ pub fn test_wasm(args: &[String]) -> Result {
             .env("CARGO_TARGET_WASM32_WASIP1_RUNNER", node_runner(&root));
         run(&mut test)?;
     }
-    Ok(())
+    // Release builds wrap silently. Here a size that does not fit in the 32
+    // bits of a wasm `usize` panics instead: the native tests cannot see it.
+    println!("== wasm32 overflow checks ==");
+    let flavour = Flavour::Simd;
+    let mut test = cargo(&root);
+    test.args(["test", "--lib", "--target", WASI_TARGET])
+        .args(["-p", "webslm-core", "-p", "webslm-models"])
+        .env("RUSTFLAGS", flavour.rustflags())
+        .env("CARGO_TARGET_DIR", flavour.target_dir(&root))
+        .env("CARGO_TARGET_WASM32_WASIP1_RUNNER", node_runner(&root));
+    run(&mut test)
 }
 
 /// Builds the `bench` example natively (release) and returns its path.

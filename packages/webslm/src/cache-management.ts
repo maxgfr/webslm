@@ -8,7 +8,7 @@ import {
   listCachedModelsIn,
   type CachedModel,
 } from "./cache/models.js";
-import { PREFIX_CACHE_DIR, prefixEntries, type PrefixCacheUsage } from "./cache/prefix.js";
+import { PREFIX_CACHE_DIR, clearPrefixEntries, prefixEntries, type PrefixCacheUsage } from "./cache/prefix.js";
 import { toWebslmError, WebslmError } from "./errors.js";
 
 export type { CachedModel, CachedRevision } from "./cache/models.js";
@@ -30,7 +30,7 @@ export async function listCachedModels(options: CacheOptions = {}): Promise<Cach
   }
 }
 
-/** Removes every cached revision of `repo`. Resolves even when it was not cached. */
+/** Removes every cached revision of `repo`, and of no other repository. Resolves even when it was not cached. */
 export async function deleteCachedModel(repo: string, options: CacheOptions = {}): Promise<void> {
   let id: string;
   try {
@@ -73,7 +73,7 @@ export async function prefixCacheUsage(options: CacheOptions = {}): Promise<Pref
  */
 export async function clearPrefixCache(options: CacheOptions = {}): Promise<void> {
   try {
-    for (const store of await openAllStores(options)) await store.remove(PREFIX_CACHE_DIR);
+    for (const store of await openAllStores(options)) await clearPrefixEntries(store);
   } catch (error) {
     throw toWebslmError(error, "CACHE");
   }
