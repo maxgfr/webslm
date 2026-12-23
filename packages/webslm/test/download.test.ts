@@ -409,6 +409,32 @@ describe("the GGUF file of a repository when none is named", () => {
     ]);
   });
 
+  it("is not waited for when the network hangs", async () => {
+    const store = new MemoryStore();
+    const hub = fakeHub({ repo: REPO, sha: SHA, files });
+    await prepareHubCheckpoint(REPO, undefined, { store, fetch: hub.fetch, file: "m-Q4_K_M.gguf" });
+    const hanging = ((_url: unknown, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      })) as typeof fetch;
+    vi.useFakeTimers();
+    try {
+      const loading = prepareHubCheckpoint(REPO, undefined, { store, fetch: hanging });
+      await vi.advanceTimersByTimeAsync(10_000);
+      const loaded = await loading;
+      expect([...loaded.files]).toEqual(["m-Q4_K_M.gguf"]);
+      expect(loaded.fileNote).toMatch(/not m-Q8_0\.gguf, its default .*did not answer/);
+      const controller = new AbortController();
+      const stopped = prepareHubCheckpoint(REPO, undefined, { store, fetch: hanging, signal: controller.signal });
+      const refused = expect(stopped).rejects.toMatchObject({ code: "ABORTED" });
+      await vi.advanceTimersByTimeAsync(1);
+      controller.abort();
+      await refused;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("is not used by a repository that also has safetensors", async () => {
     const store = new MemoryStore();
     const all = { ...repoFiles(), "m-Q4_K_M.gguf": files["m-Q4_K_M.gguf"] };

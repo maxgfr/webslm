@@ -577,6 +577,13 @@ fn the_default_gguf_file_does_not_depend_on_the_cache() {
         assert_eq!(choice.note, None);
     }
     assert_eq!(requests(), before);
+    // A file that is gone does not take the other one with it.
+    std::fs::remove_file(snapshot.dir.join(q8)).unwrap();
+    let named = find_cached(&offline, &cache, &reference, Some(q4)).unwrap();
+    assert_eq!(named.snapshot.manifest.gguf().as_deref(), Some(q4));
+    let pulled = pull_file(&offline, &cache, &reference, Some(q4), &mut |_| {}).unwrap();
+    assert!(!pulled.manifest.has(q8));
+    assert!(find_cached(&offline, &cache, &reference, Some(q8)).is_none());
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -21,7 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use webslm_core::checkpoint::is_gguf_file;
+use webslm_core::checkpoint::{INDEX_FILE, is_gguf_file};
 use webslm_core::hub::{
     RepoFile, RepoRef, WeightFiles, is_commit_sha, needed_files_for, pick_gguf,
 };
@@ -292,6 +292,25 @@ impl Cache {
             dir: self.snapshot_dir(&reference.repo, &sha),
             manifest,
         })
+    }
+
+    /// [`Cache::snapshot`] with only the files a run of its weights `file`
+    /// reads, which are the ones that must be intact: `None` when `file` is
+    /// not in the cache.
+    pub(crate) fn snapshot_of_file(&self, reference: &RepoRef, file: &str) -> Option<Snapshot> {
+        let sha = self.read_ref(&reference.repo, reference.revision())?;
+        let mut manifest = self.recorded_manifest(&reference.repo, &sha)?;
+        if !manifest.has(file) {
+            return None;
+        }
+        let weights =
+            |name: &str| is_gguf_file(name) || name.ends_with(".safetensors") || name == INDEX_FILE;
+        manifest
+            .files
+            .retain(|f| f.name == file || !weights(&f.name));
+        let dir = self.snapshot_dir(&reference.repo, &sha);
+        let intact = manifest.files.iter().all(|f| is_intact(&dir, f));
+        intact.then_some(Snapshot { dir, manifest })
     }
 
     /// Every repository in the cache, sorted by name.

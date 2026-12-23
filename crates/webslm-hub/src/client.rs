@@ -123,7 +123,15 @@ impl HubClient {
     /// A client for `endpoint` (e.g. [`DEFAULT_ENDPOINT`]). The token, if
     /// any, is only sent to `huggingface.co`.
     pub fn new(endpoint: impl Into<String>, token: Option<Token>) -> Self {
-        let config = ureq::Agent::config_builder()
+        Self {
+            endpoint: endpoint.into().trim_end_matches('/').to_owned(),
+            token,
+            agent: Self::agent(None),
+        }
+    }
+
+    fn agent(limit: Option<Duration>) -> ureq::Agent {
+        ureq::Agent::config_builder()
             // Redirects are followed by hand so the token never leaves
             // huggingface.co.
             .max_redirects(0)
@@ -132,11 +140,17 @@ impl HubClient {
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
             .timeout_per_read(Some(Duration::from_secs(60)))
-            .build();
+            .timeout_global(limit)
+            .build()
+            .into()
+    }
+
+    /// The same client, giving up on a request after `limit`: for an answer
+    /// that is better to have than to wait for.
+    pub(crate) fn within(&self, limit: Duration) -> Self {
         Self {
-            endpoint: endpoint.into().trim_end_matches('/').to_owned(),
-            token,
-            agent: config.into(),
+            agent: Self::agent(Some(limit)),
+            ..self.clone()
         }
     }
 
