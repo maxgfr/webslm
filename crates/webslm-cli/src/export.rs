@@ -319,9 +319,15 @@ mod tests {
         let mut file = b"GGUF".to_vec();
         file.extend(3u32.to_le_bytes());
         file.extend(1u64.to_le_bytes()); // tensors
-        file.extend(0u64.to_le_bytes()); // metadata
-        file.extend((name.len() as u64).to_le_bytes());
-        file.extend(name);
+        file.extend(1u64.to_le_bytes()); // metadata
+        let mut string = |text: &[u8], kind: &[u8]| {
+            file.extend((text.len() as u64).to_le_bytes());
+            file.extend(text);
+            file.extend(kind);
+        };
+        string(b"general.architecture", &8u32.to_le_bytes()); // a string
+        string(b"test", &[]);
+        string(name, &[]);
         file.extend(2u32.to_le_bytes()); // dimensions
         file.extend(32u64.to_le_bytes());
         file.extend(1u64.to_le_bytes());
