@@ -181,6 +181,9 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         if: matrix.builder == 'zig'
+        with:
+          # Pinned: with no version, the action asks the network for the latest one.
+          version: 0.17.1
 
       - name: Install cargo-zigbuild
         if: matrix.builder == 'zig'
