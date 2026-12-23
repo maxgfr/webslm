@@ -403,7 +403,7 @@ export interface HubModel {
   readonly architectures?: readonly string[];
   /** Parameter count from the safetensors metadata. */
   readonly params?: number;
-  /** Size of the safetensors weights in bytes. */
+  /** Size of the safetensors weights in bytes; absent for a repository of GGUF files. */
   readonly sizeBytes?: number;
   /** Approximate engine memory for the weights, per quant. */
   readonly estimatedMemoryBytes?: { readonly q8: number; readonly q4: number; readonly f32: number };
@@ -621,7 +621,9 @@ function toHubModel(entry: SearchEntry, maxParams: number): HubModel | undefined
   if (architectures !== undefined) model.architectures = architectures;
   if (params !== undefined) {
     model.params = params;
-    model.sizeBytes = bytesForParams(byDtype);
+    // The search result names no size for GGUF files: unknown, not zero bytes.
+    const bytes = bytesForParams(byDtype);
+    if (bytes > 0) model.sizeBytes = bytes;
     model.estimatedMemoryBytes = estimateMemory(params);
   }
   if (reason !== undefined) model.reason = reason;

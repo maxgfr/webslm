@@ -102,6 +102,8 @@ describe("searchModels", () => {
       modelType: "llama",
       params: 134_515_008,
     });
+    // Their size is not in the search result: unknown, never "0 B".
+    expect(byRepo["bartowski/SmolLM2-135M-Instruct-GGUF"]?.sizeBytes).toBeUndefined();
     expect(byRepo["someone/gemma-gguf"]?.supported).toBe(false);
   });
 
