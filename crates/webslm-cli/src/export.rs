@@ -67,12 +67,13 @@ fn check_not_source(source: &Path, out: &Path) -> CliResult {
     // Paths that do not exist yet cannot be the source.
     let targets: Vec<PathBuf> = written
         .map(|name| out.join(name))
-        .chain([out.to_owned()])
         .filter_map(|path| fs::canonicalize(path).ok())
         .collect();
+    let out_dir = fs::canonicalize(out).ok();
     for file in files {
         let real = fs::canonicalize(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        if targets.contains(&real) {
+        // `out` may be a directory inside the source, not the source.
+        if targets.contains(&real) || (file == source && out_dir.as_ref() == Some(&real)) {
             return Err(format!(
                 "exporting to {} would overwrite the source, {}: choose another directory",
                 out.display(),
@@ -94,7 +95,10 @@ fn check_output(out: &Path) -> CliResult {
     else {
         return Ok(());
     };
-    let exported = fs::symlink_metadata(out.join(index)).is_err()
+    // An export always has its weights: next to a GGUF file, which reads as
+    // Q8_0 too, the other files are someone else's.
+    let exported = fs::symlink_metadata(out.join(WEIGHTS)).is_ok()
+        && fs::symlink_metadata(out.join(index)).is_err()
         && pollster::block_on(Checkpoint::open(LocalDirSource::new(out)))
             .is_ok_and(|c| c.prequantized_format() == Some(WeightFormat::Q8_0));
     if exported {
@@ -121,6 +125,27 @@ fn owns_readme(out: &Path) -> bool {
     })
 }
 
+/// Removes the partial copies of `name` that killed exports left in `out`: a
+/// running one holds the lock of its own.
+fn remove_abandoned(out: &Path, name: &str) {
+    for entry in fs::read_dir(out).into_iter().flatten().flatten() {
+        let file_name = entry.file_name();
+        let abandoned = file_name
+            .to_str()
+            .and_then(|n| {
+                n.strip_prefix(name)?
+                    .strip_prefix('.')?
+                    .strip_suffix(".partial")
+            })
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && File::open(entry.path()).is_ok_and(|f| f.try_lock().is_ok());
+        if abandoned {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Writes `out/name` through a new file renamed into place: an interrupted
 /// export leaves no half-written file, and a link is replaced, not followed.
 fn write_file(
@@ -128,8 +153,11 @@ fn write_file(
     name: &str,
     write: impl FnOnce(&mut BufWriter<File>) -> CliResult,
 ) -> CliResult {
+    remove_abandoned(out, name);
     let partial = out.join(format!("{name}.{}.partial", std::process::id()));
     let created = File::create_new(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
+    // Without locks (some network drives) partial copies are never removed.
+    let _ = created.try_lock();
     let mut file = BufWriter::new(created);
     let written = write(&mut file)
         .and_then(|()| Ok(file.flush()?))
@@ -285,6 +313,25 @@ mod tests {
         safetensors(&[("model.layers.0.mlp.up_proj.weight", &[4, 64], &w)])
     }
 
+    /// A GGUF file of one 1x32 matrix in Q8_0.
+    fn gguf_q8_0() -> Vec<u8> {
+        let name = b"output.weight";
+        let mut file = b"GGUF".to_vec();
+        file.extend(3u32.to_le_bytes());
+        file.extend(1u64.to_le_bytes()); // tensors
+        file.extend(0u64.to_le_bytes()); // metadata
+        file.extend((name.len() as u64).to_le_bytes());
+        file.extend(name);
+        file.extend(2u32.to_le_bytes()); // dimensions
+        file.extend(32u64.to_le_bytes());
+        file.extend(1u64.to_le_bytes());
+        file.extend(8u32.to_le_bytes()); // Q8_0
+        file.extend(0u64.to_le_bytes()); // offset
+        file.resize(file.len().next_multiple_of(32), 0);
+        file.extend([0; 34]);
+        file
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("webslm-export-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -348,6 +395,10 @@ mod tests {
         let before = contents(&out);
         assert!(run_export(&out, &out).is_err());
         assert_eq!(contents(&out), before);
+        // A directory inside the source is not the source, and can be used again.
+        for _ in 0..2 {
+            run_export(&source, &source.join("q8")).unwrap();
+        }
         // Weights that are a link into the output directory.
         #[cfg(unix)]
         {
@@ -400,6 +451,29 @@ mod tests {
             }
         }
         assert_eq!(contents(&out).len(), 5);
+        // The files next to someone's Q8_0 GGUF file are not an export's.
+        let gguf = root.join("gguf");
+        fs::create_dir_all(&gguf).unwrap();
+        fs::write(gguf.join("m-Q8_0.gguf"), gguf_q8_0()).unwrap();
+        let opened = pollster::block_on(Checkpoint::open(LocalDirSource::new(&gguf))).unwrap();
+        assert_eq!(opened.prequantized_format(), Some(WeightFormat::Q8_0));
+        fs::write(gguf.join("config.json"), "mine").unwrap();
+        for source in [&source, &gguf.join("m-Q8_0.gguf")] {
+            let message = run_export(source, &gguf).unwrap_err().to_string();
+            assert!(message.contains("config.json"), "{message}");
+            assert_eq!(fs::read(gguf.join("config.json")).unwrap(), b"mine");
+            assert_eq!(contents(&gguf).len(), 2);
+        }
+        // What a killed export left goes, not what a running one writes.
+        let left = out.join("model.safetensors.1.partial");
+        let running = out.join("model.safetensors.2.partial");
+        fs::write(&left, "x").unwrap();
+        let held = File::create(&running).unwrap();
+        held.lock().unwrap();
+        run_export(&source, &out).unwrap();
+        assert!(!left.exists() && running.exists());
+        drop(held);
+        fs::remove_file(&running).unwrap();
         // The README.md of an earlier export is its own.
         fs::write(out.join("README.md"), readme("org/older")).unwrap();
         run_export(&source, &out).unwrap();
