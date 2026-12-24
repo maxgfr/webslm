@@ -123,6 +123,19 @@ describe("useModel", () => {
     expect(first.unload).toHaveBeenCalledOnce();
     expect(second.unload).not.toHaveBeenCalled();
   });
+
+  it("loads again when another GGUF file of the repository is named", async () => {
+    const first = fakeModel(() => controllableStream([]).stream);
+    const second = fakeModel(() => controllableStream([]).stream);
+    loadModel.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    const { result, rerender } = renderHook(({ file }) => useModel({ hub: "org/a", file }), {
+      initialProps: { file: "a-Q4_K_M.gguf" },
+    });
+    await waitFor(() => expect(result.current.model).toBe(first));
+    rerender({ file: "a-Q8_0.gguf" });
+    await waitFor(() => expect(result.current.model).toBe(second));
+    expect(first.unload).toHaveBeenCalledOnce();
+  });
 });
 
 describe("useEmbeddings", () => {

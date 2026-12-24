@@ -24,7 +24,10 @@ let nextObjectId = 1;
 function sourceKey(source: string | ModelSource | null | undefined): string {
   if (source === null || source === undefined) return "";
   if (typeof source === "string") return `hub:${source}`;
-  if ("hub" in source) return `hub:${source.hub}@${source.revision ?? ""}@${source.hubUrl ?? ""}`;
+  if ("hub" in source) {
+    const { hub, revision, hubUrl, file } = source;
+    return `hub:${[hub, revision, hubUrl, file].map((part) => part ?? "").join("@")}`;
+  }
   let id = objectIds.get(source);
   if (id === undefined) {
     id = nextObjectId++;
