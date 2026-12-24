@@ -6,8 +6,10 @@
 //! URLs, and `http(s):` URLs with `--allow-media-urls`, fetched from public
 //! addresses only: see [`webslm_hub::fetch_public_url`]).
 
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use webslm_core::{Audio, Image, Video};
@@ -68,7 +70,6 @@ fn decode_with(ffmpeg: &str, bytes: &[u8], name: &str) -> Result<Audio, String> 
     // Writes on another thread: ffmpeg's output would otherwise fill its
     // pipe while the input is still being written.
     let writer = std::thread::spawn(move || {
-        use std::io::Write as _;
         let _ = stdin.write_all(&input);
     });
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
@@ -292,18 +293,43 @@ pub fn video_from_url(
     max_frames: usize,
 ) -> Result<Video, String> {
     let bytes = url_bytes(url, allow_remote)?;
-    let path = std::env::temp_dir().join(format!(
-        "webslm-video-{}-{:x}",
-        std::process::id(),
-        bytes
-            .iter()
-            .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b))
-                .wrapping_mul(0x0000_0100_0000_01b3))
-    ));
-    std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    let video = load_video(&path, fps, max_frames);
-    let _ = std::fs::remove_file(&path);
-    video
+    let file = TemporaryFile::new(&bytes).map_err(|e| format!("temporary video file: {e}"))?;
+    load_video(file.path(), fps, max_frames)
+}
+
+/// A file of its own for each caller, removed when dropped.
+struct TemporaryFile(PathBuf);
+
+impl TemporaryFile {
+    fn new(bytes: &[u8]) -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "webslm-video-{}-{}-{:x}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut out = options.open(&path)?;
+        let file = Self(path);
+        out.write_all(bytes)?;
+        Ok(file)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Runs `ffmpeg` to its end. Its frames and its errors are read together: a
@@ -355,6 +381,24 @@ mod tests {
         let audio = decode_with(ffmpeg.to_str().unwrap(), &0.5f32.to_le_bytes(), "a.m4a");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(audio.unwrap().samples, [0.5]);
+    }
+
+    /// The same video sent twice at once is two files.
+    #[test]
+    fn temporary_files_are_private() {
+        let first = TemporaryFile::new(b"video").unwrap();
+        let second = TemporaryFile::new(b"video").unwrap();
+        assert_ne!(first.path(), second.path());
+        let path = first.path().to_owned();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(first);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(second.path()).unwrap(), b"video");
     }
 
     /// A 2x1 PNG: a red and a green pixel.
