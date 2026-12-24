@@ -914,9 +914,16 @@ impl<B: Backend> Session<B> {
             .logits
             .unwrap_or_default();
         let first_lse = logsumexp(&last);
-        // States that cannot rewind (recurrent layers, KV eviction) are
-        // restored from a copy.
-        let snapshot = if model.model.has_recurrent_state() || model.model.kv_eviction().is_some() {
+        // States that cannot rewind (recurrent layers, KV eviction, positions
+        // of the prefix that a continuation quantizes) are restored from a
+        // copy.
+        let kv = model.model.kv_cache_options();
+        let quantizes = kv.quantized_len(prefix.len() + longest.saturating_sub(1))
+            > kv.quantized_len(prefix.len());
+        let snapshot = if model.model.has_recurrent_state()
+            || model.model.kv_eviction().is_some()
+            || quantizes
+        {
             Some(model.model.copy_state(&self.state)?)
         } else {
             None

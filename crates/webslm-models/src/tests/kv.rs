@@ -111,6 +111,24 @@ fn quantized_kv_caches_stay_close_to_f32() {
 }
 
 #[test]
+fn a_long_continuation_does_not_change_the_scores_of_the_next() {
+    let prefix = tokens(63);
+    let long = tokens(40);
+    let short = vec![7, 8, 9];
+    for kv_cache in [int8(), int4()] {
+        let lm = load_lm(&llama_checkpoint(), options(kv_cache, None));
+        let score = |continuations: &[Vec<u32>]| {
+            let mut session = Session::new(Rc::clone(&lm)).unwrap();
+            block_on(session.score_continuations(&prefix, continuations)).unwrap()
+        };
+        let alone = score(std::slice::from_ref(&short));
+        // The long one quantizes positions of the prefix.
+        let after = score(&[long.clone(), short.clone()]);
+        assert_eq!(after[1], alone[0]);
+    }
+}
+
+#[test]
 fn memory_reports_follow_the_load_options() {
     let lm = load_lm(&llama_checkpoint(), options(int8(), Some(policy())));
     let report = lm.model.memory_report();
