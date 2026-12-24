@@ -111,6 +111,25 @@ describe("EngineClient", () => {
     expect(data.byteLength).toBe(5);
   });
 
+  it("leaves the pages of a Node Buffer to the caller", async () => {
+    const { client, sent } = fakeEngine((request, send) => {
+      if (request.type === "load") {
+        send({ type: "read", id: request.id, readId: 1, path: "config.json" });
+        setTimeout(() => send({ type: "result", id: request.id, value: { model: 1, info: INFO } }), 20);
+      }
+    });
+    const file = Buffer.alloc(64, 7);
+    await client.request(
+      { type: "load", source: { kind: "fetch" }, options: { quant: "q8" } },
+      { onRead: async () => file.subarray(0, 8) },
+    );
+    const result = sent.find((m) => m.type === "readResult");
+    expect(result?.bytes?.length).toBe(8);
+    // What is transferred is a copy of these 8 bytes, not the caller's memory.
+    expect(result?.bytes?.buffer).not.toBe(file.buffer);
+    expect(result?.bytes?.buffer.byteLength).toBe(8);
+  });
+
   it("sends abort when the signal fires and fails everything when the worker dies", async () => {
     const { client, sent, handlers } = fakeEngine(() => {});
     const controller = new AbortController();

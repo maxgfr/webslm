@@ -190,7 +190,8 @@ export class EngineClient {
         return;
       }
       // Copy so transferring never detaches the caller's own buffer.
-      const bytes = result instanceof Uint8Array ? result.slice() : new Uint8Array(result.slice(0));
+      // (Not `slice()`: a Node Buffer's shares its memory.)
+      const bytes = result instanceof Uint8Array ? new Uint8Array(result) : new Uint8Array(result.slice(0));
       reply({ bytes });
     } catch (error) {
       reply({ error: serializeError(error) });

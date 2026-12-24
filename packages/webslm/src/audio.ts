@@ -60,8 +60,9 @@ export async function decodeAudio(
     );
   }
   const bytes = await toBytes(input);
-  // decodeAudioData detaches its buffer: give it a copy.
-  const copy = bytes.slice().buffer as ArrayBuffer;
+  // decodeAudioData detaches its buffer: give it a copy (not `slice()`: a
+  // Node Buffer's shares its memory).
+  const copy = new Uint8Array(bytes).buffer;
   let buffer;
   try {
     buffer = await new Context(1, 1, sampleRate).decodeAudioData(copy);
