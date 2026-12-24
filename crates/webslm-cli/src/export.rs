@@ -104,6 +104,37 @@ fn check_output(out: &Path) -> CliResult {
     .into())
 }
 
+/// The model the `README.md` of an export says it comes from.
+fn base_of(readme: &str) -> Option<&str> {
+    readme
+        .lines()
+        .find_map(|line| line.strip_prefix("base_model: "))
+}
+
+/// Refuses to leave the files of another model, `extra`, next to the weights
+/// of `base`: its `chat_template.jinja`, say, would be read as the new one's.
+/// Beside an earlier export of the same model they are kept, and named.
+fn check_leftovers(out: &Path, extra: &[&str], base: &str) -> CliResult {
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let extra = extra.join(", ");
+    let same = fs::read_to_string(out.join(README)).is_ok_and(|text| base_of(&text) == Some(base));
+    if same {
+        eprintln!(
+            "kept {extra} of {}, which {base} does not have",
+            out.display()
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "{} holds an export with files that {base} does not have, and that would be read with it: \
+         {extra}. Remove them or choose another directory",
+        out.display()
+    )
+    .into())
+}
+
 /// Whether the `README.md` of `out` may be written: there is none, or it is
 /// the one an earlier export wrote.
 fn owns_readme(out: &Path) -> bool {
@@ -111,11 +142,8 @@ fn owns_readme(out: &Path) -> bool {
     if fs::symlink_metadata(&path).is_err() {
         return true;
     }
-    fs::read_to_string(&path).is_ok_and(|text| {
-        text.lines()
-            .find_map(|line| line.strip_prefix("base_model: "))
-            .is_some_and(|base| text == readme(base))
-    })
+    fs::read_to_string(&path)
+        .is_ok_and(|text| base_of(&text).is_some_and(|base| text == readme(base)))
 }
 
 /// Removes the partial copies of `name` that killed exports left in `out`: a
@@ -181,6 +209,16 @@ pub fn export<S: WeightSource>(source: S, out: &Path, base: &str) -> CliResult<E
         }
     }
     check_output(out)?;
+    let mut sides = Vec::new();
+    let mut extra = Vec::new();
+    for side in SIDE_FILES {
+        match pollster::block_on(read_optional(&source, side))? {
+            Some(bytes) => sides.push((*side, bytes)),
+            None if fs::symlink_metadata(out.join(side)).is_ok() => extra.push(*side),
+            None => {}
+        }
+    }
+    check_leftovers(out, &extra, base)?;
     fs::create_dir_all(out)?;
     let path = out.join(WEIGHTS);
     write_file(out, WEIGHTS, |file| {
@@ -206,16 +244,14 @@ pub fn export<S: WeightSource>(source: S, out: &Path, base: &str) -> CliResult<E
         }
         Ok(())
     })?;
-    for side in SIDE_FILES {
-        if let Some(bytes) = pollster::block_on(read_optional(&source, side))? {
-            // `1_Pooling/config.json` has a directory of its own.
-            let (dir, name) = match side.rsplit_once('/') {
-                Some((dir, name)) => (out.join(dir), name),
-                None => (out.to_owned(), *side),
-            };
-            fs::create_dir_all(&dir)?;
-            write_file(&dir, name, |file| Ok(file.write_all(&bytes)?))?;
-        }
+    for (side, bytes) in sides {
+        // `1_Pooling/config.json` has a directory of its own.
+        let (dir, name) = match side.rsplit_once('/') {
+            Some((dir, name)) => (out.join(dir), name),
+            None => (out.to_owned(), side),
+        };
+        fs::create_dir_all(&dir)?;
+        write_file(&dir, name, |file| Ok(file.write_all(&bytes)?))?;
     }
     if owns_readme(out) {
         write_file(out, README, |file| {
@@ -484,6 +520,36 @@ mod tests {
         run_export(&source, &out).unwrap();
         let text = fs::read_to_string(out.join("README.md")).unwrap();
         assert!(text.contains("base_model: model"), "{text}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn files_of_another_model_do_not_stay_next_to_an_export() {
+        let root = temp_dir("leftovers");
+        for (model, template) in [("first", true), ("second", false)] {
+            let source = root.join(model);
+            fs::create_dir_all(&source).unwrap();
+            fs::write(source.join("model.safetensors"), one_matrix()).unwrap();
+            fs::write(source.join("config.json"), "{\"model_type\": \"llama\"}").unwrap();
+            if template {
+                fs::write(source.join("chat_template.jinja"), model).unwrap();
+            }
+        }
+        let out = root.join("out");
+        run_export(&root.join("first"), &out).unwrap();
+        let before = contents(&out);
+        // Refused before anything is written, and nothing is deleted.
+        let message = run_export(&root.join("second"), &out)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("chat_template.jinja"), "{message}");
+        assert_eq!(contents(&out), before);
+        // The same model again: a file added to its export stays.
+        fs::remove_file(root.join("first").join("chat_template.jinja")).unwrap();
+        run_export(&root.join("first"), &out).unwrap();
+        assert_eq!(contents(&out), before);
+        fs::remove_file(out.join("chat_template.jinja")).unwrap();
+        run_export(&root.join("second"), &out).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 
