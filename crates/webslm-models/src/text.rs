@@ -906,9 +906,14 @@ impl<B: Backend> TextModel<B> {
 
     /// An independent copy of `state` (to fork a sequence or snapshot it).
     /// Fails on backends that cannot copy caches (see
-    /// [`Backend::kv_copy`]), and for a state computed before the weights
-    /// changed ([`State::is_stale`]).
+    /// [`Backend::kv_copy`]), for a state of another model, and for one
+    /// computed before the weights changed ([`State::is_stale`]).
     pub fn copy_state(&self, state: &State<B>) -> Result<State<B>> {
+        if !Arc::ptr_eq(&state.model_version, &self.weights_version) {
+            return Err(ModelError::State(
+                "the state was computed by another model".to_owned(),
+            ));
+        }
         // Caches computed with other weights would be dropped on the copy's
         // first use: say so instead of handing out an empty copy.
         if state.is_stale() {

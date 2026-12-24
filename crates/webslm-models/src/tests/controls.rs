@@ -404,6 +404,21 @@ fn continuations_share_one_computed_prefix() {
 }
 
 #[test]
+fn a_snapshot_of_another_model_is_refused() {
+    let [a, b] = [(); 2].map(|()| lm(&llama_checkpoint(), 64));
+    let mut session = Session::new(Rc::clone(&a)).unwrap();
+    block_on(session.score(&PROMPT, &ForwardOptions::default())).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    // Same dimensions, but its activations are the other model's.
+    let mut other = Session::new(b).unwrap();
+    assert!(other.restore(&snapshot).is_err());
+    assert!(other.is_empty());
+    let mut same = Session::new(a).unwrap();
+    same.restore(&snapshot).unwrap();
+    assert_eq!(same.state().tokens(), PROMPT);
+}
+
+#[test]
 fn forks_continue_from_the_same_prefix() {
     for source in all_checkpoints() {
         let lm = lm(&source, 64);
