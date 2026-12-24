@@ -220,18 +220,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      # Run again after a newer release, this must not take the tag back.
-      - name: Check this is the latest release
-        id: newest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          current=$(gh release view --json tagName --jq .tagName)
-          newest=false
-          [ "$current" != "$TAG" ] || newest=true
-          echo "newest=$newest" >> "$GITHUB_OUTPUT"
-
       # The version comes from TAG, not from the triggering ref: when
       # semantic-release.yml calls this workflow, that ref is main.
       - id: meta
@@ -241,7 +229,6 @@ jobs:
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ env.TAG }}
-            type=raw,value=latest,enable=${{ steps.newest.outputs.newest == 'true' && !contains(env.TAG, '-') }}
 
       - uses: docker/build-push-action@v7
         with:
@@ -287,18 +274,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      # Run again after a newer release, this must not take the tag back.
-      - name: Check this is the latest release
-        id: newest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          current=$(gh release view --json tagName --jq .tagName)
-          newest=false
-          [ "$current" != "$TAG" ] || newest=true
-          echo "newest=$newest" >> "$GITHUB_OUTPUT"
-
       - id: meta
         uses: docker/metadata-action@v6
         with:
@@ -306,7 +281,6 @@ jobs:
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ env.TAG }},suffix=-vulkan
-            type=raw,value=vulkan,enable=${{ steps.newest.outputs.newest == 'true' && !contains(env.TAG, '-') }}
 
       - uses: docker/build-push-action@v7
         with:
@@ -317,3 +291,49 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  # `latest` and `vulkan`: moved once the images are pushed, by one run at a
+  # time, to those of the latest release. A run that ends after a newer one's,
+  # or that is run again, does not take them back; of several waiting runs only
+  # the last goes on, and it reads the latest release itself.
+  docker-latest:
+    name: Docker floating tags
+    needs: [docker, docker-vulkan]
+    if: ${{ !cancelled() && (needs.docker.result == 'success' || needs.docker-vulkan.result == 'success') }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: docker-latest
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Point the tags at the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          current=$(gh release view --json tagName --jq .tagName)
+          version="${current#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          failed=0
+          for pair in "latest $version" "vulkan $version-vulkan"; do
+            read -r tag from <<< "$pair"
+            if docker buildx imagetools inspect "$image:$from" > /dev/null; then
+              docker buildx imagetools create --tag "$image:$tag" "$image:$from"
+            elif [ "$current" = "$TAG" ]; then
+              echo "::error::$image:$from does not exist, $tag was not moved"
+              failed=1
+            else
+              echo "$image:$from is not pushed yet: its own run moves $tag"
+            fi
+          done
+          exit "$failed"
