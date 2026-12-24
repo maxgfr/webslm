@@ -140,6 +140,40 @@ describe.each(stores)("%s store", (_name, open) => {
   });
 });
 
+describe("CacheApiStore", () => {
+  it("lists the files without reading them", async () => {
+    const cache = new FakeCache();
+    const store = new CacheApiStore(cache);
+    const writer = await store.openWriter("org/m/model.safetensors", 0);
+    await writer.write(new Uint8Array(1000));
+    await writer.close();
+    // Stored without its length.
+    await cache.put("https://cache.webslm.invalid/org/m/config.json", new Response("{}"));
+    const read: string[] = [];
+    const counting = new CacheApiStore({
+      match: async (url) => {
+        const response = await cache.match(url);
+        const blob = response?.blob.bind(response);
+        if (response !== undefined && blob !== undefined) {
+          response.blob = () => {
+            read.push(url);
+            return blob();
+          };
+        }
+        return response;
+      },
+      put: (url, response) => cache.put(url, response),
+      delete: (url) => cache.delete(url),
+      keys: () => cache.keys(),
+    });
+    expect(await counting.list("")).toEqual([
+      { path: "org/m/config.json", size: 2 },
+      { path: "org/m/model.safetensors", size: 1000 },
+    ]);
+    expect(read).toEqual(["https://cache.webslm.invalid/org/m/config.json"]);
+  });
+});
+
 describe("NodeFsStore", () => {
   it("finishes writes the system cuts short", async () => {
     const dir = mkdtempSync(join(tmpdir(), "webslm-short-"));

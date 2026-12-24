@@ -56,6 +56,12 @@ export class CacheApiStore implements CacheStore {
     return blob;
   }
 
+  /** The size written with the file, else the size of its body: reading that takes the whole file. */
+  async #storedSize(path: string): Promise<number | undefined> {
+    const header = (await this.#cache.match(toUrl(path)))?.headers.get("content-length") ?? "";
+    return /^\d+$/.test(header) ? Number(header) : this.size(path);
+  }
+
   async size(path: string): Promise<number | undefined> {
     return (await this.#blob(path))?.size;
   }
@@ -107,7 +113,7 @@ export class CacheApiStore implements CacheStore {
       const path = fromUrl(request.url);
       if (path === undefined) continue;
       if (p === "" || path === p || path.startsWith(`${p}/`)) {
-        const size = (await this.size(path)) ?? 0;
+        const size = (await this.#storedSize(path)) ?? 0;
         entries.push({ path, size });
       }
     }
