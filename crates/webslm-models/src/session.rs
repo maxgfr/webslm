@@ -407,8 +407,11 @@ impl<B: Backend> LanguageModel<B> {
     /// The bytes of every token, for constrained decoding (built once, on
     /// first use).
     pub fn token_table(&self) -> &TokenTable {
-        self.token_table
-            .get_or_init(|| TokenTable::new(self.tokenizer.vocabulary_bytes()))
+        self.token_table.get_or_init(|| {
+            // Every id the model can produce.
+            let len = self.tokenizer.vocab_size().max(self.model.vocab_size());
+            TokenTable::new(self.tokenizer.token_bytes_up_to(len))
+        })
     }
 
     /// The fingerprint of this model for a [`PrefixCache`]: `parts` name

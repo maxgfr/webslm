@@ -256,6 +256,28 @@ fn thinking_budget_forces_the_closing_tag() {
     assert_eq!(out.len(), 12);
 }
 
+/// A GGUF file whose unused slots repeat one placeholder leaves gaps in the
+/// vocabulary: fewer tokens than the largest id.
+#[test]
+fn json_output_uses_the_tokens_after_a_gap_in_the_vocabulary() {
+    let mut source = llama_checkpoint();
+    let mut tokenizer: serde_json::Value =
+        serde_json::from_slice(&source.0["tokenizer.json"]).unwrap();
+    let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+    vocab.retain(|_, id| (32..128).contains(&id.as_u64().unwrap()));
+    source.insert("tokenizer.json", tokenizer.to_string());
+    let lm = lm(&source, 64);
+    assert!(lm.tokenizer.vocab_size() < usize::from(b'{'));
+    let options = GenerateOptions {
+        json: Some(Arc::new(
+            JsonGrammar::from_schema(&serde_json::json!({"const": {}})).unwrap(),
+        )),
+        ..free(8)
+    };
+    let out = steps(&mut Session::new(lm).unwrap(), PROMPT.to_vec(), options);
+    assert_eq!(tokens_of(&out), [u32::from(b'{'), u32::from(b'}')]);
+}
+
 #[test]
 fn json_output_follows_the_schema() {
     for source in all_checkpoints() {

@@ -206,8 +206,14 @@ impl Tokenizer {
 
     /// [`Tokenizer::token_bytes`] of every id, `0..vocab_size()`.
     pub fn vocabulary_bytes(&self) -> Vec<Option<Vec<u8>>> {
+        self.token_bytes_up_to(self.vocab_size())
+    }
+
+    /// [`Tokenizer::token_bytes`] of the ids `0..len`: a vocabulary with
+    /// gaps has ids past [`Tokenizer::vocab_size`].
+    pub fn token_bytes_up_to(&self, len: usize) -> Vec<Option<Vec<u8>>> {
         let added = self.inner.get_added_tokens_decoder();
-        (0..self.vocab_size() as u32)
+        (0..len as u32)
             .map(|id| self.piece_bytes(id, added.get(&id)))
             .collect()
     }
