@@ -289,7 +289,7 @@ impl Sampler {
             .iter()
             .enumerate()
             .filter(|(_, v)| !v.is_nan())
-            .map(|(i, &v)| (i as u32, v / p.temperature))
+            .map(|(i, &v)| (i as u32, v))
             .collect();
         if candidates.is_empty() {
             return 0;
@@ -300,7 +300,7 @@ impl Sampler {
         let max = candidates
             .iter()
             .fold(f32::NEG_INFINITY, |max, c| max.max(c.1));
-        if !max.is_finite() {
+        if !(max / p.temperature).is_finite() {
             return argmax(logits);
         }
         // Ties go to the smaller id, so the order (and thus every draw) is
@@ -315,6 +315,11 @@ impl Sampler {
             candidates.truncate(p.top_k);
         }
         candidates.sort_by(by_logit);
+        // Divided once in order: the division may round two logits to the
+        // same value.
+        for (_, v) in &mut candidates {
+            *v /= p.temperature;
+        }
         self.draw(&candidates)
     }
 
@@ -522,6 +527,26 @@ mod tests {
             ..SamplingParams::greedy()
         };
         assert_eq!(Sampler::new(unrestricted).candidates_needed(), None);
+    }
+
+    #[test]
+    fn logits_equal_once_divided_by_the_temperature_keep_their_order() {
+        let logits = [1.500_000_4_f32, 1.500_000_5, 0.0];
+        assert!(logits[0] < logits[1]);
+        let params = SamplingParams {
+            temperature: 0.7,
+            top_k: 2,
+            top_p: 0.4,
+            seed: Some(1),
+            ..SamplingParams::greedy()
+        };
+        assert_eq!(
+            logits[0] / params.temperature,
+            logits[1] / params.temperature
+        );
+        let top = [(1, logits[1]), (0, logits[0])];
+        assert_eq!(Sampler::new(params.clone()).sample_candidates(&top), 1);
+        assert_eq!(Sampler::new(params).sample(&mut logits.clone(), &[]), 1);
     }
 
     #[test]
