@@ -21,9 +21,10 @@ interface FakeOptions {
   readonly info?: Partial<ModelInfo>;
   /**
    * `"plain"`: ignores `enable_thinking`; `"qwen"`: Qwen3-like switch;
-   * `"prefill"`: opens `<think>` in the prompt.
+   * `"prefill"`: opens `<think>` in the prompt; `"opens"`: opens it when
+   * `enable_thinking` is true.
    */
-  readonly template?: "plain" | "qwen" | "prefill";
+  readonly template?: "plain" | "qwen" | "prefill" | "opens";
   /** Milliseconds between pieces (0: all at once). */
   readonly delayMs?: number;
   /**
@@ -46,7 +47,8 @@ function fakeModel(options: FakeOptions = {}) {
         const value =
           options.template === "qwen" && off
             ? `${head}<think>\n\n</think>\n\n`
-            : options.template === "prefill"
+            : options.template === "prefill" ||
+                (options.template === "opens" && request.templateKwargs.enable_thinking === true)
               ? `${head}<think>\n`
               : head;
         send({ type: "result", id: request.id, value });
@@ -240,6 +242,20 @@ describe("LLM.ask and LLM.stream", () => {
     loadModel.mockResolvedValue(plain.model);
     await (await load()).ask("a", { think: false });
     expect(plain.generations()[0]?.options).not.toHaveProperty("templateKwargs");
+  });
+
+  it("separates the reasoning asked for with a template variable", async () => {
+    const { model } = fakeModel({ template: "opens", answer: () => ["work", "</think>\n\n", "Paris"] });
+    loadModel.mockResolvedValue(model);
+    const llm = await load();
+    expect(await llm.ask("Hi", { think: true })).toBe("Paris");
+    const options = { templateKwargs: { enable_thinking: true }, withReasoning: true } as const;
+    expect(await llm.ask("Hi", options)).toEqual({ text: "Paris", reasoning: "work" });
+    // `think` wins over the variable, as it does in the prompt.
+    expect(await llm.ask("Hi", { ...options, think: false })).toEqual({
+      text: "work</think>\n\nParis",
+      reasoning: "",
+    });
   });
 
   it("returns the answer without the reasoning, and the reasoning on request", async () => {

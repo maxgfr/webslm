@@ -517,6 +517,15 @@ export interface TemplateTraits {
 
 const NO_TRAITS: TemplateTraits = { thinkingSwitch: false, opensReasoning: () => false };
 
+/** @internal The `think` value a prompt is rendered with: the option, else the template variable. */
+export function effectiveThink(
+  think: boolean | undefined,
+  templateKwargs: Readonly<Record<string, unknown>> | undefined,
+): boolean | undefined {
+  const variable = templateKwargs?.["enable_thinking"];
+  return think ?? (typeof variable === "boolean" ? variable : undefined);
+}
+
 /** What a generation needs: where to run, in which order, and what to send. */
 interface Turn {
   readonly target: () => Promise<Pick<Model, "generate">>;
@@ -599,7 +608,7 @@ class LLMImpl implements LLM {
             sink.reasoning(piece);
           },
         },
-        traits.opensReasoning(options.think),
+        traits.opensReasoning(effectiveThink(options.think, options.templateKwargs)),
       );
       const generation: CompletionOptions = {
         maxTokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,

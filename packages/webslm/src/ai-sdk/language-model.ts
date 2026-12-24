@@ -15,7 +15,7 @@ import type {
 } from "@ai-sdk/provider";
 
 import { toWebslmError } from "../errors.js";
-import { DEFAULT_TEMPERATURE, ReasoningSplitter } from "../simple.js";
+import { DEFAULT_TEMPERATURE, effectiveThink, ReasoningSplitter } from "../simple.js";
 import type {
   ChatInputMessage,
   CompletionOptions,
@@ -347,7 +347,10 @@ export class WebslmLanguageModel implements LanguageModelV4 {
         const info = model.info();
         const traits = await loaded.traits;
         const generation = generationOptions(options, prepared, info, traits.thinkingSwitch);
-        const splitter = new ReasoningSplitter(sink, traits.opensReasoning(prepared.think));
+        const splitter = new ReasoningSplitter(
+          sink,
+          traits.opensReasoning(effectiveThink(prepared.think, prepared.settings.templateKwargs)),
+        );
         let result: GenerationResult | undefined;
         if (info.hasChatTemplate) {
           const stream = model.chat(prepared.messages, { ...generation, signal });
