@@ -309,6 +309,13 @@ fn rm(args: RmArgs) -> CliResult {
         return Err("name a repository, or --prefix-cache".into());
     };
     let reference: RepoRef = repo.parse()?;
+    if reference.revision.is_some() {
+        return Err(format!(
+            "webslm rm removes every revision of a repository: name it alone, `webslm rm {}`",
+            reference.repo
+        )
+        .into());
+    }
     let cache = Cache::from_env()?;
     match cache.remove(&reference.repo)? {
         Some(bytes) => {
@@ -634,4 +641,22 @@ fn info(args: InfoArgs, threads: &ThreadChoice) -> CliResult {
     );
     print_devices(threads, info.parameters);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rm_refuses_one_revision_of_a_repository() {
+        // Only the whole repository can be removed: `@old` must not take the others with it.
+        let error = rm(RmArgs {
+            repo: Some("webslm-tests/none@old".to_owned()),
+            prefix_cache: false,
+            prefix_cache_dir: None,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("webslm rm webslm-tests/none`"), "{error}");
+    }
 }
