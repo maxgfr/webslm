@@ -48,6 +48,11 @@ export interface RequestHooks {
   readonly onTrainStep?: (step: TrainStep) => void;
   readonly signal?: AbortSignal;
   readonly transfer?: Transferable[];
+  /**
+   * Send the request, followed by its abort, even when `signal` is already
+   * aborted: the engine then answers as for any stopped generation.
+   */
+  readonly sendAborted?: boolean;
 }
 
 interface Pending {
@@ -90,7 +95,8 @@ export class EngineClient {
   request<T>(body: RequestBody, hooks: RequestHooks = {}): Promise<T> {
     if (this.#dead !== undefined) return Promise.reject(this.#dead);
     const { signal } = hooks;
-    if (signal?.aborted === true) return Promise.reject(abortError(signal));
+    const aborted = signal?.aborted === true;
+    if (aborted && hooks.sendAborted !== true) return Promise.reject(abortError(signal));
     const id = this.#nextId++;
     return new Promise<T>((resolve, reject) => {
       const onAbort = () => this.abort(id);
@@ -115,6 +121,7 @@ export class EngineClient {
         this.#settled(id);
         throw error;
       }
+      if (aborted) this.abort(id);
     });
   }
 

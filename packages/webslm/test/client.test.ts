@@ -195,6 +195,23 @@ describe("Model streaming", () => {
     expect(sent.some((m) => m.type === "abort")).toBe(true);
   });
 
+  it("ends normally when stopped before the request is sent", async () => {
+    const { client, sent } = fakeEngine((request, send) => {
+      if (request.type === "abort") {
+        send({ type: "result", id: request.target, value: summary("", "aborted") });
+      }
+    });
+    const model = new Model(client, 1, INFO);
+    const stopped = model.chat([{ role: "user", content: "hi" }]);
+    stopped.stop();
+    expect((await stopped.result).finishReason).toBe("aborted");
+    const signal = AbortSignal.abort();
+    const aborted = model.chat([{ role: "user", content: "hi" }], { signal });
+    for await (const delta of aborted) expect.unreachable(delta);
+    expect((await aborted.result).finishReason).toBe("aborted");
+    expect(sent.map((m) => m.type)).toEqual(["chat", "abort", "chat", "abort"]);
+  });
+
   it("generate() wraps a string prompt as a user message, or completes raw text", async () => {
     const { client, sent } = fakeEngine((request, send) => {
       if (request.type === "chat" || request.type === "generate") {

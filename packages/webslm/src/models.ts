@@ -744,6 +744,8 @@ abstract class Conversation {
         const result = await this.client.request<WireGenerationResult>(request, {
           onDelta,
           signal: controller.signal,
+          // Stopped while the messages were read: still a normal end.
+          sendAborted: true,
           transfer,
           ...(onPrefill === undefined ? {} : { onPrefill: (done, total) => onPrefill({ done, total }) }),
         });
