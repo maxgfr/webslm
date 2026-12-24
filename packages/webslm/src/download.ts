@@ -169,7 +169,9 @@ export async function prepareHubCheckpoint(
       };
       if (result.sha256 !== undefined) entry.sha256 = result.sha256;
       done[file] = entry;
-      await writeManifest(store, manifestOf(repo, sha, done, false));
+      // The files of a checkpoint that is already whole stay usable until this one is too: the
+      // marks of an unfinished download would hide them.
+      if (previous?.complete !== true) await writeManifest(store, manifestOf(repo, sha, done, false));
     };
 
     // The index decides which shards are needed: fetch it first.

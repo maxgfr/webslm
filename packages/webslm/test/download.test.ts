@@ -453,6 +453,33 @@ describe("the GGUF file of a repository when none is named", () => {
     expect(named.files).not.toContain("model.safetensors");
   });
 
+  it("stays usable offline while another checkpoint of the commit is not whole", async () => {
+    const store = new MemoryStore();
+    const hub = fakeHub({
+      repo: REPO,
+      sha: SHA,
+      files: {
+        "config.json": text("{}"),
+        "tokenizer.json": text("{}"),
+        "model.safetensors.index.json": text('{"weight_map": {"a": "a.safetensors", "b": "b.safetensors"}}'),
+        "a.safetensors": text("the first weights"),
+        "b.safetensors": text("the second weights"),
+        "m-Q8_0.gguf": files["m-Q8_0.gguf"],
+      },
+      dropAfter: { file: "b.safetensors", bytes: 7 },
+      lfs: () => false,
+    });
+    const options = { store, fetch: hub.fetch, retries: 1 };
+    await prepareHubCheckpoint(REPO, undefined, { ...options, file: "m-Q8_0.gguf" });
+    await expect(prepareHubCheckpoint(REPO, undefined, options)).rejects.toMatchObject({ code: "NETWORK" });
+    const named = { store, fetch: failingFetch, file: "m-Q8_0.gguf" };
+    const offline = await prepareHubCheckpoint(REPO, undefined, named);
+    expect(await offline.read("m-Q8_0.gguf")).toEqual(files["m-Q8_0.gguf"]);
+    // The other one goes on, and both are there afterwards.
+    expect((await prepareHubCheckpoint(REPO, undefined, options)).files).toContain("b.safetensors");
+    expect((await prepareHubCheckpoint(REPO, undefined, named)).fromCache).toBe(true);
+  });
+
   it("is the one whole file when another download was interrupted", async () => {
     const store = new MemoryStore();
     const sharded = {
