@@ -391,6 +391,17 @@ fn escaped(name: &str) -> Vec<u8> {
     quoted[1..quoted.len() - 1].to_vec()
 }
 
+/// The key `raw` (the bytes between its quotes) as [`escaped`] spells it:
+/// `\u0061` names the property `a`. A key that names nothing (a lone
+/// surrogate) stays as it is.
+fn canonical(raw: Vec<u8>) -> Vec<u8> {
+    if !raw.contains(&b'\\') {
+        return raw;
+    }
+    let quoted = [b"\"", &raw[..], b"\""].concat();
+    serde_json::from_slice::<String>(&quoted).map_or(raw, |name| escaped(&name))
+}
+
 fn count(map: &serde_json::Map<String, Value>, key: &str) -> Result<Option<usize>> {
     match map.get(key) {
         None => Ok(None),
@@ -864,7 +875,7 @@ fn child_done(nodes: &[Node], stack: &mut [Frame], key: Option<Vec<u8>>) -> bool
             };
             match state {
                 Obj::Key => {
-                    let key = key.unwrap_or_default();
+                    let key = canonical(key.unwrap_or_default());
                     match properties.iter().position(|(k, _)| *k == key) {
                         // Each property at most once.
                         Some(i) if *used & (1 << i) != 0 => return false,
@@ -1122,6 +1133,23 @@ mod tests {
     /// Whether `text` is a valid prefix (it may still need more bytes).
     fn prefix(grammar: &JsonGrammar, text: &str) -> bool {
         JsonMatcher::new(Arc::new(grammar.clone())).accept_bytes(text.as_bytes())
+    }
+
+    #[test]
+    fn an_escaped_key_is_the_property_it_spells() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}, "b/c": {"type": "integer"}},
+            "additionalProperties": true,
+        });
+        let g = JsonGrammar::from_schema(&schema).unwrap();
+        assert!(matches(&g, r#"{"\u0061": 1, "b\/c": 2, "\u0062": "x"}"#));
+        assert!(!prefix(&g, r#"{"\u0061": "x"#));
+        assert!(!prefix(&g, r#"{"b\/c": "x"#));
+        // Each property at most once, however it is spelled.
+        assert!(!prefix(&g, r#"{"a": 1, "\u0061":"#));
+        // A lone surrogate names no property.
+        assert!(matches(&g, r#"{"\ud800": "x"}"#));
     }
 
     #[test]
