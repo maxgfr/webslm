@@ -68,6 +68,9 @@ env:
   LLAMA_TYPES: Q8_0 Q4_0
   THREADS: ${{ inputs.threads }}
   ONLY_MODELS: ${{ inputs.models }}
+  PROMPT_TOKENS: ${{ inputs.prompt_tokens }}
+  DECODE_TOKENS: ${{ inputs.decode_tokens }}
+  LLAMA_CPP_REF: ${{ inputs.llama_cpp_ref }}
 
 jobs:
   bench:
@@ -120,7 +123,7 @@ jobs:
       - name: Fetch llama.cpp ${{ inputs.llama_cpp_ref }}
         if: inputs.llama
         run: |
-          git clone --depth 1 --branch "${{ inputs.llama_cpp_ref }}" https://github.com/ggml-org/llama.cpp llama.cpp
+          git clone --depth 1 --branch "$LLAMA_CPP_REF" https://github.com/ggml-org/llama.cpp llama.cpp
           git -C llama.cpp rev-parse HEAD | tee llama-commit.txt
 
       - name: Cache the llama.cpp build
@@ -176,7 +179,7 @@ jobs:
               for threads in $THREADS; do
                 ./target/release/webslm --threads "$threads" bench "models/$label" --label "$label" \
                   --quant "$quant" --device cpu --runs 3 \
-                  --prompt-tokens "${{ inputs.prompt_tokens }}" --tokens "${{ inputs.decode_tokens }}" \
+                  --prompt-tokens "$PROMPT_TOKENS" --tokens "$DECODE_TOKENS" \
                   | tee -a results/webslm.jsonl
               done
             done
@@ -190,7 +193,7 @@ jobs:
             label="${entry%%=*}"
             for type in $LLAMA_TYPES; do
               llama.cpp/build/bin/llama-bench -m "gguf/$label-$type.gguf" -t "$threads" -r 3 \
-                -p "${{ inputs.prompt_tokens }}" -n "${{ inputs.decode_tokens }}" -o jsonl \
+                -p "$PROMPT_TOKENS" -n "$DECODE_TOKENS" -o jsonl \
                 | tee -a results/llama.jsonl
             done
           done
@@ -200,7 +203,7 @@ jobs:
         run: |
           cpu="$(lscpu | sed -n 's/^Model name: *//p' | head -1)"
           python3 -I scripts/bench/report.py \
-            --runner "${{ matrix.arch }}: ${cpu:-unknown CPU}, $(nproc) vCPU (${{ matrix.os }}), llama.cpp ${{ inputs.llama_cpp_ref }} $(cut -c1-10 llama-commit.txt)" \
+            --runner "${{ matrix.arch }}: ${cpu:-unknown CPU}, $(nproc) vCPU (${{ matrix.os }}), llama.cpp $LLAMA_CPP_REF $(cut -c1-10 llama-commit.txt)" \
             --webslm results/webslm.jsonl --llama results/llama.jsonl --out results/bench.md
           cat results/bench.md >> "$GITHUB_STEP_SUMMARY"
           cp machine.txt llama-commit.txt results/ 2>/dev/null || true
@@ -282,7 +285,7 @@ jobs:
         run: |
           lscpu | sed -n 's/^Model name: *//p' | head -1
           pnpm bench:browser --models smollm2-135m --configs wasm-threads,wasm --quants q8,q4 \
-            --tokens "${{ inputs.decode_tokens }}" --out "$PWD/results"
+            --tokens "$DECODE_TOKENS" --out "$PWD/results"
 
       - name: Report
         if: always()
