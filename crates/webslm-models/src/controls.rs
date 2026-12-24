@@ -168,6 +168,13 @@ impl ThinkingTracker {
         )
     }
 
+    /// No block opens any more: an opening tag met from here on is text.
+    pub fn expect_no_block(&mut self) {
+        if matches!(self.state, Thinking::Outside { .. }) {
+            self.state = Thinking::Closed;
+        }
+    }
+
     /// Updates the state after one more token, `text` being all the decoded
     /// output so far. Returns `true` when the budget is spent and the
     /// closing text must be forced.

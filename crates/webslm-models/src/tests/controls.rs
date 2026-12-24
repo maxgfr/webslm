@@ -503,3 +503,19 @@ fn explicit_context_shift_matches_a_fresh_computation() {
         assert!(max_diff(&shifted.logits.unwrap(), &expected.logits.unwrap()) < 1e-4);
     }
 }
+
+#[test]
+fn a_reasoning_tag_inside_the_document_keeps_the_json_constraint() {
+    let lm = lm(&llama_checkpoint(), 512);
+    let mut session = Session::new(Rc::clone(&lm)).unwrap();
+    let schema = serde_json::json!({"enum": ["the <think> tag"]});
+    let options = GenerateOptions {
+        json: Some(Arc::new(JsonGrammar::from_schema(&schema).unwrap())),
+        thinking_budget: Some(ThinkingBudget::new(100)),
+        ..free(40)
+    };
+    let out = steps(&mut session, PROMPT.to_vec(), options);
+    let text: String = out.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(text, "\"the <think> tag\"");
+    assert_eq!(out.last().unwrap().finish, Some(FinishReason::Complete));
+}

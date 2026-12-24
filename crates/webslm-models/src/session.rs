@@ -1723,7 +1723,10 @@ impl<B: Backend> Generation<'_, B> {
 
         let is_stop = (!self.options.ignore_stop_tokens && model.is_stop_token(token))
             || self.options.stop_tokens.contains(&token);
-        if !is_stop && self.json_active() && Some(token) != self.think_open {
+        // The output may open with a reasoning block; past its first token,
+        // the tag is text of the document.
+        let opens_block = self.think_open == Some(token) && self.generated.len() == 1;
+        if !is_stop && self.json_active() && !opens_block {
             let table = model.token_table();
             let accepted = self
                 .json
@@ -1748,6 +1751,12 @@ impl<B: Backend> Generation<'_, B> {
             step.text = self.flush()?;
             step.finish = self.finish;
             return Ok(Some(step));
+        }
+        if self.json.is_some()
+            && !opens_block
+            && let Some(thinking) = &mut self.thinking
+        {
+            thinking.expect_no_block();
         }
 
         let delta = self.decoder.push(&model.tokenizer, token)?;
