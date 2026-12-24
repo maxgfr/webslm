@@ -35,6 +35,19 @@ describe("EngineClient", () => {
     expect(busy).toEqual([true, false, true, false, true, false]);
   });
 
+  it("is idle again when a request cannot be sent", async () => {
+    const busy: boolean[] = [];
+    const client = EngineClient.fromChannel(() => ({
+      post: () => {
+        throw new Error("could not be cloned");
+      },
+      terminate: async () => {},
+      setBusy: (value) => busy.push(value),
+    }));
+    await expect(new Model(client, 1, INFO).tokenize("a")).rejects.toThrow("could not be cloned");
+    expect(busy).toEqual([true, false]);
+  });
+
   it("routes results, errors and progress by request id", async () => {
     const { client } = fakeEngine((request, send) => {
       if (request.type === "load") {

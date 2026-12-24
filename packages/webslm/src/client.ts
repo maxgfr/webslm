@@ -107,7 +107,14 @@ export class EngineClient {
         hooks,
       });
       if (this.#pending.size === 1) this.#channel.setBusy?.(true);
-      this.#channel.post({ ...body, id } as Request, hooks.transfer);
+      try {
+        this.#channel.post({ ...body, id } as Request, hooks.transfer);
+      } catch (error) {
+        // Never sent (a value that cannot be cloned): nothing will answer.
+        signal?.removeEventListener("abort", onAbort);
+        this.#settled(id);
+        throw error;
+      }
     });
   }
 
