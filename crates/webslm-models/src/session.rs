@@ -1696,8 +1696,9 @@ impl<B: Backend> Generation<'_, B> {
     fn emit(&mut self, model: &LanguageModel<B>, picked: Picked) -> Result<Option<Step>> {
         let step = self.finish_step(model, picked);
         // Tokens confirmed ahead no longer apply once the generation ends
-        // or tokens are forced.
-        if self.finish.is_some() || !self.forced.is_empty() {
+        // or tokens are forced, nor when the JSON constraint starts (they
+        // were picked without it, inside a reasoning block).
+        if self.finish.is_some() || !self.forced.is_empty() || self.json_active() {
             self.drop_queue()?;
         }
         step

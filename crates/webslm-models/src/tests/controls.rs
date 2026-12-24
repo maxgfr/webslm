@@ -519,3 +519,37 @@ fn a_reasoning_tag_inside_the_document_keeps_the_json_constraint() {
     assert_eq!(text, "\"the <think> tag\"");
     assert_eq!(out.last().unwrap().finish, Some(FinishReason::Complete));
 }
+
+#[test]
+fn the_json_constraint_starts_right_after_a_speculated_reasoning_block() {
+    let lm = lm(&llama_checkpoint(), 512);
+    let run = |options: GenerateOptions| {
+        let mut session = Session::new(Rc::clone(&lm)).unwrap();
+        let mut generation = session.tokens(PROMPT.to_vec(), options)?;
+        let mut out = Vec::new();
+        while let Some(step) = block_on(generation.next())? {
+            out.push(step);
+        }
+        let accepted = generation.stats().accepted_tokens;
+        Ok::<_, ModelError>((tokens_of(&out), accepted))
+    };
+    // The tiny model repeats itself, so its n-gram drafts are accepted.
+    let (text, _) = run(free(12)).unwrap();
+    let close: String = text.iter().map(|&t| t as u8 as char).collect();
+    let schema = serde_json::json!({"const": {"a": 1}});
+    let options = |speculative| GenerateOptions {
+        json: Some(Arc::new(JsonGrammar::from_schema(&schema).unwrap())),
+        thinking_budget: Some(ThinkingBudget {
+            open: "Hello".to_owned(),
+            close: close.clone(),
+            ..ThinkingBudget::new(100)
+        }),
+        speculative,
+        ..free(40)
+    };
+    let (plain, _) = run(options(Speculative::Off)).unwrap();
+    assert!(plain.len() > text.len());
+    let (speculated, accepted) = run(options(Speculative::Draft(5))).unwrap();
+    assert!(accepted > 0);
+    assert_eq!(speculated, plain);
+}
