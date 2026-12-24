@@ -5,6 +5,8 @@
 //! the ground truth [`conformance`](crate::conformance) checks every backend
 //! against.
 
+use std::cmp::Ordering;
+
 use crate::{
     AttentionParams, Conv2dParams, DeltaNetParams, EncoderAttentionParams, Gelu,
     LinearAttentionParams, Rope, SequenceAttentionParams, Unary,
@@ -979,7 +981,12 @@ pub fn top_k(x: &[f32], cols: usize, k: usize) -> Vec<Vec<(u32, f32)>> {
     if cols == 0 {
         return Vec::new();
     }
-    let order = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    // Not `total_cmp`, which puts 0.0 before -0.0.
+    let order = |a: &(u32, f32), b: &(u32, f32)| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    };
     x.chunks(cols)
         .map(|row| {
             let mut entries: Vec<(u32, f32)> = row
@@ -1010,6 +1017,8 @@ mod tests {
         let x = [1.0, 3.0, f32::NAN, 3.0, -1.0, 0.0];
         assert_eq!(top_k(&x, 6, 3), [vec![(1, 3.0), (3, 3.0), (0, 1.0)]]);
         assert_eq!(top_k(&x, 3, 1), [vec![(1, 3.0)], vec![(0, 3.0)]]);
+        // Zeros are equal whatever their sign, as in the GPU's shader.
+        assert_eq!(top_k(&[-0.0, 0.0], 2, 1), [vec![(0, 0.0)]]);
         // Fewer candidates than k: every non-NaN value.
         assert_eq!(top_k(&[f32::NAN, 2.0], 2, 5), [vec![(1, 2.0)]]);
     }
