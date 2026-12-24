@@ -7,7 +7,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use webslm_core::checkpoint::Checkpoint;
-use webslm_core::hub::format_bytes;
+use webslm_core::hub::{METADATA_FILES, format_bytes};
 use webslm_core::prequant::{self, Q8Writer};
 use webslm_core::quant::WeightData;
 use webslm_core::source::read_optional;
@@ -25,16 +25,9 @@ const README: &str = "README.md";
 
 /// Files copied next to the weights when the source has them (for a GGUF
 /// file, `config.json`, `tokenizer.json` and `tokenizer_config.json` are
-/// those its metadata implies).
-const SIDE_FILES: &[&str] = &[
-    "config.json",
-    "generation_config.json",
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "special_tokens_map.json",
-    "chat_template.jinja",
-    "chat_template.json",
-];
+/// those its metadata implies): all a model reads, the image processors'
+/// settings and the pooling of an encoder included.
+const SIDE_FILES: &[&str] = METADATA_FILES;
 
 /// What [`export`] wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,7 +208,13 @@ pub fn export<S: WeightSource>(source: S, out: &Path, base: &str) -> CliResult<E
     })?;
     for side in SIDE_FILES {
         if let Some(bytes) = pollster::block_on(read_optional(&source, side))? {
-            write_file(out, side, |file| Ok(file.write_all(&bytes)?))?;
+            // `1_Pooling/config.json` has a directory of its own.
+            let (dir, name) = match side.rsplit_once('/') {
+                Some((dir, name)) => (out.join(dir), name),
+                None => (out.to_owned(), *side),
+            };
+            fs::create_dir_all(&dir)?;
+            write_file(&dir, name, |file| Ok(file.write_all(&bytes)?))?;
         }
     }
     if owns_readme(out) {
@@ -503,11 +502,24 @@ mod tests {
             ]),
         );
         source.insert("config.json", b"{\"model_type\": \"llama\"}".to_vec());
+        // What an encoder and a vision-language model read besides.
+        let settings = [
+            "modules.json",
+            "1_Pooling/config.json",
+            "sentence_bert_config.json",
+            "preprocessor_config.json",
+        ];
+        for name in settings {
+            source.insert(name, name.as_bytes().to_vec());
+        }
         let out = std::env::temp_dir().join(format!("webslm-export-{}", std::process::id()));
         let report = export(&source, &out, "org/model").unwrap();
         assert_eq!((report.quantized, report.kept), (1, 1));
         assert_eq!(report.source_bytes, (4 * 64 + 2) * 4);
         assert!(out.join("config.json").is_file() && out.join("README.md").is_file());
+        for name in settings {
+            assert_eq!(fs::read(out.join(name)).ok(), Some(name.into()), "{name}");
+        }
 
         let original = pollster::block_on(Checkpoint::open(&source)).unwrap();
         let exported = pollster::block_on(Checkpoint::open(LocalDirSource::new(&out))).unwrap();
