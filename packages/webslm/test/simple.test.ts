@@ -493,6 +493,16 @@ describe("module-level ask and stream", () => {
     expect(loadModel).toHaveBeenCalledTimes(1);
   });
 
+  it("loads another file of the same repository as another model", async () => {
+    const small = fakeModel({ answer: () => ["small"] });
+    const large = fakeModel({ answer: () => ["large"] });
+    loadModel.mockResolvedValueOnce(small.model).mockResolvedValueOnce(large.model);
+    expect(await ask("a", { model: { hub: "org/gguf", file: "model-q4.gguf" } })).toBe("small");
+    expect(await ask("a", { model: { hub: "org/gguf", file: "model-q8.gguf" } })).toBe("large");
+    expect(await ask("a", { model: { hub: "org/gguf", file: "model-q4.gguf" } })).toBe("small");
+    expect(loadModel).toHaveBeenCalledTimes(2);
+  });
+
   it("a stopped stream ends quietly while its model loads", async () => {
     const { model, generations } = fakeModel();
     let release: (m: Model) => void = () => {};

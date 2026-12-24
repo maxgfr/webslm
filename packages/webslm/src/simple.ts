@@ -840,7 +840,7 @@ let nextObjectId = 1;
 function sharedKey(source: string | ModelSource): string {
   if (typeof source === "string") return `hub:${source.trim()}`;
   if (typeof source === "object" && source !== null && "hub" in source) {
-    return `hub:${source.hub.trim()}@${source.revision ?? ""}@${source.hubUrl ?? ""}`;
+    return `hub:${source.hub.trim()}@${source.revision ?? ""}@${source.hubUrl ?? ""}@${source.file ?? ""}`;
   }
   let id = objectIds.get(source);
   if (id === undefined) {
