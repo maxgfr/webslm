@@ -1,6 +1,7 @@
 // node --test scripts/release/*.test.mjs
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -55,6 +56,31 @@ test("the release is a draft until release.yml has attached every asset", () => 
   const upload = workflow.indexOf('gh release upload "$TAG"');
   const publish = workflow.indexOf('gh release edit "$TAG" --draft=false');
   assert.ok(upload > 0 && publish > upload, "release.yml publishes the draft after the upload");
+});
+
+test("only the latest published release moves the Docker tags without a version", () => {
+  const workflow = read(ROOT, ".github/workflows/release.yml");
+  const jobs = Object.fromEntries(workflow.split(/^ {2}(?=[\w-]+:$)/m).map((job) => [job.slice(0, job.indexOf(":")), job]));
+  for (const [name, tag] of [["docker", "latest"], ["docker-vulkan", "vulkan"]]) {
+    const job = jobs[name];
+    assert.match(job, /needs: \[build, release\]/, `${name} waits for the published release`);
+    assert.match(job, new RegExp(`value=${tag},enable=\\$\\{\\{ steps\\.newest\\.outputs\\.newest == 'true'`));
+    const script = job.match(/id: newest[\s\S]*?run: \|\n((?: {10}.*\n)+)/)[1];
+    const newest = (latest) => {
+      const dir = mkdtempSync(join(tmpdir(), "webslm-newest-"));
+      try {
+        const output = join(dir, "output");
+        execFileSync("bash", ["-e", "-c", `gh() { echo ${latest}; }\n${script}`], {
+          env: { ...process.env, TAG: "v1.2.0", GITHUB_OUTPUT: output },
+        });
+        return readFileSync(output, "utf8").trim();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+    assert.equal(newest("v1.2.0"), "newest=true");
+    assert.equal(newest("v1.10.0"), "newest=false", `${name}: an older run is run again after a newer release`);
+  }
 });
 
 test("every workspace crate inherits the workspace version", () => {
