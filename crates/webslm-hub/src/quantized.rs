@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use webslm_core::weight_file::{self, Entries, WeightFileWriter};
 use webslm_core::{HostWeight, WeightCache, WeightFormat};
 
+use crate::cache::writer_id;
 use crate::{Result, io_error};
 
 /// Name of the cache file in its directory.
@@ -309,7 +310,7 @@ impl WeightCache for QuantizedWeights {
 /// Starts a new file holding every weight of the valid file `bytes`
 /// (copied as they are), to which a load adds the weights it lacked.
 fn extend(path: &Path, bytes: &[u8], entries: &Entries) -> Option<Extension> {
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let tmp = path.with_extension(format!("{}.tmp", writer_id()));
     let mut out = BufWriter::with_capacity(1 << 20, File::create(&tmp).ok()?);
     let mut writer = WeightFileWriter::new();
     let mut copied = out.write_all(&weight_file::header());
@@ -342,7 +343,7 @@ fn extend(path: &Path, bytes: &[u8], entries: &Entries) -> Option<Extension> {
 
 fn start_writing(dir: &Path, path: &Path) -> Option<State> {
     fs::create_dir_all(dir).ok()?;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let tmp = path.with_extension(format!("{}.tmp", writer_id()));
     let mut out = BufWriter::with_capacity(1 << 20, File::create(&tmp).ok()?);
     if out.write_all(&weight_file::header()).is_err() {
         let _ = fs::remove_file(&tmp);
@@ -532,6 +533,29 @@ mod tests {
         ));
         assert!(!path.exists());
         let _ = (w, fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn two_loads_of_one_process_write_their_own_files() {
+        let dir = temp_dir("two");
+        let all = weights();
+        let first = QuantizedWeights::open(&dir, "k");
+        let second = QuantizedWeights::open(&dir, "k");
+        for (name, format, w) in &all {
+            first.put(name, *format, w);
+            second.put(name, *format, w);
+        }
+        for cache in [&first, &second] {
+            assert!(matches!(
+                cache.finish().unwrap(),
+                QuantizedOutcome::Written { .. }
+            ));
+            let read = QuantizedWeights::open(&dir, "k");
+            for (name, format, w) in &all {
+                assert_eq!(read.get(name, *format).as_ref(), Some(w), "{name}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -19,6 +19,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use webslm_core::checkpoint::{INDEX_FILE, is_gguf_file};
@@ -420,13 +421,21 @@ fn collect_refs(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
     }
 }
 
+/// Names a temporary file: its process, then a number of its own (two
+/// threads may write the same file at once).
+pub(crate) fn writer_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{}.{next}", std::process::id())
+}
+
 /// Writes `bytes` to `path` through a temporary file and a rename, creating
 /// parent directories.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let tmp = path.with_extension(format!("{}.tmp", writer_id()));
     fs::write(&tmp, bytes).map_err(|e| io_error(&tmp, e))?;
     fs::rename(&tmp, path).map_err(|e| io_error(path, e))
 }
@@ -442,6 +451,25 @@ mod tests {
     }
 
     const SHA: &str = "12fd25f77366fa6b3b4b768ec3050bf629380bac";
+
+    #[test]
+    fn threads_writing_the_same_file_do_not_fail() {
+        let root = temp_root("threads");
+        let path = root.join("refs/main");
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    (0..200).try_for_each(|_| write_atomic(&path, SHA.as_bytes()))
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap().unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), SHA.as_bytes());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn refs_manifests_and_listing() {
