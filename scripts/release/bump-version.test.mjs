@@ -1,7 +1,7 @@
 // node --test scripts/release/*.test.mjs
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -58,29 +58,36 @@ test("the release is a draft until release.yml has attached every asset", () => 
   assert.ok(upload > 0 && publish > upload, "release.yml publishes the draft after the upload");
 });
 
-test("only the latest published release moves the Docker tags without a version", () => {
+test("the Docker tags without a version go to the images of the latest release", () => {
   const workflow = read(ROOT, ".github/workflows/release.yml");
   const jobs = Object.fromEntries(workflow.split(/^ {2}(?=[\w-]+:$)/m).map((job) => [job.slice(0, job.indexOf(":")), job]));
-  for (const [name, tag] of [["docker", "latest"], ["docker-vulkan", "vulkan"]]) {
-    const job = jobs[name];
-    assert.match(job, /needs: \[build, release\]/, `${name} waits for the published release`);
-    assert.match(job, new RegExp(`value=${tag},enable=\\$\\{\\{ steps\\.newest\\.outputs\\.newest == 'true'`));
-    const script = job.match(/id: newest[\s\S]*?run: \|\n((?: {10}.*\n)+)/)[1];
-    const newest = (latest) => {
-      const dir = mkdtempSync(join(tmpdir(), "webslm-newest-"));
-      try {
-        const output = join(dir, "output");
-        execFileSync("bash", ["-e", "-c", `gh() { echo ${latest}; }\n${script}`], {
-          env: { ...process.env, TAG: "v1.2.0", GITHUB_OUTPUT: output },
-        });
-        return readFileSync(output, "utf8").trim();
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    };
-    assert.equal(newest("v1.2.0"), "newest=true");
-    assert.equal(newest("v1.10.0"), "newest=false", `${name}: an older run is run again after a newer release`);
+  for (const name of ["docker", "docker-vulkan"]) {
+    assert.match(jobs[name], /needs: \[build, release\]/, `${name} waits for the published release`);
+    assert.doesNotMatch(jobs[name], /value=(latest|vulkan)\b/, `${name} moves no tag itself`);
   }
+  const job = jobs["docker-latest"];
+  assert.match(job, /needs: \[docker, docker-vulkan\]/);
+  assert.match(job, /concurrency:\n {6}group: docker-latest\n {6}cancel-in-progress: false/);
+  const script = job.match(/Point the tags at the latest release[\s\S]*?run: \|\n((?: {10}.*\n?)+)/)[1];
+  /** What the run of v1.2.0 moves when `latest` is the latest release and `images` are pushed. */
+  const move = (latest, images) => {
+    const fakes = `gh() { echo ${latest}; }
+docker() {
+  if [ "$3" = inspect ]; then case " ${images.join(" ")} " in *" \${4##*:} "*) return 0;; *) return 1;; esac; fi
+  echo "moved \${5##*:} to \${6##*:}"
+}`;
+    const run = spawnSync("bash", ["-e", "-o", "pipefail", "-c", `${fakes}\n${script}`], {
+      env: { ...process.env, TAG: "v1.2.0", GITHUB_REPOSITORY: "Owner/Repo" },
+      encoding: "utf8",
+    });
+    return { status: run.status, moved: run.stdout.split("\n").filter((line) => line.startsWith("moved")) };
+  };
+  const both = ["1.2.0", "1.2.0-vulkan"];
+  assert.deepEqual(move("v1.2.0", both), { status: 0, moved: ["moved latest to 1.2.0", "moved vulkan to 1.2.0-vulkan"] });
+  assert.deepEqual(move("v1.2.0", ["1.2.0"]), { status: 1, moved: ["moved latest to 1.2.0"] }, "a missing image fails the run");
+  // The run of an older release ends, or is run again, after a newer one is out.
+  assert.deepEqual(move("v1.10.0", both), { status: 0, moved: [] }, "the newer run moves the tags itself");
+  assert.deepEqual(move("v1.10.0", [...both, "1.10.0"]), { status: 0, moved: ["moved latest to 1.10.0"] });
 });
 
 test("every workspace crate inherits the workspace version", () => {

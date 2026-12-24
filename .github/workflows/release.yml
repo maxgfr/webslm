@@ -323,7 +323,7 @@ jobs:
         run: |
           current=$(gh release view --json tagName --jq .tagName)
           version="${current#v}"
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image="ghcr.io/$(tr '[:upper:]' '[:lower:]' <<< "$GITHUB_REPOSITORY")"
           failed=0
           for pair in "latest $version" "vulkan $version-vulkan"; do
             read -r tag from <<< "$pair"
