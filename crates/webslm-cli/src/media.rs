@@ -42,8 +42,17 @@ pub fn decode_audio(bytes: &[u8], name: &str) -> Result<Audio, String> {
     if webslm_core::audio::is_wav(bytes) {
         return Audio::decode_wav(bytes).map_err(|e| format!("{name}: {e}"));
     }
-    let mut child = Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-i", "pipe:0"])
+    decode_with("ffmpeg", bytes, name)
+}
+
+fn decode_with(ffmpeg: &str, bytes: &[u8], name: &str) -> Result<Audio, String> {
+    let mut child = Command::new(ffmpeg)
+        .args(["-v", "error", "-nostdin"])
+        // `cache:` keeps what it read in a temporary file, so that `ffmpeg`
+        // can seek: an MP4 or M4A file usually ends with its index. Only
+        // these protocols: the bytes may be a playlist naming other files.
+        .args(["-protocol_whitelist", "cache,pipe"])
+        .args(["-read_ahead_limit", "-1", "-i", "cache:pipe:0"])
         .args(["-ac", "1", "-ar", "16000", "-f", "f32le", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -326,6 +335,26 @@ mod tests {
             .unwrap();
         assert_eq!(output.stdout, b"frames");
         assert_eq!(output.stderr.len(), 300_000);
+    }
+
+    /// An M4A file usually ends with its index: `ffmpeg` has to seek in it,
+    /// which it cannot do in a bare pipe.
+    #[cfg(unix)]
+    #[test]
+    fn ffmpeg_can_seek_in_the_audio() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("webslm-media-audio-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ffmpeg = dir.join("ffmpeg");
+        // Stands for `ffmpeg`: "decodes" its input when it may seek in it.
+        let script = "#!/bin/sh\ncase \"$*\" in\n\
+            *'-read_ahead_limit -1 -i cache:pipe:0 '*) cat;;\n\
+            *) echo 'moov atom not found' >&2; exit 1;;\nesac\n";
+        std::fs::write(&ffmpeg, script).unwrap();
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let audio = decode_with(ffmpeg.to_str().unwrap(), &0.5f32.to_le_bytes(), "a.m4a");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(audio.unwrap().samples, [0.5]);
     }
 
     /// A 2x1 PNG: a red and a green pixel.
