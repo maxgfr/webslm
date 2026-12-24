@@ -14,6 +14,7 @@ import {
   PrefixKvStore,
   type PrefixKvStoreOptions,
   type RecencyChannel,
+  weightsIdentity,
 } from "../src/cache/prefix.js";
 import { readText, writeText, type CacheStore, type CacheWriter } from "../src/cache/store.js";
 import { clearPrefixCache, prefixCacheUsage } from "../src/index.js";
@@ -95,6 +96,27 @@ const backends: [string, (clock: () => number) => Promise<CacheStore>][] = [
   ["opfs without move", async (clock) => new OpfsStore(new FakeDirectory("webslm", "sync", { clock }))],
   ["fs", async () => NodeFsStore.open(await tempDir())],
 ];
+
+describe("what the entries are keyed by", () => {
+  const files = [{ file: "model.safetensors", sizeBytes: 1000 }];
+
+  it("tells apart the loads of weights nothing identifies", () => {
+    // Two custom `fetch` sources read in ranges: same names and sizes, no hash.
+    expect(weightsIdentity(undefined, undefined, undefined, files)).not.toEqual(
+      weightsIdentity(undefined, undefined, undefined, files),
+    );
+  });
+
+  it("is the same for every load of weights with a commit or a hash", () => {
+    const hashed = [{ ...files[0]!, sha256: key(1) }];
+    expect(weightsIdentity(undefined, undefined, undefined, hashed)).toEqual([`file=model.safetensors:1000:${key(1)}`]);
+    expect(weightsIdentity("org/m", "main", "m.gguf", files)).toEqual([
+      "source=org/m@main",
+      "gguf=m.gguf",
+      "file=model.safetensors:1000:?",
+    ]);
+  });
+});
 
 describe("PrefixKvStore", () => {
   it("stores, reads and removes entries", async () => {

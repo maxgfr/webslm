@@ -19,7 +19,7 @@
 import type { WasmImageModel, WasmModel, WasmSession, WasmTrainer } from "../wasm/simd/webslm_wasm.js";
 import { openStore, type CacheStore, type CacheWriter } from "./cache/index.js";
 import { weightCachePath } from "./cache/models.js";
-import { DEFAULT_PREFIX_CACHE_BYTES, PREFIX_CACHE_DIR, PrefixKvStore } from "./cache/prefix.js";
+import { DEFAULT_PREFIX_CACHE_BYTES, PREFIX_CACHE_DIR, PrefixKvStore, weightsIdentity } from "./cache/prefix.js";
 import { prepareHubCheckpoint } from "./download.js";
 import { WebslmError, abortError, deserializeError, serializeError } from "./errors.js";
 import { SAFETENSORS_INDEX, isGgufFile, pickGgufFile } from "./hub.js";
@@ -1009,9 +1009,7 @@ export class Engine {
         `activations=${rest.activations}`,
         `deterministic=${deterministic}`,
         `device=${gpu ? `webgpu ${gpuAdapter ?? ""}` : "cpu"}`,
-        ...(repo === undefined || revision === undefined ? [] : [`source=${repo}@${revision}`]),
-        ...(gguf === undefined ? [] : [`gguf=${gguf}`]),
-        ...files.map((f) => `file=${f.file}:${f.sizeBytes ?? "?"}:${f.sha256 ?? "?"}`),
+        ...weightsIdentity(repo, revision, gguf, files),
         ...(lora === undefined ? [] : [`lora=${JSON.stringify(lora)}`]),
       ];
       const store =

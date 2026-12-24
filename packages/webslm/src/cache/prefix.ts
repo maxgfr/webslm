@@ -53,6 +53,25 @@ export const PREFIX_INDEX_FILE = "index.json";
 /** Age past which a temporary file or a pending marker belongs to a writer that died. */
 export const PREFIX_STALE_MS = 3_600_000;
 
+/** What tells the weights of a load from others, in the fingerprint its entries are keyed by. */
+export function weightsIdentity(
+  repo: string | undefined,
+  revision: string | undefined,
+  gguf: string | undefined,
+  files: readonly { readonly file: string; readonly sizeBytes?: number; readonly sha256?: string }[],
+): string[] {
+  const known = repo !== undefined && revision !== undefined;
+  // Weights read through a custom `fetch` in ranges are never hashed: nothing tells them from
+  // others of the same sizes, so what they store serves this load alone.
+  const unknown = !known && files.some((f) => f.sha256 === undefined);
+  return [
+    ...(known ? [`source=${repo}@${revision}`] : []),
+    ...(unknown ? [`load=${Date.now()}-${Math.random()}`] : []),
+    ...(gguf === undefined ? [] : [`gguf=${gguf}`]),
+    ...files.map((f) => `file=${f.file}:${f.sizeBytes ?? "?"}:${f.sha256 ?? "?"}`),
+  ];
+}
+
 const KEY = /^[0-9a-f]{64}$/;
 const SUFFIX = ".kv";
 const TEMP_SUFFIX = ".tmp";
