@@ -730,6 +730,24 @@ fn encoder_source(b: &Builder, config: Value) -> FilesSource {
     source
 }
 
+/// Enough texts for several batches: each embedding is its text's.
+#[test]
+fn embeddings_of_many_texts_are_those_of_each() {
+    let texts: Vec<String> = (0..250)
+        .map(|i| format!("text {i} {}", "x".repeat(i % 12)))
+        .collect();
+    for source in [bert(), modernbert(), model2vec()] {
+        let model = block_on(EncoderModel::load(&source, CpuBackend, &f32_options())).unwrap();
+        let options = EmbedOptions::default();
+        let all = block_on(model.embed(&texts, &options)).unwrap();
+        for (i, text) in texts.iter().enumerate() {
+            let one = block_on(model.embed(&[text], &options)).unwrap();
+            let got = &all.data[i * all.dimensions..][..all.dimensions];
+            assert!(max_diff(got, &one.data) < 1e-5, "{text}");
+        }
+    }
+}
+
 #[test]
 fn hostile_encoder_configs_do_not_panic() {
     for (name, source) in [

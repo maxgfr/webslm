@@ -575,14 +575,19 @@ impl<B: Backend> EncoderModel<B> {
             .map(|(i, ids)| (i, ids.clone()))
             .collect();
         let ordered: Vec<Vec<u32>> = filled.iter().map(|(_, ids)| ids.clone()).collect();
-        let states = self.hidden_states(&ordered).await?;
-        for ((i, _), state) in filled.iter().zip(&states) {
-            let out = &mut data[i * dimensions..(i + 1) * dimensions];
-            for (mode, part) in modes.iter().zip(out.chunks_exact_mut(hidden)) {
-                mode.apply(state, hidden, part);
-            }
-            if normalize {
-                pooling::normalize(out);
+        let mut rows = filled.iter();
+        // Pooled batch by batch: the hidden states of every text together
+        // would take gigabytes.
+        for batch in batches(&ordered) {
+            let states = self.hidden_states(batch).await?;
+            for (state, (i, _)) in states.iter().zip(rows.by_ref()) {
+                let out = &mut data[i * dimensions..(i + 1) * dimensions];
+                for (mode, part) in modes.iter().zip(out.chunks_exact_mut(hidden)) {
+                    mode.apply(state, hidden, part);
+                }
+                if normalize {
+                    pooling::normalize(out);
+                }
             }
         }
         Ok(Embeddings {
