@@ -244,6 +244,9 @@ impl PrefixStore for DiskStore {
     fn usage(&self) -> Option<StoreUsage> {
         Some(self.stats())
     }
+    fn max_entry_bytes(&self) -> Option<u64> {
+        Some(self.max_bytes)
+    }
 }
 
 /// Where a prefix cache keeps its entries.

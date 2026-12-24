@@ -84,6 +84,11 @@ pub trait PrefixStore {
     fn usage(&self) -> Option<StoreUsage> {
         None
     }
+    /// The largest entry the store keeps, when it has a limit: larger ones
+    /// are not computed.
+    fn max_entry_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// What a [`PrefixStore`] holds.
@@ -588,6 +593,9 @@ impl PrefixStore for MemoryStore {
     fn usage(&self) -> Option<StoreUsage> {
         Some(self.stats())
     }
+    fn max_entry_bytes(&self) -> Option<u64> {
+        Some(self.max_bytes)
+    }
 }
 
 /// A [`MemoryStore`] in front of a slower store (a directory on disk):
@@ -639,6 +647,10 @@ impl PrefixStore for TieredStore {
     }
     fn usage(&self) -> Option<StoreUsage> {
         self.backing.usage()
+    }
+    fn max_entry_bytes(&self) -> Option<u64> {
+        let backing = self.backing.max_entry_bytes()?;
+        Some(backing.max(self.memory.max_bytes))
     }
 }
 
@@ -811,8 +823,8 @@ impl PrefixCache {
 
     /// Stores `state` under the key of its tokens, unless already stored.
     /// Returns whether the store holds it afterwards (`false` for states
-    /// that cannot be exported, see
-    /// [`TextModel::export_blocker`]).
+    /// that cannot be exported, see [`TextModel::export_blocker`], or that
+    /// are larger than the store).
     pub async fn save<B: Backend>(&self, model: &TextModel<B>, state: &State<B>) -> bool {
         if state.is_empty() || model.export_blocker(state).is_some() {
             return false;
@@ -820,6 +832,10 @@ impl PrefixCache {
         let key = self.key(state.tokens());
         if self.store.contains(&key).await {
             return true;
+        }
+        let least = model.least_exported_bytes(state);
+        if self.store.max_entry_bytes().is_some_and(|max| least > max) {
+            return false;
         }
         let Ok(snapshot) = model.export_state(state).await else {
             return false;

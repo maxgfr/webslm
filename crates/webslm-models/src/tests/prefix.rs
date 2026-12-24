@@ -6,7 +6,7 @@ use serde_json::Map;
 use webslm_ops::{Backend, KvCacheOptions, KvDtype};
 
 use super::*;
-use crate::prefix_cache::{MemoryStore, PrefixCache, PrefixStore, fingerprint};
+use crate::prefix_cache::{MemoryStore, PrefixCache, PrefixStore, encode, fingerprint};
 
 fn options(kv_cache: KvCacheOptions) -> LoadOptions {
     LoadOptions {
@@ -264,6 +264,32 @@ fn gpu_cache_hits_generate_bit_identical_tokens() {
             let (again, stats) = run(&lm, Some(&cache), &other, &[]);
             assert_eq!(again, got, "{kv:?}: a second GPU hit changed the output");
             assert_eq!(stats.restored_tokens, 144);
+        }
+    }
+}
+
+#[test]
+fn a_state_larger_than_the_store_is_not_exported() {
+    for source in all_checkpoints() {
+        for kv_cache in [KvCacheOptions::default(), int8(), int4()] {
+            let lm = load_lm(&source, options(kv_cache));
+            let mut state = lm.model.new_state().unwrap();
+            block_on(lm.model.forward(&mut state, &prompt(200, 0), 0)).unwrap();
+            let snapshot = block_on(lm.model.export_state(&state)).unwrap();
+            let size = encode(&[0; 32], &snapshot).len() as u64;
+            let least = lm.model.least_exported_bytes(&state);
+            assert!(least > size / 4 && least <= size, "{least} of {size}");
+
+            // A store it fits in holds it; one that could never is not
+            // handed the entry.
+            let save = |max_bytes| {
+                let store = Rc::new(MemoryStore::new(max_bytes));
+                let cache = PrefixCache::new(store, [0; 32]);
+                let held = block_on(cache.save(&lm.model, &state));
+                (held, cache.stats().stored)
+            };
+            assert_eq!(save(size), (true, 1));
+            assert_eq!(save(least - 1), (false, 0));
         }
     }
 }

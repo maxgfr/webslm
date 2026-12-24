@@ -45,7 +45,7 @@ use webslm_core::checkpoint::Checkpoint;
 use webslm_core::{
     LayerType, ModelConfig, TensorTransform, TextConfig, WeightCache, WeightFormat, WeightSource,
 };
-use webslm_ops::{Activations, Backend, KvCacheOptions, KvSnapshot, Shape};
+use webslm_ops::{Activations, Backend, KvCacheOptions, KvDtype, KvSnapshot, Shape};
 
 use crate::Architecture;
 use crate::adapter::{AdapterMode, AdapterOptions, AdapterReport, ChainTransform};
@@ -1201,6 +1201,30 @@ impl<B: Backend> TextModel<B> {
         } else {
             None
         }
+    }
+
+    /// A size the entry of `state` ([`TextModel::export_state`]) reaches for
+    /// sure, computed without exporting anything: the keys and values of
+    /// its attention layers, without the scales of quantized ones.
+    pub fn least_exported_bytes(&self, state: &State<B>) -> u64 {
+        let attention = self.layers.iter().filter_map(|layer| match layer.mixer() {
+            Mixer::Attention(attention) => Some(attention),
+            _ => None,
+        });
+        attention
+            .map(|attention| {
+                let rows = match attention.sliding_window() {
+                    Some(window) => state.len().min(window.saturating_sub(1)),
+                    None => state.len(),
+                };
+                let values = (2 * rows * attention.num_kv_heads() * attention.head_dim()) as u64;
+                match self.kv_cache.dtype {
+                    KvDtype::F32 => 4 * values,
+                    KvDtype::Int8 => values,
+                    KvDtype::Int4 => values / 2,
+                }
+            })
+            .sum()
     }
 
     /// A host copy of `state` (every layer: KV caches, the window of
