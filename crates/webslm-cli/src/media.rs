@@ -6,9 +6,8 @@
 //! URLs, and `http(s):` URLs with `--allow-media-urls`, fetched from public
 //! addresses only: see [`webslm_hub::fetch_public_url`]).
 
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use base64::Engine as _;
 use webslm_core::{Audio, Image, Video};
@@ -236,32 +235,22 @@ pub fn load_video(path: &Path, fps: f64, max_frames: usize) -> Result<Video, Str
         fps
     };
     let (w, h) = capture_size(info.width, info.height);
-    let mut child = Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-i"])
-        .arg(path)
-        .args([
-            "-vf",
-            &format!("fps={rate},scale={w}:{h}:flags=bicubic"),
-            "-frames:v",
-            &max_frames.to_string(),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("videos are sampled with ffmpeg; running it failed: {e}"))?;
-    let mut raw = Vec::new();
-    child
-        .stdout
-        .take()
-        .ok_or("ffmpeg has no output")?
-        .read_to_end(&mut raw)
-        .map_err(|e| e.to_string())?;
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let output = output_of(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(path)
+            .args([
+                "-vf",
+                &format!("fps={rate},scale={w}:{h}:flags=bicubic"),
+                "-frames:v",
+                &max_frames.to_string(),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ]),
+    )?;
     if !output.status.success() {
         return Err(format!(
             "ffmpeg cannot read {}: {}",
@@ -270,7 +259,8 @@ pub fn load_video(path: &Path, fps: f64, max_frames: usize) -> Result<Video, Str
         ));
     }
     let frame = (w as usize) * (h as usize) * 3;
-    let frames: Vec<Image> = raw
+    let frames: Vec<Image> = output
+        .stdout
         .chunks_exact(frame)
         .map(|f| Image::from_rgb(w, h, f.to_vec()))
         .collect::<webslm_core::Result<_>>()
@@ -307,9 +297,36 @@ pub fn video_from_url(
     video
 }
 
+/// Runs `ffmpeg` to its end. Its frames and its errors are read together: a
+/// damaged video has more errors to report than a pipe holds, and `ffmpeg`
+/// waits for them to be read.
+fn output_of(command: &mut Command) -> Result<Output, String> {
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("videos are sampled with ffmpeg; running it failed: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn many_errors_do_not_block_the_frames() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let script = "head -c 300000 /dev/zero >&2; printf frames";
+            let _ = done.send(output_of(Command::new("sh").args(["-c", script])));
+        });
+        let output = finished
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("still waiting for the frames")
+            .unwrap();
+        assert_eq!(output.stdout, b"frames");
+        assert_eq!(output.stderr.len(), 300_000);
+    }
 
     /// A 2x1 PNG: a red and a green pixel.
     fn png() -> Vec<u8> {
