@@ -244,6 +244,9 @@ impl JsonGrammar {
                 }
                 "string" => 3,
                 "number" => 4,
+                // Every integer is a number, and a union settles on the first of
+                // its branches that can start with a digit.
+                "integer" if types.contains(&"number") => continue,
                 "integer" => self.push(Node::Number { integer: true }),
                 "boolean" => self.push(Node::Literals(vec![b"true".to_vec(), b"false".to_vec()])),
                 "null" => self.push(Node::Literals(vec![b"null".to_vec()])),
@@ -1441,6 +1444,15 @@ mod tests {
             &["{\"a\":1}", "{}", "{\"b\":1}"],
         );
         accepts(json!({"const": 1, "enum": [1, 2]}), &["1"], &["2"]);
+        // An integer or a number is a number, in either order.
+        for types in [json!(["integer", "number"]), json!(["number", "integer"])] {
+            accepts(
+                json!({"type": types, "enum": [1.5, 2]}),
+                &["1.5", "2"],
+                &["1"],
+            );
+            accepts(json!({"type": types}), &["1.5", "2"], &["\"1\""]);
+        }
         accepts(json!({"type": "null", "const": null}), &["null"], &[]);
         // Annotations constrain nothing.
         accepts(
