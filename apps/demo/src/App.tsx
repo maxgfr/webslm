@@ -451,6 +451,8 @@ interface Turn {
   readonly content: string;
   readonly media?: readonly MediaPart[];
   readonly result?: GenerationResult;
+  /** The prompt opened the reasoning block: an answer stopped before its end is all reasoning. */
+  readonly opened?: boolean;
 }
 
 function Chat({
@@ -468,7 +470,7 @@ function Chat({
   readonly onThinking: (on: boolean) => void;
   readonly loading: boolean;
 }) {
-  const [results, setResults] = useState<readonly GenerationResult[]>([]);
+  const [results, setResults] = useState<readonly (GenerationResult & { readonly opened: boolean })[]>([]);
   // `undefined`: the model's recommended sampling.
   const [temperature, setTemperature] = useState<number | undefined>();
   const defaultTemperature =
@@ -480,7 +482,7 @@ function Chat({
     contextShift: true,
     ...(temperature === undefined ? {} : { temperature }),
     ...(thinkingAvailable ? { templateKwargs: { enable_thinking: thinking } } : {}),
-    onFinish: (_message, result) => setResults((r) => [...r, result]),
+    onFinish: (_message, result) => setResults((r) => [...r, { ...result, opened: opensReasoning }]),
   });
   const live = useLiveMetrics(chat.streamingText, chat.isGenerating);
   const [draft, setDraft] = useState("");
@@ -513,7 +515,9 @@ function Chat({
     return chat.messages.map((m) => {
       if (m.role !== "assistant") return m;
       const result = results[answer++];
-      return result === undefined ? m : { ...m, result };
+      if (result === undefined) return m;
+      // Left out, it is inferred from the answer.
+      return { ...m, result, ...(result.opened ? { opened: true } : {}) };
     });
   }, [chat.messages, results]);
 
@@ -628,6 +632,7 @@ function Chat({
                 content={turn.content}
                 media={turn.media}
                 result={turn.result}
+                opened={turn.opened}
                 onRetry={canRetry && i === turns.length - 1 ? retry : undefined}
               />
             ))}
@@ -856,7 +861,7 @@ function Message({
   readonly media?: readonly MediaPart[] | undefined;
   readonly result?: GenerationResult | undefined;
   /** The prompt opened the reasoning block (inferred when left out). */
-  readonly opened?: boolean;
+  readonly opened?: boolean | undefined;
   readonly streaming?: boolean;
   /** Asks for another answer to the same question. */
   readonly onRetry?: (() => void) | undefined;
@@ -890,7 +895,7 @@ function Message({
     <li className="turn turn-assistant">
       {(reasoning !== "" || open) && (
         <details className="reasoning" open={open}>
-          <summary>{open ? "Thinking…" : "Reasoning"}</summary>
+          <summary>{open && streaming ? "Thinking…" : "Reasoning"}</summary>
           <p>{reasoning}</p>
         </details>
       )}
@@ -910,6 +915,7 @@ function Message({
           <button
             type="button"
             className="link-button"
+            disabled={text.trim() === ""}
             onClick={() => {
               navigator.clipboard.writeText(text.trim()).then(
                 () => setCopied("yes"),
