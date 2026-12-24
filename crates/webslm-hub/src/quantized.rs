@@ -23,6 +23,7 @@ use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use webslm_core::weight_file::{self, Entries, WeightFileWriter};
 use webslm_core::{HostWeight, WeightCache, WeightFormat};
@@ -126,6 +127,7 @@ impl QuantizedWeights {
     /// reads the file when it is valid for `key`, else prepares to write
     /// it. Never fails: a cache that cannot be used is off.
     pub fn open(dir: &Path, key: &str) -> Self {
+        remove_abandoned(dir);
         let path = dir.join(QUANTIZED_FILE);
         let state = match read_file(&path, key) {
             Some((bytes, entries)) => State::Reading {
@@ -339,6 +341,29 @@ fn extend(path: &Path, bytes: &[u8], entries: &Entries) -> Option<Extension> {
         writer,
         error: None,
     })
+}
+
+/// Removes the temporary files (each up to the size of the model) of loads
+/// that were killed: not written to for an hour.
+fn remove_abandoned(dir: &Path) {
+    let Ok(files) = fs::read_dir(dir) else {
+        return;
+    };
+    for file in files.flatten() {
+        let name = file.file_name();
+        // `weights.<process>.tmp` or `weights.<process>.<number>.tmp`.
+        let temporary = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("weights.")?.strip_suffix(".tmp"))
+            .is_some_and(|w| w.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+        let age = || {
+            let modified = file.metadata().ok()?.modified().ok()?;
+            SystemTime::now().duration_since(modified).ok()
+        };
+        if temporary && age().is_some_and(|age| age > Duration::from_secs(3600)) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
 }
 
 fn start_writing(dir: &Path, path: &Path) -> Option<State> {
@@ -555,6 +580,38 @@ mod tests {
                 assert_eq!(read.get(name, *format).as_ref(), Some(w), "{name}");
             }
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_of_interrupted_loads_are_removed() {
+        let dir = temp_dir("interrupted");
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, age: u64| {
+            let path = dir.join(name);
+            let file = File::create(&path).unwrap();
+            let modified = SystemTime::now() - Duration::from_secs(age);
+            file.set_modified(modified).unwrap();
+            path
+        };
+        let dead = [
+            file("weights.123.tmp", 7200),
+            file("weights.123.4.tmp", 7200),
+        ];
+        let kept = [
+            // Maybe still being written.
+            file("weights.456.0.tmp", 60),
+            file("notes.tmp", 7200),
+            file("weights.old.tmp", 7200),
+        ];
+        write_one(&dir, "k");
+        for path in dead {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        for path in kept {
+            assert!(path.exists(), "{}", path.display());
+        }
+        assert!(QuantizedWeights::open(&dir, "k").is_hit());
         let _ = fs::remove_dir_all(&dir);
     }
 
