@@ -1,6 +1,7 @@
 //! [`GgufSource`]: one GGUF file seen as a Hugging Face checkpoint.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use super::model::{
     config_json_with_rope_freqs, decode_rope_freqs, hf_model_type, rope_freqs_tensor,
@@ -34,8 +35,9 @@ pub struct GgufSource<S> {
     prefix: Vec<u8>,
     config: Vec<u8>,
     tokenizer_config: Vec<u8>,
-    /// The tokenizer built from the metadata, or why it cannot be.
-    tokenizer: std::result::Result<Vec<u8>, String>,
+    /// The tokenizer built from the metadata, or why it cannot be: on first
+    /// use, since a source is also opened to look at the tensors only.
+    tokenizer: OnceLock<std::result::Result<Vec<u8>, String>>,
 }
 
 /// Files a [`GgufSource`] makes up.
@@ -78,7 +80,6 @@ impl<S: WeightSource> GgufSource<S> {
                 file: file.clone(),
                 reason: e.to_string(),
             })?;
-        let tokenizer = tokenizer_json_bytes(&gguf).map_err(|e| e.to_string());
         Ok(Self {
             inner,
             file,
@@ -86,7 +87,7 @@ impl<S: WeightSource> GgufSource<S> {
             prefix,
             config,
             tokenizer_config,
-            tokenizer,
+            tokenizer: OnceLock::new(),
         })
     }
 
@@ -164,6 +165,7 @@ impl<S: WeightSource> WeightSource for GgufSource<S> {
             TOKENIZER => {
                 let made = self
                     .tokenizer
+                    .get_or_init(|| tokenizer_json_bytes(&self.gguf).map_err(|e| e.to_string()))
                     .as_deref()
                     .map_err(|e| Error::Tokenizer(e.clone()));
                 self.inner_or(file, range, made).await
