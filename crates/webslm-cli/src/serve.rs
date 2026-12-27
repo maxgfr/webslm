@@ -988,7 +988,7 @@ impl ApiError {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: format!(
-                "The server is overloaded: the images, videos and audio of other requests take up to {} MiB; try again later",
+                "The server is overloaded: other requests hold up to {} MiB of images, videos and audio, or make {MAX_DOWNLOADS} downloads; try again later",
                 MAX_WAITING_MEDIA_BYTES >> 20
             ),
             kind: "server_error",
@@ -1460,6 +1460,11 @@ fn chat_messages(
 /// of the largest size, or four chat requests.
 const MAX_WAITING_MEDIA_BYTES: usize = 256 << 20;
 
+/// Most requests that download media at once, for the whole server: each
+/// keeps a thread of the runtime's blocking pool (512), which the decoding of
+/// `data:` URLs needs too.
+const MAX_DOWNLOADS: usize = 64;
+
 /// Most time the downloads of one request may take together: they hold room
 /// that other requests wait for.
 const DOWNLOAD_TIME_LIMIT: Duration = Duration::from_secs(120);
@@ -1471,34 +1476,33 @@ fn bad_media(e: impl std::fmt::Display) -> ApiError {
     ApiError::bad_request(e.to_string(), Some("messages"))
 }
 
-/// The files behind `sources`, for which `room` is made to hold their size.
+/// The files behind `sources`, whose URLs `room` holds, and then the files.
 /// Blocks while it downloads.
 fn media_files(
-    sources: &[MediaSource],
+    sources: Vec<MediaSource>,
     open_url: &OpenUrl,
     room: &mut OwnedSemaphorePermit,
 ) -> Result<Vec<MediaFile>, ApiError> {
     // The files the request holds come first: what is wrong with them is
-    // told without waiting for a download.
+    // told without waiting for a download, and none is held twice.
     let mut files = Vec::with_capacity(sources.len());
     let mut held = 0;
     for source in sources {
         files.push(if crate::media::is_remote_url(source.url()) {
-            None
+            Err(source)
         } else {
             let bytes = crate::media::data_url_bytes(source.url()).map_err(bad_media)?;
             held += bytes.len();
-            Some(source.file(bytes).map_err(bad_media)?)
+            Ok(source.file(bytes).map_err(bad_media)?)
         });
     }
     resize_room(room, held)?;
     let deadline = Instant::now() + DOWNLOAD_TIME_LIMIT;
-    sources
-        .iter()
-        .zip(files)
-        .map(|(source, file)| match file {
-            Some(file) => Ok(file),
-            None => {
+    files
+        .into_iter()
+        .map(|file| match file {
+            Ok(file) => Ok(file),
+            Err(source) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 let body = open_url(source.url(), left).map_err(bad_media)?;
                 let bytes = download(body, held, room)?;
@@ -1533,7 +1537,14 @@ fn download(
         }
         if size > data.capacity() {
             let capacity = (2 * data.capacity()).clamp(size, max);
-            resize_room(room, held + capacity)?;
+            // Without room to grow ahead, the file may still fit.
+            let capacity = match resize_room(room, held + capacity) {
+                Ok(()) => capacity,
+                Err(_) => {
+                    resize_room(room, held + size)?;
+                    size
+                }
+            };
             data.reserve_exact(capacity - data.len());
         }
         data.extend_from_slice(&chunk[..read]);
@@ -1776,6 +1787,8 @@ struct AppState {
     /// One permit per byte of undecoded media that may still wait.
     media_room: Arc<Semaphore>,
     upload_times: UploadTimes,
+    /// One permit per request that may still download media.
+    downloads: Arc<Semaphore>,
     /// Downloads media ([`crate::media::open_url`], but in tests).
     open_url: Arc<OpenUrl>,
 }
@@ -2252,14 +2265,23 @@ async fn chat_completions(
                 MAX_JSON_BYTES,
             ));
         }
+        // What is kept is counted before it waits for a thread.
+        resize_room(&mut room, media)?;
         let files = if sources.is_empty() {
-            resize_room(&mut room, 0)?;
             Vec::new()
         } else {
+            let remote = |s: &MediaSource| crate::media::is_remote_url(s.url());
+            let slot = if sources.iter().any(remote) {
+                let slot = Arc::clone(&state.downloads).try_acquire_owned();
+                Some(slot.map_err(|_| ApiError::overloaded())?)
+            } else {
+                None
+            };
             let open_url = Arc::clone(&state.open_url);
             let files;
             (files, room) = tokio::task::spawn_blocking(move || {
-                let files = media_files(&sources, &*open_url, &mut room)?;
+                let _slot = slot;
+                let files = media_files(sources, &*open_url, &mut room)?;
                 Ok::<_, ApiError>((files, room))
             })
             .await
@@ -2840,6 +2862,7 @@ pub async fn start(
         speculative: options.speculative,
         media_room: Arc::new(Semaphore::new(MAX_WAITING_MEDIA_BYTES)),
         upload_times: UploadTimes::default(),
+        downloads: Arc::new(Semaphore::new(MAX_DOWNLOADS)),
         open_url: Arc::new(crate::media::open_url),
     });
     let listener = tokio::net::TcpListener::bind(options.addr).await?;
@@ -3027,6 +3050,7 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
             speculative: Speculative::Off,
             media_room: Arc::new(Semaphore::new(media_room)),
             upload_times: UploadTimes::default(),
+            downloads: Arc::new(Semaphore::new(MAX_DOWNLOADS)),
             open_url: Arc::new(|_, _| Err("no download in this test".to_owned())),
         }))
     }
@@ -3102,7 +3126,7 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
             format!("data:image/png;base64,{data}")
         };
         let url = data_url(png.get_ref());
-        let state = waiting_state(Worker::Language(jobs), png.get_ref().len());
+        let state = waiting_state(Worker::Language(jobs), url.len());
         let request = |url: Option<&str>| {
             let content = match url {
                 Some(url) => json!([{"type": "image_url", "image_url": {"url": url}}]),
@@ -3328,6 +3352,113 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
         assert!(!slow.is_finished());
         drop(waiting.try_recv().unwrap());
         assert_eq!(state.media_room.available_permits(), ROOM);
+    }
+
+    /// Counts the bytes each thread holds.
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATED: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn count(bytes: isize) {
+        let _ = ALLOCATED.try_with(|n| n.set(n.get() + bytes));
+    }
+
+    // SAFETY: every call goes to the system's allocator unchanged.
+    unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count(layout.size() as isize);
+            // SAFETY: the caller keeps `alloc`'s contract.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
+            count(-(layout.size() as isize));
+            // SAFETY: `at` comes from `alloc` above, with this layout.
+            unsafe { std::alloc::System.dealloc(at, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    /// An inline video of `size` bytes, as is in its `data:` URL.
+    fn inline_video(size: usize) -> MediaSource {
+        MediaSource::Video(format!("data:video/mp4,{}", "a".repeat(size)))
+    }
+
+    #[test]
+    fn a_download_holds_no_more_than_its_room() {
+        const SIZE: usize = 1 << 20;
+        let before = ALLOCATED.get();
+        let room = Arc::new(Semaphore::new(8 * SIZE));
+        let sources = vec![
+            inline_video(SIZE),
+            MediaSource::Video("https://example.com/v.mp4".to_owned()),
+        ];
+        let mut taken = take_room(&room, 2 * SIZE).unwrap();
+        let shared = Arc::clone(&room);
+        let files = media_files(
+            sources,
+            &move |_, _| {
+                // The request may now wait for long.
+                let held = (ALLOCATED.get() - before) as usize;
+                let room = 8 * SIZE - shared.available_permits();
+                assert!(
+                    held < room + (64 << 10),
+                    "{held} bytes held, {room} counted"
+                );
+                Ok(Box::new(std::io::empty()))
+            },
+            &mut taken,
+        );
+        assert_eq!(files.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_download_that_fits_is_not_refused() {
+        const SIZE: usize = 600 << 10;
+        let room = Arc::new(Semaphore::new(SIZE));
+        let mut taken = take_room(&room, 0).unwrap();
+        let body = std::io::repeat(1).take(SIZE as u64);
+        assert_eq!(download(body, 0, &mut taken).unwrap().len(), SIZE);
+        assert_eq!(room.available_permits(), 0);
+        let body = std::io::repeat(1).take(SIZE as u64 + 1);
+        assert_eq!(
+            download(body, 0, &mut taken).unwrap_err(),
+            ApiError::overloaded()
+        );
+    }
+
+    /// With every blocking thread busy downloading.
+    #[test]
+    fn media_is_counted_before_it_waits_for_a_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        const ROOM: usize = 10_000;
+        let (jobs, _waiting) = mpsc::unbounded_channel();
+        let (hang_up, hanging) = std::sync::mpsc::channel::<()>();
+        let hanging = std::sync::Mutex::new(hanging);
+        let mut state = downloading_state(Worker::Language(jobs), ROOM, move |_| {
+            let _ = hanging.lock().unwrap().recv();
+            Err("the host hung up".to_owned())
+        });
+        Arc::get_mut(&mut state.0).unwrap().downloads = Arc::new(Semaphore::new(1));
+        runtime.block_on(async move {
+            let _hang_up = hang_up;
+            let url = "https://example.com/v.mp4";
+            assert_waits(&mut chat_with_video(&state, url)).await;
+            let inline = inline_video(6000);
+            assert_waits(&mut chat_with_video(&state, inline.url())).await;
+            assert!(state.media_room.available_permits() <= ROOM - 6000);
+            assert_overloaded(chat_with_video(&state, inline.url())).await;
+            // One download at a time here.
+            assert_overloaded(chat_with_video(&state, url)).await;
+        });
     }
 
     #[tokio::test]
