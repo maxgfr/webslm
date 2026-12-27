@@ -658,9 +658,35 @@ async fn generation_controls() {
         .iter()
         .map(|e| serde_json::from_str::<Value>(e).unwrap())
         .filter(|c| c["choices"][0]["logprobs"].is_object())
-        .map(|c| c["choices"][0]["logprobs"]["text_offset"][0].clone())
+        .flat_map(|c| {
+            c["choices"][0]["logprobs"]["text_offset"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
         .collect();
     assert_eq!(json!(streamed), json!(starts));
+    // When the stop string comes, whole or streamed, the tokens it is made
+    // of have no log-probabilities: they are not in the text.
+    let stop = tokens[2..5].concat();
+    let cut: Value = completion(Some(&stop), false)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cut = &cut["choices"][0];
+    assert_eq!(cut["text"], tokens[..2].concat());
+    assert_eq!(cut["logprobs"]["tokens"], json!(tokens[..2]));
+    assert_eq!(cut["logprobs"]["text_offset"], json!(starts[..2]));
+    let events = sse_events(completion(Some(&stop), true).await.unwrap()).await;
+    let streamed: Vec<Value> = events[..events.len() - 1]
+        .iter()
+        .map(|e| serde_json::from_str::<Value>(e).unwrap())
+        .filter_map(|c| c["choices"][0]["logprobs"]["tokens"].as_array().cloned())
+        .flatten()
+        .collect();
+    assert_eq!(json!(streamed), json!(tokens[..2]));
 
     // Offsets are in characters, as in OpenAI's API, not in bytes.
     let accented: Value = post(

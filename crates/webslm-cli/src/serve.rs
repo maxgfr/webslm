@@ -206,14 +206,34 @@ struct Logprobs {
     top: Vec<TokenLogprob>,
 }
 
+/// Log-probabilities of the tokens whose text is held back, because it may
+/// start a stop string: they are sent with that text, or never.
+#[derive(Default)]
+struct HeldLogprobs {
+    entries: Vec<Logprobs>,
+    /// Characters of text sent so far.
+    sent: usize,
+}
+
+impl HeldLogprobs {
+    /// Adds the entry of a token, and takes those of the tokens that start
+    /// before the end of the text sent, `text` included.
+    fn push(&mut self, entry: Option<Logprobs>, text: &str) -> Vec<Logprobs> {
+        self.entries.extend(entry);
+        self.sent += text.chars().count();
+        let ready = self.entries.partition_point(|e| e.text_offset < self.sent);
+        self.entries.drain(..ready).collect()
+    }
+}
+
 /// Progress of a job, sent back to the HTTP handler.
 #[derive(Debug)]
 enum Event {
     /// Text of the answer (possibly empty) and, when requested, the
-    /// log-probabilities of the token that produced it.
+    /// log-probabilities of the tokens that start in it.
     Token {
         text: String,
-        logprobs: Option<Logprobs>,
+        logprobs: Vec<Logprobs>,
     },
     Done {
         finish: FinishReason,
@@ -871,6 +891,7 @@ async fn generate<B: Backend>(
         }
         tokio::task::yield_now().await;
     }
+    let mut held = HeldLogprobs::default();
     loop {
         if events.is_closed() {
             return Ok(()); // Cancelled by the client.
@@ -892,7 +913,8 @@ async fn generate<B: Backend>(
             }),
             _ => None,
         };
-        if (!step.text.is_empty() || logprobs.is_some())
+        let logprobs = held.push(logprobs, &step.text);
+        if (!step.text.is_empty() || !logprobs.is_empty())
             && events
                 .send(Event::Token {
                     text: step.text,
@@ -909,10 +931,18 @@ async fn generate<B: Backend>(
         tokio::task::yield_now().await;
     }
     let stats = generation.stats();
+    let finish = generation
+        .finish_reason()
+        .unwrap_or(FinishReason::MaxTokens);
+    // What is left is the stop string, or tokens without text.
+    if finish != FinishReason::StopString && !held.entries.is_empty() {
+        let _ = events.send(Event::Token {
+            text: String::new(),
+            logprobs: held.entries,
+        });
+    }
     let _ = events.send(Event::Done {
-        finish: generation
-            .finish_reason()
-            .unwrap_or(FinishReason::MaxTokens),
+        finish,
         usage: Usage {
             prompt_tokens: stats.prompt_tokens,
             completion_tokens: stats.generated_tokens,
@@ -2223,11 +2253,10 @@ fn sse_stream(
             match event {
                 Event::Token { text, logprobs } => {
                     let mut chunk = s.kind.chunk(&s.meta, Some(&text), None, first);
-                    if let Some(logprobs) = logprobs {
-                        let entries = [logprobs];
+                    if !logprobs.is_empty() {
                         chunk["choices"][0]["logprobs"] = match s.kind {
-                            Kind::Chat => chat_logprobs(&entries),
-                            Kind::Completion => completion_logprobs(&entries),
+                            Kind::Chat => chat_logprobs(&logprobs),
+                            Kind::Completion => completion_logprobs(&logprobs),
                         };
                     }
                     s.queue.push_back(chunk.to_string());
@@ -3783,6 +3812,34 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
                 "text_offset": [3, 5],
             })
         );
+    }
+
+    #[test]
+    fn logprobs_wait_for_the_text_of_their_tokens() {
+        let entry = |text_offset, token: &str| {
+            let chosen = TokenLogprob {
+                token: token.to_owned(),
+                bytes: token.as_bytes().to_vec(),
+                logprob: 0.0,
+            };
+            Some(Logprobs {
+                text_offset,
+                chosen,
+                top: Vec::new(),
+            })
+        };
+        let tokens = |entries: Vec<Logprobs>| -> String {
+            entries.into_iter().map(|e| e.chosen.token).collect()
+        };
+        // "éB" is held back, for the stop string "BC".
+        let mut held = HeldLogprobs::default();
+        assert_eq!(tokens(held.push(entry(0, "é"), "é")), "é");
+        assert_eq!(tokens(held.push(entry(1, "B"), "")), "");
+        // "D" came instead of "C".
+        assert_eq!(tokens(held.push(entry(2, "D"), "BD")), "BD");
+        assert_eq!(tokens(held.push(entry(3, "B"), "")), "");
+        assert_eq!(tokens(held.push(entry(4, "C"), "")), "");
+        assert_eq!(held.entries.len(), 2);
     }
 
     #[test]
