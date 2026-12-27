@@ -33,8 +33,10 @@
 //!
 //! The images, videos and audio of a request are decoded when its turn
 //! comes, not while it waits: decoded media is many times larger than the
-//! files. The waiting files themselves, and the large bodies being
-//! received, take at most [`MAX_WAITING_MEDIA_BYTES`]; a request past it is
+//! files. The files behind `http(s):` URLs are downloaded before the request
+//! is queued, so that a slow one only delays its own request. The waiting
+//! files themselves, those being downloaded and the large bodies being
+//! received take at most [`MAX_WAITING_MEDIA_BYTES`]; a request past it is
 //! refused with a 503 (`server_overloaded`). What can be checked without
 //! decoding still answers 400 at once, and a body past the limit of its
 //! route a 413 (`request_too_large`).
@@ -46,12 +48,13 @@
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request, State};
@@ -168,9 +171,8 @@ impl RunningServer {
 /// What to generate from.
 #[derive(Debug, Clone)]
 enum Prompt {
-    /// Messages, and where the images and videos of their parts come from,
-    /// in order.
-    Chat(Vec<ChatMessage>, Vec<MediaSource>),
+    /// Messages, and the images and videos of their parts, in order.
+    Chat(Vec<ChatMessage>, Vec<MediaFile>),
     Text(String),
 }
 
@@ -179,7 +181,6 @@ struct Job {
     prompt: Prompt,
     /// The room its media takes until it is decoded.
     room: OwnedSemaphorePermit,
-    allow_media_urls: bool,
     options: GenerateOptions,
     /// `max_tokens` from the request; `None` fills the context.
     max_tokens: Option<usize>,
@@ -762,7 +763,7 @@ async fn run_job<B: Backend>(
         return; // The client left while the request was queued.
     }
     let media = match &mut job.prompt {
-        Prompt::Chat(_, sources) => read_media(std::mem::take(sources), job.allow_media_urls).await,
+        Prompt::Chat(_, files) => decode_media(std::mem::take(files)).await,
         Prompt::Text(_) => Ok(Vec::new()),
     };
     drop(job.room);
@@ -1089,20 +1090,32 @@ impl MediaSource {
         }
     }
 
-    /// Refuses what is wrong without decoding or downloading anything: the
-    /// URL, its base64, an image's header.
-    fn check(&self) -> Result<(), String> {
-        let url = self.url();
-        if crate::media::is_remote_url(url) {
-            return Ok(());
-        }
-        let bytes = crate::media::url_bytes(url, false)?;
+    /// The file `bytes` that was behind the URL; for an image, what its
+    /// header tells is checked.
+    fn file(&self, bytes: Vec<u8>) -> Result<MediaFile, String> {
         match self {
             Self::Image(_) => webslm_core::Image::read_size(&bytes)
-                .map(|_| ())
+                .map(|_| MediaFile::Image(bytes))
                 .map_err(|e| e.to_string()),
-            Self::Video(_) => Ok(()),
+            Self::Video(_) => Ok(MediaFile::Video(bytes)),
         }
+    }
+}
+
+/// An image or video file, not decoded.
+#[derive(Clone, PartialEq, Eq)]
+enum MediaFile {
+    Image(Vec<u8>),
+    Video(Vec<u8>),
+}
+
+impl std::fmt::Debug for MediaFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, bytes) = match self {
+            Self::Image(bytes) => ("image", bytes),
+            Self::Video(bytes) => ("video", bytes),
+        };
+        write!(f, "{kind} of {} bytes", bytes.len())
     }
 }
 
@@ -1395,38 +1408,117 @@ fn chat_messages(
     Ok((messages, sources))
 }
 
-/// Most bytes of undecoded media (`data:` URLs, audio files) that waiting
-/// requests may hold, with the bodies of more than [`MAX_JSON_BYTES`] being
-/// received, for the whole server: ten audio files of the largest size, or
-/// two chat requests.
+/// Most bytes of undecoded media (images, videos, audio files) that waiting
+/// requests may hold, with the downloads and the bodies of more than
+/// [`MAX_JSON_BYTES`] being received, for the whole server: ten audio files
+/// of the largest size, or four chat requests.
 const MAX_WAITING_MEDIA_BYTES: usize = 256 << 20;
 
-/// Downloads and decodes the images and videos of a request (off the
-/// model's thread: downloads and decoding block).
-async fn read_media(
-    sources: Vec<MediaSource>,
-    allow_media_urls: bool,
-) -> Result<Vec<Media>, ApiError> {
-    if sources.is_empty() {
+/// Most time the downloads of one request may take together: they hold room
+/// that other requests wait for.
+const DOWNLOAD_TIME_LIMIT: Duration = Duration::from_secs(120);
+
+/// Opens a media URL, to be read within a time limit.
+type OpenUrl = dyn Fn(&str, Duration) -> Result<Box<dyn Read + Send>, String> + Send + Sync;
+
+fn bad_media(e: impl std::fmt::Display) -> ApiError {
+    ApiError::bad_request(e.to_string(), Some("messages"))
+}
+
+/// The files behind `sources`, for which `room` is made to hold their size.
+/// Blocks while it downloads.
+fn media_files(
+    sources: &[MediaSource],
+    open_url: &OpenUrl,
+    room: &mut OwnedSemaphorePermit,
+) -> Result<Vec<MediaFile>, ApiError> {
+    // The files the request holds come first: what is wrong with them is
+    // told without waiting for a download.
+    let mut files = Vec::with_capacity(sources.len());
+    let mut held = 0;
+    for source in sources {
+        files.push(if crate::media::is_remote_url(source.url()) {
+            None
+        } else {
+            let bytes = crate::media::data_url_bytes(source.url()).map_err(bad_media)?;
+            held += bytes.len();
+            Some(source.file(bytes).map_err(bad_media)?)
+        });
+    }
+    resize_room(room, held)?;
+    let deadline = Instant::now() + DOWNLOAD_TIME_LIMIT;
+    sources
+        .iter()
+        .zip(files)
+        .map(|(source, file)| match file {
+            Some(file) => Ok(file),
+            None => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let body = open_url(source.url(), left).map_err(bad_media)?;
+                let bytes = download(body, held, room)?;
+                held += bytes.len();
+                source.file(bytes).map_err(bad_media)
+            }
+        })
+        .collect()
+}
+
+/// Reads `body` into memory, taking `room` before memory: it holds the
+/// `held` bytes of the request's other files, and then this one's too.
+fn download(
+    mut body: impl Read,
+    held: usize,
+    room: &mut OwnedSemaphorePermit,
+) -> Result<Vec<u8>, ApiError> {
+    let max = (crate::media::MAX_MEDIA_BYTES as usize).saturating_sub(held);
+    let mut data = Vec::new();
+    let mut chunk = vec![0; 64 << 10];
+    loop {
+        let read = body.read(&mut chunk).map_err(bad_media)?;
+        if read == 0 {
+            break;
+        }
+        let size = data.len() + read;
+        if size > max {
+            return Err(bad_media(format!(
+                "the images and videos of the request hold more than {} MiB",
+                crate::media::MAX_MEDIA_BYTES >> 20
+            )));
+        }
+        if size > data.capacity() {
+            let capacity = (2 * data.capacity()).clamp(size, max);
+            resize_room(room, held + capacity)?;
+            data.reserve_exact(capacity - data.len());
+        }
+        data.extend_from_slice(&chunk[..read]);
+    }
+    data.shrink_to_fit();
+    resize_room(room, held + data.len())?;
+    Ok(data)
+}
+
+/// Decodes the images and videos of a request (off the model's thread:
+/// decoding blocks).
+async fn decode_media(files: Vec<MediaFile>) -> Result<Vec<Media>, ApiError> {
+    if files.is_empty() {
         return Ok(Vec::new());
     }
     tokio::task::spawn_blocking(move || {
-        sources
+        files
             .iter()
-            .map(|source| match source {
-                MediaSource::Image(url) => {
-                    crate::media::image_from_url(url, allow_media_urls).map(Media::Image)
-                }
-                MediaSource::Video(url) => crate::media::video_from_url(
-                    url,
-                    allow_media_urls,
+            .map(|file| match file {
+                MediaFile::Image(bytes) => webslm_core::Image::decode(bytes)
+                    .map(Media::Image)
+                    .map_err(bad_media),
+                MediaFile::Video(bytes) => crate::media::video_from_bytes(
+                    bytes,
                     crate::media::DEFAULT_VIDEO_FPS,
                     crate::media::DEFAULT_MAX_FRAMES,
                 )
-                .map(Media::Video),
+                .map(Media::Video)
+                .map_err(bad_media),
             })
-            .collect::<Result<Vec<_>, String>>()
-            .map_err(|e| ApiError::bad_request(e, Some("messages")))
+            .collect()
     })
     .await
     .map_err(ApiError::internal)?
@@ -1637,6 +1729,8 @@ struct AppState {
     speculative: Speculative,
     /// One permit per byte of undecoded media that may still wait.
     media_room: Arc<Semaphore>,
+    /// Downloads media ([`crate::media::open_url`], but in tests).
+    open_url: Arc<OpenUrl>,
 }
 
 impl AppState {
@@ -1944,7 +2038,6 @@ async fn respond(
     jobs.send(Job {
         prompt,
         room,
-        allow_media_urls: state.allow_media_urls,
         options,
         max_tokens,
         events: events_tx,
@@ -2112,17 +2205,25 @@ async fn chat_completions(
                 MAX_JSON_BYTES,
             ));
         }
-        for source in &sources {
-            source
-                .check()
-                .map_err(|e| ApiError::bad_request(e, Some("messages")))?;
-        }
-        resize_room(&mut room, media)?;
+        let files = if sources.is_empty() {
+            resize_room(&mut room, 0)?;
+            Vec::new()
+        } else {
+            let open_url = Arc::clone(&state.open_url);
+            let files;
+            (files, room) = tokio::task::spawn_blocking(move || {
+                let files = media_files(&sources, &*open_url, &mut room)?;
+                Ok::<_, ApiError>((files, room))
+            })
+            .await
+            .map_err(ApiError::internal)??;
+            files
+        };
         respond(
             &state,
             Kind::Chat,
             request.common,
-            Prompt::Chat(messages, sources),
+            Prompt::Chat(messages, files),
             room,
         )
         .await
@@ -2691,6 +2792,7 @@ pub async fn start(
         allow_media_urls: options.allow_media_urls,
         speculative: options.speculative,
         media_room: Arc::new(Semaphore::new(MAX_WAITING_MEDIA_BYTES)),
+        open_url: Arc::new(crate::media::open_url),
     });
     let listener = tokio::net::TcpListener::bind(options.addr).await?;
     let addr = listener.local_addr()?;
@@ -2876,6 +2978,7 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
             allow_media_urls: false,
             speculative: Speculative::Off,
             media_room: Arc::new(Semaphore::new(media_room)),
+            open_url: Arc::new(|_, _| Err("no download in this test".to_owned())),
         }))
     }
 
@@ -2950,7 +3053,7 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
             format!("data:image/png;base64,{data}")
         };
         let url = data_url(png.get_ref());
-        let state = waiting_state(Worker::Language(jobs), url.len());
+        let state = waiting_state(Worker::Language(jobs), png.get_ref().len());
         let request = |url: Option<&str>| {
             let content = match url {
                 Some(url) => json!([{"type": "image_url", "image_url": {"url": url}}]),
@@ -2979,10 +3082,10 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
         }
         let job = waiting.recv().await.unwrap();
-        let Prompt::Chat(_, sources) = &job.prompt else {
+        let Prompt::Chat(_, files) = &job.prompt else {
             panic!("not a chat");
         };
-        assert_eq!(*sources, [MediaSource::Image(url.clone())]);
+        assert_eq!(*files, [MediaFile::Image(png.get_ref().clone())]);
         drop(job);
         assert_waits(&mut request(Some(&url))).await;
     }
@@ -3020,6 +3123,118 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
         .to_string()
     }
 
+    /// Asks for a chat about the video behind `url`.
+    fn chat_with_video(
+        state: &State<Arc<AppState>>,
+        url: &str,
+    ) -> tokio::task::JoinHandle<Response> {
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "video_url", "video_url": {"url": url}}]}]});
+        let body = RequestBody {
+            bytes: body.to_string().into(),
+            room: state.take_media_room(0).unwrap(),
+        };
+        tokio::spawn(chat_completions(state.clone(), body))
+    }
+
+    /// [`waiting_state`] with media URLs that `open_url` answers.
+    fn downloading_state(
+        worker: Worker,
+        media_room: usize,
+        open_url: impl Fn(&str) -> Result<Box<dyn Read + Send>, String> + Send + Sync + 'static,
+    ) -> State<Arc<AppState>> {
+        let mut state = waiting_state(worker, media_room);
+        let app = Arc::get_mut(&mut state.0).unwrap();
+        app.allow_media_urls = true;
+        app.open_url = Arc::new(move |url, _| open_url(url));
+        state
+    }
+
+    #[tokio::test]
+    async fn a_hanging_download_does_not_hold_other_requests() {
+        let (jobs, mut waiting) = mpsc::unbounded_channel::<Job>();
+        // Stands for the model: takes the requests in turn.
+        tokio::spawn(async move {
+            while let Some(mut job) = waiting.recv().await {
+                if let Prompt::Chat(_, files) = &mut job.prompt {
+                    let _ = decode_media(std::mem::take(files)).await;
+                }
+                let _ = job.events.send(Event::Done {
+                    finish: FinishReason::MaxTokens,
+                    usage: Usage {
+                        prompt_tokens: 1,
+                        completion_tokens: 0,
+                        drafted_tokens: 0,
+                        accepted_tokens: 0,
+                        cached_tokens: 0,
+                    },
+                });
+            }
+        });
+        let (hang_up, hanging) = std::sync::mpsc::channel::<()>();
+        let hanging = std::sync::Mutex::new(hanging);
+        let state = downloading_state(Worker::Language(jobs), 1000, move |_| {
+            let _ = hanging.lock().unwrap().recv();
+            Err("the host hung up".to_owned())
+        });
+        let mut slow = chat_with_video(&state, "http://example.com/v.mp4");
+        assert_waits(&mut slow).await;
+        let other = RequestBody {
+            bytes: r#"{"messages": [{"role": "user", "content": "Hi"}]}"#.into(),
+            room: state.take_media_room(0).unwrap(),
+        };
+        let wait = Duration::from_secs(5);
+        let answer = tokio::time::timeout(wait, chat_completions(state.clone(), other)).await;
+        assert_eq!(answer.expect("held").status(), StatusCode::OK);
+        drop(hang_up);
+        assert_eq!(slow.await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn downloads_share_the_room_of_waiting_media() {
+        /// 600 KiB, then what comes after `more` hangs up.
+        struct Body(
+            std::io::Take<std::io::Repeat>,
+            std::sync::mpsc::Receiver<()>,
+        );
+        impl Read for Body {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.0.read(out)?;
+                if read == 0 {
+                    let _ = self.1.recv();
+                }
+                Ok(read)
+            }
+        }
+        const SIZE: usize = 600 << 10;
+        const ROOM: usize = 2 * SIZE;
+        let (jobs, mut waiting) = mpsc::unbounded_channel();
+        let bodies = std::sync::Mutex::new(Vec::new());
+        let mut ends = Vec::new();
+        for _ in 0..3 {
+            let (end, ended) = std::sync::mpsc::channel();
+            ends.push(end);
+            let body = Body(std::io::repeat(1).take(SIZE as u64), ended);
+            bodies.lock().unwrap().push(body);
+        }
+        let state = downloading_state(Worker::Language(jobs), ROOM, move |_| {
+            // The last end belongs to the first body taken.
+            Ok(Box::new(bodies.lock().unwrap().pop().unwrap()))
+        });
+        let url = "https://example.com/v.mp4";
+        let mut first = chat_with_video(&state, url);
+        assert_waits(&mut first).await;
+        assert!(state.media_room.available_permits() <= ROOM - SIZE);
+        assert_overloaded(chat_with_video(&state, url)).await;
+        // Once its size is known, a file only keeps the room it needs.
+        ends.pop();
+        let job = waiting.recv().await.unwrap();
+        assert_eq!(state.media_room.available_permits(), ROOM - SIZE);
+        drop(job);
+        assert_eq!(state.media_room.available_permits(), ROOM);
+        assert_eq!(first.await.unwrap().status(), 500);
+    }
+
     #[tokio::test]
     async fn large_images_are_taken() {
         let (jobs, mut waiting) = mpsc::unbounded_channel();
@@ -3033,10 +3248,7 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
             response = first => panic!("{:?}", error_of(response.unwrap().unwrap()).await),
         };
         // Only the image keeps its room while the request waits.
-        assert_eq!(
-            state.media_room.available_permits(),
-            (8 << 20) - "data:image/png;base64,".len() - (4 << 20)
-        );
+        assert_eq!(state.media_room.available_permits(), (8 << 20) - (3 << 20));
         // A body that would not fit next to it is refused as it comes.
         assert_eq!(
             error_of(request(4 << 20).await.unwrap().unwrap()).await,

@@ -4,17 +4,19 @@
 //! `ffmpeg`),
 //! and the `image_url` / `video_url` content parts of the server (`data:`
 //! URLs, and `http(s):` URLs with `--allow-media-urls`, fetched from public
-//! addresses only: see [`webslm_hub::fetch_public_url`]).
+//! addresses only: see [`webslm_hub::open_public_url`]).
 
-use std::io::Write as _;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::Engine as _;
 use webslm_core::{Audio, Image, Video};
 
-/// Largest image or video the server downloads or decodes from a data URL.
+/// Most bytes of images and videos the server takes in one request, from
+/// data URLs or downloaded.
 pub const MAX_MEDIA_BYTES: u64 = 64 << 20;
 
 /// Video frames sampled per second when none is asked for (the models'
@@ -105,9 +107,8 @@ pub fn is_remote_url(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-/// The bytes behind a `data:` URL (base64 or percent-encoded), or, when
-/// `allow_remote`, an `http(s):` URL on a public address.
-pub fn url_bytes(url: &str, allow_remote: bool) -> Result<Vec<u8>, String> {
+/// The bytes behind a `data:` URL (base64 or percent-encoded).
+pub fn data_url_bytes(url: &str) -> Result<Vec<u8>, String> {
     if let Some(rest) = url.strip_prefix("data:") {
         let (header, data) = rest
             .split_once(',')
@@ -128,15 +129,19 @@ pub fn url_bytes(url: &str, allow_remote: bool) -> Result<Vec<u8>, String> {
         return Ok(bytes);
     }
     if is_remote_url(url) {
-        if !allow_remote {
-            return Err(remote_refused());
-        }
-        return webslm_hub::fetch_public_url(url, MAX_MEDIA_BYTES).map_err(|e| e.to_string());
+        return Err(remote_refused());
     }
     Err(format!(
         "unsupported URL `{}` (expected a data: or http(s): URL)",
         url.chars().take(48).collect::<String>()
     ))
+}
+
+/// Opens the `http(s):` URL of an image or video, on a public address, to
+/// be read within `time_limit`.
+pub fn open_url(url: &str, time_limit: Duration) -> Result<Box<dyn Read + Send>, String> {
+    let body = webslm_hub::open_public_url(url, time_limit).map_err(|e| e.to_string())?;
+    Ok(Box::new(body))
 }
 
 /// Why an `http(s):` media URL is refused by default.
@@ -164,11 +169,6 @@ fn percent_decode(text: &str) -> Vec<u8> {
         }
     }
     out
-}
-
-/// The image of an `image_url` part.
-pub fn image_from_url(url: &str, allow_remote: bool) -> Result<Image, String> {
-    Image::decode(&url_bytes(url, allow_remote)?).map_err(|e| e.to_string())
 }
 
 /// What `ffprobe` tells about a video.
@@ -284,16 +284,10 @@ pub fn load_video(path: &Path, fps: f64, max_frames: usize) -> Result<Video, Str
     Video::new(frames, timestamps, duration).map_err(|e| e.to_string())
 }
 
-/// Samples the video behind a `data:` or `http(s):` URL (written to a
-/// temporary file for `ffmpeg`).
-pub fn video_from_url(
-    url: &str,
-    allow_remote: bool,
-    fps: f64,
-    max_frames: usize,
-) -> Result<Video, String> {
-    let bytes = url_bytes(url, allow_remote)?;
-    let file = TemporaryFile::new(&bytes).map_err(|e| format!("temporary video file: {e}"))?;
+/// Samples the video file held in `bytes` (written to a temporary file for
+/// `ffmpeg`).
+pub fn video_from_bytes(bytes: &[u8], fps: f64, max_frames: usize) -> Result<Video, String> {
+    let file = TemporaryFile::new(bytes).map_err(|e| format!("temporary video file: {e}"))?;
     load_video(file.path(), fps, max_frames)
 }
 
@@ -412,26 +406,29 @@ mod tests {
     #[test]
     fn decodes_data_urls() {
         let b64 = base64::engine::general_purpose::STANDARD.encode(png());
-        let image = image_from_url(&format!("data:image/png;base64,{b64}"), false).unwrap();
+        let bytes = data_url_bytes(&format!("data:image/png;base64,{b64}")).unwrap();
+        let image = Image::decode(&bytes).unwrap();
         assert_eq!((image.width(), image.height()), (2, 1));
         assert_eq!(image.rgb(), [255, 0, 0, 0, 255, 0]);
         assert_eq!(Image::read_size(&png()).unwrap(), (2, 1));
         assert!(Image::read_size(b"not an image").is_err());
-        assert_eq!(url_bytes("data:text/plain,a%20b", false).unwrap(), b"a b");
-        assert!(url_bytes("file:///etc/passwd", true).is_err());
-        assert!(url_bytes("data:image/png;base64", false).is_err());
+        assert_eq!(data_url_bytes("data:text/plain,a%20b").unwrap(), b"a b");
+        assert!(data_url_bytes("file:///etc/passwd").is_err());
+        assert!(data_url_bytes("data:image/png;base64").is_err());
     }
 
     #[test]
     fn remote_urls_are_off_by_default() {
         for url in ["https://example.com/a.png", "HTTP://example.com/a.png"] {
             assert!(is_remote_url(url));
-            let error = url_bytes(url, false).unwrap_err();
+            let error = data_url_bytes(url).unwrap_err();
             assert!(error.contains(ALLOW_MEDIA_URLS_FLAG), "{error}");
         }
         assert!(!is_remote_url("data:image/png;base64,AAAA"));
         // Allowed, internal addresses are still refused (before connecting).
-        let error = url_bytes("http://127.0.0.1:9/a.png", true).unwrap_err();
+        let error = open_url("http://127.0.0.1:9/a.png", Duration::from_secs(20))
+            .err()
+            .expect("refused");
         assert!(error.contains("non-public"), "{error}");
     }
 

@@ -25,10 +25,11 @@ use crate::{HubError, Result};
 /// Redirect hops followed by a media download (each one checked).
 const MAX_MEDIA_REDIRECTS: u32 = 5;
 
-/// Downloads `url` (`http:` or `https:`) into memory, at most `max_bytes`,
-/// from a public address only (see the module documentation). No token is
-/// sent. Fails in offline mode.
-pub fn fetch_public_url(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
+/// Requests `url` (`http:` or `https:`) from a public address only (see the
+/// module documentation) and returns the body to read. No token is sent.
+/// The whole download, reading the body included, ends in an error after
+/// `time_limit`. Fails in offline mode.
+pub fn open_public_url(url: &str, time_limit: Duration) -> Result<impl io::Read + Send + 'static> {
     if crate::offline_mode() {
         return Err(HubError::Offline(url.to_owned()));
     }
@@ -38,21 +39,29 @@ pub fn fetch_public_url(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
             reason: "only http and https URLs are fetched".to_owned(),
         });
     }
+    open_with(PublicResolver, url, time_limit)
+}
+
+fn open_with(
+    resolver: impl Resolver,
+    url: &str,
+    time_limit: Duration,
+) -> Result<impl io::Read + Send + 'static> {
     let config = ureq::Agent::config_builder()
         .max_redirects(MAX_MEDIA_REDIRECTS)
         .proxy(None)
         .http_status_as_error(false)
         .user_agent(format!("webslm/{}", env!("CARGO_PKG_VERSION")))
+        .timeout_global(Some(time_limit))
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_per_read(Some(Duration::from_secs(60)))
         .build();
-    let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), PublicResolver);
-    let network = |e: ureq::Error| HubError::Network {
+    let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), resolver);
+    let response = agent.get(url).call().map_err(|e| HubError::Network {
         url: url.to_owned(),
         reason: e.to_string(),
-    };
-    let mut response = agent.get(url).call().map_err(network)?;
+    })?;
     if !response.status().is_success() {
         return Err(HubError::Http {
             url: url.to_owned(),
@@ -60,12 +69,7 @@ pub fn fetch_public_url(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
             message: None,
         });
     }
-    response
-        .body_mut()
-        .with_config()
-        .limit(max_bytes)
-        .read_to_vec()
-        .map_err(network)
+    Ok(response.into_body().into_reader())
 }
 
 /// Resolves like ureq's default resolver, then keeps the public addresses
@@ -232,6 +236,32 @@ mod tests {
         }
     }
 
+    /// Each byte comes well within the limit of one read.
+    #[test]
+    fn a_trickling_download_ends() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.png", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut socket = listener.accept().unwrap().0;
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
+            for _ in 0..200 {
+                if socket.write_all(b"a").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = std::time::Instant::now();
+        let limit = Duration::from_millis(500);
+        let mut body = open_with(DefaultResolver::default(), &url, limit).unwrap();
+        let error = body.read_to_end(&mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("timeout"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(body);
+        server.join().unwrap();
+    }
+
     #[test]
     fn internal_hosts_are_not_fetched() {
         // Resolution happens before any connection: these fail at once.
@@ -241,7 +271,10 @@ mod tests {
             "http://169.254.169.254/latest/meta-data/",
             "http://localhost:9/image.png",
         ] {
-            let error = fetch_public_url(url, 1024).unwrap_err().to_string();
+            let error = open_public_url(url, Duration::from_secs(20))
+                .err()
+                .expect("refused")
+                .to_string();
             assert!(error.contains("non-public"), "{url}: {error}");
         }
     }
