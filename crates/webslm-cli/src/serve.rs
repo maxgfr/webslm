@@ -971,6 +971,17 @@ impl ApiError {
         }
     }
 
+    /// A body that stopped coming, or came too slowly ([`UploadTimes`]).
+    fn upload_timeout() -> Self {
+        Self {
+            status: StatusCode::REQUEST_TIMEOUT,
+            message: "The request body stopped coming, or took too long".to_owned(),
+            kind: "invalid_request_error",
+            param: None,
+            code: Some("request_timeout"),
+        }
+    }
+
     /// No room left for the media of one more waiting request; OpenAI's
     /// clients retry a 503 on their own.
     fn overloaded() -> Self {
@@ -1226,6 +1237,28 @@ const MAX_CHAT_BYTES: usize =
 /// Most bytes of a refused body received, and dropped, before the answer.
 const MAX_DISCARDED_BYTES: usize = 256 << 20;
 
+/// How long the server waits for the body of a request, which holds room
+/// that other requests wait for.
+#[derive(Debug, Clone, Copy)]
+struct UploadTimes {
+    /// Between two pieces of the body.
+    idle: Duration,
+    /// For all of it: the largest body needs 0.8 Mbit/s.
+    total: Duration,
+    /// For the rest of a refused body, before the answer.
+    refused: Duration,
+}
+
+impl Default for UploadTimes {
+    fn default() -> Self {
+        Self {
+            idle: Duration::from_secs(30),
+            total: Duration::from_secs(15 * 60),
+            refused: Duration::from_secs(10),
+        }
+    }
+}
+
 /// The body of a request, of at most `LIMIT` bytes.
 struct RequestBody<const LIMIT: usize> {
     bytes: Bytes,
@@ -1245,18 +1278,24 @@ impl<const LIMIT: usize> FromRequest<Arc<AppState>> for RequestBody<LIMIT> {
             .unwrap_or(0);
         let mut chunks = request.into_body().into_data_stream();
         let mut room = state.take_media_room(0)?;
-        match read_body(&mut chunks, declared, LIMIT, &mut room).await {
+        match read_body(&mut chunks, declared, LIMIT, state.upload_times, &mut room).await {
             Ok(bytes) => Ok(Self { bytes, room }),
             Err(e) => {
                 drop(room);
+                if e.status == StatusCode::REQUEST_TIMEOUT {
+                    return Err(e);
+                }
                 // Most clients read the answer only once they have sent
                 // their body: receive the rest, within reason, and drop it.
-                let mut left = MAX_DISCARDED_BYTES;
-                while let Some(Ok(chunk)) = chunks.next().await
-                    && chunk.len() <= left
-                {
-                    left -= chunk.len();
-                }
+                let rest = async {
+                    let mut left = MAX_DISCARDED_BYTES;
+                    while let Some(Ok(chunk)) = chunks.next().await
+                        && chunk.len() <= left
+                    {
+                        left -= chunk.len();
+                    }
+                };
+                let _ = tokio::time::timeout(state.upload_times.refused, rest).await;
                 Err(e)
             }
         }
@@ -1264,13 +1303,16 @@ impl<const LIMIT: usize> FromRequest<Arc<AppState>> for RequestBody<LIMIT> {
 }
 
 /// Receives a body of at most `limit` bytes, `declared` by its headers (0
-/// when they do not tell), taking `room` for it before it is received.
+/// when they do not tell), taking `room` for it before it is received, and
+/// within `times`.
 async fn read_body(
     chunks: &mut axum::body::BodyDataStream,
     declared: usize,
     limit: usize,
+    times: UploadTimes,
     room: &mut OwnedSemaphorePermit,
 ) -> Result<Bytes, ApiError> {
+    let deadline = Instant::now() + times.total;
     let mut body = Vec::new();
     let mut needed = declared;
     loop {
@@ -1280,7 +1322,11 @@ async fn read_body(
         if needed > MAX_JSON_BYTES && needed > room.num_permits() {
             resize_room(room, needed)?;
         }
-        let Some(chunk) = chunks.next().await else {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let chunk = tokio::time::timeout(times.idle.min(left), chunks.next())
+            .await
+            .map_err(|_| ApiError::upload_timeout())?;
+        let Some(chunk) = chunk else {
             return Ok(body.into());
         };
         let chunk =
@@ -1729,6 +1775,7 @@ struct AppState {
     speculative: Speculative,
     /// One permit per byte of undecoded media that may still wait.
     media_room: Arc<Semaphore>,
+    upload_times: UploadTimes,
     /// Downloads media ([`crate::media::open_url`], but in tests).
     open_url: Arc<OpenUrl>,
 }
@@ -2792,6 +2839,7 @@ pub async fn start(
         allow_media_urls: options.allow_media_urls,
         speculative: options.speculative,
         media_room: Arc::new(Semaphore::new(MAX_WAITING_MEDIA_BYTES)),
+        upload_times: UploadTimes::default(),
         open_url: Arc::new(crate::media::open_url),
     });
     let listener = tokio::net::TcpListener::bind(options.addr).await?;
@@ -2978,6 +3026,7 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
             allow_media_urls: false,
             speculative: Speculative::Off,
             media_room: Arc::new(Semaphore::new(media_room)),
+            upload_times: UploadTimes::default(),
             open_url: Arc::new(|_, _| Err("no download in this test".to_owned())),
         }))
     }
@@ -3233,6 +3282,52 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
         drop(job);
         assert_eq!(state.media_room.available_permits(), ROOM);
         assert_eq!(first.await.unwrap().status(), 500);
+    }
+
+    #[tokio::test]
+    async fn uploads_that_stall_are_cut() {
+        const ROOM: usize = 32 << 20;
+        let (jobs, mut waiting) = mpsc::unbounded_channel();
+        let mut state = waiting_state(Worker::Language(jobs), ROOM);
+        Arc::get_mut(&mut state.0).unwrap().upload_times = UploadTimes {
+            idle: Duration::from_secs(1),
+            total: Duration::from_secs(4),
+            refused: Duration::from_millis(500),
+        };
+        let base = serve_state(state.clone()).await;
+        let client = reqwest::Client::new();
+        // Declares `size` bytes, then sends `chunks`, one every 150 ms.
+        let upload = |route: &str, size: usize, chunks: Vec<Vec<u8>>| {
+            let chunks = stream::iter(chunks).then(|chunk| async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                Ok::<_, std::io::Error>(chunk)
+            });
+            let request = client
+                .post(format!("{base}{route}"))
+                .header(header::CONTENT_LENGTH, size)
+                .body(reqwest::Body::wrap_stream(chunks.chain(stream::pending())))
+                .send();
+            async {
+                let answer = tokio::time::timeout(Duration::from_secs(10), request).await;
+                error_of(answer.expect("still waiting for the body").unwrap()).await
+            }
+        };
+        let kind = "invalid_request_error".to_owned();
+        let timeout = (408, kind.clone(), "request_timeout".to_owned());
+        let stalled = upload("/chat/completions", 4 << 20, Vec::new());
+        let trickling = upload("/chat/completions", 4 << 20, vec![vec![b' ']; 60]);
+        let refused = upload("/completions", 4 << 20, Vec::new());
+        // Slow, but it keeps coming for longer than `idle`.
+        let body = chat_with_image(3 << 20).into_bytes();
+        let chunks = body.chunks(body.len() / 10).map(<[u8]>::to_vec).collect();
+        let slow = tokio::spawn(upload("/chat/completions", body.len(), chunks));
+        let (stalled, trickling, refused) = tokio::join!(stalled, trickling, refused);
+        assert_eq!(stalled, timeout);
+        assert_eq!(trickling, timeout);
+        assert_eq!(refused, (413, kind, "request_too_large".to_owned()));
+        assert!(!slow.is_finished());
+        drop(waiting.try_recv().unwrap());
+        assert_eq!(state.media_room.available_permits(), ROOM);
     }
 
     #[tokio::test]
