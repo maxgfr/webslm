@@ -640,6 +640,9 @@ pub struct Step {
     /// character is incomplete, or held back while it may start a stop
     /// string).
     pub text: String,
+    /// Bytes of text decoded before this token: where its own text starts,
+    /// even when `text` holds that of earlier tokens, or comes later.
+    pub text_offset: usize,
     /// Set on the last step.
     pub finish: Option<FinishReason>,
     /// Log-probability of `token` under the model's distribution (before
@@ -1752,6 +1755,7 @@ impl<B: Backend> Generation<'_, B> {
         let mut step = Step {
             token,
             text: String::new(),
+            text_offset: self.text.len(),
             finish: None,
             logprob: picked.logprob,
             top_logprobs: picked.top_logprobs,

@@ -186,6 +186,9 @@ struct TokenLogprob {
 /// The log-probabilities of one generated token.
 #[derive(Debug, Clone, PartialEq)]
 struct Logprobs {
+    /// Bytes of text decoded before the token (`text_offset` of
+    /// completions).
+    text_offset: usize,
     chosen: TokenLogprob,
     top: Vec<TokenLogprob>,
 }
@@ -845,6 +848,7 @@ async fn generate<B: Backend>(
         let is_stop_token = step.finish == Some(FinishReason::StopToken);
         let logprobs = match step.logprob {
             Some(logprob) if !is_stop_token => Some(Logprobs {
+                text_offset: step.text_offset,
                 chosen: token_logprob(&lm.tokenizer, step.token, logprob),
                 top: step
                     .top_logprobs
@@ -1549,14 +1553,8 @@ fn chat_logprobs(entries: &[Logprobs]) -> Value {
     json!({"content": content, "refusal": null})
 }
 
-/// `choices[].logprobs` of a legacy completion (or chunk); `offset` is the
-/// length of the text before the first entry.
-fn completion_logprobs(entries: &[Logprobs], texts: &[String], mut offset: usize) -> Value {
-    let mut text_offset = Vec::with_capacity(entries.len());
-    for text in texts {
-        text_offset.push(offset);
-        offset += text.len();
-    }
+/// `choices[].logprobs` of a legacy completion (or chunk).
+fn completion_logprobs(entries: &[Logprobs]) -> Value {
     json!({
         "tokens": entries.iter().map(|e| e.chosen.token.clone()).collect::<Vec<_>>(),
         "token_logprobs": entries.iter().map(|e| e.chosen.logprob).collect::<Vec<_>>(),
@@ -1569,7 +1567,7 @@ fn completion_logprobs(entries: &[Logprobs], texts: &[String], mut offset: usize
                     .collect::<Map<String, Value>>()
             })
             .collect::<Vec<_>>(),
-        "text_offset": text_offset,
+        "text_offset": entries.iter().map(|e| e.text_offset).collect::<Vec<_>>(),
     })
 }
 
@@ -1767,17 +1765,13 @@ async fn respond(
     if !common.stream {
         let mut text = String::new();
         let mut entries = Vec::new();
-        let mut texts = Vec::new();
         while let Some(event) = events.recv().await {
             match event {
                 Event::Token {
                     text: delta,
                     logprobs,
                 } => {
-                    if let Some(logprobs) = logprobs {
-                        entries.push(logprobs);
-                        texts.push(delta.clone());
-                    }
+                    entries.extend(logprobs);
                     text.push_str(&delta);
                 }
                 Event::Done { finish, usage } => {
@@ -1786,7 +1780,7 @@ async fn respond(
                     if want_logprobs {
                         body["choices"][0]["logprobs"] = match kind {
                             Kind::Chat => chat_logprobs(&entries),
-                            Kind::Completion => completion_logprobs(&entries, &texts, 0),
+                            Kind::Completion => completion_logprobs(&entries),
                         };
                     }
                     return Ok(Json(body).into_response());
@@ -1821,8 +1815,6 @@ struct SseState {
     events: mpsc::UnboundedReceiver<Event>,
     include_usage: bool,
     sent_first: bool,
-    /// Bytes of text streamed so far (`text_offset` of completions).
-    offset: usize,
     /// Messages to send before reading the next event.
     queue: std::collections::VecDeque<String>,
     finished: bool,
@@ -1842,7 +1834,6 @@ fn sse_stream(
         events,
         include_usage,
         sent_first: false,
-        offset: 0,
         queue: Default::default(),
         finished: false,
     };
@@ -1876,12 +1867,9 @@ fn sse_stream(
                         let entries = [logprobs];
                         chunk["choices"][0]["logprobs"] = match s.kind {
                             Kind::Chat => chat_logprobs(&entries),
-                            Kind::Completion => {
-                                completion_logprobs(&entries, std::slice::from_ref(&text), s.offset)
-                            }
+                            Kind::Completion => completion_logprobs(&entries),
                         };
                     }
-                    s.offset += text.len();
                     s.queue.push_back(chunk.to_string());
                 }
                 Event::Done { finish, usage } => {
@@ -2826,10 +2814,12 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
         };
         let entries = [
             Logprobs {
+                text_offset: 3,
                 chosen: t("Hi", -0.5),
                 top: vec![t("Hi", -0.5), t("Hey", -1.5)],
             },
             Logprobs {
+                text_offset: 5,
                 chosen: t("!", -0.25),
                 top: vec![t("!", -0.25)],
             },
@@ -2845,7 +2835,7 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
             ], "refusal": null})
         );
         assert_eq!(
-            completion_logprobs(&entries, &["Hi".to_owned(), "!".to_owned()], 3),
+            completion_logprobs(&entries),
             json!({
                 "tokens": ["Hi", "!"], "token_logprobs": [-0.5, -0.25],
                 "top_logprobs": [{"Hi": -0.5, "Hey": -1.5}, {"!": -0.25}],

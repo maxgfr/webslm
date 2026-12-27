@@ -619,6 +619,47 @@ async fn generation_controls() {
     assert_eq!(logprobs["top_logprobs"][0].as_object().unwrap().len(), 2);
     assert_eq!(logprobs["text_offset"][0], 0);
 
+    // `text_offset` is where a token starts in the decoded text, whether or
+    // not that text was held back as the possible start of a stop string.
+    let completion = |stop: Option<&str>, stream: bool| {
+        post(
+            "/v1/completions",
+            json!({"prompt": "The capital of France is", "max_tokens": 8, "temperature": 0,
+                   "logprobs": 0, "stop": stop, "stream": stream}),
+        )
+    };
+    let whole: Value = completion(None, false).await.unwrap().json().await.unwrap();
+    let whole = &whole["choices"][0];
+    let tokens: Vec<&str> = whole["logprobs"]["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().unwrap())
+        .collect();
+    let starts: Vec<usize> = tokens
+        .iter()
+        .scan(0, |at, t| Some(std::mem::replace(at, *at + t.len())))
+        .collect();
+    assert_eq!(whole["logprobs"]["text_offset"], json!(starts));
+    // Three tokens start this stop string, which never completes.
+    let stop = format!("{}\u{1}", tokens[2..5].concat());
+    let held: Value = completion(Some(&stop), false)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(held["choices"][0]["text"], whole["text"]);
+    assert_eq!(held["choices"][0]["logprobs"], whole["logprobs"]);
+    let events = sse_events(completion(Some(&stop), true).await.unwrap()).await;
+    let streamed: Vec<Value> = events[..events.len() - 1]
+        .iter()
+        .map(|e| serde_json::from_str::<Value>(e).unwrap())
+        .filter(|c| c["choices"][0]["logprobs"].is_object())
+        .map(|c| c["choices"][0]["logprobs"]["text_offset"][0].clone())
+        .collect();
+    assert_eq!(json!(streamed), json!(starts));
+
     // A stop string spanning tokens: the answer ends right before it.
     let cut = expected
         .text

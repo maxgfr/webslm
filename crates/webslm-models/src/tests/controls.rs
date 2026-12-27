@@ -89,6 +89,14 @@ fn partial_stop_strings_are_held_back_then_released() {
     let text: String = held.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(text, full);
     assert_eq!(held.last().unwrap().finish, Some(FinishReason::MaxTokens));
+    // Holding text back does not move the tokens it comes from.
+    let offsets = |steps: &[Step]| -> Vec<usize> { steps.iter().map(|s| s.text_offset).collect() };
+    assert_eq!(offsets(&held), offsets(&all));
+    let texts = all.iter().map(|s| s.text.len());
+    let starts: Vec<usize> = texts
+        .scan(0, |at, len| Some(std::mem::replace(at, *at + len)))
+        .collect();
+    assert_eq!(offsets(&all), starts);
     // A stop string spanning several tokens that does occur: nothing of it
     // is emitted, not even its first characters while it was incomplete.
     let stop: String = chars[1..4].iter().collect();

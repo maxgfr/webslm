@@ -2030,6 +2030,7 @@ mod tests {
         let step = Step {
             token: 5,
             text: "a".to_owned(),
+            text_offset: 0,
             finish: None,
             logprob: None,
             top_logprobs: Vec::new(),
