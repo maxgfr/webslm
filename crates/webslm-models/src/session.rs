@@ -1759,7 +1759,7 @@ impl<B: Backend> Generation<'_, B> {
         let mut step = Step {
             token,
             text: String::new(),
-            text_offset: self.text_chars,
+            text_offset: self.text_chars + self.decoder.held_chars(),
             finish: None,
             logprob: picked.logprob,
             top_logprobs: picked.top_logprobs,

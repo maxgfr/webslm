@@ -128,6 +128,29 @@ fn text_offsets_count_characters() {
 }
 
 #[test]
+fn text_offsets_count_the_characters_before_an_incomplete_one() {
+    let mut source = llama_checkpoint();
+    // The token of "~" becomes a space and the first byte of "é".
+    let json = tokenizer_json();
+    assert!(json.contains("\"~\":126"));
+    source.insert(
+        "tokenizer.json",
+        json.replace("\"~\":126", "\"\u{120}\u{c3}\":126"),
+    );
+    let mut session = Session::new(lm(&source, 256)).unwrap();
+    let mut generation = session.tokens(PROMPT.to_vec(), free(4)).unwrap();
+    generation.force_tokens(&[u32::from(b'a'), 126, 0xa9, u32::from(b'b')]);
+    let mut offsets = Vec::new();
+    let mut text = String::new();
+    while let Some(step) = block_on(generation.next()).unwrap() {
+        offsets.push(step.text_offset);
+        text.push_str(&step.text);
+    }
+    assert_eq!(text, "a éb");
+    assert_eq!(offsets, [0, 1, 2, 3]);
+}
+
+#[test]
 fn a_callback_can_stop_generation() {
     let lm = lm(&llama_checkpoint(), 256);
     let mut session = Session::new(Rc::clone(&lm)).unwrap();

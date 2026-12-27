@@ -238,6 +238,7 @@ pub struct IncrementalDecoder {
     ids: Vec<u32>,
     prefix_offset: usize,
     read_offset: usize,
+    held_chars: usize,
     skip_special_tokens: bool,
 }
 
@@ -248,6 +249,12 @@ impl IncrementalDecoder {
             skip_special_tokens,
             ..Self::default()
         }
+    }
+
+    /// Complete characters held back with the incomplete one they precede (a
+    /// token may be a space and the first byte of a character).
+    pub fn held_chars(&self) -> usize {
+        self.held_chars
     }
 
     /// Adds `id` and returns the newly completed text (possibly empty).
@@ -263,6 +270,7 @@ impl IncrementalDecoder {
             && full.is_char_boundary(prefix.len())
         {
             let delta = full[prefix.len()..].to_owned();
+            self.held_chars = 0;
             self.prefix_offset = self.read_offset;
             self.read_offset = self.ids.len();
             // Older ids are no longer needed as context.
@@ -273,6 +281,8 @@ impl IncrementalDecoder {
             }
             Ok(delta)
         } else {
+            let held = full.get(prefix.len()..).unwrap_or_default();
+            self.held_chars = held.trim_end_matches(REPLACEMENT).chars().count();
             Ok(String::new())
         }
     }
