@@ -1338,6 +1338,11 @@ async fn read_body(
     }
 }
 
+/// Bytes of JSON escapes of `/` (`\\/`, as PHP writes base64) in `body`.
+fn escaped_slashes(body: &[u8]) -> usize {
+    body.windows(2).filter(|w| w == b"\\/").count()
+}
+
 /// Makes `room` hold exactly `bytes`, or fails when there is no more.
 fn resize_room(room: &mut OwnedSemaphorePermit, bytes: usize) -> Result<(), ApiError> {
     let held = room.num_permits();
@@ -1476,6 +1481,13 @@ fn bad_media(e: impl std::fmt::Display) -> ApiError {
     ApiError::bad_request(e.to_string(), Some("messages"))
 }
 
+fn too_much_media() -> ApiError {
+    bad_media(format!(
+        "the images and videos of the request hold more than {} MiB",
+        crate::media::MAX_MEDIA_BYTES >> 20
+    ))
+}
+
 /// The files behind `sources`, whose URLs `room` holds, and then the files.
 /// Blocks while it downloads.
 fn media_files(
@@ -1493,6 +1505,9 @@ fn media_files(
         } else {
             let bytes = crate::media::data_url_bytes(source.url()).map_err(bad_media)?;
             held += bytes.len();
+            if held > crate::media::MAX_MEDIA_BYTES as usize {
+                return Err(too_much_media());
+            }
             Ok(source.file(bytes).map_err(bad_media)?)
         });
     }
@@ -1530,10 +1545,7 @@ fn download(
         }
         let size = data.len() + read;
         if size > max {
-            return Err(bad_media(format!(
-                "the images and videos of the request hold more than {} MiB",
-                crate::media::MAX_MEDIA_BYTES >> 20
-            )));
+            return Err(too_much_media());
         }
         if size > data.capacity() {
             let capacity = (2 * data.capacity()).clamp(size, max);
@@ -2256,15 +2268,16 @@ async fn chat_completions(
         let RequestBody { bytes, mut room } = body;
         let size = bytes.len();
         let request: ChatRequest = parse_json(&bytes)?;
-        drop(bytes); // Not held while the request waits.
         let (messages, sources) = chat_messages(request.messages, state.allow_media_urls)?;
         let media = sources.iter().map(|s| s.url().len()).sum();
-        if size.saturating_sub(media) > MAX_JSON_BYTES {
+        let rest = size.saturating_sub(media);
+        if rest > MAX_JSON_BYTES && rest - escaped_slashes(&bytes) > MAX_JSON_BYTES {
             return Err(ApiError::too_large(
                 "The request, its images and videos aside,",
                 MAX_JSON_BYTES,
             ));
         }
+        drop(bytes); // Not held while the request waits.
         // What is kept is counted before it waits for a thread.
         resize_room(&mut room, media)?;
         let files = if sources.is_empty() {
@@ -3459,6 +3472,38 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
             // One download at a time here.
             assert_overloaded(chat_with_video(&state, url)).await;
         });
+    }
+
+    #[test]
+    fn the_files_of_a_request_share_one_limit() {
+        let room = Arc::new(Semaphore::new(MAX_WAITING_MEDIA_BYTES));
+        let mut taken = take_room(&room, 0).unwrap();
+        let sources = vec![inline_video(33 << 20), inline_video(32 << 20)];
+        let error = media_files(sources, &|_, _| Err(String::new()), &mut taken).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("more than 64 MiB"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn escaped_slashes_are_not_text() {
+        use base64::Engine as _;
+        let (jobs, mut waiting) = mpsc::unbounded_channel();
+        let state = waiting_state(Worker::Language(jobs), 32 << 20);
+        // Only slashes in base64.
+        let file = vec![0xff; 3 << 20];
+        let data = base64::engine::general_purpose::STANDARD.encode(&file);
+        let url = format!("data:video/mp4;base64,{data}");
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "video_url", "video_url": {"url": url}}]}]});
+        let body = RequestBody {
+            bytes: body.to_string().replace('/', "\\/").into(),
+            room: state.take_media_room(0).unwrap(),
+        };
+        let answer = tokio::spawn(chat_completions(state.clone(), body));
+        tokio::select! {
+            job = waiting.recv() => assert!(job.is_some()),
+            answer = answer => panic!("{}", answer.unwrap().status()),
+        }
     }
 
     #[tokio::test]
