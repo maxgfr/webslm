@@ -13,7 +13,6 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
@@ -23,7 +22,9 @@ use tokio::sync::{mpsc, oneshot};
 use webslm_models::{GeneratedImage, ImageOptions};
 use webslm_native::image::{ImageLoadRequest, load_image, random_seed};
 
-use super::{ApiError, AppState, ModelSpec, ServerOptions, parse_json, unix_now};
+use super::{
+    ApiError, AppState, MAX_JSON_BYTES, ModelSpec, RequestBody, ServerOptions, parse_json, unix_now,
+};
 use crate::CliResult;
 use crate::args::Quant;
 
@@ -284,9 +285,12 @@ pub(super) fn list_entries(images: &[ImageHandle]) -> Vec<Value> {
 }
 
 /// `POST /v1/images/generations`.
-pub(super) async fn generations(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+pub(super) async fn generations(
+    State(state): State<Arc<AppState>>,
+    body: RequestBody<MAX_JSON_BYTES>,
+) -> Response {
     let result = async {
-        let request: ImageRequest = parse_json(&body)?;
+        let request: ImageRequest = parse_json(&body.bytes)?;
         let handle = state.find_image(request.model.as_deref())?;
         let (prompt, n, options) = request.parse(&handle.defaults)?;
         let m = handle.size_multiple;

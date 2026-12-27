@@ -33,10 +33,11 @@
 //!
 //! The images, videos and audio of a request are decoded when its turn
 //! comes, not while it waits: decoded media is many times larger than the
-//! files. The waiting files themselves take at most
-//! [`MAX_WAITING_MEDIA_BYTES`]; a request past it is refused with a 503
-//! (`server_overloaded`). What can be checked without decoding still
-//! answers 400 at once.
+//! files. The waiting files themselves, and the large bodies being
+//! received, take at most [`MAX_WAITING_MEDIA_BYTES`]; a request past it is
+//! refused with a 503 (`server_overloaded`). What can be checked without
+//! decoding still answers 400 at once, and a body past the limit of its
+//! route a 413 (`request_too_large`).
 //!
 //! A model can be served with a PEFT LoRA adapter applied at load
 //! (`--adapter`, unmerged unless `--adapter-mode merged`); `/v1/models`
@@ -53,14 +54,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::stream::{self, Stream};
+use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -171,16 +172,6 @@ enum Prompt {
     /// in order.
     Chat(Vec<ChatMessage>, Vec<MediaSource>),
     Text(String),
-}
-
-impl Prompt {
-    /// Bytes of undecoded media it holds.
-    fn media_bytes(&self) -> usize {
-        match self {
-            Self::Chat(_, sources) => sources.iter().map(|s| s.url().len()).sum(),
-            Self::Text(_) => 0,
-        }
-    }
 }
 
 /// A generation request sent to a model thread.
@@ -968,13 +959,24 @@ impl ApiError {
         }
     }
 
+    /// A request body, or a part of it, of more than `limit` bytes.
+    fn too_large(what: &str, limit: usize) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: format!("{what} holds more than {limit} bytes, the most this route takes"),
+            kind: "invalid_request_error",
+            param: None,
+            code: Some("request_too_large"),
+        }
+    }
+
     /// No room left for the media of one more waiting request; OpenAI's
     /// clients retry a 503 on their own.
     fn overloaded() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: format!(
-                "The server is overloaded: the images, videos and audio of the requests already waiting take up to {} MiB; try again later",
+                "The server is overloaded: the images, videos and audio of other requests take up to {} MiB; try again later",
                 MAX_WAITING_MEDIA_BYTES >> 20
             ),
             kind: "server_error",
@@ -1200,6 +1202,102 @@ struct CompletionRequest {
     common: Common,
 }
 
+/// Largest JSON body, not counting the `data:` URLs of a chat request.
+const MAX_JSON_BYTES: usize = 2 << 20;
+
+/// Largest body of a chat request: [`crate::media::MAX_MEDIA_BYTES`] of
+/// images and videos in base64, and the rest of the request.
+const MAX_CHAT_BYTES: usize =
+    (crate::media::MAX_MEDIA_BYTES as usize).div_ceil(3) * 4 + MAX_JSON_BYTES;
+
+/// Most bytes of a refused body received, and dropped, before the answer.
+const MAX_DISCARDED_BYTES: usize = 256 << 20;
+
+/// The body of a request, of at most `LIMIT` bytes.
+struct RequestBody<const LIMIT: usize> {
+    bytes: Bytes,
+    /// The room a body of more than [`MAX_JSON_BYTES`] takes with the media
+    /// of waiting requests; smaller ones take none.
+    room: OwnedSemaphorePermit,
+}
+
+impl<const LIMIT: usize> FromRequest<Arc<AppState>> for RequestBody<LIMIT> {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &Arc<AppState>) -> Result<Self, ApiError> {
+        let declared = request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse().ok())
+            .unwrap_or(0);
+        let mut chunks = request.into_body().into_data_stream();
+        let mut room = state.take_media_room(0)?;
+        match read_body(&mut chunks, declared, LIMIT, &mut room).await {
+            Ok(bytes) => Ok(Self { bytes, room }),
+            Err(e) => {
+                drop(room);
+                // Most clients read the answer only once they have sent
+                // their body: receive the rest, within reason, and drop it.
+                let mut left = MAX_DISCARDED_BYTES;
+                while let Some(Ok(chunk)) = chunks.next().await
+                    && chunk.len() <= left
+                {
+                    left -= chunk.len();
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Receives a body of at most `limit` bytes, `declared` by its headers (0
+/// when they do not tell), taking `room` for it before it is received.
+async fn read_body(
+    chunks: &mut axum::body::BodyDataStream,
+    declared: usize,
+    limit: usize,
+    room: &mut OwnedSemaphorePermit,
+) -> Result<Bytes, ApiError> {
+    let mut body = Vec::new();
+    let mut needed = declared;
+    loop {
+        if needed > limit {
+            return Err(ApiError::too_large("The request body", limit));
+        }
+        if needed > MAX_JSON_BYTES && needed > room.num_permits() {
+            resize_room(room, needed)?;
+        }
+        let Some(chunk) = chunks.next().await else {
+            return Ok(body.into());
+        };
+        let chunk =
+            chunk.map_err(|e| ApiError::bad_request(format!("Invalid request body: {e}"), None))?;
+        needed = needed.max(body.len() + chunk.len());
+        if needed <= limit {
+            body.extend_from_slice(&chunk);
+        }
+    }
+}
+
+/// Makes `room` hold exactly `bytes`, or fails when there is no more.
+fn resize_room(room: &mut OwnedSemaphorePermit, bytes: usize) -> Result<(), ApiError> {
+    let held = room.num_permits();
+    if bytes <= held {
+        drop(room.split(held - bytes));
+        return Ok(());
+    }
+    room.merge(take_room(room.semaphore(), bytes - held)?);
+    Ok(())
+}
+
+/// Takes room for `bytes` of media, one permit each.
+fn take_room(room: &Arc<Semaphore>, bytes: usize) -> Result<OwnedSemaphorePermit, ApiError> {
+    let bytes = u32::try_from(bytes).map_err(|_| ApiError::overloaded())?;
+    Arc::clone(room)
+        .try_acquire_many_owned(bytes)
+        .map_err(|_| ApiError::overloaded())
+}
+
 fn parse_json<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ApiError> {
     serde_json::from_slice(body)
         .map_err(|e| ApiError::bad_request(format!("Invalid request body: {e}"), None))
@@ -1298,8 +1396,9 @@ fn chat_messages(
 }
 
 /// Most bytes of undecoded media (`data:` URLs, audio files) that waiting
-/// requests may hold, for the whole server: ten audio files of the largest
-/// size, or well over a hundred requests with images.
+/// requests may hold, with the bodies of more than [`MAX_JSON_BYTES`] being
+/// received, for the whole server: ten audio files of the largest size, or
+/// two chat requests.
 const MAX_WAITING_MEDIA_BYTES: usize = 256 << 20;
 
 /// Downloads and decodes the images and videos of a request (off the
@@ -1543,10 +1642,7 @@ struct AppState {
 impl AppState {
     /// Takes room for `bytes` of media until the request's turn comes.
     fn take_media_room(&self, bytes: usize) -> Result<OwnedSemaphorePermit, ApiError> {
-        let bytes = u32::try_from(bytes).map_err(|_| ApiError::overloaded())?;
-        Arc::clone(&self.media_room)
-            .try_acquire_many_owned(bytes)
-            .map_err(|_| ApiError::overloaded())
+        take_room(&self.media_room, bytes)
     }
 
     fn ids(&self) -> Vec<String> {
@@ -1815,6 +1911,7 @@ async fn respond(
     kind: Kind,
     common: Common,
     prompt: Prompt,
+    room: OwnedSemaphorePermit,
 ) -> Result<Response, ApiError> {
     let model = state.find(common.model.as_deref())?;
     let defaults = model.defaults.resolve(
@@ -1843,7 +1940,6 @@ async fn respond(
         (Kind::Completion, None) => Some(16),
         (Kind::Chat, None) => None,
     };
-    let room = state.take_media_room(prompt.media_bytes())?;
     let (events_tx, mut events) = mpsc::unbounded_channel();
     jobs.send(Job {
         prompt,
@@ -1999,21 +2095,35 @@ fn sse_stream(
     })
 }
 
-async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn chat_completions(
+    State(state): State<Arc<AppState>>,
+    body: RequestBody<MAX_CHAT_BYTES>,
+) -> Response {
     let result = async {
-        let request: ChatRequest = parse_json(&body)?;
-        drop(body); // Not held while the request waits.
+        let RequestBody { bytes, mut room } = body;
+        let size = bytes.len();
+        let request: ChatRequest = parse_json(&bytes)?;
+        drop(bytes); // Not held while the request waits.
         let (messages, sources) = chat_messages(request.messages, state.allow_media_urls)?;
+        let media = sources.iter().map(|s| s.url().len()).sum();
+        if size.saturating_sub(media) > MAX_JSON_BYTES {
+            return Err(ApiError::too_large(
+                "The request, its images and videos aside,",
+                MAX_JSON_BYTES,
+            ));
+        }
         for source in &sources {
             source
                 .check()
                 .map_err(|e| ApiError::bad_request(e, Some("messages")))?;
         }
+        resize_room(&mut room, media)?;
         respond(
             &state,
             Kind::Chat,
             request.common,
             Prompt::Chat(messages, sources),
+            room,
         )
         .await
     }
@@ -2021,9 +2131,12 @@ async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Re
     result.unwrap_or_else(IntoResponse::into_response)
 }
 
-async fn completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn completions(
+    State(state): State<Arc<AppState>>,
+    body: RequestBody<MAX_JSON_BYTES>,
+) -> Response {
     let result = async {
-        let request: CompletionRequest = parse_json(&body)?;
+        let request: CompletionRequest = parse_json(&body.bytes)?;
         let prompt = match request.prompt {
             PromptField::One(text) => text,
             PromptField::Many(mut list) if list.len() == 1 => list.remove(0),
@@ -2048,6 +2161,7 @@ async fn completions(State(state): State<Arc<AppState>>, body: Bytes) -> Respons
             Kind::Completion,
             request.common,
             Prompt::Text(prompt),
+            body.room,
         )
         .await
     }
@@ -2152,9 +2266,12 @@ fn base64_floats(values: &[f32]) -> String {
 }
 
 /// `/v1/embeddings`: the embeddings of an encoder, in OpenAI's shape.
-async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn embeddings(
+    State(state): State<Arc<AppState>>,
+    body: RequestBody<MAX_JSON_BYTES>,
+) -> Response {
     let result = async {
-        let mut request: EmbeddingRequest = parse_json(&body)?;
+        let mut request: EmbeddingRequest = parse_json(&body.bytes)?;
         let base64 = match request.encoding_format.take().as_deref() {
             None | Some("float") => false,
             Some("base64") => true,
@@ -2405,11 +2522,13 @@ fn audio_response(result: &Transcription, task: Task, format: AudioFormat) -> Re
     }
 }
 
+type AudioBody = RequestBody<{ crate::media::MAX_AUDIO_BYTES }>;
+
 /// `/v1/audio/transcriptions`.
 async fn transcriptions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: AudioBody,
 ) -> Response {
     audio_route(&state, &headers, body, Task::Transcribe)
         .await
@@ -2420,7 +2539,7 @@ async fn transcriptions(
 async fn translations(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: AudioBody,
 ) -> Response {
     audio_route(&state, &headers, body, Task::Translate)
         .await
@@ -2433,7 +2552,7 @@ async fn translations(
 async fn audio_route(
     state: &AppState,
     headers: &HeaderMap,
-    body: Bytes,
+    body: AudioBody,
     task: Task,
 ) -> Result<Response, ApiError> {
     let boundary = multipart_boundary(headers).ok_or_else(|| {
@@ -2442,9 +2561,10 @@ async fn audio_route(
             Some("file"),
         )
     })?;
-    let mut parts = parse_multipart(&body, &boundary)
+    let RequestBody { bytes, mut room } = body;
+    let mut parts = parse_multipart(&bytes, &boundary)
         .map_err(|e| ApiError::bad_request(format!("Invalid multipart body: {e}"), None))?;
-    drop(body); // Not held while the request waits.
+    drop(bytes); // Not held while the request waits.
     let file = parts
         .iter()
         .position(|p| p.name == "file")
@@ -2470,7 +2590,7 @@ async fn audio_route(
             Some("model"),
         ));
     };
-    let room = state.take_media_room(file.data.len())?;
+    resize_room(&mut room, file.data.len())?;
     let options = TranscribeOptions {
         language: field("language"),
         task,
@@ -2510,14 +2630,8 @@ fn router(state: Arc<AppState>, cors: bool) -> Router {
         .route("/completions", post(completions))
         .route("/embeddings", post(embeddings))
         .route("/images/generations", post(images::generations))
-        .route(
-            "/audio/transcriptions",
-            post(transcriptions).layer(DefaultBodyLimit::max(crate::media::MAX_AUDIO_BYTES)),
-        )
-        .route(
-            "/audio/translations",
-            post(translations).layer(DefaultBodyLimit::max(crate::media::MAX_AUDIO_BYTES)),
-        )
+        .route("/audio/transcriptions", post(transcriptions))
+        .route("/audio/translations", post(translations))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_api_key,
@@ -2807,7 +2921,12 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
         body.extend_from_slice(&wav);
         body.extend_from_slice(b"\r\n--XyZ--\r\n");
         let body = Bytes::from(body);
-        let request = || tokio::spawn(transcriptions(state.clone(), headers.clone(), body.clone()));
+        let request = || {
+            let bytes = body.clone();
+            let room = state.take_media_room(0).unwrap();
+            let body = RequestBody { bytes, room };
+            tokio::spawn(transcriptions(state.clone(), headers.clone(), body))
+        };
         let (mut first, mut second) = (request(), request());
         assert_waits(&mut first).await;
         assert_waits(&mut second).await;
@@ -2838,7 +2957,11 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
                 None => json!("Hi"),
             };
             let body = json!({"messages": [{"role": "user", "content": content}]});
-            tokio::spawn(chat_completions(state.clone(), body.to_string().into()))
+            let body = RequestBody {
+                bytes: body.to_string().into(),
+                room: state.take_media_room(0).unwrap(),
+            };
+            tokio::spawn(chat_completions(state.clone(), body))
         };
         assert_waits(&mut request(Some(&url))).await;
         assert_overloaded(request(Some(&url))).await;
@@ -2862,6 +2985,115 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
         assert_eq!(*sources, [MediaSource::Image(url.clone())]);
         drop(job);
         assert_waits(&mut request(Some(&url))).await;
+    }
+
+    /// Serves `state` on a free port and returns its base URL.
+    async fn serve_state(state: State<Arc<AppState>>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(state.0, false)).await });
+        format!("http://{addr}/v1")
+    }
+
+    /// The status, `type` and `code` of an answer in the OpenAI error shape.
+    async fn error_of(response: reqwest::Response) -> (u16, String, String) {
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap();
+        let error: Value = serde_json::from_str(&body).unwrap_or_else(|_| panic!("{body}"));
+        let field = |name: &str| error["error"][name].as_str().unwrap().to_owned();
+        (status, field("type"), field("code"))
+    }
+
+    /// A chat body with a PNG file of `size` bytes (padded after its end).
+    fn chat_with_image(size: usize) -> String {
+        use base64::Engine as _;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(4, 4)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut png = png.into_inner();
+        png.resize(size, 0);
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        let url = format!("data:image/png;base64,{data}");
+        json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}}]}]})
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn large_images_are_taken() {
+        let (jobs, mut waiting) = mpsc::unbounded_channel();
+        let state = waiting_state(Worker::Language(jobs), 8 << 20);
+        let url = format!("{}/chat/completions", serve_state(state.clone()).await);
+        let client = reqwest::Client::new();
+        let request = |size| tokio::spawn(client.post(&url).body(chat_with_image(size)).send());
+        let first = request(3 << 20);
+        let job = tokio::select! {
+            job = waiting.recv() => job.unwrap(),
+            response = first => panic!("{:?}", error_of(response.unwrap().unwrap()).await),
+        };
+        // Only the image keeps its room while the request waits.
+        assert_eq!(
+            state.media_room.available_permits(),
+            (8 << 20) - "data:image/png;base64,".len() - (4 << 20)
+        );
+        // A body that would not fit next to it is refused as it comes.
+        assert_eq!(
+            error_of(request(4 << 20).await.unwrap().unwrap()).await,
+            (
+                503,
+                "server_error".to_owned(),
+                "server_overloaded".to_owned()
+            )
+        );
+        drop(job);
+        assert_eq!(state.media_room.available_permits(), 8 << 20);
+    }
+
+    #[tokio::test]
+    async fn too_large_bodies_get_an_openai_error() {
+        let (jobs, _waiting) = mpsc::unbounded_channel();
+        let state = waiting_state(Worker::Language(jobs), MAX_WAITING_MEDIA_BYTES);
+        let base = serve_state(state.clone()).await;
+        let client = reqwest::Client::new();
+        let too_large = |response: reqwest::Response| async {
+            assert_eq!(
+                error_of(response).await,
+                (
+                    413,
+                    "invalid_request_error".to_owned(),
+                    "request_too_large".to_owned()
+                )
+            );
+        };
+        // Several times the limit: the answer still reaches the client.
+        let text = "a".repeat(9 << 20);
+        for (route, body) in [
+            (
+                "/chat/completions",
+                json!({"messages": [{"role": "user", "content": text}]}),
+            ),
+            ("/completions", json!({"prompt": text})),
+            ("/embeddings", json!({"input": text})),
+            ("/images/generations", json!({"prompt": text})),
+        ] {
+            let request = client.post(format!("{base}{route}")).body(body.to_string());
+            too_large(request.send().await.unwrap()).await;
+        }
+        for route in ["/audio/transcriptions", "/audio/translations"] {
+            let request = client.post(format!("{base}{route}"));
+            let body = vec![0; crate::media::MAX_AUDIO_BYTES + 1];
+            too_large(request.body(body).send().await.unwrap()).await;
+        }
+        // Without a declared length.
+        let chunks = stream::iter((0..3).map(|_| Ok::<_, std::io::Error>(vec![b' '; 1 << 20])));
+        let request = client.post(format!("{base}/completions"));
+        let body = reqwest::Body::wrap_stream(chunks);
+        too_large(request.body(body).send().await.unwrap()).await;
+        assert_eq!(
+            state.media_room.available_permits(),
+            MAX_WAITING_MEDIA_BYTES
+        );
     }
 
     #[test]
