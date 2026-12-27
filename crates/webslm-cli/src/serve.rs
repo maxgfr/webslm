@@ -31,6 +31,13 @@
 //! A client that disconnects (or drops a stream) cancels its generation
 //! before the next token, and a request still waiting is skipped.
 //!
+//! The images, videos and audio of a request are decoded when its turn
+//! comes, not while it waits: decoded media is many times larger than the
+//! files. The waiting files themselves take at most
+//! [`MAX_WAITING_MEDIA_BYTES`]; a request past it is refused with a 503
+//! (`server_overloaded`). What can be checked without decoding still
+//! answers 400 at once.
+//!
 //! A model can be served with a PEFT LoRA adapter applied at load
 //! (`--adapter`, unmerged unless `--adapter-mode merged`); `/v1/models`
 //! reports it.
@@ -56,7 +63,7 @@ use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use webslm_core::{ChatMessage, GenerationConfig, JsonGrammar, Media, SamplingParams, Tokenizer};
 use webslm_models::{
     EmbedOptions, Embeddings, EncoderModel, FinishReason, GenerateOptions, LanguageModel,
@@ -160,14 +167,28 @@ impl RunningServer {
 /// What to generate from.
 #[derive(Debug, Clone)]
 enum Prompt {
-    /// Messages, and the images and videos of their parts, in order.
-    Chat(Vec<ChatMessage>, Vec<Media>),
+    /// Messages, and where the images and videos of their parts come from,
+    /// in order.
+    Chat(Vec<ChatMessage>, Vec<MediaSource>),
     Text(String),
+}
+
+impl Prompt {
+    /// Bytes of undecoded media it holds.
+    fn media_bytes(&self) -> usize {
+        match self {
+            Self::Chat(_, sources) => sources.iter().map(|s| s.url().len()).sum(),
+            Self::Text(_) => 0,
+        }
+    }
 }
 
 /// A generation request sent to a model thread.
 struct Job {
     prompt: Prompt,
+    /// The room its media takes until it is decoded.
+    room: OwnedSemaphorePermit,
+    allow_media_urls: bool,
     options: GenerateOptions,
     /// `max_tokens` from the request; `None` fills the context.
     max_tokens: Option<usize>,
@@ -224,7 +245,12 @@ enum EmbedInput {
 
 /// What a transcription request sends to a speech model's thread.
 struct TranscribeJob {
-    audio: webslm_core::Audio,
+    /// The audio file, decoded when the job's turn comes.
+    data: Vec<u8>,
+    /// Its name, for messages.
+    name: String,
+    /// The room `data` takes until it is decoded.
+    room: OwnedSemaphorePermit,
     options: TranscribeOptions,
     reply: oneshot::Sender<Result<Transcription, ApiError>>,
 }
@@ -572,8 +598,7 @@ fn spawn_speech(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHand
                         if job.reply.is_closed() {
                             continue;
                         }
-                        let result = transcribe(&model, &job).await;
-                        let _ = job.reply.send(result);
+                        transcribe(&model, job).await;
                     }
                 });
             });
@@ -594,20 +619,28 @@ fn spawn_speech(spec: ModelSpec, options: &ServerOptions) -> CliResult<ModelHand
     })
 }
 
-/// Transcribes the audio of `job`; a client that disconnects stops it.
-async fn transcribe<B: Backend>(
-    model: &SpeechModel<B>,
-    job: &TranscribeJob,
-) -> Result<Transcription, ApiError> {
-    model
-        .transcribe(&job.audio, &job.options, |_| !job.reply.is_closed())
+/// Decodes and transcribes the audio of `job`, and answers it; a client
+/// that disconnects stops it.
+async fn transcribe<B: Backend>(model: &SpeechModel<B>, job: TranscribeJob) {
+    let (data, name) = (job.data, job.name);
+    let audio = tokio::task::spawn_blocking(move || crate::media::decode_audio(&data, &name))
         .await
-        .map_err(|e| match e {
-            webslm_models::ModelError::UnsupportedTask(message) => {
-                ApiError::bad_request(message, Some("language"))
-            }
-            other => ApiError::internal(other),
-        })
+        .map_err(ApiError::internal)
+        .and_then(|audio| audio.map_err(|e| ApiError::bad_request(e, Some("file"))));
+    drop(job.room);
+    let result = match audio {
+        Ok(audio) => model
+            .transcribe(&audio, &job.options, |_| !job.reply.is_closed())
+            .await
+            .map_err(|e| match e {
+                webslm_models::ModelError::UnsupportedTask(message) => {
+                    ApiError::bad_request(message, Some("language"))
+                }
+                other => ApiError::internal(other),
+            }),
+        Err(e) => Err(e),
+    };
+    let _ = job.reply.send(result);
 }
 
 /// The embeddings of `input`, with the model's pooling and normalization.
@@ -699,23 +732,23 @@ fn take_session<B: Backend>(
 }
 
 /// Tokenizes the prompt the way `Session::chat` / `Session::complete` do.
-fn prompt_ids<B: Backend>(lm: &LanguageModel<B>, job: &Job) -> Result<Vec<u32>, ApiError> {
-    let ids = match &job.prompt {
-        Prompt::Chat(messages, media) if !media.is_empty() => {
+fn prompt_ids<B: Backend>(
+    lm: &LanguageModel<B>,
+    prompt: &Prompt,
+    media: &[Media],
+    template_kwargs: &Map<String, Value>,
+) -> Result<Vec<u32>, ApiError> {
+    let ids = match prompt {
+        Prompt::Chat(messages, _) if !media.is_empty() => {
             // The processor expands each image into its tokens.
             return lm
-                .media_prompt(
-                    messages,
-                    media,
-                    &job.options.template_kwargs,
-                    &MediaOptions::default(),
-                )
+                .media_prompt(messages, media, template_kwargs, &MediaOptions::default())
                 .map(|prompt| prompt.ids)
                 .map_err(|e| ApiError::bad_request(e.to_string(), Some("messages")));
         }
         Prompt::Chat(messages, _) => {
             let text = lm
-                .render_chat(messages, &job.options.template_kwargs)
+                .render_chat(messages, template_kwargs)
                 .map_err(|e| ApiError::bad_request(e.to_string(), Some("messages")))?;
             lm.tokenizer.encode(&text, false)
         }
@@ -737,8 +770,17 @@ async fn run_job<B: Backend>(
     if job.events.is_closed() {
         return; // The client left while the request was queued.
     }
-    let ids = match prompt_ids(lm, &job) {
-        Ok(ids) => ids,
+    let media = match &mut job.prompt {
+        Prompt::Chat(_, sources) => read_media(std::mem::take(sources), job.allow_media_urls).await,
+        Prompt::Text(_) => Ok(Vec::new()),
+    };
+    drop(job.room);
+    let prepared = media.and_then(|media| {
+        let ids = prompt_ids(lm, &job.prompt, &media, &job.options.template_kwargs)?;
+        Ok((media, ids))
+    });
+    let (media, ids) = match prepared {
+        Ok(prepared) => prepared,
         Err(e) => {
             let _ = job.events.send(Event::Error(e));
             return;
@@ -759,7 +801,7 @@ async fn run_job<B: Backend>(
     // Where the prefix cache stores the state on the way: the end of the
     // system prompt and of the history of a conversation.
     let marks = match (&job.prompt, prefix) {
-        (Prompt::Chat(messages, media), Some(_)) if media.is_empty() => {
+        (Prompt::Chat(messages, _), Some(_)) if media.is_empty() => {
             lm.prefix_marks(messages, &job.options.template_kwargs, &ids)
         }
         _ => Vec::new(),
@@ -772,7 +814,7 @@ async fn run_job<B: Backend>(
         }
     };
     let media = match job.prompt {
-        Prompt::Chat(messages, media) if !media.is_empty() => Some((messages, media)),
+        Prompt::Chat(messages, _) if !media.is_empty() => Some((messages, media)),
         _ => None,
     };
     let result = generate(&mut session, ids, &marks, media, job.options, &job.events).await;
@@ -926,6 +968,21 @@ impl ApiError {
         }
     }
 
+    /// No room left for the media of one more waiting request; OpenAI's
+    /// clients retry a 503 on their own.
+    fn overloaded() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: format!(
+                "The server is overloaded: the images, videos and audio of the requests already waiting take up to {} MiB; try again later",
+                MAX_WAITING_MEDIA_BYTES >> 20
+            ),
+            kind: "server_error",
+            param: None,
+            code: Some("server_overloaded"),
+        }
+    }
+
     fn model_not_found(model: &str, available: &[String]) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
@@ -1021,6 +1078,30 @@ impl UrlField {
 enum MediaSource {
     Image(String),
     Video(String),
+}
+
+impl MediaSource {
+    fn url(&self) -> &str {
+        match self {
+            Self::Image(url) | Self::Video(url) => url,
+        }
+    }
+
+    /// Refuses what is wrong without decoding or downloading anything: the
+    /// URL, its base64, an image's header.
+    fn check(&self) -> Result<(), String> {
+        let url = self.url();
+        if crate::media::is_remote_url(url) {
+            return Ok(());
+        }
+        let bytes = crate::media::url_bytes(url, false)?;
+        match self {
+            Self::Image(_) => webslm_core::Image::read_size(&bytes)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Self::Video(_) => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1216,8 +1297,13 @@ fn chat_messages(
     Ok((messages, sources))
 }
 
+/// Most bytes of undecoded media (`data:` URLs, audio files) that waiting
+/// requests may hold, for the whole server: ten audio files of the largest
+/// size, or well over a hundred requests with images.
+const MAX_WAITING_MEDIA_BYTES: usize = 256 << 20;
+
 /// Downloads and decodes the images and videos of a request (off the
-/// async runtime: downloads and decoding block).
+/// model's thread: downloads and decoding block).
 async fn read_media(
     sources: Vec<MediaSource>,
     allow_media_urls: bool,
@@ -1450,9 +1536,19 @@ struct AppState {
     allow_media_urls: bool,
     /// Speculative decoding of requests that do not choose.
     speculative: Speculative,
+    /// One permit per byte of undecoded media that may still wait.
+    media_room: Arc<Semaphore>,
 }
 
 impl AppState {
+    /// Takes room for `bytes` of media until the request's turn comes.
+    fn take_media_room(&self, bytes: usize) -> Result<OwnedSemaphorePermit, ApiError> {
+        let bytes = u32::try_from(bytes).map_err(|_| ApiError::overloaded())?;
+        Arc::clone(&self.media_room)
+            .try_acquire_many_owned(bytes)
+            .map_err(|_| ApiError::overloaded())
+    }
+
     fn ids(&self) -> Vec<String> {
         self.models.iter().map(|m| m.id.clone()).collect()
     }
@@ -1747,9 +1843,12 @@ async fn respond(
         (Kind::Completion, None) => Some(16),
         (Kind::Chat, None) => None,
     };
+    let room = state.take_media_room(prompt.media_bytes())?;
     let (events_tx, mut events) = mpsc::unbounded_channel();
     jobs.send(Job {
         prompt,
+        room,
+        allow_media_urls: state.allow_media_urls,
         options,
         max_tokens,
         events: events_tx,
@@ -1903,13 +2002,18 @@ fn sse_stream(
 async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let result = async {
         let request: ChatRequest = parse_json(&body)?;
+        drop(body); // Not held while the request waits.
         let (messages, sources) = chat_messages(request.messages, state.allow_media_urls)?;
-        let media = read_media(sources, state.allow_media_urls).await?;
+        for source in &sources {
+            source
+                .check()
+                .map_err(|e| ApiError::bad_request(e, Some("messages")))?;
+        }
         respond(
             &state,
             Kind::Chat,
             request.common,
-            Prompt::Chat(messages, media),
+            Prompt::Chat(messages, sources),
         )
         .await
     }
@@ -2307,7 +2411,7 @@ async fn transcriptions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    audio_route(&state, &headers, &body, Task::Transcribe)
+    audio_route(&state, &headers, body, Task::Transcribe)
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
@@ -2318,7 +2422,7 @@ async fn translations(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    audio_route(&state, &headers, &body, Task::Translate)
+    audio_route(&state, &headers, body, Task::Translate)
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
@@ -2329,7 +2433,7 @@ async fn translations(
 async fn audio_route(
     state: &AppState,
     headers: &HeaderMap,
-    body: &[u8],
+    body: Bytes,
     task: Task,
 ) -> Result<Response, ApiError> {
     let boundary = multipart_boundary(headers).ok_or_else(|| {
@@ -2338,8 +2442,14 @@ async fn audio_route(
             Some("file"),
         )
     })?;
-    let parts = parse_multipart(body, &boundary)
+    let mut parts = parse_multipart(&body, &boundary)
         .map_err(|e| ApiError::bad_request(format!("Invalid multipart body: {e}"), None))?;
+    drop(body); // Not held while the request waits.
+    let file = parts
+        .iter()
+        .position(|p| p.name == "file")
+        .map(|i| parts.remove(i))
+        .ok_or_else(|| ApiError::bad_request("`file` is required", Some("file")))?;
     let field = |name: &str| {
         parts
             .iter()
@@ -2347,10 +2457,6 @@ async fn audio_route(
             .map(|p| String::from_utf8_lossy(&p.data).trim().to_owned())
             .filter(|v| !v.is_empty())
     };
-    let file = parts
-        .iter()
-        .find(|p| p.name == "file")
-        .ok_or_else(|| ApiError::bad_request("`file` is required", Some("file")))?;
     let format = AudioFormat::parse(field("response_format").as_deref().unwrap_or("json"))?;
     let model = state.find(field("model").as_deref())?;
     let Worker::Speech(jobs) = &model.worker else {
@@ -2364,20 +2470,18 @@ async fn audio_route(
             Some("model"),
         ));
     };
-    let name = file.filename.clone().unwrap_or_else(|| "file".to_owned());
-    let data = file.data.clone();
-    let audio = tokio::task::spawn_blocking(move || crate::media::decode_audio(&data, &name))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(|e| ApiError::bad_request(e, Some("file")))?;
+    let room = state.take_media_room(file.data.len())?;
     let options = TranscribeOptions {
         language: field("language"),
         task,
         max_new_tokens: None,
     };
+    drop(parts);
     let (reply, answer) = oneshot::channel();
     jobs.send(TranscribeJob {
-        audio,
+        data: file.data,
+        name: file.filename.unwrap_or_else(|| "file".to_owned()),
+        room,
         options,
         reply,
     })
@@ -2472,6 +2576,7 @@ pub async fn start(
         api_key: options.api_key.clone().filter(|k| !k.is_empty()),
         allow_media_urls: options.allow_media_urls,
         speculative: options.speculative,
+        media_room: Arc::new(Semaphore::new(MAX_WAITING_MEDIA_BYTES)),
     });
     let listener = tokio::net::TcpListener::bind(options.addr).await?;
     let addr = listener.local_addr()?;
@@ -2636,6 +2741,127 @@ Content-Type: audio/wav\r\n\r\nRI\r\nFF\r\n--XyZ--\r\n";
         assert!(parse_multipart(b"no boundary", "XyZ").is_err());
         headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
         assert_eq!(multipart_boundary(&headers), None);
+    }
+
+    /// A state with one model whose jobs pile up in `worker`'s channel, and
+    /// room for `media_room` bytes of waiting media.
+    fn waiting_state(worker: Worker, media_room: usize) -> State<Arc<AppState>> {
+        State(Arc::new(AppState {
+            models: vec![ModelHandle {
+                id: "m".to_owned(),
+                created: 0,
+                context_length: 64,
+                defaults: CheckpointSampling::new(None, "llama", &GenerationConfig::default()),
+                adapter: None,
+                device: "cpu".to_owned(),
+                kv_cache: Value::Null,
+                worker,
+            }],
+            images: Vec::new(),
+            api_key: None,
+            allow_media_urls: false,
+            speculative: Speculative::Off,
+            media_room: Arc::new(Semaphore::new(media_room)),
+        }))
+    }
+
+    /// Fails with the answer when `request` ends instead of waiting.
+    async fn assert_waits(request: &mut tokio::task::JoinHandle<Response>) {
+        let wait = std::time::Duration::from_millis(200);
+        assert!(tokio::time::timeout(wait, request).await.is_err());
+    }
+
+    async fn assert_overloaded(request: tokio::task::JoinHandle<Response>) {
+        let wait = std::time::Duration::from_secs(5);
+        let response = tokio::time::timeout(wait, request)
+            .await
+            .expect("the request waits instead of being refused")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["type"], "server_error");
+        assert_eq!(error["error"]["code"], "server_overloaded");
+    }
+
+    #[tokio::test]
+    async fn waiting_audio_is_bounded_and_not_decoded() {
+        let (jobs, mut waiting) = mpsc::unbounded_channel();
+        // A silent 8-bit WAV file of 1000 samples.
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(b"\x01\0\x08\0data\xe8\x03\0\0");
+        wav.resize(wav.len() + 1000, 128);
+        let state = waiting_state(Worker::Speech(jobs), 2 * wav.len());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            "multipart/form-data; boundary=XyZ".parse().unwrap(),
+        );
+        let mut body =
+            b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n"
+                .to_vec();
+        body.extend_from_slice(&wav);
+        body.extend_from_slice(b"\r\n--XyZ--\r\n");
+        let body = Bytes::from(body);
+        let request = || tokio::spawn(transcriptions(state.clone(), headers.clone(), body.clone()));
+        let (mut first, mut second) = (request(), request());
+        assert_waits(&mut first).await;
+        assert_waits(&mut second).await;
+        assert_overloaded(request()).await;
+        // Taking a request out of the queue makes room for another.
+        assert_eq!(waiting.recv().await.unwrap().data, wav);
+        assert_waits(&mut request()).await;
+        assert_overloaded(request()).await;
+    }
+
+    #[tokio::test]
+    async fn waiting_images_are_bounded_and_checked_first() {
+        let (jobs, mut waiting) = mpsc::unbounded_channel();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(64, 64)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let data_url = |bytes: &[u8]| {
+            use base64::Engine as _;
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            format!("data:image/png;base64,{data}")
+        };
+        let url = data_url(png.get_ref());
+        let state = waiting_state(Worker::Language(jobs), url.len());
+        let request = |url: Option<&str>| {
+            let content = match url {
+                Some(url) => json!([{"type": "image_url", "image_url": {"url": url}}]),
+                None => json!("Hi"),
+            };
+            let body = json!({"messages": [{"role": "user", "content": content}]});
+            tokio::spawn(chat_completions(state.clone(), body.to_string().into()))
+        };
+        assert_waits(&mut request(Some(&url))).await;
+        assert_overloaded(request(Some(&url))).await;
+        // Requests without media are not concerned.
+        assert_waits(&mut request(None)).await;
+        // What is wrong with the media itself is told without waiting.
+        for bad in [
+            "data:image/png;base64,%",
+            "ftp://a/b.png",
+            &data_url(b"not an image"),
+        ] {
+            let wait = std::time::Duration::from_secs(5);
+            let response = tokio::time::timeout(wait, request(Some(bad))).await;
+            let response = response.expect("waits").unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let job = waiting.recv().await.unwrap();
+        let Prompt::Chat(_, sources) = &job.prompt else {
+            panic!("not a chat");
+        };
+        assert_eq!(*sources, [MediaSource::Image(url.clone())]);
+        drop(job);
+        assert_waits(&mut request(Some(&url))).await;
     }
 
     #[test]

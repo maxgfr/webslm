@@ -99,6 +99,17 @@ impl Image {
         }
     }
 
+    /// The width and height of a file [`Image::decode`] takes, read from its
+    /// header: the pixels are not decoded.
+    #[cfg(feature = "decode")]
+    pub fn read_size(bytes: &[u8]) -> Result<(u32, u32)> {
+        image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(image::ImageError::from)
+            .and_then(image::ImageReader::into_dimensions)
+            .map_err(|e| media_error(format!("cannot decode the image: {e}")))
+    }
+
     /// An image from `width * height` gray bytes.
     pub fn from_gray(width: u32, height: u32, gray: &[u8]) -> Result<Self> {
         let rgb = gray.iter().flat_map(|&g| [g, g, g]).collect();

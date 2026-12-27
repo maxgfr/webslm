@@ -415,6 +415,8 @@ mod tests {
         let image = image_from_url(&format!("data:image/png;base64,{b64}"), false).unwrap();
         assert_eq!((image.width(), image.height()), (2, 1));
         assert_eq!(image.rgb(), [255, 0, 0, 0, 255, 0]);
+        assert_eq!(Image::read_size(&png()).unwrap(), (2, 1));
+        assert!(Image::read_size(b"not an image").is_err());
         assert_eq!(url_bytes("data:text/plain,a%20b", false).unwrap(), b"a b");
         assert!(url_bytes("file:///etc/passwd", true).is_err());
         assert!(url_bytes("data:image/png;base64", false).is_err());
