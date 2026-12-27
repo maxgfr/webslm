@@ -640,8 +640,9 @@ pub struct Step {
     /// character is incomplete, or held back while it may start a stop
     /// string).
     pub text: String,
-    /// Bytes of text decoded before this token: where its own text starts,
-    /// even when `text` holds that of earlier tokens, or comes later.
+    /// Characters (Unicode code points, not bytes) of text decoded before
+    /// this token: where its own text starts, even when `text` holds that of
+    /// earlier tokens, or comes later.
     pub text_offset: usize,
     /// Set on the last step.
     pub finish: Option<FinishReason>,
@@ -1149,6 +1150,7 @@ impl<B: Backend> Session<B> {
             sampler,
             decoder: IncrementalDecoder::new(true),
             text: String::new(),
+            text_chars: 0,
             emitted: 0,
             options,
             stats,
@@ -1252,6 +1254,8 @@ pub struct Generation<'s, B: Backend> {
     decoder: IncrementalDecoder,
     /// Everything decoded so far.
     text: String,
+    /// Characters in `text`, until the generation ends.
+    text_chars: usize,
     /// Bytes of `text` already returned.
     emitted: usize,
     options: GenerateOptions,
@@ -1755,7 +1759,7 @@ impl<B: Backend> Generation<'_, B> {
         let mut step = Step {
             token,
             text: String::new(),
-            text_offset: self.text.len(),
+            text_offset: self.text_chars,
             finish: None,
             logprob: picked.logprob,
             top_logprobs: picked.top_logprobs,
@@ -1776,6 +1780,7 @@ impl<B: Backend> Generation<'_, B> {
 
         let delta = self.decoder.push(&model.tokenizer, token)?;
         self.text.push_str(&delta);
+        self.text_chars += delta.chars().count();
         if let Some(thinking) = &mut self.thinking
             && thinking.update(&self.text)
         {

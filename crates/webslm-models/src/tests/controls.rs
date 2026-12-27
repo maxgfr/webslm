@@ -114,6 +114,20 @@ fn partial_stop_strings_are_held_back_then_released() {
 }
 
 #[test]
+fn text_offsets_count_characters() {
+    let lm = lm(&llama_checkpoint(), 256);
+    let mut session = Session::new(lm).unwrap();
+    let mut generation = session.tokens(PROMPT.to_vec(), free(7)).unwrap();
+    // One token per byte: "é" is two of them, "日" three.
+    generation.force_text("aé日b").unwrap();
+    let mut offsets = Vec::new();
+    while let Some(step) = block_on(generation.next()).unwrap() {
+        offsets.push(step.text_offset);
+    }
+    assert_eq!(offsets, [0, 1, 1, 2, 2, 2, 3]);
+}
+
+#[test]
 fn a_callback_can_stop_generation() {
     let lm = lm(&llama_checkpoint(), 256);
     let mut session = Session::new(Rc::clone(&lm)).unwrap();

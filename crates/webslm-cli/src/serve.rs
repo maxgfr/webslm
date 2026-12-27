@@ -207,7 +207,7 @@ struct TokenLogprob {
 /// The log-probabilities of one generated token.
 #[derive(Debug, Clone, PartialEq)]
 struct Logprobs {
-    /// Bytes of text decoded before the token (`text_offset` of
+    /// Characters of text decoded before the token (`text_offset` of
     /// completions).
     text_offset: usize,
     chosen: TokenLogprob,

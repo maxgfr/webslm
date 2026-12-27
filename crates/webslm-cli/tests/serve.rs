@@ -638,7 +638,9 @@ async fn generation_controls() {
         .collect();
     let starts: Vec<usize> = tokens
         .iter()
-        .scan(0, |at, t| Some(std::mem::replace(at, *at + t.len())))
+        .scan(0, |at, t| {
+            Some(std::mem::replace(at, *at + t.chars().count()))
+        })
         .collect();
     assert_eq!(whole["logprobs"]["text_offset"], json!(starts));
     // Three tokens start this stop string, which never completes.
@@ -659,6 +661,32 @@ async fn generation_controls() {
         .map(|c| c["choices"][0]["logprobs"]["text_offset"][0].clone())
         .collect();
     assert_eq!(json!(streamed), json!(starts));
+
+    // Offsets are in characters, as in OpenAI's API, not in bytes.
+    let accented: Value = post(
+        "/v1/completions",
+        json!({"prompt": "é, à, é, à, é, à, é, à, é, à,", "max_tokens": 8, "temperature": 0,
+               "logprobs": 0}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let accented = &accented["choices"][0];
+    let text: Vec<char> = accented["text"].as_str().unwrap().chars().collect();
+    assert!(text.iter().any(|c| !c.is_ascii()), "{accented}");
+    let logprobs = &accented["logprobs"];
+    for (token, at) in logprobs["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(logprobs["text_offset"].as_array().unwrap())
+    {
+        let token: Vec<char> = token.as_str().unwrap().chars().collect();
+        let at = at.as_u64().unwrap() as usize;
+        assert!(text[at..].starts_with(&token), "{accented}");
+    }
 
     // A stop string spanning tokens: the answer ends right before it.
     let cut = expected
